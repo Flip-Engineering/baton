@@ -37,6 +37,8 @@ export {
 
 export { admitSqlCallRecord, joinConstantSql, joinPostgresRelations } from './sql-join.mjs';
 
+export { CLANG_ENGINE, joinClangStatements, statementsFromOutput } from './clang-join.mjs';
+
 export { catalogAdapterMain } from './adapter.mjs';
 
 export { canonicalJson, digestJson, sha256Hex } from './canonical.mjs';

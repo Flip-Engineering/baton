@@ -23,7 +23,7 @@ import { digestJson } from './canonical.mjs';
 
 const ABANDONED = 'unsupportedRecordKind';
 
-function refId(parts) {
+export function refId(parts) {
   return JSON.stringify(parts);
 }
 
@@ -127,7 +127,7 @@ export function admitSqlCallRecord(fact) {
   };
 }
 
-function entityRef({ object, session }) {
+export function entityRef({ object, session }) {
   const database = session.identity.engine === 'sqlite-schema'
     ? { engine: 'sqlite-schema', path: session.identity.realPath }
     : { engine: 'postgres-schema', database: session.identity.database };
