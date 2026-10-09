@@ -236,6 +236,7 @@ test('same-epoch assembly over a real debuggee through the production session', 
     // transportMissing. The launch may retain the initial paused frame;
     // waitFor with cursor 0 consumes it afterwards.
     const launch = await session.execute('launch', {
+      query: 'composition',
       effects: ['controlRuntime'],
       webSocketUrl: await run.endpoint,
       program: app,
@@ -318,7 +319,7 @@ test('same-epoch assembly over a real debuggee through the production session', 
 
     // The explicit evaluation advances the session-owned mutation
     // generation; the capture ref now refuses before any backend access.
-    await session.execute('evaluate', { effects: ['controlRuntime', 'evaluateRuntime'], expression: '1 + 1', frame: frame0.callFrameId });
+    await session.execute('evaluate', { query: 'composition', effects: ['controlRuntime', 'evaluateRuntime'], expression: '1 + 1', frame: frame0.callFrameId });
     const afterEvaluate = liveFromSnapshot(runtime, session.snapshot());
     assert.notEqual(afterEvaluate.mutationGeneration, identity.mutationGeneration, 'session-owned mutation generation advanced');
     const retired = binding.sample();
@@ -332,7 +333,7 @@ test('same-epoch assembly over a real debuggee through the production session', 
     let later;
     try {
       const laterHandle = waitForStop(initial.observed.index);
-      await session.execute('resume-step', { effects: ['controlRuntime'], action: 'resume' });
+      await session.execute('resume-step', { query: 'composition', effects: ['controlRuntime'], action: 'resume' });
       later = await laterHandle;
     } catch (err) {
       if (outstandingWait) {
@@ -361,7 +362,7 @@ test('same-epoch assembly over a real debuggee through the production session', 
     // inspected for its actual fields: state plus the keeper disposition.
     // Child signaling is verified by the OBSERVED child end below, not by
     // the acknowledgement alone.
-    releaseObserved = await session.execute('release', { effects: ['controlRuntime'], onRelease: 'terminate', signal: 'SIGKILL' });
+    releaseObserved = await session.execute('release', { query: 'composition', effects: ['controlRuntime'], onRelease: 'terminate', signal: 'SIGKILL' });
     assert.ok(releaseObserved !== null && typeof releaseObserved === 'object', 'release returned an observed result envelope');
     // The documented CDP releasing state, not any nonempty string.
     assert.equal(releaseObserved.state, 'releasing', `the release envelope names the releasing state: ${JSON.stringify(releaseObserved).slice(0, 200)}`);
