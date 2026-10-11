@@ -1,0 +1,53 @@
+--- a/bend2/test/ui-orchestra-browser.mjs
++++ b/bend2/test/ui-orchestra-browser.mjs
+@@ -7,6 +7,7 @@
+ import { chmodSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, writeFileSync } from 'node:fs';
+ import { createInterface } from 'node:readline';
+ import { join } from 'node:path';
++import { createHash } from 'node:crypto';
+ import { DatabaseSync } from 'node:sqlite';
+ import { createOrchestraServer } from '../ui/orchestra/server.mjs';
+ 
+@@ -34,9 +35,18 @@
+   }
+ }
+ 
++const createdFixtures = [];
++const FIXTURE_CREATION_COMMANDS = new Set([
++  'attach', 'recruit', 'ensemble', 'section', 'ensemble-member', 'section-member',
++  'message', 'bind', 'record',
++]);
++
+ function baton(...args) {
+   const r = spawnSync(EXE, [DB, ...args], { encoding: 'utf8' });
+   if (r.status !== 0) throw new Error(`baton2 ${args[0]} failed: ${r.stdout}${r.stderr}`);
++  if (FIXTURE_CREATION_COMMANDS.has(String(args[0]))) {
++    createdFixtures.push({ command: String(args[0]), arguments: args.slice(1).map(String) });
++  }
+   return r.stdout.trim();
+ }
+ 
+@@ -353,6 +363,23 @@
+   })`);
+   check(name, value === true);
+   return value;
++}
++
++// Provenance manifest, written once after the fixture records exist: the driver
++// commit, the coordinator binary identity, the database path, the fixture
++// records this driver created and the Chromium binary path.
++{
++  const driverCommit = spawnSync(
++    'git', ['-C', join(import.meta.dirname, '..', '..'), 'rev-parse', 'HEAD'],
++    { encoding: 'utf8' }).stdout.trim();
++  const coordinatorExeSha256 = createHash('sha256').update(readFileSync(EXE)).digest('hex');
++  writeFileSync(join(OUT, 'provenance.json'), JSON.stringify({
++    driverCommit,
++    coordinatorExeSha256,
++    databasePath: DB,
++    createdFixtures,
++    chromiumBinary: CHROMIUM,
++  }, null, 2) + '\n');
+ }
+ 
+ // ============ Phase A: the real view command ============

@@ -1,0 +1,64 @@
+--- a/bend2/test/ui-orchestra-browser.mjs
++++ b/bend2/test/ui-orchestra-browser.mjs
+@@ -23,15 +23,42 @@
+   return child;
+ }
+ 
++let lastEvalExpression = '';
++let lastFailedCheck = null;
++
+ function check(name, ok, detail = '') {
+   console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`);
+-  if (!ok) throw new Error(name + ': ' + detail);
++  if (!ok) {
++    lastFailedCheck = { name, detail, expression: lastEvalExpression };
++    throw new Error(name + ': ' + detail);
++  }
+ }
+ 
+ function baton(...args) {
+   const r = spawnSync(EXE, [DB, ...args], { encoding: 'utf8' });
+   if (r.status !== 0) throw new Error(`baton2 ${args[0]} failed: ${r.stdout}${r.stderr}`);
+   return r.stdout.trim();
++}
++
++async function retainBrowserCheckFailure(failure) {
++  const diagnostic = {
++    failingCheck: lastFailedCheck || { name: failure.message, detail: '', expression: lastEvalExpression },
++    retainedAt: new Date().toISOString(),
++  };
++  try {
++    diagnostic.documentOuterHTML = await evalJs('document.documentElement.outerHTML');
++    diagnostic.mapScopeText = await evalJs(`document.querySelector('#map-scope')?.textContent ?? ''`);
++    const shot = await send(pageWs, 'Page.captureScreenshot', { format: 'png' });
++    writeFileSync(join(OUT, 'browser-check-failure.png'), Buffer.from(shot.result.data, 'base64'));
++    diagnostic.screenshot = 'browser-check-failure.png';
++  } catch (observationError) {
++    diagnostic.observationError = { message: observationError.message, code: observationError.code };
++  }
++  try {
++    writeFileSync(join(OUT, 'browser-check-failure.json'), JSON.stringify(diagnostic, null, 2) + '\n');
++  } catch (retentionError) {
++    failure.retentionError = retentionError;
++  }
+ }
+ 
+ async function qualify() {
+@@ -306,6 +333,7 @@
+   await navigatePage(pageWs, url);
+ }
+ async function evalJs(expression) {
++  lastEvalExpression = expression;
+   const r = await send(pageWs, 'Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+   if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails));
+   return r.result && r.result.result ? r.result.result.value : undefined;
+@@ -2858,6 +2886,9 @@
+ })()`));
+ 
+ console.log('BROWSER_QA_OK');
++  } catch (failure) {
++    await retainBrowserCheckFailure(failure);
++    throw failure;
+ } finally {
+   await teardown();
+ }

@@ -1,0 +1,101 @@
+--- a/bend2/test/ui-orchestra-browser.mjs
++++ b/bend2/test/ui-orchestra-browser.mjs
+@@ -454,7 +454,8 @@
+     && !!document.querySelector('#roster .doc-row .staff-note');
+ })()`));
+ await until('map opens on the universal view',
+-  `document.querySelector('#map-scope').textContent === 'Universal knowledge · 0 items'`);
++const universalRecordCount = 0; // the universal scope deliberately holds no fixture records
++  `document.querySelector('#map-scope').textContent === 'Universal knowledge · ' + universalRecordCount + ' items'`);
+ check('universal view holds no fixture records', await evalJs(
+   `document.querySelectorAll('#knowledge-whole .knode').length === 0 && document.querySelectorAll('#knowledge-whole .kw-anchor').length === 0`));
+ check('the exemplar is absent where nothing draws', await evalJs(
+@@ -497,8 +498,10 @@
+   `!!document.querySelector('#roster .kw-arc-hot[data-from="worker"]')`);
+ await until('the map draws on the page without a disclosure',
+   `document.querySelector('#knowledge-whole svg.kw-canvas') && document.querySelectorAll('#knowledge-whole .kw-tier').length > 1`);
++  const workerRecordCount = createdFixtures.filter((f) => f.command === 'record' && f.arguments[1] === 'worker').length;
++  const heldRecordCount = createdFixtures.filter((f) => f.command === 'record').length;
+ await until('selecting a worker loads that scope holdings',
+-  `(document.querySelector('#map-scope').textContent || '').endsWith('· 2 items')`);
++  `(document.querySelector('#map-scope').textContent || '').endsWith('· ' + workerRecordCount + ' items')`);
+ check('promotion arcs join the rendered rows in the margin', await evalJs(
+   `!!document.querySelector('#roster > svg.kw-arcs') && !!document.querySelector('#roster .kw-arc[data-from="worker"][data-to="aide"]')`));
+ check('sharing seats carry a holding halo in the row gutter', await evalJs(
+@@ -579,18 +582,18 @@
+ }
+ await evalJs(`document.getElementById('map-scope-all').click()`);
+ await until('all-records toggle discovers every held record',
+-  `document.querySelector('#map-scope').textContent === 'All held records · 3 items'`);
++  `document.querySelector('#map-scope').textContent === 'All held records · ' + heldRecordCount + ' items'`);
+ check('all-records toggle states its pressed state', await evalJs(
+   `document.getElementById('map-scope-all').getAttribute('aria-pressed') === 'true' && document.getElementById('map-scope-all').textContent === 'Back to universal knowledge'`));
+ await evalJs(`document.getElementById('map-scope-all').click()`);
+ await until('leaving all-records returns to universal knowledge',
+-  `document.querySelector('#map-scope').textContent === 'Universal knowledge · 0 items'`);
++  `document.querySelector('#map-scope').textContent === 'Universal knowledge · ' + universalRecordCount + ' items'`);
+ await evalJs(`document.querySelector('#roster .doc-row[data-doc-id="worker"] .doc-open').click()`);
+ await until('worker scope restores its holdings',
+-  `(document.querySelector('#map-scope').textContent || '').endsWith('· 2 items') && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-worker-finding"]')`);
++  `(document.querySelector('#map-scope').textContent || '').endsWith('· ' + workerRecordCount + ' items') && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-worker-finding"]')`);
+ await evalJs(`document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}))`);
+ await until('Escape clears the worker selection and returns to universal holdings',
+-  `document.getElementById('map-scope').textContent === 'Universal knowledge · 0 items'
++  `document.getElementById('map-scope').textContent === 'Universal knowledge · ' + universalRecordCount + ' items'
+     && !document.querySelector('#roster .doc-open[aria-current="true"]')
+     && !document.querySelector('#knowledge-whole .knode[aria-label="qa-worker-finding"]')
+     && location.hash === ''`);
+@@ -603,7 +606,7 @@
+   `document.querySelector('#map-scope').textContent === 'Group qa-ensemble · 1 item' && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-worker-finding"]')`);
+ await evalJs(`document.querySelector('#roster .doc-row[data-doc-id="worker"] .doc-open').click()`);
+ await until('worker scope restores after the ensemble probe',
+-  `(document.querySelector('#map-scope').textContent || '').endsWith('· 2 items') && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-msg-finding"]')`);
++  `(document.querySelector('#map-scope').textContent || '').endsWith('· ' + workerRecordCount + ' items') && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-msg-finding"]')`);
+ check('tiers read as ruled bands', await evalJs(
+   `document.querySelectorAll('#knowledge-whole .kw-tier-rule').length >= 2`));
+ check('authored findings form a group below their recorded author', await evalJs(`(() => {
+@@ -675,7 +678,7 @@
+   JSON.stringify(wheelZoom));
+ await evalJs(`document.getElementById('map-scope-all').click()`);
+ await until('finding search reads all held records',
+-  `document.querySelector('#map-scope').textContent === 'All held records · 3 items' && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-aide-finding"]')`);
++  `document.querySelector('#map-scope').textContent === 'All held records · ' + heldRecordCount + ' items' && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-aide-finding"]')`);
+ await evalJs(`{ const box = document.querySelector('#knowledge-whole .kw-search'); box.value = 'qa-aide-finding'; box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); }`);
+ await until('map search centres and pins its hit',
+   `document.querySelector('#knowledge-whole g.kw-view').getAttribute('transform') !== 'translate(0,0) scale(1)' && !!document.querySelector('#knowledge-whole .kw-card')`);
+@@ -689,7 +692,7 @@
+   `document.querySelector('#knowledge-whole .kw-search-status').textContent === "'root' is outside the drawn tiers"`));
+ await evalJs(`document.querySelector('#knowledge-whole svg.kw-canvas').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))`);
+ check('dismissing the map card keeps its selected actor and scope', await evalJs(
+-  `document.querySelector('#map-scope').textContent === 'All held records · 3 items' && document.querySelector('#selection h2')?.textContent === 'worker' && !document.querySelector('#knowledge-whole .kw-card')`));
++  `document.querySelector('#map-scope').textContent === 'All held records · ' + heldRecordCount + ' items' && document.querySelector('#selection h2')?.textContent === 'worker' && !document.querySelector('#knowledge-whole .kw-card')`));
+ await evalJs(`{ const box = document.querySelector('#knowledge-whole .kw-search'); box.value = 'qa-aide-finding'; box.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); }`);
+ await until('search re-pins its dismissed hit',
+   `!!document.querySelector('#knowledge-whole .kw-card')`);
+@@ -730,7 +733,7 @@
+ })()`);
+ await evalJs(`document.getElementById('map-scope-all').click()`);
+ await until('all scope restores unrelated findings for the graph probes',
+-  `document.getElementById('map-scope').textContent === 'All held records · 3 items'
++  `document.getElementById('map-scope').textContent === 'All held records · ' + heldRecordCount + ' items'
+     && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-aide-finding"]')`);
+ check('whole-orchestra nodes stay inside the drawn surface', await evalJs(`(() => {
+   const svg = document.querySelector('#knowledge-whole svg.kw-canvas');
+@@ -1098,7 +1101,7 @@
+     && document.querySelector('#knowledge-whole .kw-card .kw-card-title')?.textContent === 'worker'`);
+ await evalJs(`document.getElementById('map-scope-all').click()`);
+ await until('all records restore the unselected finding ranking',
+-  `document.getElementById('map-scope').textContent === 'All held records · 3 items'
++  `document.getElementById('map-scope').textContent === 'All held records · ' + heldRecordCount + ' items'
+     && !document.querySelector('#knowledge-whole .knode.selected')
+     && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-worker-finding"]')
+     && !!document.querySelector('#knowledge-whole .knode[aria-label="qa-aide-finding"]')`);
+@@ -1272,7 +1275,7 @@
+ await until('all scope restores the reference-pair edge before the hover probes', `(() => {
+   const edge = document.querySelector('#knowledge-whole g.kw-edge-typed[data-edge="qa-rel-refs"]');
+   const tag = document.querySelector('#knowledge-whole g.kw-ref[data-kw-ref="external:qa-log-8"][data-kw-kind="ref"]');
+-  return document.getElementById('map-scope').textContent === 'All held records · 3 items'
++  return document.getElementById('map-scope').textContent === 'All held records · ' + heldRecordCount + ' items'
+     && document.querySelector('#selection h2')?.textContent === 'aide'
+     && !!edge && edge.getAttribute('data-from') === 'message:qa-missing-1'
+     && edge.getAttribute('data-from-kind') === 'ref'
