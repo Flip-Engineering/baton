@@ -24,16 +24,29 @@ type Presentation is Data:
 
 # A JSON string literal body: backslash and double quote are escaped so an
 # arbitrary attempt id or reason cannot break the overlay literal.
+# A JSON string body: quote, backslash and the C0 control characters are
+# escaped so no observation text can alter the overlay structure.
+def control_escape(h: Char) -> String:
+  match Char.to_u32(h):
+    case 34: "\\\""
+    case 92: "\\\\"
+    case 10: "\\n"
+    case 13: "\\r"
+    case 9: "\\t"
+    case 8: "\\b"
+    case 12: "\\f"
+    case other:
+      match U32.is_lt(other,32):
+        case True{}: "\\u00XX"
+        case False{}: ""
+
 def json_string(s: String) -> String:
   match s:
     case SNil{}: ""
     case SCon{+h, tail}:
-      match Char.is_eq(h,Char.from_u32(34)):
-        case True{}: String.concat(["\\\"", json_string(tail)])
-        case False{}:
-          match Char.is_eq(h,Char.from_u32(92)):
-            case True{}: String.concat(["\\\\", json_string(tail)])
-            case False{}: SCon{h,json_string(tail)}
+      match control_escape(h):
+        case "": SCon{h,json_string(tail)}
+        case other: String.concat([other,json_string(tail)])
 
 # A JSONPath object key is only composed for attempt ids without double
 # quote or backslash; any other id stays recorded instead of risking the
