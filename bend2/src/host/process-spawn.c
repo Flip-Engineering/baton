@@ -3727,9 +3727,12 @@ static int br_instance_job(BatonProcessCall *call) {
   BrOwnerRecord record={0};
   BrInstanceFrame reply={0};
   BrOwnerState state={0};
-  int owner_known=0,socket_fd=-1,absent=0;
+  int owner_known=0,socket_fd=-1,absent=0,malformed=0;
   int error=br_instance_connect(call->database,0,&record,&socket_fd);
-  if(error==ENOENT || error==ECONNREFUSED || error==EINVAL) {absent=1;error=0;}
+  /* ENOENT/ECONNREFUSED are a genuinely absent owner; EINVAL is malformed
+     owner metadata and stays distinguishable from absence. */
+  if(error==ENOENT || error==ECONNREFUSED) {absent=1;error=0;}
+  else if(error==EINVAL) {malformed=1;error=0;}
   if(!error && !absent) {
     BrInstanceFrame frame={.op=BI_ATTACH,.owner=record.token,.epoch=record.epoch,
       .length=strlen(directory)+1};
@@ -3768,14 +3771,15 @@ static int br_instance_job(BatonProcessCall *call) {
   int written=snprintf(text,sizeof(text),
     "{\"attempt\":%llu,\"generation\":%llu,\"spool_bytes\":%llu,\"checkpoint_offset\":%llu,"
     "\"checkpoint_verified\":%s,\"status\":%d,\"status_known\":%s,\"observing\":%s,"
-    "\"owner_known\":%s}",
+    "\"owner_known\":%s,\"owner_query\":\"%s\"}",
     (unsigned long long)(owner_known?state.attempt:0),
     (unsigned long long)(owner_known?state.generation:0),
     (unsigned long long)spool_bytes,(unsigned long long)checkpoint_offset,
     checkpoint_verified?"true":"false",status,
     status_known?"true":"false",
     owner_known&&state.observing?"true":"false",
-    owner_known?"true":"false");
+    owner_known?"true":"false",
+    owner_known?"known":malformed?"malformed":"absent");
   call->text=malloc((size_t)written+1);
   if(!call->text) {free(directory);return ENOMEM;}
   memcpy(call->text,text,(size_t)written+1);
