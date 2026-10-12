@@ -3733,7 +3733,9 @@ static int br_instance_job(BatonProcessCall *call) {
      owner metadata and stays distinguishable from absence. */
   if(error==ENOENT || error==ECONNREFUSED) {absent=1;error=0;}
   else if(error==EINVAL) {malformed=1;error=0;}
-  if(!error && !absent) {
+  /* A malformed owner record never enters the exchange; it reports as its
+     own uncertainty instead of a query on an unopened socket. */
+  if(!error && !absent && !malformed) {
     BrInstanceFrame frame={.op=BI_ATTACH,.owner=record.token,.epoch=record.epoch,
       .length=strlen(directory)+1};
     error=br_instance_exchange(socket_fd,frame,directory,-1,&reply);
@@ -3871,7 +3873,11 @@ static int br_observe(BatonProcessCall *call) {
           if(fgets(line_status,sizeof(line_status),file)) {
             char *end;errno=0;long recorded=strtol(line_status,&end,10);
             if(errno==ERANGE || recorded<(long)INT_MIN || recorded>(long)INT_MAX)end=line_status;
-            if(end==line_status || (*end!='\n' && *end!='\0')){state=0;reason="retained status malformed";}
+            /* The whole file must be exactly this one integer line; any
+               further byte is trailing content and stays malformed. */
+            int trailing=getc(file);
+            if(trailing!=EOF)ungetc(trailing,file);
+            if(end==line_status || (*end!='\n' && *end!='\0') || trailing!=EOF){state=0;reason="retained status malformed";}
             else if(WIFEXITED((int)recorded))snprintf(status,sizeof(status),"exit %d",WEXITSTATUS((int)recorded));
             else if(WIFSIGNALED((int)recorded))snprintf(status,sizeof(status),"signal %d",WTERMSIG((int)recorded));
             else {state=0;reason="retained status malformed";}
