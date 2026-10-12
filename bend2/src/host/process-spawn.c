@@ -3769,11 +3769,15 @@ static int br_instance_job(BatonProcessCall *call) {
   if(!spool_bytes && owner_known)spool_bytes=state.spool_bytes;
   if(!checkpoint_verified && owner_known)checkpoint_offset=state.checkpoint_offset;
   if(!status_known && owner_known) {status=state.status;status_known=(int)state.status_known;}
-  char text[288];
+  /* The queried database file identity binds the reply provenance beside
+     the owner token and epoch. */
+  struct stat database_info;
+  int database_bound=stat(call->database,&database_info)==0;
+  char text[320];
   int written=snprintf(text,sizeof(text),
     "{\"attempt\":%llu,\"generation\":%llu,\"spool_bytes\":%llu,\"checkpoint_offset\":%llu,"
     "\"checkpoint_verified\":%s,\"status\":%d,\"status_known\":%s,\"observing\":%s,"
-    "\"owner_known\":%s,\"owner_query\":\"%s\"}",
+    "\"owner_known\":%s,\"owner_query\":\"%s\",\"database_dev\":%lld,\"database_ino\":%lld}",
     (unsigned long long)(owner_known?state.attempt:0),
     (unsigned long long)(owner_known?state.generation:0),
     (unsigned long long)spool_bytes,(unsigned long long)checkpoint_offset,
@@ -3781,7 +3785,9 @@ static int br_instance_job(BatonProcessCall *call) {
     status_known?"true":"false",
     owner_known&&state.observing?"true":"false",
     owner_known?"true":"false",
-    owner_known?"known":malformed?"malformed":"absent");
+    owner_known?"known":malformed?"malformed":"absent",
+    database_bound?(long long)database_info.st_dev:-1LL,
+    database_bound?(long long)database_info.st_ino:-1LL);
   call->text=malloc((size_t)written+1);
   if(!call->text) {free(directory);return ENOMEM;}
   memcpy(call->text,text,(size_t)written+1);
