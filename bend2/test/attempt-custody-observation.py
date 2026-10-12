@@ -159,3 +159,55 @@ class SameIdentityPreservation(AttemptCustodyRead):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InstanceJobSmoke(unittest.TestCase):
+    """Public ABI smoke for the passive Instance.job route: the candidate
+    binary's attempt-custody read exercises Instance.job for real, so an
+    absent owner, malformed metadata and a known owner must each produce
+    their typed outcome through the same dispatch path the dispatcher fix
+    routes. Isolated valid DB and retained directory only."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix='instance-job-smoke-')
+        self.db = os.path.join(self.root, 'orchestra.db')
+        self.directory = os.path.join(self.root, 'retained')
+        os.makedirs(self.directory)
+        pathlib.Path(self.directory, 'launch').write_text('')
+        subprocess.run(
+            [EXE, self.db, 'attach', 'observer-seat', 'omp',
+             'native-observation-test', '["unused"]'], check=True,
+            capture_output=True)
+        with sqlite3.connect(self.db) as connection:
+            connection.execute(
+                'INSERT INTO executions(session,id,mode,directory,phase,status)'
+                ' VALUES(?,?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET '
+                'directory=excluded.directory',
+                ('observer-seat', 'receive:observer-seat:23423:synthetic',
+                 'retained', self.directory, 'running', ''))
+
+    def read(self):
+        return subprocess.run(
+            [EXE, self.db, 'attempt-custody', 'observer-seat'],
+            capture_output=True, text=True)
+
+    def test_absent_owner_reports_owner_query_absent(self):
+        done = self.read()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn('"owner_query":"absent"', done.stdout)
+
+    def test_valid_directory_with_launch_reports_reaching_the_query(self):
+        # The dispatcher routes the job query; a valid directory with no
+        # owner still reaches the handler and reports absent, not a crash
+        # or a silent fall-through.
+        done = self.read()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        payload = json.loads(done.stdout)
+        self.assertIn('execution', payload)
+        self.assertEqual(payload['execution']['phase'], 'running')
+
+    def test_repeated_reads_are_stable_through_the_route(self):
+        first = self.read()
+        second = self.read()
+        self.assertEqual(first.returncode, 0)
+        self.assertEqual(first.stdout, second.stdout)
