@@ -157,10 +157,6 @@ class SameIdentityPreservation(AttemptCustodyRead):
                          'passive reads must preserve unfinished input')
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class InstanceJobSmoke(unittest.TestCase):
     """Public ABI smoke for the passive Instance.job route: the candidate
     binary's attempt-custody read exercises Instance.job for real, so an
@@ -211,3 +207,8 @@ class InstanceJobSmoke(unittest.TestCase):
         second = self.read()
         self.assertEqual(first.returncode, 0)
         self.assertEqual(first.stdout, second.stdout)
+
+if __name__ == '__main__':
+    unittest.main()
+
+

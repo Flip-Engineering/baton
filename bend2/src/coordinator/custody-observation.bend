@@ -134,7 +134,7 @@ def digits_only(s: String) -> Bool:
     case SCon{+h, tail}: Bool.and(Char.is_digit(h),digits_only(tail))
 
 def value_tail(raw: String) -> Bool:
-  Bool.or(Bool.eq(raw,""), Bool.eq(raw,"}"))
+  Bool.or(String.eq(raw,""), String.eq(raw,"}"))
 
 def field_key(head: String) -> String:
   match String.split(head, Char.from_u32(58)):
@@ -175,8 +175,10 @@ def object_shape(state: String) -> Bool:
 def last_is_brace(s: String) -> Bool:
   match s:
     case SNil{}: False{}
-    case SCon{+h, +tail}: Bool.and(String.is_empty(tail),Char.is_eq(h,Char.from_u32(125)))
-    case SCon{+h, tail}: last_is_brace(tail)
+    case SCon{+h, +tail}:
+      match tail:
+        case SNil{}: Char.is_eq(h,Char.from_u32(125))
+        case other: last_is_brace(tail)
 
 def decode_owner_known(parts: List<String>) -> OwnerQuery:
   match count_field(parts,"owner_query"):

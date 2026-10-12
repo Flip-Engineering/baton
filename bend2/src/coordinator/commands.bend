@@ -534,7 +534,7 @@ def orchestra_sql() -> String:
 # evidence sit behind the same fence.
 def observed_fence(obs: String, session_expr: String) -> String:
   String.concat([
-    "EXISTS(SELECT 1 FROM json_each(", obs, ") o WHERE o.key=id AND ",
+    "EXISTS(SELECT 1 FROM json_each(", obs, ") o WHERE o.key=e.id AND ",
     "json_extract(o.value,'$.directory')=directory AND ",
     "json_extract(o.value,'$.session')=", session_expr, " AND ",
     "json_extract(o.value,'$.observedPhase')=phase)"])
@@ -542,11 +542,11 @@ def observed_fence(obs: String, session_expr: String) -> String:
 def execution_object(obs: String, session_expr: String) -> String:
   String.concat([
     "json_object('attempt',id,'mode',mode,",
-    "'phase',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.phase') FROM json_each(", obs, ") o WHERE o.key=id) END,phase),",
-    "'status',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.status') FROM json_each(", obs, ") o WHERE o.key=id) END,status),",
+    "'phase',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.phase') FROM json_each(", obs, ") o WHERE o.key=e.id) END,phase),",
+    "'status',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.status') FROM json_each(", obs, ") o WHERE o.key=e.id) END,status),",
     "'recordedPhase',phase,'recordedStatus',status,",
     "'qualification',CASE WHEN ", observed_fence(obs,session_expr), " THEN 'observed' ELSE 'recorded' END,",
-    "'evidence',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.evidence') FROM json_each(", obs, ") o WHERE o.key=id) END,''))"])
+    "'evidence',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.evidence') FROM json_each(", obs, ") o WHERE o.key=e.id) END,''))"])
 
 # The shared observed execution object. The observation applies only under
 # the full fence: the row's directory, session and the phase captured at
