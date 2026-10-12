@@ -1,5 +1,10 @@
 // Read the generic project policy through the retained owner-worktree custody reader.
+// A present project settings document supplies the policy for the whole project,
+// including linked worktrees. A present malformed settings document refuses.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createRetainedWorktreeCapture } from './context-worktree-capture.mjs';
+import { decodeSettings, resolveProjectKey, settingsPathFor } from './project-settings.mjs';
 
 const POLICY_RELATIVE_PATH = '.baton/context.json';
 
@@ -60,11 +65,52 @@ export function decodePolicy(bytes) {
     preferred: Object.freeze(value.preferred) });
 }
 
+// The common project settings policy. Null selects the worktree
+// .baton/context.json reader. A present settings document is authoritative;
+// a present malformed one refuses instead of falling back.
+export function observeSettingsPolicy({ owner, worktree } = {}) {
+  let key;
+  try {
+    key = resolveProjectKey(worktree);
+  } catch {
+    return null;
+  }
+  const path = settingsPathFor(key);
+  let bytes;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    return refusal('projectPolicySettingsUnavailable', error.message);
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (error) {
+    return Object.freeze({ ...refusal('projectSettingsMalformed', error.message), path });
+  }
+  const decoded = decodeSettings(text);
+  if (decoded.status !== 'decoded') {
+    return Object.freeze({ ...refusal(decoded.reason, decoded.detail), path });
+  }
+  const retained = createRetainedWorktreeCapture({ owner, worktree });
+  if (retained.status !== 'ready') return refusal(retained.reason, retained.detail);
+  const sealed = retained.capture.seal(owner);
+  if (sealed.status !== 'sealed') return refusal('projectPolicyCaptureFailed', sealed.reason ?? null);
+  const context = decoded.value.context;
+  return Object.freeze({ status: 'present', owner, worktree: retained.roots[0].path,
+    path, sha256: createHash('sha256').update(bytes).digest('hex'), bytes: text,
+    disabled: Object.freeze([...context.disabled]), preferred: Object.freeze([...context.preferred]),
+    retainedReadSet: sealed, settings: true });
+}
+
 export function observeProjectPolicy({ owner, worktree } = {}) {
   if (typeof owner !== 'string' || owner.length === 0
       || typeof worktree !== 'string' || worktree.length === 0) {
     return refusal('projectPolicyAuthorityMissing');
   }
+  const fromSettings = observeSettingsPolicy({ owner, worktree });
+  if (fromSettings !== null) return fromSettings;
   const retained = createRetainedWorktreeCapture({ owner, worktree });
   if (retained.status !== 'ready') return refusal(retained.reason, retained.detail);
 

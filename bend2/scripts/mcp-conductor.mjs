@@ -173,6 +173,22 @@ const TOOLS = [
       required: ['path'], additionalProperties: false },
   },
   {
+    name: 'baton2_project_settings',
+    description: 'Read the project settings document with saved values, effective values, the compatibility source while the document is absent, and explicit session overrides for a session.',
+    inputSchema: { type: 'object', properties: {
+      path: { type: 'string' },
+      session: { type: 'string', description: 'Session ID for explicit route and profile overrides' },
+    }, required: ['path'], additionalProperties: false },
+  },
+  {
+    name: 'baton2_project_settings_save',
+    description: 'Replace the project settings document from a UTF-8 JSON file through a same-directory temporary file and atomic rename. Malformed input leaves the prior file untouched.',
+    inputSchema: { type: 'object', properties: {
+      path: { type: 'string', description: 'Project path' },
+      file: { type: 'string', description: 'UTF-8 JSON file path' },
+    }, required: ['path', 'file'], additionalProperties: false },
+  },
+  {
     name: 'baton2_resume',
     description: 'Continue a recorded session through its registered receiver using its oldest pending input. An empty inbox after a failed native turn receives recovery guidance to continue the interrupted task in the same conversation.',
     inputSchema: { type: 'object', properties: { session: { type: 'string' },
@@ -316,6 +332,29 @@ const TOOLS = [
     additionalProperties: false },
   },
   {
+    name: 'baton2_join_route',
+    description: 'Register a Player in an existing checkout from a named project route default.',
+    inputSchema: { type: 'object', properties: {
+      player: { type: 'string', description: 'New Player session ID' },
+      parent: { type: 'string', description: 'Parent session ID (default: attached Conductor)' },
+      route: { type: 'string', description: 'Project settings route name' },
+      workspace: { type: 'string', description: 'Existing checkout path' },
+    }, required: ['player', 'route', 'workspace'], additionalProperties: false },
+  },
+  {
+    name: 'baton2_recruit_route',
+    description: 'Recruit a Player for a task that needs a separate Git worktree, from a named project route default. Name the target branch, requested remote and integration Conductor in its task assignment.',
+    inputSchema: { type: 'object', properties: {
+      player: { type: 'string', description: 'New Player session ID' },
+      parent: { type: 'string', description: 'Parent session ID (default: attached Conductor)' },
+      route: { type: 'string', description: 'Project settings route name' },
+      repo: { type: 'string', description: 'Repository path' },
+      branch: { type: 'string' }, workspace: { type: 'string', description: 'New worktree path' },
+      base: { type: 'string', description: 'Base Git revision' },
+    }, required: ['player', 'route', 'repo', 'branch', 'workspace', 'base'],
+    additionalProperties: false },
+  },
+  {
     name: 'baton2_receiver',
     description: 'Register a native receive endpoint for an explicit Codex, OMP, Muse or Claude Code Player session.',
     inputSchema: { type: 'object', properties: {
@@ -340,6 +379,16 @@ const TOOLS = [
       expectedEffort: { type: 'string', description: 'Recorded effort the caller expects' },
     }, required: ['player', 'harness', 'model', 'effort', 'command', 'log',
       'expectedHarness', 'expectedModel', 'expectedEffort'], additionalProperties: false },
+  },
+  {
+    name: 'baton2_configure_route',
+    description: 'Apply a named project route default to a Player through the expected-route fence, keeping its assignment, work, native conversation and pending input.',
+    inputSchema: { type: 'object', properties: {
+      player: { type: 'string', description: 'Registered Player session ID' },
+      route: { type: 'string', description: 'Project settings route name' },
+      command: { type: 'string', description: 'Native harness executable path or command name' },
+      log: { type: 'string', description: 'Native output log path' },
+    }, required: ['player', 'route', 'command', 'log'], additionalProperties: false },
   },
   {
     name: 'baton2_dispatch_file',
@@ -695,7 +744,7 @@ function handleMessage(msg) {
         experimental: { 'claude/channel': {} },
       },
       serverInfo: { name: 'baton-conductor', version: '0.1.0' },
-      instructions: `Baton2 ${hasParent(selectedSession()) ? 'Associate' : 'Principal'} Conductor attachment for session ${sessionId}. Use baton2_join for shared-checkout work and baton2_recruit when a separate worktree is needed. Name the target branch, remote and integration Conductor in the assignment. Commit completed changes. The integration Conductor lands or reconciles contributions and pushes the integrated target with baton2_push. After publication and turn completion, relocate the same Player with baton2_receiver to the shared checkout and retire clean unused merged task worktrees and branches through ordinary Git. Preserve active or unfinished work, explicit stops and receiver/toolchain dependencies. Use baton2_receiver to register a Player's Codex, OMP, Muse or Claude Code receive endpoint, then baton2_dispatch_file to send task or guidance files. Use baton2_dispatch_turn to launch a registered Player's task file with its recorded route. Use baton2_configure to save future effort on the same harness and model during active or stopped sessions, keeping the receiver, current turn and stop. Change harness or model after the current attempt ends and any stop is lifted. Configuration keeps the Player's identity, work, native conversation and pending input. Use baton2_context_engines to discover installed context modules; scope:"session" includes the attached project settings. Use baton2_context_install to acquire a module from a supplied built module directory or extracted distribution. Use baton2_context_query_file for request files and baton2_context_result for retained query results. Use baton2_knowledge_search to find a topic in selected holdings and baton2_knowledge_traverse to follow authored links and citations. Follow returned detailRead commands for complete findings and deliveryRead commands for cited messages. Finding references outside selected holdings carry an explicit all-scope detail read; reading preserves their holdings. Use baton2_knowledge for exact findings or metadata and baton2_knowledge_relations for directed links, including links between retained messages or external references. ${messageInstructions()} The optional kind supports authored completion-request and completion-confirmed messages. Workers ask their immediate parent to confirm task completion and continue useful work until its reply. The parent sends completion-confirmed with the request ID as its body when the task is complete, or sends guidance for further work. Native turn settlement and inbox receipts do not finish the task. The coordinator CLI ask and ask-file send questions as your recorded session to its parent; a parentless Principal Conductor reaches the registered operator. Use baton2_player and baton2_players to inspect Players and both Conductor tiers. Use baton2_role, baton2_ensemble, baton2_ensemble_member, baton2_section and baton2_section_member to configure responsibilities and membership. Use baton2_orchestra to inspect the system. Use baton2_turns for turn history and baton2_land or baton2_land_checked to land a Player's changes. Supply commit to select a reviewed ancestor while later work remains on the recorded branch.`,
+      instructions: `Baton2 ${hasParent(selectedSession()) ? 'Associate' : 'Principal'} Conductor attachment for session ${sessionId}. Use baton2_join for shared-checkout work and baton2_recruit when a separate worktree is needed. Name the target branch, remote and integration Conductor in the assignment. Commit completed changes. The integration Conductor lands or reconciles contributions and pushes the integrated target with baton2_push. After publication and turn completion, relocate the same Player with baton2_receiver to the shared checkout and retire clean unused merged task worktrees and branches through ordinary Git. Preserve active or unfinished work, explicit stops and receiver/toolchain dependencies. Use baton2_receiver to register a Player's Codex, OMP, Muse or Claude Code receive endpoint, then baton2_dispatch_file to send task or guidance files. Use baton2_dispatch_turn to launch a registered Player's task file with its recorded route. Use baton2_configure to save future effort on the same harness and model during active or stopped sessions, keeping the receiver, current turn and stop. Change harness or model after the current attempt ends and any stop is lifted. Configuration keeps the Player's identity, work, native conversation and pending input. Use baton2_project_settings to read project defaults and baton2_project_settings_save to replace them from a UTF-8 JSON file; baton2_join_route, baton2_recruit_route and baton2_configure_route create or update Players from a named project route default. Use baton2_context_engines to discover installed context modules; scope:"session" includes the attached project settings. Use baton2_context_install to acquire a module from a supplied built module directory or extracted distribution. Use baton2_context_query_file for request files and baton2_context_result for retained query results. Use baton2_knowledge_search to find a topic in selected holdings and baton2_knowledge_traverse to follow authored links and citations. Follow returned detailRead commands for complete findings and deliveryRead commands for cited messages. Finding references outside selected holdings carry an explicit all-scope detail read; reading preserves their holdings. Use baton2_knowledge for exact findings or metadata and baton2_knowledge_relations for directed links, including links between retained messages or external references. ${messageInstructions()} The optional kind supports authored completion-request and completion-confirmed messages. Workers ask their immediate parent to confirm task completion and continue useful work until its reply. The parent sends completion-confirmed with the request ID as its body when the task is complete, or sends guidance for further work. Native turn settlement and inbox receipts do not finish the task. The coordinator CLI ask and ask-file send questions as your recorded session to its parent; a parentless Principal Conductor reaches the registered operator. Use baton2_player and baton2_players to inspect Players and both Conductor tiers. Use baton2_role, baton2_ensemble, baton2_ensemble_member, baton2_section and baton2_section_member to configure responsibilities and membership. Use baton2_orchestra to inspect the system. Use baton2_turns for turn history and baton2_land or baton2_land_checked to land a Player's changes. Supply commit to select a reviewed ancestor while later work remains on the recorded branch.`,
     });
     return;
   }
@@ -772,6 +821,13 @@ function handleToolCall(msg) {
         break;
       case 'baton2_project_sessions':
         result = coord('project-sessions', args.path);
+        break;
+      case 'baton2_project_settings':
+        result = coord('project-settings', args.path,
+          ...(args.session === undefined ? [] : [args.session]));
+        break;
+      case 'baton2_project_settings_save':
+        result = coord('project-settings-save', args.path, args.file);
         break;
       case 'baton2_resume':
         result = coord('resume', args.session, ...(args.liftStop === true ? ['--lift-stop'] : []));
@@ -858,6 +914,16 @@ function handleToolCall(msg) {
       case 'baton2_configure':
         result = coord('configure', player, args.harness, args.model, args.effort,
           args.command, args.log, args.expectedHarness, args.expectedModel, args.expectedEffort);
+        break;
+      case 'baton2_join_route':
+        result = coord('join-route', player, args.parent ?? sessionId, args.route, args.workspace);
+        break;
+      case 'baton2_recruit_route':
+        result = coord('recruit-route', player, args.parent ?? sessionId, args.route,
+          args.repo, args.branch, args.workspace, args.base);
+        break;
+      case 'baton2_configure_route':
+        result = coord('configure-route', player, args.route, args.command, args.log);
         break;
       case 'baton2_dispatch_file':
         result = coord('dispatch-file', args.id, args.sender ?? sessionId,

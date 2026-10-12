@@ -107,21 +107,50 @@ export function installedModuleInventory({ wrapperPath = fileURLToPath(import.me
   }
 }
 
+// The common project settings context policy. Null selects the worktree
+// .baton/context.json reader. A present settings document is authoritative;
+// a present malformed one reports malformed instead of falling back.
+function readSettingsPolicy(settingsPath, { decodeSettings }) {
+  let text;
+  try {
+    text = readFileSync(settingsPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const decoded = decodeSettings(text);
+  return decoded.status === 'decoded'
+    ? { status: 'present', path: settingsPath,
+        disabled: decoded.value.context.disabled, preferred: decoded.value.context.preferred }
+    : { status: 'malformed', path: settingsPath, reason: decoded.reason, detail: decoded.detail };
+}
+
 export async function sessionModuleInventory({ owner, worktree, wrapperPath } = {}) {
   const inventory = installedModuleInventory({ wrapperPath });
   if (inventory.status !== 'available') return inventory;
   const { decodePolicy } = await import('./context-project-policy.mjs');
-  const path = join(worktree, '.baton', 'context.json');
-  let projectPolicy;
+  const { decodeSettings, resolveProjectKey, settingsPathFor } = await import('./project-settings.mjs');
+  let projectPolicy = null;
   try {
-    const policy = decodePolicy(readFileSync(path, 'utf8'));
-    projectPolicy = policy.status === 'decoded'
-      ? { status: 'present', path, disabled: policy.disabled, preferred: policy.preferred }
-      : { status: 'malformed', path, reason: policy.reason, detail: policy.detail };
+    const settingsPath = settingsPathFor(resolveProjectKey(worktree));
+    projectPolicy = readSettingsPolicy(settingsPath, { decodeSettings });
   } catch (error) {
-    projectPolicy = error.code === 'ENOENT'
-      ? { status: 'absent', path, disabled: [], preferred: [] }
-      : { status: 'unavailable', path, reason: error.code, detail: error.message };
+    if (error.code !== 'ENOENT') {
+      projectPolicy = { status: 'unavailable', path: null, reason: error.code, detail: error.message };
+    }
+  }
+  if (projectPolicy === null) {
+    const path = join(worktree, '.baton', 'context.json');
+    try {
+      const policy = decodePolicy(readFileSync(path, 'utf8'));
+      projectPolicy = policy.status === 'decoded'
+        ? { status: 'present', path, disabled: policy.disabled, preferred: policy.preferred }
+        : { status: 'malformed', path, reason: policy.reason, detail: policy.detail };
+    } catch (error) {
+      projectPolicy = error.code === 'ENOENT'
+        ? { status: 'absent', path, disabled: [], preferred: [] }
+        : { status: 'unavailable', path, reason: error.code, detail: error.message };
+    }
   }
   const known = projectPolicy.status === 'present' || projectPolicy.status === 'absent';
   return { ...inventory, scope: { session: owner, workspace: worktree }, projectPolicy,

@@ -4,6 +4,7 @@
 import Base
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
+import ./project-key.bend as Key
 import ./delivery.bend as Delivery
 import ./stop.bend as Stop
 import ./turn.bend as Turn
@@ -23,45 +24,6 @@ def field_decoded(decoded: Req.Scalar) -> IO(String):
 
 def field(encoded: String) -> IO(String):
   field_decoded(Req.decode_scalar_utf8(Tx.hex_decode(Tx.trim_nl(encoded))))
-
-def git_common_args() -> List<String>:
-  ["rev-parse", "--path-format=absolute", "--git-common-dir"]
-
-# The absolute common directory in git's answer, or "" when git failed.
-def common_output(+out: String, zero: Bool) -> String:
-  match zero:
-    case True{}: out
-    case False{}: ""
-
-def common_of(resolved: G.GitOut) -> String:
-  match resolved:
-    case G.GRun{code, out}: common_output(Tx.trim_nl(out), U32.is_eq(code, 0))
-    case G.GBroken{detail}: ""
-
-def common_ok(common: String) -> Bool:
-  Bool.not(String.is_empty(common))
-
-def canonical_or_abs(+abs: String, result: Result<&1,&1,U32 & String,String>) -> String:
-  match result:
-    case Fail{error}: abs
-    case Done{value}: value
-
-# Canonicalize git's absolute answer through the normal workspace resolver,
-# keeping the answer itself when the resolver refuses it.
-def canonicalize_common(+raw: String, keyed: Bool) -> IO(String):
-  match keyed:
-    case True{}:
-      do IO<String>:
-        found : Result<&1,&1,U32 & String,String> <- Host.Control.workspace(raw)
-        IO.pure(String, canonical_or_abs(raw, found))
-    case False{}: IO.pure(String, "")
-
-# The project key: the canonical common directory when git named one, else
-# the canonical path itself.
-def key_of(canonical: String, common: String, keyed: Bool) -> String:
-  match keyed:
-    case True{}: common
-    case False{}: canonical
 
 # The cause a failed resolution keeps; an answered resolution keeps none.
 def common_cause_output(out: String, empty: Bool) -> String:
@@ -95,23 +57,15 @@ def keyed_member(workspace: String, key: String, canonical: String, common: Stri
 
 def member_decision(workspace: String, key: String, canonical: String, keyed: Bool, +common: String) -> Bool:
   match keyed:
-    case True{}: keyed_member(workspace, key, canonical, common, common_ok(common))
+    case True{}: keyed_member(workspace, key, canonical, common, Key.common_ok(common))
     case False{}: prefix_member(workspace, canonical)
-
-# The canonical common directory of one recorded workspace, or "" when git
-# has no answer for it.
-def workspace_common(directory: String) -> IO(String):
-  do IO<String>:
-    resolved : G.GitOut <- Git.runGit(directory, git_common_args())
-    +raw : String <- IO.pure(String, common_of(resolved))
-    canonicalize_common(raw, common_ok(raw))
 
 def member_resolve(+workspace: String, key: String, canonical: String, keyed: Bool, empty: Bool) -> IO(Bool):
   match empty:
     case True{}: IO.pure(Bool, False{})
     case False{}:
       do IO<Bool>:
-        +common : String <- workspace_common(workspace)
+        +common : String <- Key.workspace_common(workspace)
         IO.pure(Bool, member_decision(workspace, key, canonical, keyed, common))
 
 def member_now(+workspace: String, key: String, canonical: String, keyed: Bool) -> IO(Bool):
@@ -146,13 +100,10 @@ def workspaces_sql() -> String:
   "SELECT hex(workspace) FROM sessions WHERE workspace<>'' GROUP BY workspace ORDER BY workspace;"
 
 def pointer_path(key: String) -> String:
-  key ++ "/baton2/database"
+  Key.pointer_path(key)
 
 def project_key(+path: String) -> IO(String):
-  do IO<String>:
-    +canonical : String <- IO.try(String,Host.Control.workspace(path))
-    +common : String <- workspace_common(canonical)
-    IO.pure(String,key_of(canonical,common,common_ok(common)))
+  Key.project_key(path)
 
 def pointer_written(written: File & Result<&1,&1,U32 & String,Unit>) -> IO(Unit):
   (file,result) = written
@@ -324,11 +275,11 @@ def describe(+db: String, +path: String) -> IO(Unit):
   do IO<Unit>:
     ensured : Unit <- Store.ensure_before_begin(db)
     +canonical : String <- IO.try(String, Host.Control.workspace(path))
-    +resolved : G.GitOut <- Git.runGit(canonical, git_common_args())
-    +raw : String <- IO.pure(String, common_of(resolved))
-    +keyed : Bool <- IO.pure(Bool, common_ok(raw))
-    +common : String <- canonicalize_common(raw, keyed)
-    +key : String <- IO.pure(String,key_of(canonical,common,keyed))
+    +resolved : G.GitOut <- Git.runGit(canonical, Key.git_common_args())
+    +raw : String <- IO.pure(String, Key.common_of(resolved))
+    +keyed : Bool <- IO.pure(Bool, Key.common_ok(raw))
+    +common : String <- Key.canonicalize_common(raw, keyed)
+    +key : String <- IO.pure(String,Key.key_of(canonical,common,keyed))
     +database : String <- IO.try(String,Host.Control.output(db))
     saved : String <- IO.try(String,DB.Sql.query(db,project_sql(path,canonical,key,keyed,common_cause(resolved),rule_of(keyed),database)))
     pointer : String <- register_pointer(key,database)
@@ -339,11 +290,11 @@ def describe(+db: String, +path: String) -> IO(Unit):
 def sessions(+db: String, +path: String) -> IO(Unit):
   do IO<Unit>:
     +canonical : String <- IO.try(String, Host.Control.workspace(path))
-    +resolved : G.GitOut <- Git.runGit(canonical, git_common_args())
-    +raw : String <- IO.pure(String, common_of(resolved))
-    +keyed : Bool <- IO.pure(Bool, common_ok(raw))
-    +common : String <- canonicalize_common(raw, keyed)
-    +key : String <- IO.pure(String, key_of(canonical, common, keyed))
+    +resolved : G.GitOut <- Git.runGit(canonical, Key.git_common_args())
+    +raw : String <- IO.pure(String, Key.common_of(resolved))
+    +keyed : Bool <- IO.pure(Bool, Key.common_ok(raw))
+    +common : String <- Key.canonicalize_common(raw, keyed)
+    +key : String <- IO.pure(String, Key.key_of(canonical, common, keyed))
     database : String <- IO.try(String,Host.Control.output(db))
     +listed : String <- IO.try(String, DB.Sql.read(db, workspaces_sql()))
     members : List<String> <- collect_members(Tx.split_lines(listed), key, canonical, keyed)

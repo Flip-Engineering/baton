@@ -4,6 +4,7 @@
 # separate file beside the database.
 import Base
 import ../coordinator/commands.bend as C
+import ./project-key.bend as Key
 import ../json/canonical.bend as J
 import ../git/text.bend as Tx
 import ../host/sqlite.bend as DB
@@ -512,11 +513,58 @@ def choose_profile(db: String, session: String, id: String, record_path: String,
     case Some{+profile}: record_and_report(db,session,id,record_path,harness,from_label,profile,cause)
     case None{}: report_all_refused(db,session,id,harness,from_label,cause)
 
+# The packaged project settings helper beside the identity helper, resolved
+# the same way as the history helper. Settings subscriptions keep the
+# operator file order; the helper prints one "<harness> <label> <store>"
+# line per entry, so the existing operator-list parser reads both sources.
+def settings_helper(+helper: String) -> String:
+  Bool.pick(String,String.is_empty(helper),"",directory_of(helper) ++ "/project-settings.mjs")
+
+def settings_helper_of(identity: String & String) -> String:
+  (registry,helper)=identity
+  settings_helper(helper)
+
+def settings_script() -> IO(String):
+  do IO<String>:
+    +executable : String <- IO.try(String,Lock.SessionLock.executable())
+    identity : String & String <- IO.try(String & String,Host.Control.identity(executable))
+    IO.pure(String,settings_helper_of(identity))
+
+# Exit 3 names an absent settings file and keeps the database profiles file.
+# Any other nonzero exit refuses the lookup and advances no profile.
+def subscriptions_fallback(list_path: String, code: U32, +out: String) -> IO(String):
+  match U32.is_eq(code, 3):
+    case True{}: file_text(list_path)
+    case False{}: IO.die(String, code, Tx.trim_nl(out))
+
+def subscriptions_outcome(+list_path: String, run: T.RunRes) -> IO(String):
+  match run:
+    case T.RRun{T.SExit{+code}, +out}:
+      Bool.pick(IO(String),U32.is_eq(code, 0),IO.pure(String,out),subscriptions_fallback(list_path,code,out))
+    case T.RRun{T.SSignal{num}, out}: IO.die(String,1,"project settings subscriptions helper stopped on signal")
+    case T.RSpawn{detail}: IO.die(String,1,detail)
+
+def settings_profile_text(+list_path: String, +workspace: String) -> IO(String):
+  do IO<String>:
+    +key : String <- Key.project_key(workspace)
+    script : String <- settings_script()
+    run : T.RunRes <- Proc.runFull(["node",script,"--subscriptions",Key.settings_path(key)],".")
+    subscriptions_outcome(list_path,run)
+
+# The subscription lines in force for one session: the project settings
+# subscriptions when the session project records them, else the database
+# profiles file. The per-session record stays authoritative either way.
+def effective_profile_text(+db: String, +session: String, +list_path: String) -> IO(String):
+  do IO<String>:
+    workspace : String <- IO.try(String,DB.Sql.query(db,"SELECT workspace FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
+    +trimmed : String <- IO.pure(String,Tx.trim_nl(workspace))
+    Bool.pick(IO(String),String.is_empty(trimmed),file_text(list_path),settings_profile_text(list_path,trimmed))
+
 def advance_profile(+db: String, +session: String, +id: String, cause: String, native: String, cmd: String, cwd: String) -> IO(Bool):
   do IO<Bool>:
     +harness : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
-    list_path : String <- profile_list_path(db)
-    listed : String <- file_text(list_path)
+    +list_path : String <- profile_list_path(db)
+    listed : String <- effective_profile_text(db,session,list_path)
     +profiles : List<&2,Profile> <- IO.pure(List<&2,Profile>,profile_lines(Tx.split_lines(listed)))
     +record_path : String <- profile_record_path(db,session)
     +current : String <- file_text(record_path)

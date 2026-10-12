@@ -75,6 +75,11 @@ type Command is Data:
   Project{path: String}
   ProjectSessions{path: String}
   Resume{session: String, lift_stop: Bool}
+  ProjectSettings{path: String, session: String}
+  ProjectSettingsSave{path: String, file: String}
+  JoinRoute{id: String, parent: String, route: String, path: String}
+  RecruitRoute{id: String, parent: String, route: String, repo: String, branch: String, path: String, base: String}
+  ConfigureRoute{id: String, route: String, cmd: String, log: String}
   KnowledgeRecord{id: String, author: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordTyped{id: String, author: String, kind: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordLinked{id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String}
@@ -578,6 +583,11 @@ def sql(command: Command) -> String:
     case Project{path}: ""
     case ProjectSessions{path}: ""
     case Resume{session,lift_stop}: ""
+    case ProjectSettings{path,session}: ""
+    case ProjectSettingsSave{path,file}: ""
+    case JoinRoute{id,parent,route,path}: ""
+    case RecruitRoute{id,parent,route,repo,branch,path,base}: ""
+    case ConfigureRoute{id,route,cmd,log}: ""
     case ObserveFile{id,player,path}: ""
     case ReportFile{id,sender,path}: ""
     case MessageFile{id,sender,recipient,kind,path}: ""
@@ -688,6 +698,7 @@ def parse_verb_id(+verb: String, +id: String) -> Command:
     case "turns": Turns{id}
     case "project": Project{id}
     case "project-sessions": ProjectSessions{id}
+    case "project-settings": ProjectSettings{id,""}
     case "resume": Resume{id,False{}}
     case "knowledge": KnowledgeRead{id}
     case "knowledge-relations": KnowledgeRelations{id,"worker",id}
@@ -705,6 +716,8 @@ def parse_verb_session_id(+verb: String, +session: String, +id: String) -> Comma
     case "resume": match id:
       case "--lift-stop": Resume{session,True{}}
       case _: Invalid{}
+    case "project-settings": ProjectSettings{session,id}
+    case "project-settings-save": ProjectSettingsSave{session,id}
     case "ui-subscribe": UiSubscribe{session,id}
     case "logs": Logs{session,id}
     case "player": match id:
@@ -769,6 +782,8 @@ def parse_verb_three_args(+verb: String, +id: String, +one: String, +two: String
     case "connect": Connect{id,one,two}
     case "land": Land{id,one,two}
     case "push": Push{id,one,two}
+    case "join-route": JoinRoute{id,one,two,three}
+    case "configure-route": ConfigureRoute{id,one,two,three}
     case "ask": Ask{id,one,two}
     case "ask-file": AskFile{id,one,two}
     case "remote-tip": RemoteTip{id,one,two}
@@ -838,6 +853,7 @@ def parse_basic_seven(+verb: String, +one: String, +two: String, +three: String,
 
 def parse_basic_eight(+verb: String, +one: String, +two: String, +three: String, +four: String, +five: String, +six: String, +seven: String) -> Command:
   match verb:
+    case "recruit-route": RecruitRoute{one,two,three,four,five,six,seven}
     case "record-linked": KnowledgeRecordLinked{one,two,three,four,five,six,seven}
     case "knowledge-traverse": KnowledgeTraverse{one,two,three,four,five,six,String.eq(seven,"recursive")}
     case "land-checked": Bool.pick(Command,String.eq(six,"--commit"),LandCheckedAt{one,two,three,four,five,seven},Invalid{})
@@ -1112,4 +1128,60 @@ law owner_status_parser_rejects_extra_arguments:
   {parse(["owner-status",extra]) == Invalid{} : Command}
 
 def owner_status_parser_rejects_extra_arguments(extra):
+  {==}
+
+law project_settings_parser_reads_without_a_session:
+  for +path: String
+  {parse(["project-settings",path]) == ProjectSettings{path,""} : Command}
+
+def project_settings_parser_reads_without_a_session(path):
+  {==}
+
+law project_settings_parser_reads_with_a_session:
+  for +path: String
+  for +session: String
+  {parse(["project-settings",path,session]) == ProjectSettings{path,session} : Command}
+
+def project_settings_parser_reads_with_a_session(path,session):
+  {==}
+
+law project_settings_save_parser_keeps_both_paths:
+  for +path: String
+  for +file: String
+  {parse(["project-settings-save",path,file]) == ProjectSettingsSave{path,file} : Command}
+
+def project_settings_save_parser_keeps_both_paths(path,file):
+  {==}
+
+law join_route_parser_keeps_the_named_route:
+  for +id: String
+  for +parent: String
+  for +route: String
+  for +path: String
+  {parse(["join-route",id,parent,route,path]) == JoinRoute{id,parent,route,path} : Command}
+
+def join_route_parser_keeps_the_named_route(id,parent,route,path):
+  {==}
+
+law recruit_route_parser_keeps_the_named_route:
+  for +id: String
+  for +parent: String
+  for +route: String
+  for +repo: String
+  for +branch: String
+  for +path: String
+  for +base: String
+  {parse(["recruit-route",id,parent,route,repo,branch,path,base]) == RecruitRoute{id,parent,route,repo,branch,path,base} : Command}
+
+def recruit_route_parser_keeps_the_named_route(id,parent,route,repo,branch,path,base):
+  {==}
+
+law configure_route_parser_keeps_the_named_route:
+  for +id: String
+  for +route: String
+  for +cmd: String
+  for +log: String
+  {parse(["configure-route",id,route,cmd,log]) == ConfigureRoute{id,route,cmd,log} : Command}
+
+def configure_route_parser_keeps_the_named_route(id,route,cmd,log):
   {==}
