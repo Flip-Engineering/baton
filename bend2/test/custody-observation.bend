@@ -30,9 +30,11 @@ def checks() -> IO(Unit):
   do IO<Unit>:
     alive : Unit <- kept("surviving-native-keeps-recorded-row",Custody.decide(Custody.parse("native=alive;status=;keeper=absent;reason=")))
     alivekeeper : Unit <- kept("live-native-with-keeper-keeps-recorded-row",Custody.decide(Custody.parse("native=alive;status=;keeper=present;reason=")))
-    retained : Unit <- ended_as("ended-native-presents-retained-status",Custody.decide(Custody.parse("native=ended;status=exit 3;keeper=unknown;reason=")),"exit 3")
+    exited : Unit <- ended_as("ended-native-presents-exit-status",Custody.decide(Custody.parse("native=ended;status=exit 13;keeper=unknown;reason=")),"exit 13")
+    malformed : Unit <- uncertain_with("malformed-retained-status-stays-uncertain",Custody.decide(Custody.parse("native=uncertain;status=;keeper=unknown;reason=retained status malformed")),"custody uncertain: retained status malformed")
+    retained : Unit <- ended_as("ended-native-presents-retained-status",Custody.decide(Custody.parse("native=ended;status=signal 15;keeper=unknown;reason="))),"signal 15")
     noretained : Unit <- ended_as("ended-native-without-status-and-keeper-stays-unknown",Custody.decide(Custody.parse("native=ended;status=;keeper=absent;reason=exit status not retained")),"unknown (native ended; exit status not retained)")
-    keeperheld : Unit <- uncertain_with("ended-native-under-live-keeper-awaits-settlement",Custody.decide(Custody.parse("native=ended;status=;keeper=present;reason=exit status not retained")),"native ended; keeper custody retained")
+    keeperheld : Unit <- uncertain_with("ended-native-under-live-keeper-awaits-settlement",Custody.decide(Custody.parse("native=ended;status=;keeper=present;reason=exit status not retained")),"native ended; keeper custody possible")
     gonedir : Unit <- uncertain_with("absent-directory-stays-uncertain",Custody.decide(Custody.parse("native=uncertain;status=;keeper=absent;reason=retained directory absent, native generation unobserved")),"custody uncertain: retained directory absent, native generation unobserved")
     starting : Unit <- uncertain_with("starting-before-birth-stays-uncertain",Custody.decide(Custody.parse("native=uncertain;status=;keeper=unknown;reason=starting before birth")),"custody uncertain: starting before birth")
     unreadable : Unit <- uncertain_with("unreadable-birth-stays-uncertain",Custody.decide(Custody.parse("native=uncertain;status=;keeper=unknown;reason=native birth unreadable")),"custody uncertain: native birth unreadable")

@@ -335,7 +335,12 @@ def probe_line(probed: Result<&1,&1,U32 & String,String>) -> IO(String):
 
 def observed_entry(presentation: Custody.Presentation, attempt: String, evidence: String) -> IO(String):
   match presentation:
-    case Custody.KeepRecorded{}: IO.pure(String,"")
+    case Custody.KeepRecorded{}:
+      # A surviving native keeps its recorded phase and status, and the
+      # reader still sees the positive observation evidence.
+      match Custody.path_safe(attempt):
+        case True{}: IO.pure(String,String.concat(["\"", Custody.json_string(attempt), "\":{\"evidence\":\"", Custody.json_string(evidence), "\"}"]))
+        case False{}: IO.pure(String,"")
     case Custody.PresentEnded{+outcome}:
       match Custody.path_safe(attempt):
         case True{}: IO.pure(String,String.concat(["\"", Custody.json_string(attempt), "\":{\"phase\":\"exited\",\"status\":\"", Custody.json_string(outcome), "\",\"evidence\":\"", Custody.json_string(evidence), "\"}"]))
