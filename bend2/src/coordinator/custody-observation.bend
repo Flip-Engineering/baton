@@ -83,35 +83,58 @@ def parse_fields(fields: List<String>, observation: CustodyObservation) -> Custo
 def parse(line: String) -> CustodyObservation:
   parse_fields(String.split(line, Char.from_u32(59)), Observed{"", "", "", ""})
 
-# A structural text containment check over verified string primitives, used
-# to consume the structured owner-state facts the passive query reports.
-def starts_with(s: String, prefix: String) -> Bool:
-  match prefix:
-    case SNil{}: True{}
-    case SCon{ph, ptail}:
-      match s:
-        case SNil{}: False{}
-        case SCon{sh, stail}:
-          Bool.and(Char.is_eq(sh,ph),starts_with(stail,ptail))
+# The typed outcome of the passive owner query. An answering owner is known;
+# absence and malformed metadata are distinct, and a failed query carries
+# its reason. Observer-client presence never decides owner existence.
+type OwnerQuery is Data:
+  OwnerKnown{observing: Bool}
+  OwnerAbsent{}
+  OwnerMalformed{}
+  OwnerQueryFailed{reason: String}
 
-def has_text(s: String, needle: String) -> Bool:
-  match s:
-    case SNil{}: False{}
-    case SCon{+h, tail}:
-      Bool.or(starts_with(s,needle),has_text(tail,needle))
+# Structural field decode over the owner query text: each field is
+# name:value on a comma boundary; values are true/false or a quoted word.
+def join_colon(parts: List<String>) -> String:
+  match parts:
+    case Nil{}: ""
+    case head <> tail:
+      match tail:
+        case Nil{}: head
+        case other: String.concat([head, ":", join_colon(tail)])
 
-# The presentation decision. A generation-validated surviving native keeps
-# the recorded row untouched even without keeper evidence. An ended native
-# presents the retained status when one exists; without a status and with a
-# control file present, keeper custody is only possible and settlement
-# stays with that keeper; without a control file the ended-unknown outcome
-# presents. Everything else presents an explicit uncertainty beside the
-# recorded phase.
+def json_value(parts: List<String>, name: String) -> String:
+  match parts:
+    case Nil{}: ""
+    case head <> tail:
+      match String.split(head, Char.from_u32(58)):
+        case key <> rest:
+          match String.eq(key, name):
+            case True{}: join_colon(rest)
+            case False{}: json_value(tail, name)
+        case other: json_value(tail, name)
+
+def decode_owner_known(parts: List<String>) -> OwnerQuery:
+  match json_value(parts, "owner_query"):
+    case "known": OwnerKnown{String.eq(json_value(parts, "observing"), "true")}
+    case "absent": OwnerAbsent{}
+    case "malformed": OwnerMalformed{}
+    case other:
+      match String.is_empty(other):
+        case True{}: OwnerQueryFailed{"owner query unreported"}
+        case False{}: OwnerQueryFailed{"owner query reported: " ++ other}
+
+def decode_owner(state: String) -> OwnerQuery:
+  match String.is_empty(state):
+    case True{}: OwnerQueryFailed{"owner query returned no state"}
+    case False{}: decode_owner_known(String.split(state, Char.from_u32(44)))
+
 # The composed decision: the directory probe supplies the native facts and
-# the passive owner query supplies a live-owner fact. An answering owner
-# that reports observing retains settlement; a control file alone only says
-# keeper custody is possible; otherwise the ended-unknown outcome presents.
-def decide_with_owner(observation: CustodyObservation, owner_observing: Bool) -> Presentation:
+# the typed owner query supplies the custody facts. An answering owner
+# retains settlement whether or not an observer client is attached; a
+# control file alone only says keeper custody is possible; malformed or
+# failed owner queries stay uncertain; only a genuinely absent owner with
+# no control evidence presents the ended-unknown outcome.
+def decide(observation: CustodyObservation, owner: OwnerQuery) -> Presentation:
   match observation:
     case Observed{+native, +status, keeper, +reason}:
       match native:
@@ -119,16 +142,16 @@ def decide_with_owner(observation: CustodyObservation, owner_observing: Bool) ->
         case "ended":
           match String.is_empty(status):
             case True{}:
-              match owner_observing:
-                case True{}: PresentUncertain{"native ended, owner retains custody"}
-                case False{}:
+              match owner:
+                case OwnerKnown{+observing}: PresentUncertain{Bool.pick(String, observing, "native ended, owner retains custody", "native ended, owner present without observer")}
+                case OwnerAbsent{}:
                   Bool.pick(Presentation, String.eq(keeper, "file-present"), PresentUncertain{"native ended; keeper custody possible"}, PresentEnded{"unknown (native ended; exit status not retained)"})
+                case OwnerMalformed{}: PresentUncertain{"custody uncertain: owner metadata malformed"}
+                case OwnerQueryFailed{+failure}: PresentUncertain{"custody uncertain: " ++ failure}
             case False{}: PresentEnded{status}
         case other:
           Bool.pick(Presentation, String.is_empty(reason), PresentUncertain{"custody state unreported"}, PresentUncertain{"custody uncertain: " ++ reason})
 
-# The observation line for a probe that failed outright. The recorded row
-# keeps standing and the reader sees the failure as evidence.
 def probe_failed(error: U32 & String) -> String:
   (code, text)=error
   String.concat(["native=uncertain;status=;keeper=unknown;reason=observation failed: ", U32.show(code), " ", text])
