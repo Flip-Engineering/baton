@@ -3769,10 +3769,10 @@ static int br_instance_job(BatonProcessCall *call) {
   if(!spool_bytes && owner_known)spool_bytes=state.spool_bytes;
   if(!checkpoint_verified && owner_known)checkpoint_offset=state.checkpoint_offset;
   if(!status_known && owner_known) {status=state.status;status_known=(int)state.status_known;}
-  /* The queried database file identity binds the reply provenance beside
-     the owner token and epoch. */
-  struct stat database_info;
-  int database_bound=stat(call->database,&database_info)==0;
+  /* The database identity is the one the connection itself bound into the
+     owner record (token, epoch, device, inode), so a path replaced after
+     the query cannot claim this reply. */
+  int database_bound=owner_known;
   char text[320];
   int written=snprintf(text,sizeof(text),
     "{\"attempt\":%llu,\"generation\":%llu,\"spool_bytes\":%llu,\"checkpoint_offset\":%llu,"
@@ -3788,6 +3788,7 @@ static int br_instance_job(BatonProcessCall *call) {
     owner_known?"known":malformed?"malformed":"absent",
     database_bound?(long long)database_info.st_dev:-1LL,
     database_bound?(long long)database_info.st_ino:-1LL);
+  if(written<0 || (size_t)written>=sizeof(text)) {free(directory);return EOVERFLOW;}
   call->text=malloc((size_t)written+1);
   if(!call->text) {free(directory);return ENOMEM;}
   memcpy(call->text,text,(size_t)written+1);
@@ -3864,7 +3865,19 @@ static int br_observe(BatonProcessCall *call) {
       if(fd<0 && !ended)return errno;
       if(fd>=0) {
         BrBirth current;int current_error=br_birth(saved.pid,&current);
-        if(current_error==0 && br_same_birth(saved,current)) {close(fd);state=1;reason="sampled alive, exit not yet observed";}
+        if(current_error==0 && br_same_birth(saved,current)) {
+        /* A readable lifetime descriptor means the exit is already proven
+           even while unreaped; an error event is uncertainty, and a quiet
+           descriptor is one live sample. */
+        struct pollfd sample={fd,POLLIN,0};
+        int ready;
+        do {ready=poll(&sample,1,0);} while(ready<0 && errno==EINTR);
+        if(ready<0) {state=0;reason="lifetime poll failed";}
+        else if(sample.revents&(POLLIN|POLLHUP)) {state=2;reason="exited unreaped, status not yet recorded";}
+        else if(sample.revents&POLLERR) {state=0;reason="lifetime descriptor error";}
+        else {state=1;reason="sampled alive, exit not yet observed";}
+        close(fd);
+      }
         else{close(fd);if(current_error&&current_error!=ESRCH)return current_error;state=2;reason="exit status not retained";}
       } else {state=2;reason="exit status not retained";}
       if(state==2) {
