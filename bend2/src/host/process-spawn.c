@@ -47,7 +47,7 @@ static uint32_t baton_child_next_generation=1;
 
 enum { BP_SPAWN, BP_WRITE, BP_CLOSE, BP_READ, BP_READ_AWAKE, BP_WAIT, BP_SIGNAL, BP_PID,
        BP_RETAIN, BP_ATTACH, BP_RELEASE, BP_ACK, BP_KEEPER, BP_INPUT_CLOSED,
-       BP_CONTROL_WRITE, BP_CONTROL_SIGNAL, BP_ATTACH_OWNED, BP_RECOVERY,
+       BP_CONTROL_WRITE, BP_CONTROL_SIGNAL, BP_ATTACH_OWNED, BP_RECOVERY, BP_OBSERVE,
        BP_INSTANCE_OWNER, BP_INSTANCE_ADMIT, BP_INSTANCE_ATTACH,
        BP_INSTANCE_ATTACH_OWNED, BP_INSTANCE_SHUTDOWN, BP_INSTANCE_RETIRE,
        BP_INSTANCE_COMMIT, BP_INSTANCE_RESTORE, BP_INSTANCE_REPLAY,
@@ -3820,6 +3820,55 @@ static int br_instance_retire(BatonProcessCall *call) {
   baton_child_retire_slot(call);
   return 0;
 }
+
+/* A passive custody observation for one recorded attempt directory. It reads
+   the retained native birth, compares the current process generation through
+   the kernel lifetime watch, and reads the retained status file. It never
+   attaches, signals, writes or settles anything: an unreadable birth stays
+   uncertain, and a generation-validated native end does not by itself prove
+   that keeper or owner drain custody ended. The result line reports the
+   evidence as native=alive|ended|uncertain, the retained status text when
+   one exists, keeper=present|absent|unknown for the control file, and a
+   reason for every non-live outcome. */
+static int br_observe(BatonProcessCall *call) {
+  char line[192];char status[32]="";const char *reason="native birth absent";
+  int state=0; /* 0 uncertain, 1 alive, 2 ended */
+  const char *keeper="unknown";struct stat st;
+  char *birth=br_path(call->directory,"native.birth");
+  if(!birth)return ENOMEM;
+  int present=stat(birth,&st)==0;int birth_errno=errno;free(birth);
+  if(!present && birth_errno!=ENOENT)reason="native birth unreadable";
+  else if(!present) {
+    char *root=br_path(call->directory,"");
+    int directory_absent=root?(stat(root,&st)<0&&errno==ENOENT):0;free(root);
+    if(directory_absent){reason="retained directory absent; native generation unobserved";keeper="absent";}
+    else if(br_exists(call->directory,"launch"))reason="starting before birth";
+  } else {
+    BrBirth saved;int error=br_read_file(call->directory,"native.birth",&saved,sizeof(saved));
+    if(error)reason="native birth unreadable";
+    else {
+      int ended=0;int fd=br_process_lifetime(saved.pid,&ended);
+      if(fd<0 && !ended)return errno;
+      if(fd>=0) {
+        BrBirth current;int current_error=br_birth(saved.pid,&current);
+        if(current_error==0 && br_same_birth(saved,current)){close(fd);state=1;reason="";}
+        else{close(fd);if(current_error&&current_error!=ESRCH)return current_error;state=2;reason="exit status not retained";}
+      } else {state=2;reason="exit status not retained";}
+      if(state==2) {
+        char *path=br_path(call->directory,"status");FILE *file=path?fopen(path,"r"):NULL;free(path);
+        int recorded=0;
+        if(file && fscanf(file,"%d",&recorded)==1)snprintf(status,sizeof(status),"exit %d",recorded);
+        if(file)fclose(file);
+      }
+    }
+  }
+  if(!strcmp(keeper,"unknown") && br_exists(call->directory,"control"))keeper="present";
+  const char *name=state==1?"alive":state==2?"ended":"uncertain";
+  int n=snprintf(line,sizeof(line),"native=%s;status=%s;keeper=%s;reason=%s",name,status,keeper,reason);
+  if(n<0||(size_t)n>=sizeof(line))return EOVERFLOW;
+  call->text=strdup(line);call->length=(size_t)n;
+  return call->text?0:ENOMEM;
+}
 static int br_recovery(BatonProcessCall *call) {
   call->eof=1;
   char *directory=realpath(call->directory,NULL);
@@ -4232,7 +4281,8 @@ static void br_instance_state_call(BatonProcessCall *call) {
   call->length=(size_t)written;
 }
 static void baton_retained_begin_call(BatonProcessCall *call) {
-  if(call->kind==BP_RECOVERY)call->error=br_recovery(call);
+  if(call->kind==BP_OBSERVE)call->error=br_observe(call);
+  else if(call->kind==BP_RECOVERY)call->error=br_recovery(call);
   else if(call->kind==BP_KEEPER) call->error=br_keeper(call->directory,(int)call->lock);
   else if(call->kind==BP_RETAIN) call->error=br_retain(call);
   else if(call->kind==BP_RETAIN_WITH_FILE) call->error=br_retain(call);
@@ -4314,8 +4364,7 @@ static void baton_process_call(IoWork *w) {
   if(call->kind==BP_INSTANCE_NOTICE) { br_instance_notice_call(call);return; }
   if(call->kind==BP_INSTANCE_UNSUBSCRIBE) { br_instance_unsubscribe_call(call);return; }
   if(call->kind==BP_INSTANCE_PUBLISH) { br_instance_publish_call(call);return; }
-  if(call->kind==BP_RETAIN || call->kind==BP_ATTACH || call->kind==BP_ATTACH_OWNED || call->kind==BP_RECOVERY || call->kind==BP_KEEPER || call->kind==BP_CONTROL_WRITE || call->kind==BP_CONTROL_SIGNAL ||
-     call->kind==BP_INSTANCE_OWNER || call->kind==BP_INSTANCE_ADMIT || call->kind==BP_INSTANCE_ATTACH || call->kind==BP_INSTANCE_ATTACH_OWNED ||
+  if(call->kind==BP_RETAIN || call->kind==BP_ATTACH || call->kind==BP_ATTACH_OWNED || call->kind==BP_RECOVERY || call->kind==BP_OBSERVE || call->kind==BP_KEEPER || call->kind==BP_CONTROL_WRITE || call->kind==BP_CONTROL_SIGNAL ||
      call->kind==BP_INSTANCE_PREPARE || call->kind==BP_INSTANCE_PREPARE_WITH_FILE ||
      call->kind==BP_INSTANCE_SHUTDOWN || call->kind==BP_INSTANCE_RETIRE ||
      call->kind==BP_RETAIN_WITH_FILE || call->kind==BP_INSTANCE_ADMIT_WITH_FILE) {
@@ -4379,7 +4428,7 @@ static Term baton_process_pack(Env e, IoWork *w) {
     if(call->kind==BP_SPAWN || call->kind==BP_ATTACH || call->kind==BP_ATTACH_OWNED ||
        call->kind==BP_INSTANCE_ATTACH || call->kind==BP_INSTANCE_ATTACH_OWNED) value=(Term)call->handle;
     else if(call->kind==BP_INPUT_CLOSED) value=(Term)call->signal;
-    else if(call->kind==BP_WAIT) value=io_str(e,call->text,call->length);
+    else if(call->kind==BP_WAIT || call->kind==BP_OBSERVE) value=io_str(e,call->text,call->length);
     else if(call->kind==BP_INSTANCE_STATE || call->kind==BP_INSTANCE_RESTORE || call->kind==BP_INSTANCE_JOB ||
             call->kind==BP_INSTANCE_NOTICE || call->kind==BP_INSTANCE_OWNER_WITNESS ||
             call->kind==BP_INSTANCE_ENSURE_OWNER_WITNESS)
@@ -4511,7 +4560,7 @@ static Term baton_process_begin(Env e, Term *f, IoWork *w, int kind) {
   if(kind==BP_RETAIN || kind==BP_INSTANCE_ADMIT || kind==BP_INSTANCE_PREPARE) {
     u64 length=0;call->directory=io_cstr(e,f[kind==BP_RETAIN?0:1],&length);
     if(strlen(call->directory)!=length)call->error=EINVAL;
-  } else if(kind==BP_ATTACH || kind==BP_ATTACH_OWNED || kind==BP_RECOVERY || kind==BP_KEEPER ||
+  } else if(kind==BP_ATTACH || kind==BP_ATTACH_OWNED || kind==BP_RECOVERY || kind==BP_OBSERVE || kind==BP_KEEPER ||
             kind==BP_CONTROL_WRITE || kind==BP_CONTROL_SIGNAL) {
     u64 length=0;call->directory=io_cstr(e,f[0],&length);
     if(strlen(call->directory)!=length)call->error=EINVAL;
@@ -4633,6 +4682,9 @@ BP_EFFECT(baton_process_attach_owned,CID_PROCESSCHILD_ATTACH_OWNED,BP_ATTACH_OWN
 #endif
 #ifdef CID_PROCESSCHILD_RECOVERY_ARGV
 BP_EFFECT(baton_process_recovery_argv,CID_PROCESSCHILD_RECOVERY_ARGV,BP_RECOVERY)
+#endif
+#ifdef CID_PROCESSCHILD_OBSERVE
+BP_EFFECT(baton_process_observe,CID_PROCESSCHILD_OBSERVE,BP_OBSERVE)
 #endif
 
 #ifdef CID_INSTANCE_OWNER

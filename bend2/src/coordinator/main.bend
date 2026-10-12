@@ -41,7 +41,8 @@ def run(+db: String, +command: C.Command) -> IO(Unit):
 
 def read_command(+db: String, +command: C.Command) -> IO(Unit):
   do IO<Unit>:
-    result : String <- IO.try(String,Store.read(db,command))
+    observations : String <- Control.observed_for(db,command)
+    result : String <- IO.try(String,Store.read_observed(db,command,observations))
     print_result(result)
 
 def usage() -> String:

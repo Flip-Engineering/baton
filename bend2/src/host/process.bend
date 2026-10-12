@@ -47,6 +47,15 @@ def ProcessChild.attach_owned(directory: String, lock: U32) -> IO(Result<&1,&1,U
 def ProcessChild.recovery_argv(directory: String) -> IO(Result<&1,&1,U32 & String,Maybe<String>>):
   import "./process-spawn.c"
 
+# A passive custody observation for one recorded attempt directory: the
+# generation-validated native state, the retained status text when one
+# exists, the keeper control-file evidence and a reason for every non-live
+# outcome, packed as one semicolon-separated line. It attaches to nothing,
+# signals nothing and settles nothing; a failed observation reports the
+# error and leaves the recorded phase and status standing.
+def ProcessChild.observe(directory: String) -> IO(Result<&1,&1,U32 & String,String>):
+  import "./process-spawn.c"
+
 # These commands address the retained attempt without replacing its observer.
 # A write succeeds after all bytes enter stdin; native acceptance is separate.
 def ProcessChild.control_write(directory: String, data: String) -> IO(Result<&1,&1,U32 & String,Unit>):

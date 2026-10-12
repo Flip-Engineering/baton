@@ -5,6 +5,8 @@ import ./recruit.bend as Recruit
 import ./knowledge.bend as Knowledge
 import ./delivery.bend as Delivery
 import ../host/sqlite.bend as DB
+import ../host/process.bend as P
+import ./custody-observation.bend as Custody
 import ../host/text.bend as Text
 import ../host/session-lock.bend as Lock
 import ../host/control.bend as Host
@@ -316,6 +318,58 @@ def dispatch_turn(+db: String, +player: String, +id: String, +cmd: String, log: 
     checked : String & String <- identity_checked(identity,model)
     IO.try(String,Host.Control.launch(Tx.enc_argv(identity_args([executable,database,"turn",player,id,harness_cmd,model,effort,cwd,path,output,native],model,checked)),database,id))
 
+# --- passive custody observation overlay (issue #712) ----------------------
+#
+# One read-only host probe per recorded running or starting attempt. Each
+# attempt is rechecked against the current row before its observation is
+# composed, so a replaced execution never receives another attempt's
+# evidence; a failed probe surfaces as per-row uncertainty. A surviving
+# native keeps its recorded phase regardless of keeper presence, and no
+# observation settles, retires or rewrites the stored row.
+
+def observed_for(db: String, command: C.Command) -> IO(String):
+  match command:
+    case C.Players{}: observed_json(db)
+    case C.Orchestra{}: observed_json(db)
+    case C.PlayerRead{id}: observed_json(db)
+    case C.Session{id}: observed_json(db)
+    case other: IO.pure(String,"{}")
+
+def observed_entry(presentation: Custody.Presentation, attempt: String) -> String:
+  match presentation:
+    case Custody.KeepRecorded{}: ""
+    case Custody.PresentEnded{+outcome}: String.concat(["\"", attempt, "\":{\"phase\":\"exited\",\"status\":\"", outcome, "\"}"])
+    case Custody.PresentUncertain{+reason}: String.concat(["\"", attempt, "\":{\"status\":\"", reason, "\"}"])
+
+def observed_attempt(db: String, attempt: String, directory: String) -> IO(String):
+  do IO<String>:
+    probed : Result<&1,&1,U32 & String,String> <- P.ProcessChild.observe(directory)
+    line : String <- match probed:
+      case Done{+text}: IO.pure(String,text)
+      case Fail{+error}: IO.pure(String,Custody.probe_failed(error))
+    confirmed : String <- IO.try(String,DB.Sql.query(db,"SELECT directory FROM executions WHERE id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
+    fence : Bool <- String.eq(Tx.trim_nl(confirmed),directory)
+    entry : String <- observed_entry(Custody.decide(Custody.parse(line)),attempt)
+    IO.pure(String,Bool.pick(String,Bool.and(fence,Bool.not(String.is_empty(entry))),entry,""))
+
+def observed_entries(db: String, lines: List<String>, joined: String) -> IO(String):
+  match lines:
+    case Nil{}: IO.pure(String,joined)
+    case head <> tail:
+      match String.split(head,Char.from_u32(9)):
+        case attempt <> directory <> Nil{}:
+          do IO<String>:
+            entry : String <- observed_attempt(db,attempt,directory)
+            observed_entries(db,tail,Bool.pick(String,Bool.and(Bool.not(String.is_empty(joined)),Bool.not(String.is_empty(entry))),joined ++ "," ++ entry,Bool.pick(String,String.is_empty(joined),entry,joined)))
+        case other: observed_entries(db,tail,joined)
+
+def observed_json(db: String) -> IO(String):
+  do IO<String>:
+    rows : String <- IO.try(String,DB.Sql.query(db,"SELECT id || char(9) || directory FROM executions WHERE phase IN ('running','starting');"))
+    entries : String <- observed_entries(db,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
+    IO.pure(String,Bool.pick(String,String.is_empty(entries),"{}","{" ++ entries ++ "}"))
+
+
 def status_pretty(+db: String) -> IO(String):
   do IO<String>:
     saved : String <- IO.try(String,Store.read(db,C.Status{}))
@@ -336,7 +390,10 @@ def read_snapshot(db: String, command: C.Command) -> IO(String):
     case C.KnowledgeDetail{reader,id}: Knowledge.detail_value(db,reader,"all","",id)
     case C.KnowledgeScopeIndex{reader,scope,subject}: Knowledge.index_value(db,reader,scope,subject,True{})
     case C.KnowledgeScopeDetail{reader,scope,subject,id}: Knowledge.detail_value(db,reader,scope,subject,id)
-    case other: IO.try(String,Store.read(db,other))
+    case other:
+      do IO<String>:
+        observations : String <- observed_for(db,other)
+        IO.try(String,Store.read_observed(db,other,observations))
 
 def pretty(+db: String, command: C.Command) -> IO(String):
   do IO<String>:

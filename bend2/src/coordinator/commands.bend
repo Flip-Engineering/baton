@@ -518,6 +518,45 @@ def orchestra_role_array(condition: String) -> String:
 def orchestra_sql() -> String:
   String.concat(["WITH surface AS ", orchestra_surface(), " SELECT json_object('players',", orchestra_role_array("<>'operator'"), ",'operators',", orchestra_role_array("='operator'"), ",'ensembles',(SELECT json_group_array(json(item)) FROM (SELECT ", ensemble_row("e"), " AS item FROM ensembles e ORDER BY e.id)));"])
 
+# --- passive custody observation overlay (issue #712) --------------------
+# These observed variants present a passive custody observation beside the
+# recorded execution values. The overlay literal maps an attempt id to the
+# presented phase and status; an empty object leaves every recorded value
+# standing, and qualification distinguishes an observed presentation from
+# the recorded row. The unobserved builders above stay byte-identical for
+# their pinned law callers.
+def players_json_observed(condition: String, obs: String) -> String:
+  "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',s.id,'kind'," ++ session_kind("s.id") ++ ",'role'," ++ public_role("s.id") ++ ",'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'observedHarness',s.observed_harness,'observedModel',s.observed_model,'observedEffort',s.observed_effort,'execution',(SELECT json_object('attempt',id,'mode',mode,'phase',coalesce(json_extract(" ++ obs ++ ",'$."' || id || '".phase'),phase),'status',coalesce(json_extract(" ++ obs ++ ",'$."' || id || '".status'),status),'qualification',CASE WHEN json_extract(" ++ obs ++ ",'$."' || id || '"') IS NOT NULL THEN 'observed' ELSE 'recorded' END) FROM executions WHERE session=s.id),'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ") AS item FROM sessions s WHERE " ++ condition ++ " ORDER BY s.id))"
+
+
+def surface_item_observed(obs: String) -> String:
+  "json_patch(json_object('id',s.id,'kind'," ++ session_kind("s.id") ++ ",'role'," ++ public_role("s.id") ++ ",'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'observedHarness',s.observed_harness,'observedModel',s.observed_model,'observedEffort',s.observed_effort,'execution',(SELECT json_object('attempt',id,'mode',mode,'phase',coalesce(json_extract(" ++ obs ++ ",'$."' || id || '".phase'),phase),'status',coalesce(json_extract(" ++ obs ++ ",'$."' || id || '".status'),status),'qualification',CASE WHEN json_extract(" ++ obs ++ ",'$."' || id || '"') IS NOT NULL THEN 'observed' ELSE 'recorded' END) FROM executions WHERE session=s.id),'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ")"
+
+
+def orchestra_surface_observed(obs: String) -> String:
+  String.concat(["(SELECT ", surface_item_observed(obs), " AS item,", assigned_role("s.id"), " AS role,s.id AS id FROM sessions s)"])
+
+def orchestra_role_array_observed(condition: String, obs: String) -> String:
+  String.concat(["(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT item FROM surface WHERE role", condition, " ORDER BY id))"])
+
+def orchestra_sql_observed(obs: String) -> String:
+  String.concat(["WITH surface AS ", orchestra_surface_observed(obs), " SELECT json_object('players',", orchestra_role_array_observed("<>'operator'",obs), ",'operators',", orchestra_role_array_observed("='operator'",obs), ",'ensembles',(SELECT json_group_array(json(item)) FROM (SELECT ", ensemble_row("e"), " AS item FROM ensembles e ORDER BY e.id))));"])
+
+# The session surface gains the execution observation; the unobserved
+# session surface keeps its recorded shape for its pinned law callers.
+def session_result_where_observed(condition: String, obs: String) -> String:
+  "SELECT json_patch(json_object('id',id,'parent',parent,'harness',harness,'model',model,'effort',effort,'native',native,'observedHarness',observed_harness,'observedModel',observed_model,'observedEffort',observed_effort,'endpoint',endpoint,'endpointArgv'," ++ endpoint_argv("endpoint") ++ ",'workspace',workspace,'branch',branch,'base',base,'execution',(SELECT json_object('attempt',id,'mode',mode,'phase',coalesce(json_extract(" ++ obs ++ ",'$."' || id || '".phase'),phase),'status',coalesce(json_extract(" ++ obs ++ ",'$."' || id || '".status'),status),'qualification',CASE WHEN json_extract(" ++ obs ++ ",'$."' || id || '"') IS NOT NULL THEN 'observed' ELSE 'recorded' END) FROM executions WHERE session=sessions.id),'kind'," ++ session_kind("sessions.id") ++ ",'role'," ++ public_role("sessions.id") ++ ",'taskCompletion'," ++ task_state_sql("sessions.id") ++ ")," ++ session_state_sql("sessions.id") ++ ") FROM sessions WHERE " ++ condition ++ ";"
+
+
+def sql_observed(command: Command, obs: String) -> String:
+  match command:
+    case Players{}: "SELECT " ++ players_json_observed(assigned_role("s.id") ++ "<>'operator'",obs) ++ ";"
+    case Orchestra{}: orchestra_sql_observed(obs)
+    case PlayerRead{id}: session_result_where_observed("id=" ++ q(id) ++ " AND " ++ assigned_role("sessions.id") ++ "<>'operator'",obs)
+    case Session{id}: session_result_where_observed("id=" ++ q(id),obs)
+    case other: sql(command)
+
+
 def sql(command: Command) -> String:
   match command:
     case TaskContinue{+session,+id}:
