@@ -334,21 +334,24 @@ def probe_line(probed: Result<&1,&1,U32 & String,String>) -> IO(String):
     case Done{+text}: IO.pure(String,text)
     case Fail{+error}: IO.pure(String,CustodyObs.probe_failed(error))
 
-def observed_entry(presentation: CustodyObs.Presentation, attempt: String, evidence: String) -> IO(String):
+# Each overlay entry binds the session and directory it was observed for,
+# so the projection applies an observation only to the exact row it came
+# from; a replaced execution never inherits another row's evidence.
+def observed_entry(presentation: CustodyObs.Presentation, session: String, attempt: String, directory: String, evidence: String) -> IO(String):
   match presentation:
     case CustodyObs.KeepRecorded{}:
       # A surviving native keeps its recorded phase and status, and the
       # reader still sees the positive observation evidence.
       match CustodyObs.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
+        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"session\":\"", CustodyObs.json_string(session), "\",\"directory\":\"", CustodyObs.json_string(directory), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
         case False{}: IO.pure(String,"")
     case CustodyObs.PresentEnded{+outcome}:
       match CustodyObs.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"phase\":\"exited\",\"status\":\"", CustodyObs.json_string(outcome), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
+        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"session\":\"", CustodyObs.json_string(session), "\",\"directory\":\"", CustodyObs.json_string(directory), "\",\"phase\":\"exited\",\"status\":\"", CustodyObs.json_string(outcome), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
         case False{}: IO.pure(String,"")
     case CustodyObs.PresentUncertain{+reason}:
       match CustodyObs.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"status\":\"", CustodyObs.json_string(reason), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
+        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"session\":\"", CustodyObs.json_string(session), "\",\"directory\":\"", CustodyObs.json_string(directory), "\",\"status\":\"", CustodyObs.json_string(reason), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
         case False{}: IO.pure(String,"")
 
 def row_unchanged(confirmed: String, +directory: String) -> Bool:
@@ -372,7 +375,7 @@ def observed_attempt(db: String, session: String, attempt: String, directory: St
     owned : String <- owner_evidence(db,directory)
     confirmed : String <- IO.try(String,DB.Sql.read(db,"SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
     owner_observing : Bool <- IO.pure(Bool,Bool.and(CustodyObs.has_text(owned,"\"owner_known\":true"),CustodyObs.has_text(owned,"\"observing\":true")))
-    entry : String <- observed_entry(CustodyObs.decide_with_owner(CustodyObs.parse(line),owner_observing),attempt,String.concat([line, " | owner ", owned]))
+    entry : String <- observed_entry(CustodyObs.decide_with_owner(CustodyObs.parse(line),owner_observing),session,attempt,directory,String.concat([line, " | owner ", owned]))
     IO.pure(String,Bool.pick(String,Bool.and(row_unchanged(confirmed,directory),Bool.not(String.is_empty(entry))),entry,""))
 
 def observed_entries(db: String, session: String, lines: List<String>, joined: String) -> IO(String):
