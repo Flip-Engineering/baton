@@ -43,6 +43,7 @@ class LiveNative(CustodyFixture):
         self.assertEqual(custody['job'], 'registered')
         self.assertEqual(custody['keeperLiveness'], 'answered')
         self.assertEqual(custody['drain'], 'pending')
+        self.assertIs(custody['ownerStatusUnavailable'], False)
         self.assertGreater(int(custody['spoolBytes']), 0)
 
     def test_clean_exit_is_known_through_file_and_owner(self):
@@ -60,6 +61,41 @@ class LiveNative(CustodyFixture):
         self.assertEqual(retained['rawWait'], 3328)
         self.assertEqual(retained['exitCode'], 13)
         self.assertIsNone(retained['signal'])
+        self.assertIs(payload['custody']['ownerStatusUnavailable'], False)
+
+    def test_memory_receipt_without_persisted_file_is_owner_known(self):
+        _child, directory = self.hold()
+        pid = self.birth_pid(directory)
+        self.kill_native(pid, signal.SIGTERM, directory)
+        self.wait_settled_status(directory)
+        # Recorder persistence failure: the keeper reaped the validated
+        # generation and holds the wait value in memory, but the status
+        # bytes never persisted. Removing the recorded file reproduces
+        # exactly the bytes the observer may read; keeper and owner stay
+        # live. The memory receipt is generation-bound through the owner
+        # attempt/generation recheck, so known-through-owner is earned,
+        # not guessed from PID absence.
+        (directory / 'status').unlink()
+        payload = self.envelope()
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        retained = payload['retainedStatus']
+        self.assertTrue(retained['known'])
+        self.assertEqual(retained['outcome'], 'known')
+        self.assertEqual(retained['source'], 'owner')
+        self.assertEqual(retained['rawWait'], 15)
+        self.assertIsNone(retained['exitCode'])
+        self.assertEqual(retained['signal'], 15)
+        self.assertIsNone(retained['fileRawWait'])
+        self.assertEqual(retained['ownerRawWait'], 15)
+        self.assertIsNone(retained['fileBytesHex'])
+        custody = payload['custody']
+        self.assertEqual(custody['job'], 'registered')
+        self.assertIs(custody['ownerStatusUnavailable'], False)
+        with self.connect() as db:
+            row = db.execute('SELECT phase,status FROM executions WHERE '
+                             'session=?', ('worker',)).fetchone()
+        self.assertEqual(row, ('running', ''))
+        self.assertIn('native stdout', (directory / 'stdout').read_text())
         with self.connect() as db:
             row = db.execute('SELECT phase,status FROM executions WHERE '
                              'session=?', ('worker',)).fetchone()
@@ -158,6 +194,7 @@ class OwnerMatrix(CustodyFixture):
         self.assertEqual(custody['observer'], 'unknown')
         self.assertEqual(custody['drain'], 'unknown')
         self.assertIsNone(custody['drainSource'])
+        self.assertIsNone(custody['ownerStatusUnavailable'])
 
     def test_restarted_owner_answers_with_job_missing(self):
         self.hold()

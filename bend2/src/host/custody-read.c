@@ -512,9 +512,15 @@ static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
   sqlite3_str_appendall(out,",\"controlFile\":");bo_string(out,row->control_present?"present":row->control_error==ENOENT?"absent":"unavailable");
   sqlite3_str_appendall(out,",\"observer\":");bo_string(out,owner_bound?(row->job.observing?"present":"absent"):"unknown");
   int version=owner_bound && (row->job.reserved&0x80000000u);
+  /* The owner declares its terminal receipt unobtainable (for example its
+     retained recorder never persisted one). That explicit signal is a fact,
+     not an observation failure, so it rides beside the file outcome rather
+     than replacing it. */
+  int unavailable=owner_bound && (row->job.reserved&8u);
   sqlite3_str_appendall(out,",\"observerReadiness\":");bo_string(out,version?(row->job.reserved&4u?"ready":"not-ready"):"unknown");
   sqlite3_str_appendall(out,",\"drain\":");bo_string(out,version?(row->job.reserved&2u?"complete":"pending"):"unknown");
   sqlite3_str_appendall(out,",\"drainSource\":");bo_string(out,version?"owner-release-protocol":NULL);
+  sqlite3_str_appendall(out,",\"ownerStatusUnavailable\":");if(!owner_bound)sqlite3_str_appendall(out,"null");else sqlite3_str_appendall(out,unavailable?"true":"false");
   sqlite3_str_appendall(out,",\"spoolBytes\":");if(row->spool_error)sqlite3_str_appendall(out,"null");else bo_u64(out,row->spool_bytes);
   sqlite3_str_appendall(out,",\"ownerSpoolBytes\":");if(row->job_registered)bo_u64(out,row->job.spool_bytes);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"checkpointOffset\":null,\"checkpointQualification\":\"unavailable\"},\"retainedStatus\":{\"known\":");
