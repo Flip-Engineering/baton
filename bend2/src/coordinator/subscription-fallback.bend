@@ -503,6 +503,23 @@ def record_and_report(+db: String, +session: String, +id: String, +record_path: 
     appended : Result<&1,&1,U32 & String,Unit> <- Text.Text.append(record_path,record_line(profile) ++ "\n")
     record_append_observed(db,session,id,record_path,harness,from_label,profile,cause,appended)
 
+# A named route profile is recorded through the accepted per-session
+# mechanism: one new-format line naming the harness, label and bound
+# external store. The launch binds the record's last line for its harness.
+def record_named_appended(appended: Result<&1,&1,U32 & String,Unit>) -> IO(Unit):
+  match appended:
+    case Done{unit}: IO.pure(Unit,Unit{})
+    case Fail{error}:
+      match error:
+        case (code,detail): IO.die(Unit,code,"named profile record append failed: " ++ detail)
+
+def record_named_profile(+db: String, +session: String, +harness: String, +label: String, +store: String) -> IO(Unit):
+  do IO<Unit>:
+    saved : String <- IO.try(String,DB.Sql.query(db,profile_record_sql(db,session)))
+    +path : String <- IO.pure(String,Tx.trim_nl(saved))
+    appended : Result<&1,&1,U32 & String,Unit> <- Text.Text.append(path,record_line(Pr{harness,label,store}) ++ "\n")
+    record_named_appended(appended)
+
 def report_all_refused(db: String, session: String, id: String, harness: String, from_label: String, cause: String) -> IO(Bool):
   do IO<Bool>:
     noted : String <- IO.try(String,DB.Sql.query(db,"INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(id ++ ":profile-exhausted") ++ ",id," ++ C.report_recipient("sessions.id") ++ ",'report'," ++ C.q(all_refused_body(harness,from_label,cause)) ++ " FROM sessions WHERE id=" ++ C.q(session) ++ " AND " ++ C.report_recipient("sessions.id") ++ " IS NOT NULL;"))

@@ -1551,8 +1551,10 @@ def project_policy_observation_result(+db: String, +binding: String,
 def project_policy_observation_value(+db: String, +binding: String,
                                      +owner: String, +worktree: String,
                                      value: J.Json) -> IO(ProjectPolicyAnswer):
-  project_policy_observation_result(db, binding, owner, worktree,
-    NativePolicy.decode_observation(value, owner, worktree))
+  do IO<ProjectPolicyAnswer>:
+    +common : String <- NativePolicy.settings_common(worktree)
+    project_policy_observation_result(db, binding, owner, worktree,
+      NativePolicy.decode_observation(value, owner, worktree, common))
 
 def project_policy_output_json(+db: String, +binding: String, +owner: String,
                                +worktree: String, decoded: ProjectPolicyJson) -> IO(ProjectPolicyAnswer):

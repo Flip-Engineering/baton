@@ -217,6 +217,30 @@ test('generic project policy entry runs from Core assets with no selected module
   }
 });
 
+test('malformed legacy context reports malformed instead of failing the query', () => {
+  const prefix = mkdtempSync(join(tmpdir(), 'baton2-project-policy-malformed-'));
+  try {
+    const worktree = join(prefix, 'checkout');
+    const wrapperDir = join(prefix, 'libexec/baton2');
+    mkdirSync(wrapperDir, { recursive: true });
+    mkdirSync(worktree);
+    execFileSync('git', ['init', '--quiet', worktree]);
+    for (const name of ['context-provider.mjs', 'context-project-policy.mjs', 'context-worktree-capture.mjs']) {
+      copyFileSync(new URL(`../scripts/${name}`, import.meta.url), join(wrapperDir, name));
+    }
+    mkdirSync(join(worktree, '.baton'));
+    writeFileSync(join(worktree, '.baton/context.json'), '{"schema":"baton2-context-project-v1","disabled":[');
+    const malformed = spawnSync(process.execPath, [join(wrapperDir, 'context-provider.mjs'), '--project-policy'], {
+      input: JSON.stringify({ owner: 'query-malformed', worktree }), encoding: 'utf8',
+    });
+    assert.equal(malformed.status, 2, malformed.stderr);
+    assert.equal(JSON.parse(malformed.stdout).status, 'refused');
+    assert.equal(JSON.parse(malformed.stdout).reason, 'projectPolicyMalformed');
+  } finally {
+    rmSync(prefix, { recursive: true, force: true });
+  }
+});
+
 test('retained invocation file supplies the exact native provider request', () => {
   const prefix = mkdtempSync(join(tmpdir(), 'baton2-invocation-artifact-'));
   try {

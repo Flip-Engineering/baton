@@ -382,13 +382,17 @@ const TOOLS = [
   },
   {
     name: 'baton2_configure_route',
-    description: 'Apply a named project route default to a Player through the expected-route fence, keeping its assignment, work, native conversation and pending input.',
+    description: 'Apply a named project route default to a Player through the caller-provided expected-route fence, keeping its assignment, work, native conversation and pending input. A delayed request whose expectation no longer matches refuses.',
     inputSchema: { type: 'object', properties: {
       player: { type: 'string', description: 'Registered Player session ID' },
       route: { type: 'string', description: 'Project settings route name' },
+      expectedHarness: { type: 'string', description: 'Route harness the caller composed against' },
+      expectedModel: { type: 'string', description: 'Route model the caller composed against' },
+      expectedEffort: { type: 'string', description: 'Route effort the caller composed against' },
       command: { type: 'string', description: 'Native harness executable path or command name' },
       log: { type: 'string', description: 'Native output log path' },
-    }, required: ['player', 'route', 'command', 'log'], additionalProperties: false },
+    }, required: ['player', 'route', 'expectedHarness', 'expectedModel', 'expectedEffort',
+      'command', 'log'], additionalProperties: false },
   },
   {
     name: 'baton2_dispatch_file',
@@ -923,7 +927,8 @@ function handleToolCall(msg) {
           args.repo, args.branch, args.workspace, args.base);
         break;
       case 'baton2_configure_route':
-        result = coord('configure-route', player, args.route, args.command, args.log);
+        result = coord('configure-route', player, args.route, args.expectedHarness,
+          args.expectedModel, args.expectedEffort, args.command, args.log);
         break;
       case 'baton2_dispatch_file':
         result = coord('dispatch-file', args.id, args.sender ?? sessionId,

@@ -7,6 +7,9 @@ import ./request.bend as Req
 import ./engines.bend as Eng
 import ./engines-select.bend as Sel
 import ./snapshot.bend as Snap
+import ../git/process.bend as Git
+import ../git/types.bend as G
+import ../git/text.bend as Tx
 
 type ProjectPolicy is Data:
   ProjectPolicy{disabled: Eng.SS, preferred: Eng.SS}
@@ -116,6 +119,21 @@ def decode(+value: J.Json) -> PolicyDecode:
   Bool.pick(PolicyDecode, policy_fields_valid(value),
     PolicyDecoded{ProjectPolicy{text_array(member(value, "disabled")),
                                  text_array(member(value, "preferred"))}},
+    decode_settings(value))
+
+# A project settings document carries the same policy nested under its
+# context member. The packaged helper already validated the document
+# strictly; the native consumer checks the nested shape structurally.
+def settings_context_valid(+value: J.Json) -> Bool:
+  Bool.and(String.eq(Req.text_of(member(value, "schema")), "baton2-project-settings-v1"),
+  Bool.and(Req.is_jobj(member(value, "context")),
+  Bool.and(text_array_valid(member(member(value, "context"), "disabled")),
+           text_array_valid(member(member(value, "context"), "preferred")))))
+
+def decode_settings(+value: J.Json) -> PolicyDecode:
+  Bool.pick(PolicyDecode, settings_context_valid(value),
+    PolicyDecoded{ProjectPolicy{text_array(member(member(value, "context"), "disabled")),
+                                text_array(member(member(value, "context"), "preferred"))}},
     PolicyRefused{"projectPolicyMalformed"})
 
 def text_field(+value: J.Json, +key: String) -> String:
@@ -126,6 +144,22 @@ def observation_bytes_valid(+value: J.Json) -> Bool:
     Bool.and(Req.is_jstr(member(value, "sha256")),
       Bool.not(String.is_empty(text_field(value, "sha256")))))
 
+# The canonical Git common directory of one owner worktree, or the
+# worktree itself when git has no answer for it, mirroring the project key:
+# a non-Git project is keyed by its canonical path. The observation worktree
+# is already canonical, and git answers from that physical directory, so
+# both sides stay physical. A broken git answer also falls back to the
+# worktree, which can only refuse a mismatched settings claim.
+def common_text(+worktree: String, resolved: G.GitOut) -> String:
+  match resolved:
+    case G.GRun{code, out}: Bool.pick(String, U32.is_eq(code, 0), Tx.trim_nl(out), worktree)
+    case G.GBroken{detail}: worktree
+
+def settings_common(+worktree: String) -> IO(String):
+  do IO<String>:
+    resolved : G.GitOut <- Git.runGit(worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    IO.pure(String, common_text(worktree, resolved))
+
 def observation_authority_valid(+value: J.Json, +owner: String, +worktree: String) -> Bool:
   Bool.and(Req.is_jobj(value),
     Bool.and(String.eq(text_field(value, "owner"), owner),
@@ -133,6 +167,22 @@ def observation_authority_valid(+value: J.Json, +owner: String, +worktree: Strin
         Bool.and(Bool.not(String.is_empty(owner)),
           Bool.and(Bool.not(String.is_empty(worktree)),
             String.eq(text_field(value, "path"), worktree ++ "/.baton/context.json"))))))
+
+# A settings observation claims the common settings path of the same owner
+# worktree. The common directory is resolved independently, so a claimed
+# path outside this worktree's project refuses exactly like a claimed path
+# outside the worktree refuses for the legacy policy.
+def settings_path_claimed(+value: J.Json, +common: String) -> Bool:
+  Bool.and(Bool.not(String.is_empty(common)),
+    String.eq(text_field(value, "path"), common ++ "/baton2/settings.json"))
+
+def settings_authority_valid(+value: J.Json, +owner: String, +worktree: String, +common: String) -> Bool:
+  Bool.and(Req.is_jobj(value),
+    Bool.and(String.eq(text_field(value, "owner"), owner),
+      Bool.and(String.eq(text_field(value, "worktree"), worktree),
+        Bool.and(Bool.not(String.is_empty(owner)),
+          Bool.and(Bool.not(String.is_empty(worktree)),
+            settings_path_claimed(value, common))))))
 
 def observation_present(+value: J.Json, +owner: String, +worktree: String) -> PolicyObservationDecode:
   Bool.pick(PolicyObservationDecode,
@@ -147,9 +197,18 @@ def observation_absent(+value: J.Json, +owner: String, +worktree: String) -> Pol
     PolicyObservationDecoded{PolicyAbsent{owner, worktree, text_field(value, "path")}},
     PolicyObservationRefused{"projectPolicyObservationMalformed"})
 
-def decode_observation(+value: J.Json, +owner: String, +worktree: String) -> PolicyObservationDecode:
+def observation_settings_present(+value: J.Json, +owner: String, +worktree: String, +common: String) -> PolicyObservationDecode:
+  Bool.pick(PolicyObservationDecode,
+    Bool.and(settings_authority_valid(value, owner, worktree, common), observation_bytes_valid(value)),
+    PolicyObservationDecoded{PolicyPresent{owner, worktree, text_field(value, "path"),
+      text_field(value, "sha256"), text_field(value, "bytes")}},
+    PolicyObservationRefused{"projectPolicyObservationMalformed"})
+
+def decode_observation(+value: J.Json, +owner: String, +worktree: String, +common: String) -> PolicyObservationDecode:
   Bool.pick(PolicyObservationDecode, String.eq(text_field(value, "status"), "present"),
-    observation_present(value, owner, worktree),
+    Bool.pick(PolicyObservationDecode, settings_path_claimed(value, common),
+      observation_settings_present(value, owner, worktree, common),
+      observation_present(value, owner, worktree)),
     Bool.pick(PolicyObservationDecode, String.eq(text_field(value, "status"), "absent"),
       observation_absent(value, owner, worktree),
       PolicyObservationRefused{"projectPolicyUnavailable"}))

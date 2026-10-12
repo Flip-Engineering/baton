@@ -105,6 +105,22 @@ def route_field(+db: String, +document: String, +field: String) -> IO(String):
     value : String <- IO.try(String,DB.Sql.query(db,"SELECT json_extract(" ++ C.q(document) ++ ",'$." ++ field ++ "');"))
     IO.pure(String,Tx.trim_nl(value))
 
+# The external store bound to a route profile label for its harness, or ""
+# when the route names no profile. An unknown or wrong-harness label
+# refuses before any session is created or changed.
+def profile_store_name(+db: String, +key: String, +harness: String, +label: String) -> IO(String):
+  do IO<String>:
+    script : String <- helper_script()
+    run : T.RunRes <- Proc.runFull(["node",script,"--resolve-profile",Key.settings_path(key),harness,label],".")
+    +answer : String <- helper_answer(run)
+    route_field(db,answer,"store")
+
+def validated_profile_store(+db: String, +key: String, +harness: String, +label: String) -> IO(String):
+  Bool.pick(IO(String),String.is_empty(label),IO.pure(String,""),profile_store_name(db,key,harness,label))
+
+def record_profile_store(+db: String, +session: String, +harness: String, +label: String, +store: String) -> IO(Unit):
+  Bool.pick(IO(Unit),String.is_empty(store),IO.pure(Unit,Unit{}),Subs.record_named_profile(db,session,harness,label,store))
+
 def missing_session(+id: String) -> IO(String):
   IO.die(String,2,"No recorded session carries that identity. Recruit a new session; pass the project checkout as its workspace.")
 
@@ -123,7 +139,10 @@ def join_route(+db: String, +id: String, +parent: String, +route: String, +path:
     +harness : String <- route_field(db,document,"harness")
     +model : String <- route_field(db,document,"model")
     +effort : String <- route_field(db,document,"effort")
-    Recruit.join(db,id,parent,harness,model,effort,path)
+    +label : String <- route_field(db,document,"profile")
+    +store : String <- validated_profile_store(db,key,harness,label)
+    joined : Unit <- Recruit.join(db,id,parent,harness,model,effort,path)
+    record_profile_store(db,id,harness,label,store)
 
 def recruit_route(+db: String, +id: String, +parent: String, +route: String, +repo: String, branch: String, +path: String, base: String) -> IO(Unit):
   do IO<Unit>:
@@ -132,11 +151,15 @@ def recruit_route(+db: String, +id: String, +parent: String, +route: String, +re
     +harness : String <- route_field(db,document,"harness")
     +model : String <- route_field(db,document,"model")
     +effort : String <- route_field(db,document,"effort")
-    Recruit.recruit(db,id,parent,harness,model,effort,repo,branch,path,base)
+    +label : String <- route_field(db,document,"profile")
+    +store : String <- validated_profile_store(db,key,harness,label)
+    recruited : Unit <- Recruit.recruit(db,id,parent,harness,model,effort,repo,branch,path,base)
+    record_profile_store(db,id,harness,label,store)
 
-# Explicit named configuration reuses the expected-route fence: the
-# recorded route is the expected route, so a delayed caller refuses.
-def configure_route(+db: String, +id: String, +route: String, cmd: String, log: String) -> IO(String):
+# Explicit named configuration reuses the caller-provided expected-route
+# fence unchanged: a delayed caller whose expectation no longer matches the
+# recorded route refuses without changing the Player.
+def configure_route(+db: String, +id: String, +route: String, +expected_harness: String, +expected_model: String, +expected_effort: String, cmd: String, log: String) -> IO(String):
   do IO<String>:
     +workspace : String <- recorded_workspace(db,id)
     +key : String <- Key.project_key(workspace)
@@ -144,7 +167,8 @@ def configure_route(+db: String, +id: String, +route: String, cmd: String, log: 
     +harness : String <- route_field(db,document,"harness")
     +model : String <- route_field(db,document,"model")
     +effort : String <- route_field(db,document,"effort")
-    +expected_harness : String <- session_text(db,id,"harness")
-    +expected_model : String <- session_text(db,id,"model")
-    +expected_effort : String <- session_text(db,id,"effort")
-    Control.configure(db,id,harness,model,effort,cmd,log,expected_harness,expected_model,expected_effort)
+    +label : String <- route_field(db,document,"profile")
+    +store : String <- validated_profile_store(db,key,harness,label)
+    saved : String <- Control.configure(db,id,harness,model,effort,cmd,log,expected_harness,expected_model,expected_effort)
+    +done : Unit <- record_profile_store(db,id,harness,label,store)
+    IO.pure(String,saved)

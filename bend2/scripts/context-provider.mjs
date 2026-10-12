@@ -111,12 +111,18 @@ export function installedModuleInventory({ wrapperPath = fileURLToPath(import.me
 // .baton/context.json reader. A present settings document is authoritative;
 // a present malformed one reports malformed instead of falling back.
 function readSettingsPolicy(settingsPath, { decodeSettings }) {
-  let text;
+  let bytes;
   try {
-    text = readFileSync(settingsPath, 'utf8');
+    bytes = readFileSync(settingsPath);
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (error) {
+    return { status: 'malformed', path: settingsPath, reason: 'projectSettingsMalformed', detail: error.message };
   }
   const decoded = decodeSettings(text);
   return decoded.status === 'decoded'
@@ -129,7 +135,10 @@ export async function sessionModuleInventory({ owner, worktree, wrapperPath } = 
   const inventory = installedModuleInventory({ wrapperPath });
   if (inventory.status !== 'available') return inventory;
   const { decodePolicy } = await import('./context-project-policy.mjs');
-  const { decodeSettings, resolveProjectKey, settingsPathFor } = await import('./project-settings.mjs');
+  // One helper source resolves in both layouts: the source tree keeps it at
+  // bend2/harness/project-settings.mjs while the installed package stages the
+  // same bytes beside this script.
+  const { decodeSettings, resolveProjectKey, settingsPathFor } = await import('../harness/project-settings.mjs').catch(() => import('./project-settings.mjs'));
   let projectPolicy = null;
   try {
     const settingsPath = settingsPathFor(resolveProjectKey(worktree));

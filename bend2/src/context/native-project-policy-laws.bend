@@ -75,7 +75,7 @@ def observed_present(+owner: String, +worktree: String, +path: String) -> J.Json
 
 law project_policy_native_decoder_keeps_the_authenticated_present_record:
   {Policy.decode_observation(observed_present("owner", "/work", "/work/.baton/context.json"),
-      "owner", "/work") == Policy.PolicyObservationDecoded{
+      "owner", "/work", "") == Policy.PolicyObservationDecoded{
         Policy.PolicyPresent{"owner", "/work", "/work/.baton/context.json", "aabb", "{}"}} : Policy.PolicyObservationDecode}
 
 def project_policy_native_decoder_keeps_the_authenticated_present_record():
@@ -83,21 +83,69 @@ def project_policy_native_decoder_keeps_the_authenticated_present_record():
 
 law project_policy_native_decoder_refuses_foreign_owner:
   {Policy.decode_observation(observed_present("foreign", "/work", "/work/.baton/context.json"),
-      "owner", "/work") == Policy.PolicyObservationRefused{"projectPolicyObservationMalformed"} : Policy.PolicyObservationDecode}
+      "owner", "/work", "") == Policy.PolicyObservationRefused{"projectPolicyObservationMalformed"} : Policy.PolicyObservationDecode}
 
 def project_policy_native_decoder_refuses_foreign_owner():
   {==}
 
 law project_policy_native_decoder_refuses_a_path_outside_owner_policy_location:
   {Policy.decode_observation(observed_present("owner", "/work", "/tmp/context.json"),
-      "owner", "/work") == Policy.PolicyObservationRefused{"projectPolicyObservationMalformed"} : Policy.PolicyObservationDecode}
+      "owner", "/work", "") == Policy.PolicyObservationRefused{"projectPolicyObservationMalformed"} : Policy.PolicyObservationDecode}
 
 def project_policy_native_decoder_refuses_a_path_outside_owner_policy_location():
   {==}
 
 law project_policy_native_decoder_refuses_an_unrecognized_observation_status:
   {Policy.decode_observation(J.Jobj{pair("status", J.Jstr{"error"}, J.Jnil{})},
-      "owner", "/work") == Policy.PolicyObservationRefused{"projectPolicyUnavailable"} : Policy.PolicyObservationDecode}
+      "owner", "/work", "") == Policy.PolicyObservationRefused{"projectPolicyUnavailable"} : Policy.PolicyObservationDecode}
 
 def project_policy_native_decoder_refuses_an_unrecognized_observation_status():
+  {==}
+
+def observed_settings_present(+owner: String, +worktree: String, +common: String) -> J.Json:
+  J.Jobj{pair("status", J.Jstr{"present"},
+    pair("owner", J.Jstr{owner}, pair("worktree", J.Jstr{worktree},
+      pair("path", J.Jstr{common ++ "/baton2/settings.json"}, pair("sha256", J.Jstr{"aabb"},
+        pair("bytes", J.Jstr{"{}"}, J.Jnil{}))))))}
+
+law project_policy_native_decoder_keeps_the_authenticated_settings_record:
+  {Policy.decode_observation(observed_settings_present("owner", "/work", "/common"),
+      "owner", "/work", "/common") == Policy.PolicyObservationDecoded{
+        Policy.PolicyPresent{"owner", "/work", "/common/baton2/settings.json", "aabb", "{}"}} : Policy.PolicyObservationDecode}
+
+def project_policy_native_decoder_keeps_the_authenticated_settings_record():
+  {==}
+
+law project_policy_native_decoder_refuses_a_settings_claim_for_another_project:
+  {Policy.decode_observation(observed_settings_present("owner", "/work", "/elsewhere"),
+      "owner", "/work", "/common") == Policy.PolicyObservationRefused{"projectPolicyObservationMalformed"} : Policy.PolicyObservationDecode}
+
+def project_policy_native_decoder_refuses_a_settings_claim_for_another_project():
+  {==}
+
+law project_policy_native_decoder_refuses_a_foreign_settings_owner:
+  {Policy.decode_observation(observed_settings_present("foreign", "/work", "/common"),
+      "owner", "/work", "/common") == Policy.PolicyObservationRefused{"projectPolicyObservationMalformed"} : Policy.PolicyObservationDecode}
+
+def project_policy_native_decoder_refuses_a_foreign_settings_owner():
+  {==}
+
+def settings_document_value(+disabled: J.Json, +preferred: J.Json) -> J.Json:
+  J.Jobj{pair("schema", J.Jstr{"baton2-project-settings-v1"},
+    pair("context", J.Jobj{pair("disabled", disabled, pair("preferred", preferred, J.Jnil{}))},
+      pair("routes", empty_array(), pair("subscriptions", empty_array(), J.Jnil{}))))}
+
+law project_policy_decodes_the_nested_settings_context:
+  {Policy.decode(settings_document_value(strings("example.disabled", J.Jnil{}),
+    strings("example.preferred", J.Jnil{}))) == Policy.PolicyDecoded{
+      Policy.ProjectPolicy{Eng.ss_one("example.disabled"), Eng.ss_one("example.preferred")}}} : Policy.PolicyDecode}
+
+def project_policy_decodes_the_nested_settings_context():
+  {==}
+
+law project_policy_refuses_a_settings_context_with_duplicate_ids:
+  {Policy.decode(settings_document_value(strings("example.mod", strings("example.mod", J.Jnil{})),
+    empty_array())) == Policy.PolicyRefused{"projectPolicyMalformed"} : Policy.PolicyDecode}
+
+def project_policy_refuses_a_settings_context_with_duplicate_ids():
   {==}

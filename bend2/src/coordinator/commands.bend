@@ -79,7 +79,7 @@ type Command is Data:
   ProjectSettingsSave{path: String, file: String}
   JoinRoute{id: String, parent: String, route: String, path: String}
   RecruitRoute{id: String, parent: String, route: String, repo: String, branch: String, path: String, base: String}
-  ConfigureRoute{id: String, route: String, cmd: String, log: String}
+  ConfigureRoute{id: String, route: String, expected_harness: String, expected_model: String, expected_effort: String, cmd: String, log: String}
   KnowledgeRecord{id: String, author: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordTyped{id: String, author: String, kind: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordLinked{id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String}
@@ -587,7 +587,7 @@ def sql(command: Command) -> String:
     case ProjectSettingsSave{path,file}: ""
     case JoinRoute{id,parent,route,path}: ""
     case RecruitRoute{id,parent,route,repo,branch,path,base}: ""
-    case ConfigureRoute{id,route,cmd,log}: ""
+    case ConfigureRoute{id,route,expected_harness,expected_model,expected_effort,cmd,log}: ""
     case ObserveFile{id,player,path}: ""
     case ReportFile{id,sender,path}: ""
     case MessageFile{id,sender,recipient,kind,path}: ""
@@ -783,7 +783,6 @@ def parse_verb_three_args(+verb: String, +id: String, +one: String, +two: String
     case "land": Land{id,one,two}
     case "push": Push{id,one,two}
     case "join-route": JoinRoute{id,one,two,three}
-    case "configure-route": ConfigureRoute{id,one,two,three}
     case "ask": Ask{id,one,two}
     case "ask-file": AskFile{id,one,two}
     case "remote-tip": RemoteTip{id,one,two}
@@ -853,6 +852,7 @@ def parse_basic_seven(+verb: String, +one: String, +two: String, +three: String,
 
 def parse_basic_eight(+verb: String, +one: String, +two: String, +three: String, +four: String, +five: String, +six: String, +seven: String) -> Command:
   match verb:
+    case "configure-route": ConfigureRoute{one,two,three,four,five,six,seven}
     case "recruit-route": RecruitRoute{one,two,three,four,five,six,seven}
     case "record-linked": KnowledgeRecordLinked{one,two,three,four,five,six,seven}
     case "knowledge-traverse": KnowledgeTraverse{one,two,three,four,five,six,String.eq(seven,"recursive")}
@@ -1179,9 +1179,12 @@ def recruit_route_parser_keeps_the_named_route(id,parent,route,repo,branch,path,
 law configure_route_parser_keeps_the_named_route:
   for +id: String
   for +route: String
+  for +expected_harness: String
+  for +expected_model: String
+  for +expected_effort: String
   for +cmd: String
   for +log: String
-  {parse(["configure-route",id,route,cmd,log]) == ConfigureRoute{id,route,cmd,log} : Command}
+  {parse(["configure-route",id,route,expected_harness,expected_model,expected_effort,cmd,log]) == ConfigureRoute{id,route,expected_harness,expected_model,expected_effort,cmd,log} : Command}
 
-def configure_route_parser_keeps_the_named_route(id,route,cmd,log):
+def configure_route_parser_keeps_the_named_route(id,route,expected_harness,expected_model,expected_effort,cmd,log):
   {==}

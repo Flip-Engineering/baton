@@ -5,13 +5,15 @@
 // named route defaults, context module policy and ordered subscription
 // profile defaults. Validation is strict: malformed documents, duplicate
 // keys, duplicate names and invalid scalar or list values refuse without
-// touching the prior file. Saves write a same-directory temporary regular
-// file and rename it over the document. Subscription entries carry only the
-// accepted #702 fields harness, label and external store reference. Route
-// entries may name a profile label and never carry credentials.
+// touching the prior file. Saves create a same-directory temporary regular
+// file exclusively and rename it over the document; only the owned temporary
+// file is ever removed. Subscription entries carry only the accepted #702
+// fields harness, label and external store reference. Route entries may name
+// a profile label and never carry credentials.
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -45,9 +47,15 @@ function hasDuplicateObjectKeys(text) {
         else if (text[index] === '"') break;
         else index += 1;
       }
+      if (index >= text.length) return true;
       const parent = stack.at(-1);
       if (parent?.object && parent.expectKey) {
-        const key = JSON.parse(text.slice(start, index + 1));
+        let key;
+        try {
+          key = JSON.parse(text.slice(start, index + 1));
+        } catch {
+          return true;
+        }
         if (parent.keys.has(key)) return true;
         parent.keys.add(key);
         parent.expectKey = false;
@@ -61,25 +69,54 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function hasControlChars(value) {
-  return /[\u0000-\u0008\u000a-\u001f\u007f]/.test(value);
+// Control bytes are never valid inside stored settings strings. Labels
+// additionally exclude every whitespace character, while stores allow
+// spaces but no other whitespace. Lone surrogates are rejected as well so
+// no consumer silently replaces invalid bytes when writing UTF-8.
+const CONTROL_BYTES = (() => {
+  const bytes = [];
+  for (let code = 0; code < 32; code += 1) bytes.push(String.fromCharCode(code));
+  bytes.push(String.fromCharCode(127));
+  for (let code = 128; code < 160; code += 1) bytes.push(String.fromCharCode(code));
+  return Object.freeze(bytes);
+})();
+
+function hasControlBytes(value) {
+  return CONTROL_BYTES.some((byte) => value.includes(byte));
+}
+
+function hasLoneSurrogate(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (Number.isNaN(next) || next < 0xdc00 || next > 0xdfff) return true;
+      index += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function exactKeys(value, names) {
   if (!isPlainObject(value)) return false;
-  return Object.keys(value).sort().join('\0') === [...names].sort().join('\0');
+  return JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...names].sort());
 }
 
 function validToken(value) {
-  return typeof value === 'string' && value.length > 0 && !hasControlChars(value);
+  return typeof value === 'string' && value.length > 0
+    && !hasControlBytes(value) && !hasLoneSurrogate(value);
 }
 
 function validLabel(value) {
-  return typeof value === 'string' && /^\S+$/.test(value);
+  return typeof value === 'string' && /^\S+$/.test(value)
+    && !hasControlBytes(value) && !hasLoneSurrogate(value);
 }
 
 function validStore(value) {
-  return typeof value === 'string' && value.length > 0 && !/[\u0000-\u0009\u000a-\u001f\u007f]/.test(value);
+  return typeof value === 'string' && value.length > 0
+    && !hasControlBytes(value) && !hasLoneSurrogate(value);
 }
 
 function checkRoute(entry, index, seen) {
@@ -128,50 +165,57 @@ function checkSubscription(entry, index, seen) {
   }
   if (!validLabel(entry.label)) return `subscriptions[${index}].label must be a nonempty token`;
   if (!validStore(entry.store)) return `subscriptions[${index}].store must be a nonempty path`;
-  const key = `${entry.harness}\0${entry.label}`;
+  const key = `${entry.harness} ${entry.label}`;
   if (seen.has(key)) return `subscriptions[${index}] duplicates ${entry.harness} ${entry.label}`;
   seen.add(key);
   return null;
 }
 
+// One strict decoder for every consumer. It never throws: every malformed
+// input, including malformed escapes and unterminated keys, becomes a
+// structured projectSettingsMalformed refusal.
 export function decodeSettings(text) {
-  if (hasDuplicateObjectKeys(text)) {
-    return refused('projectSettingsMalformed', 'duplicate object key');
-  }
-  let value;
   try {
-    value = JSON.parse(text);
+    if (hasDuplicateObjectKeys(text)) {
+      return refused('projectSettingsMalformed', 'duplicate object key');
+    }
+    let value;
+    try {
+      value = JSON.parse(text);
+    } catch (error) {
+      return refused('projectSettingsMalformed', error.message);
+    }
+    if (!exactKeys(value, ['schema', 'routes', 'context', 'subscriptions'])) {
+      return refused('projectSettingsMalformed', 'top-level keys must be schema, routes, context and subscriptions');
+    }
+    if (value.schema !== SETTINGS_SCHEMA) {
+      return refused('projectSettingsMalformed', 'schema must be baton2-project-settings-v1');
+    }
+    if (!Array.isArray(value.routes)) return refused('projectSettingsMalformed', 'routes must be an array');
+    const names = new Set();
+    for (let index = 0; index < value.routes.length; index += 1) {
+      const fault = checkRoute(value.routes[index], index, names);
+      if (fault !== null) return refused('projectSettingsMalformed', fault);
+    }
+    if (!exactKeys(value.context, ['disabled', 'preferred'])) {
+      return refused('projectSettingsMalformed', 'context must hold exactly disabled and preferred');
+    }
+    for (const field of ['disabled', 'preferred']) {
+      const fault = checkStringList(value.context[field], `context.${field}`);
+      if (fault !== null) return refused('projectSettingsMalformed', fault);
+    }
+    if (!Array.isArray(value.subscriptions)) {
+      return refused('projectSettingsMalformed', 'subscriptions must be an array');
+    }
+    const labels = new Set();
+    for (let index = 0; index < value.subscriptions.length; index += 1) {
+      const fault = checkSubscription(value.subscriptions[index], index, labels);
+      if (fault !== null) return refused('projectSettingsMalformed', fault);
+    }
+    return Object.freeze({ status: 'decoded', value });
   } catch (error) {
     return refused('projectSettingsMalformed', error.message);
   }
-  if (!exactKeys(value, ['schema', 'routes', 'context', 'subscriptions'])) {
-    return refused('projectSettingsMalformed', 'top-level keys must be schema, routes, context and subscriptions');
-  }
-  if (value.schema !== SETTINGS_SCHEMA) {
-    return refused('projectSettingsMalformed', 'schema must be baton2-project-settings-v1');
-  }
-  if (!Array.isArray(value.routes)) return refused('projectSettingsMalformed', 'routes must be an array');
-  const names = new Set();
-  for (let index = 0; index < value.routes.length; index += 1) {
-    const fault = checkRoute(value.routes[index], index, names);
-    if (fault !== null) return refused('projectSettingsMalformed', fault);
-  }
-  if (!exactKeys(value.context, ['disabled', 'preferred'])) {
-    return refused('projectSettingsMalformed', 'context must hold exactly disabled and preferred');
-  }
-  for (const field of ['disabled', 'preferred']) {
-    const fault = checkStringList(value.context[field], `context.${field}`);
-    if (fault !== null) return refused('projectSettingsMalformed', fault);
-  }
-  if (!Array.isArray(value.subscriptions)) {
-    return refused('projectSettingsMalformed', 'subscriptions must be an array');
-  }
-  const labels = new Set();
-  for (let index = 0; index < value.subscriptions.length; index += 1) {
-    const fault = checkSubscription(value.subscriptions[index], index, labels);
-    if (fault !== null) return refused('projectSettingsMalformed', fault);
-  }
-  return Object.freeze({ status: 'decoded', value });
 }
 
 export function settingsPathFor(key) {
@@ -215,14 +259,44 @@ export function routeByName(value, name) {
   return value.routes.find((entry) => entry.name === name) ?? null;
 }
 
+// The external store bound to a route profile label for one harness, or
+// null when the authoritative subscriptions name no such label.
+export function resolveRouteProfile(value, harness, label) {
+  const found = value.subscriptions.find(
+    (entry) => entry.harness === harness && entry.label === label,
+  ) ?? null;
+  return found === null ? null : found.store;
+}
+
 // Legacy compatibility readers used only while settings.json is absent.
+// The profile parser matches the coordinator exactly: fields split on every
+// space with empty fields kept and no trailing empty field, the first two
+// fields name harness and label, and the store is the rest of the line, so
+// consecutive spaces inside a store survive. The context parser reuses the
+// full legacy project policy decoder.
+function splitSpaces(line) {
+  const fields = [];
+  let current = '';
+  for (const char of line) {
+    if (char === ' ') {
+      fields.push(current);
+      current = '';
+    } else {
+      current += char;
+    }
+  }
+  if (current !== '') fields.push(current);
+  return fields;
+}
+
 export function decodeLegacyProfiles(text) {
+  const carriage = String.fromCharCode(13);
+  const newline = String.fromCharCode(10);
   const entries = [];
-  for (const raw of text.split('\n')) {
-    const line = raw.replace(/\r$/, '');
-    if (line.trim() === '') continue;
-    const fields = line.split(/ +/);
-    if (fields.length < 3) continue;
+  for (const raw of text.split(newline)) {
+    const line = raw.endsWith(carriage) ? raw.slice(0, -1) : raw;
+    const fields = splitSpaces(line);
+    if (fields.length < 2) continue;
     const [harness, label, ...store] = fields;
     const storePath = store.join(' ');
     if (!harness || !label || !storePath) continue;
@@ -231,17 +305,39 @@ export function decodeLegacyProfiles(text) {
   return entries;
 }
 
-export function decodeLegacyContext(text) {
+// Faithful local copy of the baton2-context-project-v1 decoder owned by
+// context-project-policy.mjs. It lives here too so the helper imports only
+// node builtins and loads identically from the source tree and the installed
+// package; the shared acceptance vectors pin both copies to the same
+// outcomes. It never throws: every malformed input becomes a refusal.
+function decodeLegacyPolicy(text) {
   let value;
   try {
     value = JSON.parse(text);
   } catch (error) {
-    return { status: 'malformed', reason: 'projectPolicyMalformed', detail: error.message };
+    return refused('projectPolicyMalformed', error.message);
   }
-  if (!isPlainObject(value) || !Array.isArray(value.disabled) || !Array.isArray(value.preferred)) {
-    return { status: 'malformed', reason: 'projectPolicyMalformed', detail: null };
+  const separator = String.fromCharCode(0);
+  if (hasDuplicateObjectKeys(text) || value === null || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).sort().join(separator) !== ['disabled', 'preferred', 'schema'].join(separator)
+      || value.schema !== 'baton2-context-project-v1'
+      || !Array.isArray(value.disabled) || !Array.isArray(value.preferred)) {
+    return refused('projectPolicyMalformed');
   }
-  return { status: 'present', disabled: value.disabled, preferred: value.preferred };
+  for (const entries of [value.disabled, value.preferred]) {
+    if (entries.some((entry) => typeof entry !== 'string' || entry.length === 0)
+        || new Set(entries).size !== entries.length) return refused('projectPolicyMalformed');
+  }
+  return Object.freeze({ status: 'decoded', disabled: Object.freeze(value.disabled),
+    preferred: Object.freeze(value.preferred) });
+}
+
+export function decodeLegacyContext(text) {
+  const parsed = decodeLegacyPolicy(text);
+  if (parsed.status === 'decoded') {
+    return { status: 'present', disabled: parsed.disabled, preferred: parsed.preferred };
+  }
+  return { status: 'malformed', reason: parsed.reason ?? 'projectPolicyMalformed', detail: parsed.detail ?? null };
 }
 
 function readOptionalText(path) {
@@ -332,12 +428,24 @@ export function saveSettings(settingsPath, text) {
   const decoded = decodeSettings(text);
   if (decoded.status !== 'decoded') return { ...decoded };
   mkdirSync(dirname(settingsPath), { recursive: true });
-  const temporary = `${settingsPath}.tmp-${process.pid}`;
+  const temporary = `${settingsPath}.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
+  let created = false;
+  let descriptor = null;
   try {
-    writeFileSync(temporary, text);
+    descriptor = openSync(temporary, 'wx', 0o644);
+    created = true;
+    writeFileSync(descriptor, text);
+    closeSync(descriptor);
+    descriptor = null;
     renameSync(temporary, settingsPath);
-  } finally {
-    try { rmSync(temporary, { force: true }); } catch {}
+  } catch (error) {
+    if (descriptor !== null) {
+      try { closeSync(descriptor); } catch {}
+    }
+    if (created) {
+      try { rmSync(temporary, { force: true }); } catch {}
+    }
+    return { status: 'failed', reason: 'projectSettingsSaveFailed', detail: error.message };
   }
   return Object.freeze({ status: 'saved', path: settingsPath, saved: decoded.value });
 }
@@ -406,7 +514,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
           }
           if (result !== null) {
             if (result.status !== 'saved') {
-              fail(2, `${result.reason}: ${result.detail ?? ''} at ${settingsPath}`);
+              fail(result.status === 'refused' ? 2 : 1, `${result.reason}: ${result.detail ?? ''} at ${settingsPath}`);
             } else {
               process.stdout.write(`${JSON.stringify(result)}\n`);
             }
@@ -443,6 +551,32 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
         }
       }
     }
+  } else if (verb === '--resolve-profile') {
+    const [settingsPath, harness, label] = process.argv.slice(3);
+    if (!settingsPath || !harness || !label) {
+      fail(1, 'projectSettingsProfileFailed: settings path, harness and label are required');
+    } else {
+      let read;
+      try {
+        read = readSettingsFile(settingsPath);
+      } catch (error) {
+        if (error.code === 'ENOENT') fail(3, `projectSettingsAbsent at ${settingsPath}`);
+        else fail(1, `projectSettingsReadFailed: ${error.message} at ${settingsPath}`);
+        read = null;
+      }
+      if (read !== null) {
+        if (read.status !== 'decoded') {
+          fail(2, `${read.reason}: ${read.detail ?? ''} at ${settingsPath}`);
+        } else {
+          const store = resolveRouteProfile(read.value, harness, label);
+          if (store === null) {
+            fail(2, `projectSettingsUnknownProfile: ${harness} ${label} at ${settingsPath}`);
+          } else {
+            process.stdout.write(`${JSON.stringify({ harness, label, store })}\n`);
+          }
+        }
+      }
+    }
   } else if (verb === '--subscriptions') {
     const [settingsPath] = process.argv.slice(3);
     if (!settingsPath) {
@@ -465,6 +599,6 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
       }
     }
   } else {
-    fail(1, 'usage: project-settings.mjs --read SETTINGS PROFILES CONTEXT [SESSION HARNESS MODEL EFFORT LABEL STORE] | --save SETTINGS INPUT | --resolve-route SETTINGS NAME | --subscriptions SETTINGS');
+    fail(1, 'usage: project-settings.mjs --read SETTINGS PROFILES CONTEXT [SESSION HARNESS MODEL EFFORT LABEL STORE] | --save SETTINGS INPUT | --resolve-route SETTINGS NAME | --resolve-profile SETTINGS HARNESS LABEL | --subscriptions SETTINGS');
   }
 }
