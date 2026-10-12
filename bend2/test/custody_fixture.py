@@ -1,4 +1,13 @@
-"""Scratch actor and retained-process fixtures for remote #712 qualification."""
+"""Scratch actor and retained-process fixtures for remote #712 qualification.
+
+The fixture builds an isolated orchestra database through the public parent
+role/join/bind commands and admits real retained natives through the
+instance-test hold entrypoint, so every observation reads genuine kernel
+birth, admission, manifest, lifecycle, owner and status facts. Nothing here
+touches production state. The candidate baton2 and instance-test binaries
+come from BATON2_EXE and BATON2_INSTANCE_EXE; the suites skip when they are
+absent so a missing build never reads as green.
+"""
 import json
 import os
 from pathlib import Path
@@ -16,9 +25,29 @@ ROOT = Path(__file__).resolve().parents[2]
 EXE = Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 INSTANCE = Path(os.environ.get('BATON2_INSTANCE_EXE', ROOT / '.scratch/bend2/instance-test'))
 
+ECHO_NATIVE = ('import os,sys,time\n'
+               'print("native stdout \\u03a9",flush=True)\n'
+               'print("native stderr \\u6f22",file=sys.stderr,flush=True)\n'
+               'for line in sys.stdin:\n'
+               ' if line.strip()=="exit":break\n'
+               ' print("echo:"+line.strip(),flush=True)\n')
+
+EXIT_NATIVE = ('import sys\n'
+               'line=sys.stdin.readline()\n'
+               'print("first:"+line.strip(),flush=True)\n'
+               'sys.exit(13)\n')
+
+
+def require_binaries(test):
+    if not EXE.exists():
+        test.skipTest('Coordinator not built at %s' % EXE)
+    if not INSTANCE.exists():
+        test.skipTest('instance-test not built at %s' % INSTANCE)
+
 
 class CustodyFixture(unittest.TestCase):
     def setUp(self):
+        require_binaries(self)
         self.temp = tempfile.TemporaryDirectory(prefix='b2-custody-712-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -30,7 +59,7 @@ class CustodyFixture(unittest.TestCase):
         self.addCleanup(self.cleanup_owned_processes)
         self.cli('attach', 'parent', 'codex', 'parent-native', '')
         self.cli('role', 'parent', 'principal-conductor')
-        self.cli('join', 'worker', 'parent', 'omp', 'fixture-model', 'high', ROOT)
+        self.cli('join', 'worker', 'parent', 'omp', 'fixture-model', 'high', str(ROOT))
         self.cli('bind', 'worker', 'original-native-uuid', 'omp', 'fixture-model', 'high')
         self.directory = self.root / 'retained'
 
@@ -40,26 +69,49 @@ class CustodyFixture(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout) if done.stdout.strip() else None
 
+    def register(self, session, native_uuid=None, parent='parent'):
+        self.cli('join', session, parent, 'omp', 'fixture-model', 'high',
+                 str(self.root))
+        self.cli('bind', session, native_uuid or ('native-' + session),
+                 'omp', 'fixture-model', 'high')
+
+    def cli_raw(self, *args):
+        return subprocess.run([str(EXE), str(self.db), *map(str, args)],
+                              capture_output=True, text=True, env=self.env)
+
     def connect(self):
         return sqlite3.connect(self.db)
 
-    def row(self, session='worker', attempt='same-attempt', phase='running', status=''):
+    def row(self, session='worker', attempt='same-attempt', phase='running', status='',
+            directory=None):
         with self.connect() as db:
             db.execute('INSERT INTO executions(session,id,mode,directory,phase,status) '
                        'VALUES(?,?,?,?,?,?) ON CONFLICT(session) DO UPDATE SET '
                        'id=excluded.id,mode=excluded.mode,directory=excluded.directory,'
                        'phase=excluded.phase,status=excluded.status',
-                       (session, attempt, 'retained', str(self.directory), phase, status))
+                       (session, attempt, 'retained',
+                        str(directory or self.directory), phase, status))
 
     def snapshot(self):
         with self.connect() as db:
             db.row_factory = sqlite3.Row
-            return {table: [dict(row) for row in db.execute('SELECT * FROM '+table+' ORDER BY rowid')]
+            return {table: [dict(row) for row in db.execute('SELECT * FROM ' + table + ' ORDER BY rowid')]
                     for table in ('sessions', 'executions', 'messages', 'turns',
-                                  'session_stops', 'wake_conditions')}
+                                  'session_stops', 'wake_claims')}
 
-    def public(self):
-        return self.cli('attempt-custody', 'worker')
+    def public(self, session='worker'):
+        return self.cli('attempt-custody', session)
+
+    def envelope(self, session='worker'):
+        payload = self.public(session)
+        self.assertEqual(payload['schema'], 'baton.attempt-observation.v1')
+        for group in ('recordedExecution', 'binding', 'nativeGeneration',
+                      'custody', 'retainedStatus', 'errors'):
+            self.assertIn(group, payload, group)
+        return payload
+
+    def error_stages(self, payload):
+        return [item['stage'] for item in payload['errors']]
 
     def surfaces(self):
         for command in (('session', 'worker'), ('player', 'worker'),
@@ -73,18 +125,19 @@ class CustodyFixture(unittest.TestCase):
                 payload = next(item for item in payload if item['id'] == 'worker')
             yield command, payload['execution']
 
-    def real_native(self, source=None):
-        source = source or ('import os,sys,time\n'
-                            'print("native stdout Ω",flush=True)\n'
-                            'print("native stderr 漢",file=sys.stderr,flush=True)\n'
-                            'for line in sys.stdin:\n'
-                            ' if line.strip()=="exit":break\n'
-                            ' print("echo:"+line.strip(),flush=True)\n')
-        script = self.root / 'native.py'
+    def hold(self, session='worker', attempt='same-attempt', source=None, name='retained'):
+        """Admit a real retained native and return its instance-test child.
+
+        The child prints admitted once custody exists, then holds its stdin
+        gate open until the test closes or kills it.
+        """
+        source = source or ECHO_NATIVE
+        script = self.root / ('native-%s.py' % session)
         script.write_text(source)
-        self.row()
-        child = subprocess.Popen([str(INSTANCE), 'hold', str(self.db), 'worker',
-                                  str(self.directory), str(self.root), 'hello\n',
+        directory = self.root / name
+        self.row(session=session, attempt=attempt, directory=directory)
+        child = subprocess.Popen([str(INSTANCE), 'hold', str(self.db), session,
+                                  str(directory), str(self.root), 'hello\n',
                                   sys.executable, str(script)], env=self.env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)
@@ -92,36 +145,123 @@ class CustodyFixture(unittest.TestCase):
         ready, _, _ = select.select([child.stdout], [], [], 20)
         self.assertTrue(ready, 'retained admission did not answer')
         self.assertEqual(child.stdout.readline().strip(), 'admitted')
-        self.assertTrue((self.directory / 'native.birth').exists())
-        self.assertTrue((self.directory / 'admission').exists())
+        self.assertTrue((directory / 'native.birth').exists())
+        self.assertTrue((directory / 'admission').exists())
+        return child, directory
+
+    def real_native(self, source=None):
+        child, directory = self.hold(source=source)
+        self.directory = directory
         return child
 
-    def wait_file(self, name):
+    def birth_pid(self, directory=None):
+        raw = (directory or self.directory) / 'native.birth'
+        pid, _, _ = struct.unpack('=i4xQQ', raw.read_bytes())
+        return pid
+
+    def wait_file(self, name, directory=None):
+        where = directory or self.directory
         for _ in range(400):
-            path = self.directory / name
+            path = where / name
             if path.exists():
                 return path
             time.sleep(.025)
-        self.fail('retained file did not appear: '+name)
+        self.fail('retained file did not appear: ' + name)
+
+    def wait_spool_text(self, text, directory=None, timeout=20):
+        """Wait until the retained stdout spool contains the given text.
+
+        The admission answers before the native flushes its first bytes, so
+        spool assertions must wait rather than read at admission time.
+        """
+        where = directory or self.directory
+        for _ in range(int(timeout / 0.05)):
+            try:
+                if text in (where / 'stdout').read_text():
+                    return
+            except FileNotFoundError:
+                pass
+            time.sleep(0.05)
+        self.fail('spool did not contain %r' % text)
+
+    def wait_settled_status(self, directory=None, timeout=20):
+        """Wait until the status record exists with stable bytes.
+
+        The keeper writes the record after reaping the native; a single
+        appearance can still race the write, so two identical reads win.
+        """
+        where = directory or self.directory
+        last = None
+        stable = 0
+        for _ in range(int(timeout / 0.05)):
+            try:
+                content = (where / 'status').read_bytes()
+            except FileNotFoundError:
+                content = None
+            if content and content == last:
+                stable += 1
+                if stable >= 2:
+                    return where / 'status'
+            else:
+                stable = 0
+            last = content
+            time.sleep(0.05)
+        self.fail('status record did not settle')
+
+    def wait_native_dead(self, pid, timeout=20):
+        for _ in range(int(timeout / 0.05)):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        self.fail('native %d still alive' % pid)
+
+    def kill_native(self, pid, signum=signal.SIGTERM, directory=None):
+        """Terminate the retained native and wait for its status record."""
+        os.kill(pid, signum)
+        self.wait_native_dead(pid)
+        return self.wait_file('status', directory)
+
+    def owner_ipc_dir(self):
+        # The fixture exports XDG_RUNTIME_DIR, which the binaries prefer, so
+        # the owner namespace is deterministic without probing fallbacks.
+        return self.runtime / 'baton2'
+
+    def owner_record_path(self):
+        info = self.db.stat()
+        return (self.owner_ipc_dir() /
+                ('owner-%x-%x.record' % (info.st_dev, info.st_ino)))
+
+    def owner_pid(self):
+        raw = self.owner_record_path().read_bytes()
+        self.assertEqual(len(raw), 144)
+        return struct.unpack_from('=i', raw, 32)[0]
 
     def cleanup_owned_processes(self):
         pidfile = self.directory / 'native.pid'
         if pidfile.exists():
             try:
                 os.killpg(int(pidfile.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, ValueError):
                 pass
         for child in self.children:
-            if child.poll() is None:
-                child.kill()
-            child.communicate()
-        info = self.db.stat()
-        record = self.runtime / 'baton2' / ('owner-%x-%x.record' % (info.st_dev, info.st_ino))
-        if record.exists():
+            try:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            record = self.owner_record_path()
+            if not record.exists():
+                return
             raw = record.read_bytes()
-            if len(raw) == 144:
-                pid = struct.unpack_from('=i', raw, 32)[0]
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        except (AssertionError, OSError):
+            return
+        if len(raw) == 144:
+            pid = struct.unpack_from('=i', raw, 32)[0]
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
