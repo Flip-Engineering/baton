@@ -1,10 +1,14 @@
-"""Direct lifetime/readiness and status-decode coverage for the custody
-observation probe (issue #712). Authored for Root remote admission: the
-status-file cases construct retained directories with raw waitpid encodings
-and assert the presented evidence through the public attempt-custody read;
-the live-native cases spawn real short-lived children so the lifetime
-descriptor reports live, generation-ended and reuse states. No execution
-here.
+"""Status-file decode coverage for the custody observation probe (#712).
+
+These cases construct retained directories and write status files in
+their raw waitpid encodings, asserting the presented evidence through
+the public attempt-custody read with the recorded row unchanged. They
+do NOT construct native.birth files: without a birth record the probe
+reports starting-before-birth, so these cases exercise the status
+decoder only when paired with a birth from the real retain path under
+remote admission. The live zombie/reuse/invalid-descriptor half needs
+real retained children and belongs to that remote lane; this file
+authors the decode half and states that limit.
 """
 
 import json
@@ -107,32 +111,6 @@ class ProbeState(unittest.TestCase):
         pathlib.Path(self.directory, 'status').write_text('99999999999999')
         _, execution = self.read_evidence()
         self.assertIn('malformed', json.dumps(execution))
-
-
-class LiveLifetime(unittest.TestCase):
-    """Live children exercise the lifetime descriptor: a running child is
-    sampled alive; after its exit the same generation reports ended, and a
-    reused PID with a different birth is never attributed to the attempt."""
-
-    def setUp(self):
-        self.root = tempfile.mkdtemp(prefix='custody-live-')
-        self.directory = os.path.join(self.root, 'retained')
-        os.makedirs(self.directory)
-        pathlib.Path(self.directory, 'launch').write_text('')
-
-    def birth_bytes(self, pid):
-        """Read the birth the host records for a live child by running the
-        probe through a scratch database; the fixture only needs the bytes
-        once the child is running."""
-        raise unittest.SkipTest(
-            'birth capture requires the host retain path; covered by the '
-            'remote recovery-drivers lane with real retain launches')
-
-    def test_placeholder_for_remote_lane(self):
-        raise unittest.SkipTest(
-            'live zombie/reuse/invalid-descriptor cases run under Root '
-            'admission via recovery-drivers with real retained children; '
-            'this file pins the status-decode half locally')
 
 
 if __name__ == '__main__':

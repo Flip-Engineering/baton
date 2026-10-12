@@ -121,9 +121,11 @@ class SameIdentityPreservation(AttemptCustodyRead):
         self.assertEqual(self.read('observer-seat').returncode, 0)
         configured = subprocess.run(
             [EXE, self.db, 'configure', 'observer-seat', 'omp',
-             'zai/glm-5.3-flash', 'high', 'unused-command'],
+             'zai/glm-5.3-flash', 'high', 'unused-command',
+             os.path.join(self.root, 'receiver.log'), 'omp',
+             'zai/glm-5.3-flash', 'high'],
             capture_output=True, text=True)
-        self.assertIn(configured.returncode, (0, 1), configured.stderr)
+        self.assertEqual(configured.returncode, 0, configured.stderr)
         with sqlite3.connect(self.db) as connection:
             recorded = connection.execute(
                 'SELECT id,phase,status FROM executions WHERE session=?',
