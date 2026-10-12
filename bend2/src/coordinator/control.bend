@@ -6,7 +6,8 @@ import ./knowledge.bend as Knowledge
 import ./delivery.bend as Delivery
 import ../host/sqlite.bend as DB
 import ../host/process.bend as P
-import ./custody-observation.bend as Custody
+import ./custody-observation.bend as CustodyObs
+import ../host/instance.bend as Custody
 import ../host/text.bend as Text
 import ../host/session-lock.bend as Lock
 import ../host/control.bend as Host
@@ -331,34 +332,46 @@ def dispatch_turn(+db: String, +player: String, +id: String, +cmd: String, log: 
 def probe_line(probed: Result<&1,&1,U32 & String,String>) -> IO(String):
   match probed:
     case Done{+text}: IO.pure(String,text)
-    case Fail{+error}: IO.pure(String,Custody.probe_failed(error))
+    case Fail{+error}: IO.pure(String,CustodyObs.probe_failed(error))
 
-def observed_entry(presentation: Custody.Presentation, attempt: String, evidence: String) -> IO(String):
+def observed_entry(presentation: CustodyObs.Presentation, attempt: String, evidence: String) -> IO(String):
   match presentation:
-    case Custody.KeepRecorded{}:
+    case CustodyObs.KeepRecorded{}:
       # A surviving native keeps its recorded phase and status, and the
       # reader still sees the positive observation evidence.
-      match Custody.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", Custody.json_string(attempt), "\":{\"evidence\":\"", Custody.json_string(evidence), "\"}"]))
+      match CustodyObs.path_safe(attempt):
+        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
         case False{}: IO.pure(String,"")
-    case Custody.PresentEnded{+outcome}:
-      match Custody.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", Custody.json_string(attempt), "\":{\"phase\":\"exited\",\"status\":\"", Custody.json_string(outcome), "\",\"evidence\":\"", Custody.json_string(evidence), "\"}"]))
+    case CustodyObs.PresentEnded{+outcome}:
+      match CustodyObs.path_safe(attempt):
+        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"phase\":\"exited\",\"status\":\"", CustodyObs.json_string(outcome), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
         case False{}: IO.pure(String,"")
-    case Custody.PresentUncertain{+reason}:
-      match Custody.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", Custody.json_string(attempt), "\":{\"status\":\"", Custody.json_string(reason), "\",\"evidence\":\"", Custody.json_string(evidence), "\"}"]))
+    case CustodyObs.PresentUncertain{+reason}:
+      match CustodyObs.path_safe(attempt):
+        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"status\":\"", CustodyObs.json_string(reason), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
         case False{}: IO.pure(String,"")
 
 def row_unchanged(confirmed: String, +directory: String) -> Bool:
   String.eq(Tx.trim_nl(confirmed),directory)
 
+# The existing passive owner query: br_instance_connect prohibits spawning,
+# BI_ATTACH reads the keeper facts for this database and directory without
+# adopting or replacing any observer, and the reply binds the owner
+# token/epoch. Its text joins the observation evidence; a failed query is
+# evidence of an unavailable owner, never a custody verdict.
+def owner_evidence(db: String, directory: String) -> IO(String):
+  queried : Result<&1,&1,U32 & String,String> <- Custody.Instance.job(db,directory)
+  match queried:
+    case Done{+state}: IO.pure(String,state)
+    case Fail{+error}: IO.pure(String,CustodyObs.probe_failed(error))
+
 def observed_attempt(db: String, session: String, attempt: String, directory: String, evidence: String) -> IO(String):
   do IO<String>:
     probed : Result<&1,&1,U32 & String,String> <- P.ProcessChild.observe(directory)
     line : String <- probe_line(probed)
+    owned : String <- owner_evidence(db,directory)
     confirmed : String <- IO.try(String,DB.Sql.read(db,"SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
-    entry : String <- observed_entry(Custody.decide(Custody.parse(line)),attempt,line)
+    entry : String <- observed_entry(CustodyObs.decide(CustodyObs.parse(line)),attempt,String.concat([line, " | owner ", owned]))
     IO.pure(String,Bool.pick(String,Bool.and(row_unchanged(confirmed,directory),Bool.not(String.is_empty(entry))),entry,""))
 
 def observed_entries(db: String, session: String, lines: List<String>, joined: String) -> IO(String):

@@ -3852,7 +3852,7 @@ static int br_observe(BatonProcessCall *call) {
       if(fd<0 && !ended)return errno;
       if(fd>=0) {
         BrBirth current;int current_error=br_birth(saved.pid,&current);
-        if(current_error==0 && br_same_birth(saved,current)) {close(fd);state=1;reason="sampled alive; exit not yet observed";}
+        if(current_error==0 && br_same_birth(saved,current)) {close(fd);state=1;reason="sampled alive, exit not yet observed";}
         else{close(fd);if(current_error&&current_error!=ESRCH)return current_error;state=2;reason="exit status not retained";}
       } else {state=2;reason="exit status not retained";}
       if(state==2) {
@@ -3866,11 +3866,12 @@ static int br_observe(BatonProcessCall *call) {
           char line_status[32];
           if(fgets(line_status,sizeof(line_status),file)) {
             char *end;errno=0;long recorded=strtol(line_status,&end,10);
-            if(errno || end==line_status || (*end!='\n' && *end!='\0')){state=0;reason="retained status malformed";}
+            if(errno==ERANGE || recorded<(long)INT_MIN || recorded>(long)INT_MAX)end=line_status;
+            if(end==line_status || (*end!='\n' && *end!='\0')){state=0;reason="retained status malformed";}
             else if(WIFEXITED((int)recorded))snprintf(status,sizeof(status),"exit %d",WEXITSTATUS((int)recorded));
             else if(WIFSIGNALED((int)recorded))snprintf(status,sizeof(status),"signal %d",WTERMSIG((int)recorded));
             else {state=0;reason="retained status malformed";}
-          } else if(ferror(file)){state=0;reason="retained status unreadable";}
+          } else {state=0;reason=ferror(file)?"retained status unreadable":"retained status malformed";}
           fclose(file);
         }
       }
