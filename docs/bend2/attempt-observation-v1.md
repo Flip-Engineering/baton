@@ -10,33 +10,50 @@ never overwritten; task completion stays with the recorded task facts.
 ## Reads and visibility scope
 
 Reader/subject scope is admitted in SQL before any physical observation:
-`observe_scope_expr` accepts the reader for the subject when the reader
-is the subject itself, an immediate parent or child of the subject, on
-the conductor route above or below the subject, an explicitly tight
-Ensemble peer, or the operator/top-level conductor route. A denied
-collection returns `{"error":"observe-scope-denied","reader":...,
-"session":...,"condition":...,"next":...}` without opening the subject.
-The supported scoped entrypoints are:
+the subject equals the reader or records the reader as its direct
+parent. A detail actor must sit inside the subject subtree. A denied read
+fails with status 2 and an admission refusal on stderr without opening
+the subject. The supported scoped entrypoints are:
 
 - `baton2 DATABASE attempt-custody SESSION [--pretty]` prints the
   envelope directly with complete input bodies and receipts.
-- `baton2 DATABASE session-scoped READER SESSION` and
-  `baton2 DATABASE players-scoped READER` admit the reader first, then
-  attach the same envelope per admitted actor with input metadata only.
+- `baton2 DATABASE attempt-custody-scope READER SUBJECT` returns the
+  collection view: the subject plus all transitive descendants sorted by
+  session id, each with input metadata only.
+- `baton2 DATABASE attempt-custody-scope READER SUBJECT ACTOR` returns
+  the detail view: exactly the actor, with complete input bodies and
+  receipts.
 - `baton2 DATABASE session SESSION` and `baton2 DATABASE player SESSION`
   carry `execution.observation` with the same envelope and complete
   input bodies.
+
+Both view forms return one `baton.attempt-observation-view.v1` object
+with `reader`, `subject`, `mode` (`collection` or `detail`) and
+`players`. Each player carries `id`, `parent`, `harness`, `model`,
+`effort`, `native`, `execution`, `taskCompletion` and `input`.
+`execution` holds the original `id`, `mode`, `directory`, `phase`,
+`status` and the complete unpruned `observation` envelope, or null when
+the session records no execution; a missing execution keeps the player
+with its task and input facts. `taskCompletion` is the canonical
+task-state object. `input` holds `pending` (the owed-message count under
+the existing pending-input predicate) and `messages` ordered by
+sequence: `id`, `sender`, `recipient`, `kind`, `receipt` and boolean
+`pending` in collection, plus the exact complete `body` in detail. The
+same body rule applies inside `execution.observation.recordedExecution.
+inputs`: metadata in collection, complete bodies in detail. Admission,
+membership and the admitted-set count are rechecked after the probe and
+before disclosure; scope loss fails with status 2 instead of leaking a
+stale view.
 
 `players`, `orchestra` and `status` (and their `--pretty` forms) are
 unscoped collection reads, not scoped collection APIs: they select
 visibility-admitted rows (named scope, operator exclusion) and attach the
 same envelope per displayed actor, but they do not take a reader/subject
-scope. Collection projections carry input metadata entries (`seq`, `id`,
+scope. Their projections carry input metadata entries (`seq`, `id`,
 `sender`, `recipient`, `kind`, `receiptState`, `bodyBytes`,
 `deliveryRead`, input state); complete bodies and receipts appear only in
-the selected complete reads (`attempt-custody`, `session`, `player` and
-admitted `session-scoped`). Snapshot reads, selected-work reads and SSE
-player updates all consume this same envelope: change notices carry
+the selected complete reads. Snapshot reads, selected-work reads and SSE
+player updates all consume the view contract: change notices carry
 cursors only, and the reader re-reads through the observed path above.
 The UI performs no independent PID or status-file sampling.
 
@@ -50,11 +67,12 @@ The UI performs no independent PID or status-file sampling.
   `selection_meta`, `scope`, `read_command` and `read` build the
   sixteen-column snapshot selection and the projection. Named Session and
   PlayerRead selections narrow by session; Players excludes operators;
-  Orchestra and Status select displayed rows. `SessionScoped` and
-  `PlayersScoped` admit the reader through `observe_scope_expr` before the
-  producer opens the subject; `read_scoped_session` and
-  `read_scoped_players` project metadata inputs while the direct and
-  ordinary named reads project complete bodies.
+  Orchestra and Status select displayed rows. `read_view` admits the
+  reader for the subject, resolves the transitive subtree to a quoted id
+  set, observes it through the one producer (metadata for collection,
+  complete bodies for the single detail actor), then rechecks admission,
+  membership and the admitted-set count before returning the
+  `baton.attempt-observation-view.v1` object.
 - `bend2/src/coordinator/commands.bend`: `execution_object` attaches
   `observation` beside the stored execution fields; `sql_observed` serves
   the observed Session, PlayerRead, Players, Orchestra and Status shapes.

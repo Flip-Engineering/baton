@@ -28,7 +28,6 @@ def scope(command: C.Command) -> String:
     case C.Session{id}: "s.id=" ++ C.q(id)
     case C.PlayerRead{id}: "s.id=" ++ C.q(id) ++ " AND " ++ C.assigned_role("s.id") ++ "<>'operator'"
     case C.Players{}: C.assigned_role("s.id") ++ "<>'operator'"
-    case C.PlayersScoped{reader}: C.assigned_role("s.id") ++ "<>'operator' AND " ++ C.observe_scope_expr(C.q(reader),"s.id")
     case C.Orchestra{}: "1"
     case C.Status{}: "1"
     case C.AttemptCustody{session}: "s.id=" ++ C.q(session)
@@ -44,17 +43,59 @@ def read_command(+db: String, +command: C.Command) -> IO(String):
 def read(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,String>):
   Host.Instance.observe(db,selection("s.id=" ++ C.q(session)),"SELECT baton_observation(s.id,e.id) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ";")
 
-# Scoped reads admit the reader/subject scope before any physical probe.
-# A denied named read returns a typed refusal without observing anything;
-# the scoped collection selects admitted subjects only, so hidden subjects
-# never reach the producer.
-def scope_refusal(+reader: String, +session: String) -> String:
-  "json_object('error','observe-scope-denied','reader'," ++ C.q(reader) ++ ",'session'," ++ C.q(session) ++ ",'condition','Read self, an immediate parent, a conductor descendant route, an explicitly tight Ensemble peer, or the operator and top-level conductor route.','next','Read session READER. Use its recorded parent; a parentless Conductor reads through the registered operator session.')"
+# The selected scoped view admits the reader for the subject before any
+# physical probe: the subject equals the reader or records the reader as
+# its direct parent. Collection covers the subject transitive subtree;
+# detail covers exactly the actor, which must sit inside that subtree.
+# Admission and membership are rechecked after the probe, and the admitted
+# set is recounted before disclosure, so scope loss fails instead of
+# leaking a stale view.
+def scope_admission_sql(+reader: String, +subject: String) -> String:
+  "SELECT CASE WHEN EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(subject) ++ ") AND (" ++ C.q(subject) ++ "=" ++ C.q(reader) ++ " OR (SELECT parent FROM sessions WHERE id=" ++ C.q(subject) ++ ")=" ++ C.q(reader) ++ ") THEN 1 ELSE 0 END;"
 
-def read_scoped_session(+db: String, +reader: String, +session: String) -> IO(String):
-  do IO<String>:
-    admitted : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ C.observe_scope(reader,session) ++ ";"))
-    Bool.pick(IO(String),String.eq(Tx.trim_nl(admitted),"1"),read_command(db,C.Session{session}),IO.pure(String,scope_refusal(reader,session)))
+def scope_member_sql(+subject: String, +actor: String) -> String:
+  "WITH RECURSIVE admitted(id) AS (SELECT " ++ C.q(subject) ++ " UNION SELECT s.id FROM sessions s JOIN admitted a ON s.parent=a.id) SELECT CASE WHEN EXISTS(SELECT 1 FROM admitted WHERE id=" ++ C.q(actor) ++ ") THEN 1 ELSE 0 END;"
 
-def read_scoped_players(+db: String, +reader: String) -> IO(String):
-  read_command(db,C.PlayersScoped{reader})
+def scope_ids_sql(+subject: String) -> String:
+  "WITH RECURSIVE admitted(id) AS (SELECT " ++ C.q(subject) ++ " UNION SELECT s.id FROM sessions s JOIN admitted a ON s.parent=a.id) SELECT coalesce((SELECT json_group_array(id) FROM (SELECT id FROM admitted ORDER BY id)),'[]');"
+
+def view_condition(ids_json: String) -> String:
+  "s.id IN (SELECT value FROM json_each(" ++ C.q(ids_json) ++ "))"
+
+def scope_stable_sql(ids_json: String) -> String:
+  "SELECT CASE WHEN (SELECT count(*) FROM sessions s WHERE " ++ view_condition(ids_json) ++ ") = json_array_length(" ++ C.q(ids_json) ++ ") THEN 1 ELSE 0 END;"
+
+def scope_denial_text(+reader: String, +subject: String, +actor: String) -> String:
+  "attempt-custody-scope admission refused for reader " ++ reader ++ " subject " ++ subject ++ " actor " ++ actor ++ ": the subject must equal the reader or record the reader as its direct parent, and a detail actor must sit in the subject subtree. Admit the recorded self or direct-parent scope, then retry."
+
+def view_message_item(detail: Bool) -> String:
+  "json_object('id',m.id,'sender',m.sender,'recipient',m.recipient,'kind',m.kind,'receipt',m.receipt,'pending',json(CASE WHEN m.receipt IS NULL THEN 'true' ELSE 'false' END)" ++ Bool.pick(String,detail,",'body',m.body","") ++ ")"
+
+def view_messages(detail: Bool) -> String:
+  "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ view_message_item(detail) ++ " AS item FROM messages m WHERE m.recipient=s.id ORDER BY m.seq))"
+
+def view_player_item(detail: Bool) -> String:
+  "json_object('id',s.id,'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'native',s.native,'execution',(SELECT json_object('id',e.id,'mode',e.mode,'directory',e.directory,'phase',e.phase,'status',e.status,'observation',json(baton_observation(e.session,e.id))) FROM executions AS e WHERE e.session=s.id),'taskCompletion'," ++ C.task_state_sql("s.id") ++ ",'input',json_object('pending',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND NOT (" ++ C.stopped_session_sql("s.id") ++ " AND " ++ C.execution_input_sql("messages.kind") ++ ")),'messages'," ++ view_messages(detail) ++ "))"
+
+def view_projection(+reader: String, +subject: String, detail: Bool, ids_json: String) -> String:
+  "SELECT json_object('schema','baton.attempt-observation-view.v1','reader'," ++ C.q(reader) ++ ",'subject'," ++ C.q(subject) ++ ",'mode'," ++ C.q(Bool.pick(String,detail,"detail","collection")) ++ ",'players',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ view_player_item(detail) ++ " AS item FROM sessions s WHERE " ++ view_condition(ids_json) ++ " ORDER BY s.id)));"
+
+def read_view_ids(+db: String, +actor: String, +subject: String, detail: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  DB.Sql.read(db,Bool.pick(String,detail,"SELECT json_array(" ++ C.q(actor) ++ ");",scope_ids_sql(subject)))
+
+def read_view_admitted(+db: String, +reader: String, +subject: String, +actor: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    detail : Bool <- IO.pure(Bool,Bool.not(String.is_empty(actor)))
+    ids : String <- IO.try(String,read_view_ids(db,actor,subject,detail))
+    +kept = Tx.trim_nl(ids)
+    observed : String <- IO.try(String,Host.Instance.observe(db,Bool.pick(String,detail,selection("s.id=" ++ C.q(actor)),selection_meta(view_condition(kept))),view_projection(reader,subject,detail,kept)))
+    admitted : String <- IO.try(String,DB.Sql.read(db,scope_admission_sql(reader,subject)))
+    member : String <- IO.try(String,DB.Sql.read(db,Bool.pick(String,String.is_empty(actor),"SELECT 1;",scope_member_sql(subject,actor))))
+    stable : String <- IO.try(String,DB.Sql.read(db,scope_stable_sql(kept)))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),Bool.and(Bool.and(String.eq(Tx.trim_nl(admitted),"1"),String.eq(Tx.trim_nl(member),"1")),String.eq(Tx.trim_nl(stable),"1")),IO.pure(Result<&1,&1,U32 & String,String>,Done{observed}),IO.die(Result<&1,&1,U32 & String,String>,2,"attempt-custody-scope scope changed during observation; retry the admitted read."))
+
+def read_view(+db: String, +reader: String, +subject: String, +actor: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    admitted : String <- IO.try(String,DB.Sql.read(db,scope_admission_sql(reader,subject)))
+    member : String <- IO.try(String,DB.Sql.read(db,Bool.pick(String,String.is_empty(actor),"SELECT 1;",scope_member_sql(subject,actor))))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),Bool.and(String.eq(Tx.trim_nl(admitted),"1"),String.eq(Tx.trim_nl(member),"1")),read_view_admitted(db,reader,subject,actor),IO.die(Result<&1,&1,U32 & String,String>,2,scope_denial_text(reader,subject,actor)))

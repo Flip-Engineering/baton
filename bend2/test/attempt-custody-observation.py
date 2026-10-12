@@ -245,69 +245,134 @@ class EnvelopeEncoding(CustodyFixture):
         item = self.cli('player', worker)
         self.assertEqual(item['execution']['observation'], payload)
 
-class ScopedCollection(CustodyFixture):
-    def test_scoped_self_read_observes(self):
-        self.ensure_no_owner()
-        self.row()
-        payload = self.cli('session-scoped', 'worker', 'worker')
-        self.assertEqual(payload['schema'], 'baton.attempt-observation.v1')
-        self.assertEqual(payload['recordedExecution']['session'], 'worker')
+class ScopedAttemptView(CustodyFixture):
+    """The selected scoped view contract: admission before probes, the
+    subject transitive subtree in collection, exactly the actor in detail,
+    metadata-only collection at every nesting level."""
 
-    def test_scoped_parent_child_reads_observe_both_ways(self):
-        self.ensure_no_owner()
-        self.row()
-        self.row(session='parent', attempt='parent-attempt')
-        for reader, subject in (('parent', 'worker'), ('worker', 'parent')):
-            with self.subTest(reader=reader, subject=subject):
-                done = self.cli_raw('session-scoped', reader, subject)
-                self.assertEqual(done.returncode, 0, done.stderr)
-                payload = json.loads(done.stdout)
-                self.assertEqual(payload['recordedExecution']['session'],
-                                 subject)
-
-    def test_scoped_sibling_read_is_denied_without_probing(self):
+    def setUp(self):
+        super().setUp()
         self.ensure_no_owner()
         self.register('worker2')
+        self.register('grandchild', parent='worker')
+        self.register('idle')
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
         self.row()
         self.row(session='worker2', attempt='other-attempt')
+        self.row(session='grandchild', attempt='third-attempt')
+
+    def view(self, *args):
+        return self.cli('attempt-custody-scope', *args)
+
+    def test_collection_covers_sorted_subject_subtree(self):
+        payload = self.view('parent', 'parent')
+        self.assertEqual(payload['schema'], 'baton.attempt-observation-view.v1')
+        self.assertEqual(payload['reader'], 'parent')
+        self.assertEqual(payload['subject'], 'parent')
+        self.assertEqual(payload['mode'], 'collection')
+        ids = [item['id'] for item in payload['players']]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(set(ids),
+                         {'parent', 'worker', 'worker2', 'grandchild', 'idle'})
+        for item in payload['players']:
+            for key in ('id', 'parent', 'harness', 'model', 'effort',
+                        'native', 'execution', 'taskCompletion', 'input'):
+                self.assertIn(key, item, item['id'])
+            self.assertIn(item['taskCompletion']['open'],
+                          (True, False))
+            for entry in item['input']['messages']:
+                self.assertNotIn('body', entry)
+                self.assertEqual(entry['pending'], entry['receipt'] is None)
+        worker = next(item for item in payload['players']
+                      if item['id'] == 'worker')
+        self.assertEqual(worker['execution']['attempt'], 'same-attempt')
+        self.assertEqual(worker['execution']['observation']['schema'],
+                         'baton.attempt-observation.v1')
+        for entry in worker['execution']['observation']['recordedExecution'][
+                'inputs']:
+            self.assertNotIn('body', entry)
+        idle = next(item for item in payload['players']
+                    if item['id'] == 'idle')
+        self.assertIsNone(idle['execution'])
+        self.assertEqual(idle['input']['pending'], 0)
+        self.assertEqual(idle['input']['messages'], [])
+
+    def test_self_collection_is_own_subtree(self):
+        payload = self.view('worker', 'worker')
+        self.assertEqual(payload['mode'], 'collection')
+        self.assertEqual({item['id'] for item in payload['players']},
+                         {'worker', 'grandchild'})
+
+    def test_detail_returns_exact_actor_with_complete_bodies(self):
+        payload = self.view('parent', 'worker', 'worker')
+        self.assertEqual(payload['mode'], 'detail')
+        self.assertEqual([item['id'] for item in payload['players']],
+                         ['worker'])
+        entry = payload['players'][0]['input']['messages'][0]
+        self.assertEqual(entry['body'], 'do the work')
+        self.assertIsNone(entry['receipt'])
+        observed = payload['players'][0]['execution']['observation'][
+            'recordedExecution']['inputs'][0]
+        self.assertEqual(observed['body'], 'do the work')
+        bare = self.view('parent', 'idle', 'idle')
+        self.assertEqual([item['id'] for item in bare['players']], ['idle'])
+        self.assertIsNone(bare['players'][0]['execution'])
+
+    def test_child_reading_parent_is_denied_without_probing(self):
         before = self.snapshot()
-        done = self.cli_raw('session-scoped', 'worker', 'worker2')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        payload = json.loads(done.stdout)
-        self.assertEqual(payload['error'], 'observe-scope-denied')
-        self.assertEqual(payload['reader'], 'worker')
-        self.assertEqual(payload['session'], 'worker2')
-        self.assertNotIn('schema', payload)
+        refused = self.cli_raw('attempt-custody-scope', 'worker', 'parent')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('admission refused', refused.stderr)
         self.assertEqual(self.snapshot(), before)
 
-    def test_scoped_unknown_reader_and_subject_are_denied(self):
-        self.ensure_no_owner()
-        self.row()
-        for reader, subject in (('ghost', 'worker'), ('worker', 'ghost')):
-            with self.subTest(reader=reader, subject=subject):
-                payload = self.cli('session-scoped', reader, subject)
-                self.assertEqual(payload['error'], 'observe-scope-denied')
+    def test_sibling_unknown_and_outside_actor_are_denied(self):
+        before = self.snapshot()
+        for args in (('worker', 'worker2'), ('ghost', 'worker'),
+                     ('worker', 'ghost'), ('worker', 'worker', 'worker2')):
+            with self.subTest(args=args):
+                refused = self.cli_raw('attempt-custody-scope', *args)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn('admission refused', refused.stderr)
+        self.assertEqual(self.snapshot(), before)
 
-    def test_scoped_collection_covers_only_admitted_subjects(self):
-        self.ensure_no_owner()
-        self.register('worker2')
-        self.row()
-        self.row(session='worker2', attempt='other-attempt')
-        self.row(session='parent', attempt='parent-attempt')
-        by_parent = {item['id'] for item in self.cli('players-scoped', 'parent')}
-        self.assertEqual(by_parent, {'parent', 'worker', 'worker2'})
-        by_worker = {item['id'] for item in self.cli('players-scoped', 'worker')}
-        self.assertEqual(by_worker, {'worker', 'parent'})
-        for item in self.cli('players-scoped', 'parent'):
-            observation = item['execution']['observation']
-            self.assertEqual(observation['schema'], 'baton.attempt-observation.v1')
-            for entry in observation['recordedExecution']['inputs']:
-                self.assertNotIn('body', entry)
+    def test_reparented_subject_loses_admission(self):
+        self.assertEqual(self.view('parent', 'worker')['mode'], 'collection')
+        with self.connect() as db:
+            db.execute("UPDATE sessions SET parent='idle' WHERE id='worker'")
+        refused = self.cli_raw('attempt-custody-scope', 'parent', 'worker')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('admission refused', refused.stderr)
 
-    def test_scoped_collection_with_unknown_reader_is_empty(self):
-        self.ensure_no_owner()
-        self.row()
-        self.assertEqual(self.cli('players-scoped', 'ghost'), [])
+    def test_disappeared_subject_is_excluded_from_fresh_admission(self):
+        with self.connect() as db:
+            db.execute("DELETE FROM sessions WHERE id='grandchild'")
+        payload = self.view('parent', 'parent')
+        self.assertEqual({item['id'] for item in payload['players']},
+                         {'parent', 'worker', 'worker2', 'idle'})
+
+    def test_task_state_and_stop_survive_beside_the_view(self):
+        self.cli('message', 'req-1', 'worker', 'parent', 'completion-request',
+                 'req-1')
+        self.cli('message', 'conf-1', 'parent', 'worker', 'completion-confirmed',
+                 'req-1')
+        self.cli('stop', 'worker2', 'stop-1', 'fixture halt')
+        payload = self.view('parent', 'parent')
+        by_id = {item['id']: item for item in payload['players']}
+        self.assertTrue(by_id['worker']['taskCompletion']['confirmed'])
+        self.assertFalse(by_id['worker']['taskCompletion']['open'])
+        self.assertFalse(by_id['worker2']['taskCompletion']['open'])
+        self.assertEqual(by_id['worker2']['input']['pending'], 0)
+
+    def test_collection_preserves_decimal_identities(self):
+        _child, _directory = self.hold()
+        payload = self.view('parent', 'worker')
+        worker = next(item for item in payload['players']
+                      if item['id'] == 'worker')
+        binding = worker['execution']['observation']['binding']
+        for value in (binding['database']['device'],
+                      binding['database']['inode'],
+                      binding['admission']['checksum']):
+            self.assertTrue(value.isdigit(), value)
 
     def test_status_bytes_are_hexadecimal(self):
         self.ensure_no_owner()
