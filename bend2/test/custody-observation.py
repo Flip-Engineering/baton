@@ -70,6 +70,12 @@ class CustodyObservation(unittest.TestCase):
                 'custody uncertain: retained directory absent, '
                 'native generation unobserved', command)
             self.assertEqual(execution['phase'], 'running', command)
+            # The composed evidence carries the passive owner query bound to
+            # this database beside the directory probe: no owner exists for a
+            # scratch database, so the query reports absent.
+            evidence = execution['evidence']
+            self.assertIn('owner', evidence, command)
+            self.assertIn('"owner_query":"absent"', evidence, command)
         recorded = self.row('observer-seat')
         self.assertEqual(recorded[2], 'running')
         self.assertEqual(recorded[3], '')
