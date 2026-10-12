@@ -221,7 +221,7 @@ def endpoint_refusal(session: String) -> String:
   "Session " ++ session ++ " records no receiver endpoint and no native queue identity. Connect one with receiver SESSION HARNESS_CMD OUTPUT_LOG, or continue a direct turn with dispatch-turn."
 
 def queueable(harness: String, native: String) -> Bool:
-  Bool.and(String.eq(harness, "codex"), Bool.not(String.is_empty(native)))
+  Bool.and(Bool.or(String.eq(harness, "codex"), String.eq(harness, "muse")), Bool.not(String.is_empty(native)))
 
 # Read the current message receipt after delivery returns. Report fields name
 # the session's latest retained report.
@@ -240,21 +240,22 @@ def resume_deliver(+db: String, session: String, +oldest: String) -> IO(Unit):
     result : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db, oldest, "1", Tx.trim_nl(saved))
     resume_answer(db, session, oldest, result)
 
-# A Codex session without an endpoint still has the supported native queue.
-def resume_queue(+db: String, session: String, +oldest: String) -> IO(Unit):
+# A Codex or Muse session without an endpoint still has its supported
+# native queue. Explicit resume retries a rejected notification.
+def resume_queue(+db: String, session: String, +oldest: String, harness: String) -> IO(Unit):
   do IO<Unit>:
     saved : String <- IO.try(String, Store.commit(db, C.Delivery{oldest}))
-    result : Result<&1,&1,U32 & String,String> <- Delivery.codex_queue(db, oldest, "1", Tx.trim_nl(saved))
+    result : Result<&1,&1,U32 & String,String> <- Bool.pick(Result<&1,&1,U32 & String,String>,String.eq(harness, "muse"),Delivery.muse_queue(db, oldest, "1", Tx.trim_nl(saved)),Delivery.codex_queue(db, oldest, "1", Tx.trim_nl(saved)))
     resume_answer(db, session, oldest, result)
 
-def resume_endpointless(db: String, session: String, oldest: String, queued: Bool) -> IO(Unit):
+def resume_endpointless(db: String, session: String, oldest: String, harness: String, queued: Bool) -> IO(Unit):
   match queued:
-    case True{}: resume_queue(db, session, oldest)
+    case True{}: resume_queue(db, session, oldest, harness)
     case False{}: IO.die(Unit, 2, endpoint_refusal(session))
 
 def resume_launch(+db: String, +session: String, +oldest: String, endpoint: String, harness: String, native: String, empty: Bool) -> IO(Unit):
   match empty:
-    case True{}: resume_endpointless(db, session, oldest, queueable(harness, native))
+    case True{}: resume_endpointless(db, session, oldest, harness, queueable(harness, native))
     case False{}: resume_deliver(db, session, oldest)
 
 def session_field_sql(session: String, column: String) -> String:

@@ -8,6 +8,7 @@ import ../git/process.bend as Process
 import ../git/text.bend as Tx
 import ../git/types.bend as T
 import ../harness/codex-player.bend as Codex
+import ../harness/muse-player.bend as Muse
 import ../json/canonical.bend as J
 import ../context/request.bend as Req
 
@@ -215,13 +216,172 @@ def codex_queue_mode(+db: String, +id: String, +condition: String, saved: String
 def codex_queue(db: String, id: String, condition: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
   codex_queue_mode(db,id,condition,saved,True{})
 
+# The Muse headless inbox queue mirrors the Codex queue. One notification
+# names the recipient's whole durable inbox and carries only a pointer: the
+# complete bodies stay in the database for the recipient's own inbox and
+# delivery reads. Recipient-owned acknowledgement clears the marker so a
+# later admission can notify again. A refused transport keeps the pending
+# receipt; the ordinary post-settlement continuation still delivers the
+# complete bodies into the resumed same-conversation prompt.
+def muse_queue_retry_sql(recipient: String, retry: Bool) -> String:
+  match retry:
+    case False{}: ""
+    case True{}: "DELETE FROM muse_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND cause<>'';"
+
+def muse_queue_claim_sql(+id: String, +condition: String, +recipient: String, +native: String, retry: Bool) -> String:
+  "BEGIN IMMEDIATE;"
+  ++ "CREATE TABLE IF NOT EXISTS muse_inbox_wakes(session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),native TEXT NOT NULL,token TEXT NOT NULL,cause TEXT NOT NULL DEFAULT '');"
+  ++ "CREATE TRIGGER IF NOT EXISTS muse_inbox_wake_receipt AFTER UPDATE OF receipt ON messages WHEN OLD.receipt IS NULL AND NEW.receipt IS NOT NULL BEGIN DELETE FROM muse_inbox_wakes WHERE session=NEW.recipient;END;"
+  ++ "DELETE FROM muse_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND native<>" ++ C.q(native) ++ ";"
+  ++ muse_queue_retry_sql(recipient,retry)
+  ++ "INSERT INTO muse_inbox_wakes(session,native,token) SELECT s.id,s.native,lower(hex(randomblob(16))) FROM sessions s WHERE s.id=" ++ C.q(recipient) ++ " AND s.harness='muse' AND s.native=" ++ C.q(native) ++ " AND NOT " ++ C.stopped_session_sql("s.id") ++ " AND EXISTS(SELECT 1 FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.recipient=s.id AND m.receipt IS NULL AND " ++ condition ++ ") ON CONFLICT(session) DO NOTHING;"
+  ++ "SELECT CASE WHEN changes()=1 THEN (SELECT token FROM muse_inbox_wakes WHERE session=" ++ C.q(recipient) ++ ") ELSE '' END;COMMIT;"
+
+def muse_queue_pointer(db: String, id: String, recipient: String, pending: String) -> String:
+  "Baton input is pending.\n{\"database\":" ++ J.string_literal(db) ++ ",\"message\":" ++ J.string_literal(id) ++ ",\"recipient\":" ++ J.string_literal(recipient) ++ ",\"pendingCount\":" ++ pending ++ "}\nRead all owed input with baton2 DATABASE inbox RECIPIENT. Read any complete message with baton2 DATABASE delivery MESSAGE. Handle the work and acknowledge each of your own messages with baton2 DATABASE ack MESSAGE RECIPIENT RECEIPT. This notification records public input admission and one peer-message transport attempt; Baton receipts remain pending until you accept the input. Admission, transport and your own handling are separate facts."
+
+def muse_queue_waited(output: String, result: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,String>:
+  match result:
+    case Fail{error}: Fail{error}
+    case Done{status}: Done{status ++ "\n" ++ output}
+
+@unsafe
+def muse_queue_read_result(line: Result<&1,&1,U32 & String,Maybe<String>>, +handle: U32, output: String) -> IO(Result<&1,&1,U32 & String,String>):
+  match line:
+    case Fail{error}: do IO<Result<&1,&1,U32 & String,String>>:
+      waited : Result<&1,&1,U32 & String,String> <- Child.ProcessChild.wait(handle)
+      IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
+    case Done{None{}}: do IO<Result<&1,&1,U32 & String,String>>:
+      waited : Result<&1,&1,U32 & String,String> <- Child.ProcessChild.wait(handle)
+      IO.pure(Result<&1,&1,U32 & String,String>,muse_queue_waited(output,waited))
+    case Done{Some{text}}: do IO<Result<&1,&1,U32 & String,String>>:
+      next : Result<&1,&1,U32 & String,Maybe<String>> <- Child.ProcessChild.read_line(handle)
+      muse_queue_read_result(next,handle,output ++ text ++ "\n")
+
+def muse_queue_closed(+handle: U32, closed: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
+  match closed:
+    case Fail{error}: do IO<Result<&1,&1,U32 & String,String>>:
+      waited : Result<&1,&1,U32 & String,String> <- Child.ProcessChild.wait(handle)
+      IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
+    case Done{unit}: do IO<Result<&1,&1,U32 & String,String>>:
+      line : Result<&1,&1,U32 & String,Maybe<String>> <- Child.ProcessChild.read_line(handle)
+      muse_queue_read_result(line,handle,"")
+
+def muse_queue_spawned(spawned: Result<&1,&1,U32 & String,U32>) -> IO(Result<&1,&1,U32 & String,String>):
+  match spawned:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
+    case Done{+handle}: do IO<Result<&1,&1,U32 & String,String>>:
+      closed : Result<&1,&1,U32 & String,Unit> <- Child.ProcessChild.close_stdin(handle)
+      muse_queue_closed(handle,closed)
+
+def muse_queue_stderr(db: String, saved: String, output: String, error: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+  match error:
+    case Fail{(code,detail)}: completed(db,saved,Fail{(code,output ++ "Queue stderr read failed: " ++ detail)})
+    case Done{text}: completed(db,saved,Done{output ++ text})
+
+def muse_queue_captured(+db: String, saved: String, stderr: String, run: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+  match run:
+    case Fail{error}: completed(db,saved,Fail{error})
+    case Done{output}: do IO<Result<&1,&1,U32 & String,String>>:
+      error : Result<&1,&1,U32 & String,String> <- Text.Text.read(stderr)
+      muse_queue_stderr(db,saved,output,error)
+
+def muse_queue_recorded(+db: String, recipient: String, token: String, result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+  match result:
+    case Done{output}: IO.pure(Result<&1,&1,U32 & String,String>,Done{output})
+    case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,String>>:
+      recorded : String <- IO.try(String,DB.Sql.query(db,"UPDATE muse_inbox_wakes SET cause=" ++ C.q(cause) ++ " WHERE session=" ++ C.q(recipient) ++ " AND token=" ++ C.q(token) ++ ";"))
+      IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,cause)})
+
+# Public lifecycle stderr and stdout are retained with the admission result. Ordinary
+# admissions share the notification; explicit resume retries a failed attempt.
+def muse_queue_launch(+db: String, id: String, saved: String, native: String, +recipient: String, +token: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    pending : String <- IO.try(String,DB.Sql.query(db,"SELECT count(*) FROM messages WHERE recipient=" ++ C.q(recipient) ++ " AND receipt IS NULL;"))
+    pointer : String <- IO.pure(String,muse_queue_pointer(db,id,recipient,Tx.trim_nl(pending)))
+    +stderr : String <- IO.pure(String,db ++ ".queue-" ++ token ++ ".stderr")
+    executable : Result<&1,&1,U32 & String,String> <- Lock.SessionLock.executable()
+    spawned : Result<&1,&1,U32 & String,U32> <- Muse.inbox_admission(executable,native,pointer,stderr)
+    run : Result<&1,&1,U32 & String,String> <- muse_queue_spawned(spawned)
+    result : Result<&1,&1,U32 & String,String> <- muse_queue_captured(db,saved,stderr,run)
+    muse_queue_recorded(db,recipient,token,result)
+
+def muse_queue_previous(saved: String, cause: String, notified: Bool) -> Result<&1,&1,U32 & String,String>:
+  match notified:
+    case True{}: Done{saved}
+    case False{}: Fail{(1,cause)}
+
+def muse_queue_cause(decoded: Req.Scalar) -> IO(String):
+  match decoded:
+    case Req.ScalarText{value}: IO.pure(String,value)
+    case other: IO.die(String,22,"Stored Muse wake failure could not be decoded: " ++ Req.scalar_reason(other))
+
+def muse_queue_selected(+db: String, id: String, saved: String, native: String, +recipient: String, token: String, coalesced: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  match coalesced:
+    case False{}: muse_queue_launch(db,id,saved,native,recipient,token)
+    case True{}: do IO<Result<&1,&1,U32 & String,String>>:
+      row : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT hex(cause) FROM muse_inbox_wakes WHERE session=" ++ C.q(recipient) ++ "),'');"))
+      +cause : String <- muse_queue_cause(Req.decode_scalar_utf8(Tx.hex_decode(Tx.trim_nl(row))))
+      IO.pure(Result<&1,&1,U32 & String,String>,muse_queue_previous(saved,cause,String.is_empty(cause)))
+
+def muse_queue_claimed(+db: String, +id: String, condition: String, saved: String, +native: String, +recipient: String, retry: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    row : String <- IO.try(String,DB.Sql.query(db,muse_queue_claim_sql(id,condition,recipient,native,retry)))
+    +token : String = Tx.trim_nl(row)
+    muse_queue_selected(db,id,saved,native,recipient,token,String.is_empty(token))
+
+def muse_queue_native(db: String, id: String, condition: String, saved: String, native: String, recipient: String, retry: Bool, absent: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  match absent:
+    case True{}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Message " ++ id ++ " is addressed to a Muse session that records no native session identity. Public Muse input requires that recorded identity. Connect an endpoint or record the session's native identity, then retry delivery from the pending inbox.")})
+    case False{}: muse_queue_claimed(db,id,condition,saved,native,recipient,retry)
+
+def muse_queue_mode(+db: String, +id: String, +condition: String, saved: String, retry: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    native_row : String <- IO.try(String,DB.Sql.query(db,endpointless_native_sql(id,condition)))
+    +native : String <- IO.pure(String,Tx.trim_nl(native_row))
+    recipient_row : String <- IO.try(String,DB.Sql.query(db,endpointless_recipient_sql(id,condition)))
+    recipient : String <- IO.pure(String,Tx.trim_nl(recipient_row))
+    muse_queue_native(db,id,condition,saved,native,recipient,retry,String.is_empty(native))
+
+# Explicit resume can retry a rejected notification. Ordinary admissions keep
+# that rejection coalesced until recipient acknowledgement permits another wake.
+def muse_queue(db: String, id: String, condition: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  muse_queue_mode(db,id,condition,saved,True{})
+
+# A commit notice during a live headless Muse attempt carries pending
+# guidance the OMP stdin drain cannot reach. The queue attempt leaves the
+# forwarding cursor unchanged: guidance stays owed until the recipient's own
+# acknowledgement, and the wake row records the transport outcome.
+def muse_live_discard(result: Result<&1,&1,U32 & String,String>, +cursor: String) -> String:
+  match result:
+    case Done{output}: cursor
+    case Fail{error}: cursor
+
+def muse_live_head(+db: String, +head: String, +cursor: String) -> IO(String):
+  do IO<String>:
+    result : Result<&1,&1,U32 & String,String> <- muse_queue_mode(db,head,"1","",False{})
+    IO.pure(String,muse_live_discard(result,cursor))
+
+def muse_live_wake(+db: String, +player: String, +cursor: String) -> IO(String):
+  do IO<String>:
+    head : String <- IO.try(String,DB.Sql.query(db,wake_sql(player,cursor)))
+    Bool.pick(IO(String),String.is_empty(Tx.trim_nl(head)),IO.pure(String,cursor),muse_live_head(db,Tx.trim_nl(head),cursor))
+
+# A Muse session without an endpoint still has the supported native queue:
+# the inbox pointer travels over the public session-message peer channel
+# while the complete bodies stay owed in the database.
+def endpointless_muse(+db: String, +id: String, +condition: String, +saved: String, harness: String) -> IO(Result<&1,&1,U32 & String,String>):
+  Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(harness,"muse"),
+    muse_queue_mode(db,id,condition,saved,False{}),
+    IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}))
+
 def endpointless(+db: String, +id: String, +condition: String, +saved: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     harness_row : String <- IO.try(String,DB.Sql.query(db,endpointless_harness_sql(id,condition)))
     +harness : String <- IO.pure(String,Tx.trim_nl(harness_row))
     Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(harness,"codex"),
       codex_queue_mode(db,id,condition,saved,False{}),
-      IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}))
+      endpointless_muse(db,id,condition,saved,harness))
 
 def normal_delivery(+db: String, +id: String, +condition: String, +saved: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
