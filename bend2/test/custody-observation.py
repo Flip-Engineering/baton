@@ -12,6 +12,7 @@ process. No production state is touched.
 
 import json
 import os
+import subprocess
 import sys
 import unittest
 
@@ -29,6 +30,7 @@ class CustodyObservation(CustodyFixture):
         return payload['execution']
 
     def test_absent_directory_presents_uncertainty_without_terminalizing(self):
+        self.ensure_no_owner()
         gone = str(self.root / 'retained-gone')
         self.row(directory=gone)
         for command in (('players',), ('orchestra',), ('session', 'worker'),
@@ -54,6 +56,7 @@ class CustodyObservation(CustodyFixture):
         self.assertEqual(recorded, ('running', ''))
 
     def test_empty_directory_before_birth_stays_uncertain(self):
+        self.ensure_no_owner()
         starting = self.root / 'retained-starting'
         starting.mkdir()
         self.row(directory=starting)
@@ -69,6 +72,7 @@ class CustodyObservation(CustodyFixture):
         self.assertEqual(recorded[0], 'running')
 
     def test_exited_row_reads_recorded_values_untouched(self):
+        self.ensure_no_owner()
         settled = self.root / 'retained-settled'
         settled.mkdir()
         self.row(phase='exited', status='unknown after keeper loss',
@@ -81,12 +85,14 @@ class CustodyObservation(CustodyFixture):
         self.assertEqual(execution['status'], 'unknown after keeper loss')
 
     def test_repeat_observation_is_stable(self):
+        self.ensure_no_owner()
         self.row()
         first = self.surface(('players',))
         second = self.surface(('players',))
         self.assertEqual(first, second)
 
     def test_shared_attempt_id_across_sessions_stays_separate(self):
+        self.ensure_no_owner()
         self.register('worker2')
         first = self.root / 'retained-first'
         second = self.root / 'retained-second'
@@ -110,6 +116,7 @@ class CustodyObservation(CustodyFixture):
             str(second))
 
     def test_operators_are_excluded_from_players_but_observed_in_orchestra(self):
+        self.ensure_no_owner()
         self.cli('attach', 'op-seat', 'omp', 'native-op', '')
         self.cli('role', 'op-seat', 'operator')
         op_dir = self.root / 'retained-op'
@@ -130,6 +137,7 @@ class CustodyObservation(CustodyFixture):
         self.assertIsNone(payload['recordedExecution'])
 
     def test_quoted_attempt_id_round_trips_on_surfaces(self):
+        self.ensure_no_owner()
         attempt = "att'empt\"\u03a9"
         self.row(attempt=attempt)
         for command in (('players',), ('session', 'worker')):
@@ -141,6 +149,7 @@ class CustodyObservation(CustodyFixture):
                     attempt)
 
     def test_ordinary_reads_regress_unchanged_around_observations(self):
+        self.ensure_no_owner()
         self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
         self.row()
         before = {
@@ -166,15 +175,141 @@ class CustodyObservation(CustodyFixture):
         self.assertEqual(after['input']['message']['body'], 'do the work')
 
     def test_pretty_surfaces_parse(self):
+        self.ensure_no_owner()
         self.row()
         for command in (('status', '--pretty'), ('players', '--pretty'),
                         ('orchestra', '--pretty'), ('session', 'worker', '--pretty'),
                         ('player', 'worker', '--pretty'),
-                        ('pending', '--pretty'), ('inbox', 'worker', '--pretty')):
+                        ('pending', '--pretty'), ('inbox', 'worker', '--pretty'),
+                        ('attempt-custody', 'worker', '--pretty')):
             with self.subTest(command=command):
                 done = self.cli_raw(*command)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 json.loads(done.stdout)
+
+
+class BaseComparison(CustodyFixture):
+    """Target-versus-candidate compatibility for non-observed surfaces.
+
+    pending, inbox, delivery and input carry no observation envelope; their
+    JSON must be byte-identical between the base binary and the candidate.
+    Observed surfaces intentionally differ (envelope added, inputs carried
+    as metadata) and are pinned by the contract tests, not by identity.
+    """
+
+    def base_cli(self, *args):
+        base = os.environ.get('BATON2_BASE_EXE', '')
+        if not base or not Path(base).exists():
+            self.skipTest('base binary not built (BATON2_BASE_EXE unset)')
+        done = subprocess.run([base, str(self.db), *map(str, args)],
+                              capture_output=True, text=True, env=self.env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout) if done.stdout.strip() else None
+
+    def test_non_observed_reads_match_base(self):
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        for command in (('pending',), ('inbox', 'worker'),
+                        ('delivery', 'task-1'), ('input', 'task-1')):
+            with self.subTest(command=command):
+                self.assertEqual(self.cli(*command), self.base_cli(*command))
+
+    def test_observed_surfaces_differ_only_by_contract(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.row()
+        candidate = self.cli('session', 'worker')
+        base = self.base_cli('session', 'worker')
+        self.assertIn('observation', candidate['execution'])
+        self.assertNotIn('observation', base['execution'])
+        for key in ('attempt', 'mode', 'phase', 'status', 'directory',
+                    'recordedPhase', 'recordedStatus'):
+            self.assertEqual(candidate['execution'][key],
+                             base['execution'][key], key)
+        named_inputs = candidate['execution']['observation'][
+            'recordedExecution']['inputs']
+        self.assertEqual(named_inputs[0]['body'], 'do the work')
+        collection = next(item for item in self.cli('players')
+                          if item['id'] == 'worker')
+        collection_inputs = collection['execution']['observation'][
+            'recordedExecution']['inputs']
+        self.assertTrue(collection_inputs)
+        for entry in collection_inputs:
+            self.assertNotIn('body', entry)
+
+
+class AdversarialBinding(CustodyFixture):
+    def test_nul_recorded_text_is_a_typed_snapshot_error(self):
+        self.ensure_no_owner()
+        self.row()
+        with self.connect() as db:
+            db.execute('UPDATE executions SET directory=? WHERE session=?',
+                       ('bad\0dir', 'worker'))
+        done = self.cli_raw('attempt-custody', 'worker')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        payload = json.loads(done.stdout)
+        self.assertIsNone(payload['recordedExecution'])
+        self.assertEqual(payload['errors'][0]['stage'], 'snapshot')
+        self.assertEqual(payload['errors'][0]['domain'], 'sqlite')
+        self.assertIn('NUL', payload['errors'][0]['text'])
+
+    def test_invalid_utf8_recorded_text_is_refused(self):
+        self.ensure_no_owner()
+        self.row()
+        with self.connect() as db:
+            db.execute('UPDATE executions SET directory=? WHERE session=?',
+                       (b'bad\xff\xfedir'.decode('utf-8', 'surrogateescape')
+                        .encode('utf-8', 'surrogateescape'), 'worker'))
+        done = self.cli_raw('attempt-custody', 'worker')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        payload = json.loads(done.stdout)
+        self.assertIsNone(payload['recordedExecution'])
+        self.assertIn('UTF-8', payload['errors'][0]['text'])
+
+    def test_replaced_database_reads_current_rows(self):
+        self.ensure_no_owner()
+        self.row()
+        first = self.envelope()
+        self.assertEqual(first['recordedExecution']['phase'], 'running')
+        with self.connect() as db:
+            db.execute("UPDATE executions SET phase='exited' WHERE session=?",
+                       ('worker',))
+        second = self.envelope()
+        self.assertEqual(second['recordedExecution']['phase'], 'exited')
+        self.assertEqual(second['nativeGeneration']['state'], 'unknown')
+
+    def test_removed_guard_unbinds_without_mismatch(self):
+        _child, directory = self.hold()
+        before = self.envelope()
+        self.assertEqual(before['binding']['sessionGuard']['comparison'],
+                         'matched')
+        guard = self.owner_ipc_dir() / ('.lock-' + 'worker'.encode().hex())
+        guard.unlink()
+        payload = self.envelope()
+        self.assertEqual(payload['binding']['sessionGuard']['comparison'],
+                         'unavailable')
+        self.assertEqual(payload['binding']['admission']['comparison'],
+                         'mismatched')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+
+    def test_corrupted_lifecycle_withholds_acceptance(self):
+        _child, directory = self.hold()
+        self.assertEqual(self.envelope()['nativeGeneration']['state'], 'alive')
+        path = directory / 'lifecycle'
+        raw = bytearray(path.read_bytes())
+        raw[8] ^= 1
+        path.write_bytes(bytes(raw))
+        payload = self.envelope()
+        self.assertIn('lifecycle', self.error_stages(payload))
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+
+    def test_truncated_manifest_withholds_acceptance(self):
+        _child, directory = self.hold()
+        self.assertEqual(self.envelope()['nativeGeneration']['state'], 'alive')
+        path = directory / 'manifest'
+        path.write_bytes(path.read_bytes()[:16])
+        payload = self.envelope()
+        self.assertIn('manifest', self.error_stages(payload))
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
 
 
 if __name__ == '__main__':

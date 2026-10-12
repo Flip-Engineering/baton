@@ -25,6 +25,7 @@ from custody_fixture import CustodyFixture
 
 class AttemptCustodyEnvelope(CustodyFixture):
     def test_missing_session_is_a_typed_null_envelope(self):
+        self.ensure_no_owner()
         done = self.cli_raw('attempt-custody', 'observer-seat')
         self.assertEqual(done.returncode, 0, done.stderr)
         payload = json.loads(done.stdout)
@@ -36,6 +37,7 @@ class AttemptCustodyEnvelope(CustodyFixture):
                       payload['errors'][0]['text'])
 
     def test_absent_directory_reports_uncertainty_beside_the_snapshot(self):
+        self.ensure_no_owner()
         gone = str(self.root / 'retained-gone')
         self.row(attempt='attempt-absent-dir')
         with self.connect() as db:
@@ -55,12 +57,38 @@ class AttemptCustodyEnvelope(CustodyFixture):
         self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
         self.assertFalse(payload['retainedStatus']['known'])
         self.assertIn('directory', self.error_stages(payload))
+        for item in payload['errors']:
+            self.assertIn(item['domain'], ('errno', 'sqlite'))
+        self.assertEqual(payload['binding']['links']['birthToSession'],
+                         'unavailable')
         # An answering owner never existed here; absence stays absence.
         self.assertEqual(payload['custody']['ownerQuery'], 'absent')
         self.assertEqual(payload['custody']['job'], 'unknown')
         self.assertEqual(self.snapshot(), before)
 
+    def test_collection_inputs_are_metadata_while_detail_keeps_bodies(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.row()
+        item = next(item for item in self.cli('players')
+                    if item['id'] == 'worker')
+        meta = item['execution']['observation']['recordedExecution']['inputs']
+        self.assertEqual(len(meta), 1)
+        self.assertNotIn('body', meta[0])
+        self.assertEqual(meta[0]['id'], 'task-1')
+        self.assertEqual(meta[0]['kind'], 'task')
+        self.assertEqual(meta[0]['receiptState'], 'unacknowledged')
+        self.assertEqual(meta[0]['bodyBytes'], len('do the work'.encode()))
+        self.assertEqual(meta[0]['deliveryRead'], ['delivery', 'task-1'])
+        detail = self.envelope()['recordedExecution']['inputs']
+        self.assertEqual(detail[0]['body'], 'do the work')
+        self.assertIsNone(detail[0]['receipt'])
+        named = self.cli('session', 'worker')['execution']['observation'][
+            'recordedExecution']['inputs']
+        self.assertEqual(named[0]['body'], 'do the work')
+
     def test_exited_recorded_row_keeps_recorded_values(self):
+        self.ensure_no_owner()
         settled = self.root / 'retained-settled'
         settled.mkdir()
         self.row(phase='exited', status='unknown after keeper loss',
@@ -75,12 +103,14 @@ class AttemptCustodyEnvelope(CustodyFixture):
         self.assertEqual(row, ('exited', 'unknown after keeper loss'))
 
     def test_repeat_read_is_stable(self):
+        self.ensure_no_owner()
         self.row()
         first = self.public()
         second = self.public()
         self.assertEqual(first, second)
 
     def test_session_surface_carries_the_same_observation(self):
+        self.ensure_no_owner()
         self.row()
         direct = self.envelope()
         item = self.cli('session', 'worker')
@@ -113,6 +143,9 @@ class AttemptCustodyEnvelope(CustodyFixture):
         self.assertTrue(custody['ownerEpoch'].isdigit())
         self.assertTrue(custody['jobAttempt'].isdigit())
         self.assertTrue(custody['jobGeneration'].isdigit())
+        self.assertEqual(custody['release'], 'pending')
+        self.assertEqual(custody['drain'], 'pending')
+        self.assertEqual(custody['drainSource'], 'native-generation')
 
 
 class SameConversationPreservation(CustodyFixture):
@@ -200,8 +233,9 @@ class SameConversationPreservation(CustodyFixture):
 
 class EnvelopeEncoding(CustodyFixture):
     def test_special_character_identities_round_trip_structurally(self):
+        self.ensure_no_owner()
         worker = "we'ird\"id;\\=\u03a9\u6f22\t"
-        self.cli('join', worker, 'parent', 'omp', 'fixture-model', 'high', str(self.root))
+        self.register(worker)
         attempt = "att'empt\";\\\u03a9"
         sometime = str(self.root / 'retained-gone')
         self.row(session=worker, attempt=attempt, directory=sometime)
@@ -211,7 +245,72 @@ class EnvelopeEncoding(CustodyFixture):
         item = self.cli('player', worker)
         self.assertEqual(item['execution']['observation'], payload)
 
+class ScopedCollection(CustodyFixture):
+    def test_scoped_self_read_observes(self):
+        self.ensure_no_owner()
+        self.row()
+        payload = self.cli('session-scoped', 'worker', 'worker')
+        self.assertEqual(payload['schema'], 'baton.attempt-observation.v1')
+        self.assertEqual(payload['recordedExecution']['session'], 'worker')
+
+    def test_scoped_parent_child_reads_observe_both_ways(self):
+        self.ensure_no_owner()
+        self.row()
+        self.row(session='parent', attempt='parent-attempt')
+        for reader, subject in (('parent', 'worker'), ('worker', 'parent')):
+            with self.subTest(reader=reader, subject=subject):
+                done = self.cli_raw('session-scoped', reader, subject)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                payload = json.loads(done.stdout)
+                self.assertEqual(payload['recordedExecution']['session'],
+                                 subject)
+
+    def test_scoped_sibling_read_is_denied_without_probing(self):
+        self.ensure_no_owner()
+        self.register('worker2')
+        self.row()
+        self.row(session='worker2', attempt='other-attempt')
+        before = self.snapshot()
+        done = self.cli_raw('session-scoped', 'worker', 'worker2')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        payload = json.loads(done.stdout)
+        self.assertEqual(payload['error'], 'observe-scope-denied')
+        self.assertEqual(payload['reader'], 'worker')
+        self.assertEqual(payload['session'], 'worker2')
+        self.assertNotIn('schema', payload)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_scoped_unknown_reader_and_subject_are_denied(self):
+        self.ensure_no_owner()
+        self.row()
+        for reader, subject in (('ghost', 'worker'), ('worker', 'ghost')):
+            with self.subTest(reader=reader, subject=subject):
+                payload = self.cli('session-scoped', reader, subject)
+                self.assertEqual(payload['error'], 'observe-scope-denied')
+
+    def test_scoped_collection_covers_only_admitted_subjects(self):
+        self.ensure_no_owner()
+        self.register('worker2')
+        self.row()
+        self.row(session='worker2', attempt='other-attempt')
+        self.row(session='parent', attempt='parent-attempt')
+        by_parent = {item['id'] for item in self.cli('players-scoped', 'parent')}
+        self.assertEqual(by_parent, {'parent', 'worker', 'worker2'})
+        by_worker = {item['id'] for item in self.cli('players-scoped', 'worker')}
+        self.assertEqual(by_worker, {'worker', 'parent'})
+        for item in self.cli('players-scoped', 'parent'):
+            observation = item['execution']['observation']
+            self.assertEqual(observation['schema'], 'baton.attempt-observation.v1')
+            for entry in observation['recordedExecution']['inputs']:
+                self.assertNotIn('body', entry)
+
+    def test_scoped_collection_with_unknown_reader_is_empty(self):
+        self.ensure_no_owner()
+        self.row()
+        self.assertEqual(self.cli('players-scoped', 'ghost'), [])
+
     def test_status_bytes_are_hexadecimal(self):
+        self.ensure_no_owner()
         gone = self.root / 'retained-hex'
         gone.mkdir()
         (gone / 'status').write_text('0\n')

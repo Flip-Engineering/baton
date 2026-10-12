@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -39,10 +40,11 @@ EXIT_NATIVE = ('import sys\n'
 
 
 def require_binaries(test):
-    if not EXE.exists():
-        test.skipTest('Coordinator not built at %s' % EXE)
-    if not INSTANCE.exists():
-        test.skipTest('instance-test not built at %s' % INSTANCE)
+    # Qualification must establish the exact built executables first: a
+    # missing binary fails loudly instead of skipping into a green exit.
+    test.assertTrue(EXE.exists(), 'Coordinator not built at %s' % EXE)
+    test.assertTrue(INSTANCE.exists(),
+                    'instance-test not built at %s' % INSTANCE)
 
 
 class CustodyFixture(unittest.TestCase):
@@ -56,6 +58,7 @@ class CustodyFixture(unittest.TestCase):
         self.runtime.mkdir(mode=0o700)
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))
         self.children = []
+        self.directories = []
         self.addCleanup(self.cleanup_owned_processes)
         self.cli('attach', 'parent', 'codex', 'parent-native', '')
         self.cli('role', 'parent', 'principal-conductor')
@@ -70,10 +73,54 @@ class CustodyFixture(unittest.TestCase):
         return json.loads(done.stdout) if done.stdout.strip() else None
 
     def register(self, session, native_uuid=None, parent='parent'):
+        # Join workspaces must be Git checkouts: Recruit resolves the branch
+        # and HEAD inside the workspace, so the admitted checkout serves for
+        # every additional session.
         self.cli('join', session, parent, 'omp', 'fixture-model', 'high',
-                 str(self.root))
+                 str(ROOT))
         self.cli('bind', session, native_uuid or ('native-' + session),
                  'omp', 'fixture-model', 'high')
+
+    def ensure_no_owner(self):
+        """Stop any database owner and remove its record.
+
+        Attachment and join publish through the store, which can elect an
+        owner, so tests asserting a truly absent owner must clear it after
+        setup writes and before observations. Returns the stopped pid, if
+        any, so callers can distinguish the no-record from the stale-record
+        shape by removing or keeping the record file.
+        """
+        record = self.owner_record_path()
+        if not record.exists():
+            return None
+        raw = record.read_bytes()
+        pid = struct.unpack_from('=i', raw, 32)[0] if len(raw) == 144 else None
+        if pid:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        record.unlink()
+        return pid
+
+    def wait_socket_closed(self, timeout=20):
+        for _ in range(int(timeout / 0.05)):
+            try:
+                raw = self.owner_record_path().read_bytes()
+            except FileNotFoundError:
+                return
+            if len(raw) != 144:
+                return
+            path = raw[40:144].split(b'\x00')[0].decode()
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                refused = probe.connect_ex(path) != 0
+            finally:
+                probe.close()
+            if refused:
+                return
+            time.sleep(0.05)
+        self.fail('owner socket still answers')
 
     def cli_raw(self, *args):
         return subprocess.run([str(EXE), str(self.db), *map(str, args)],
@@ -142,6 +189,7 @@ class CustodyFixture(unittest.TestCase):
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)
         self.children.append(child)
+        self.directories.append(directory)
         ready, _, _ = select.select([child.stdout], [], [], 20)
         self.assertTrue(ready, 'retained admission did not answer')
         self.assertEqual(child.stdout.readline().strip(), 'admitted')
@@ -239,12 +287,15 @@ class CustodyFixture(unittest.TestCase):
         return struct.unpack_from('=i', raw, 32)[0]
 
     def cleanup_owned_processes(self):
-        pidfile = self.directory / 'native.pid'
-        if pidfile.exists():
-            try:
-                os.killpg(int(pidfile.read_text()), signal.SIGKILL)
-            except (ProcessLookupError, ValueError):
-                pass
+        # Every held directory binds its own native group; the default
+        # retained directory joins the bound set even when no hold ran.
+        for directory in [self.directory] + self.directories:
+            pidfile = directory / 'native.pid'
+            if pidfile.exists():
+                try:
+                    os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+                except (ProcessLookupError, ValueError, OSError):
+                    pass
         for child in self.children:
             try:
                 if child.poll() is None:

@@ -45,6 +45,8 @@ type Command is Data:
   Delivery{id: String}
   InputDetail{id: String}
   AttemptCustody{session: String}
+  SessionScoped{reader: String, session: String}
+  PlayersScoped{reader: String}
   DeliveryBatch{input: String}
   DeliveryBatchFile{path: String}
   Pending{}
@@ -415,6 +417,16 @@ def operator_route(+sender: String, +recipient: String) -> String:
 def message_route(+sender: String, +recipient: String) -> String:
   "(EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ ") AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ ") AND " ++ sender ++ "<>" ++ recipient ++ " AND ((" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND (coalesce((SELECT parent FROM sessions WHERE id=" ++ sender ++ ")=" ++ recipient ++ ",0) OR coalesce((SELECT parent FROM sessions WHERE id=" ++ recipient ++ ")=" ++ sender ++ ",0) OR (" ++ assigned_role(sender) ++ "='conductor' AND " ++ descendant(sender,recipient) ++ ") OR " ++ tight_peers(sender,recipient) ++ ")) OR " ++ operator_route(sender,recipient) ++ "))"
 
+# Reader/subject visibility for passive observation, following the message
+# route components. A reader observes itself, an immediate parent or child, a
+# conductor descendant, an explicitly tight Ensemble peer, or the
+# operator/top-level conductor route. Both sides take SQL expressions.
+def observe_scope_expr(reader: String, subject: String) -> String:
+  "(EXISTS(SELECT 1 FROM sessions WHERE id=" ++ reader ++ ") AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ subject ++ ") AND (" ++ reader ++ "=" ++ subject ++ " OR ((" ++ assigned_role(reader) ++ "<>'operator' AND " ++ assigned_role(subject) ++ "<>'operator' AND (coalesce((SELECT parent FROM sessions WHERE id=" ++ reader ++ ")=" ++ subject ++ ",0) OR coalesce((SELECT parent FROM sessions WHERE id=" ++ subject ++ ")=" ++ reader ++ ",0) OR (" ++ assigned_role(reader) ++ "='conductor' AND " ++ descendant(reader,subject) ++ ") OR " ++ tight_peers(reader,subject) ++ ")) OR " ++ operator_route(reader,subject) ++ ")))"
+
+def observe_scope(+reader: String, +session: String) -> String:
+  observe_scope_expr(q(reader),q(session))
+
 def exact_message(+id: String, +sender: String, +recipient: String, +kind: String, +body: String) -> String:
   "EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ " AND sender=" ++ q(sender) ++ " AND recipient=" ++ q(recipient) ++ " AND kind=" ++ q(kind) ++ " AND body=" ++ q(body) ++ ")"
 
@@ -665,6 +677,8 @@ def sql(command: Command) -> String:
     case ContextQueryFile{owner,query,path}: ""
     case ContextResult{query}: ""
     case AttemptCustody{session}: ""
+    case SessionScoped{reader,session}: ""
+    case PlayersScoped{reader}: ""
     case Serve{}: ""
     case OwnerStatus{}: ""
     case Help{}: ""
@@ -676,6 +690,7 @@ def status_sql_observed(obs: String) -> String:
 def sql_observed(command: Command, +obs: String) -> String:
   match command:
     case Players{}: "SELECT " ++ players_json_observed(assigned_role("s.id") ++ "<>'operator'",obs) ++ ";"
+    case PlayersScoped{reader}: "SELECT " ++ players_json_observed(assigned_role("s.id") ++ "<>'operator' AND " ++ observe_scope_expr(q(reader),"s.id"),obs) ++ ";"
     case Orchestra{}: orchestra_sql_observed(obs)
     case PlayerRead{id}: session_result_where_observed("id=" ++ q(id) ++ " AND " ++ assigned_role("sessions.id") ++ "<>'operator'",obs)
     case Session{id}: session_result_where_observed("id=" ++ q(id),obs)
@@ -708,6 +723,7 @@ def parse_verb_id(+verb: String, +id: String) -> Command:
     case "players": match id:
       case "--pretty": Pretty{Players{}}
       case _: Invalid{}
+    case "players-scoped": PlayersScoped{id}
     case "orchestra": match id:
       case "--pretty": Pretty{Orchestra{}}
       case _: Invalid{}
@@ -724,6 +740,7 @@ def parse_verb_id(+verb: String, +id: String) -> Command:
     case "inbox": Inbox{id}
     case "outbox": Outbox{id}
     case "session": Session{id}
+    case "session-scoped": SessionScoped{id,""}
     case "delivery": Delivery{id}
     case "input": InputDetail{id}
     case "attempt-custody": AttemptCustody{id}
@@ -757,6 +774,10 @@ def parse_verb_session_id(+verb: String, +session: String, +id: String) -> Comma
       case _: Invalid{}
     case "session": match id:
       case "--pretty": Pretty{Session{session}}
+      case _: Invalid{}
+    case "session-scoped": SessionScoped{session,id}
+    case "attempt-custody": match id:
+      case "--pretty": Pretty{AttemptCustody{session}}
       case _: Invalid{}
     case "inbox": match id:
       case "--pretty": Pretty{Inbox{session}}

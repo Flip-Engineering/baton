@@ -15,6 +15,7 @@ births: each observation must report its saved generation ended.
 import os
 import select
 import signal
+import struct
 import subprocess
 import sys
 import unittest
@@ -31,7 +32,7 @@ class LiveNative(CustodyFixture):
         native = payload['nativeGeneration']
         self.assertEqual(native['state'], 'alive')
         self.assertEqual(native['readiness'], 'quiet')
-        self.assertEqual(native['registration'], 'registered')
+        self.assertEqual(native['lifetimeRegistration'], 'registered')
         self.assertEqual(native['comparison'], 'matched')
         self.assertEqual(native['sampledBirth'], native['savedBirth'])
         retained = payload['retainedStatus']
@@ -53,7 +54,7 @@ class LiveNative(CustodyFixture):
         payload = self.envelope()
         native = payload['nativeGeneration']
         self.assertEqual(native['state'], 'ended')
-        self.assertEqual(native['registration'], 'already-ended')
+        self.assertEqual(native['lifetimeRegistration'], 'already-ended')
         retained = payload['retainedStatus']
         self.assertTrue(retained['known'])
         self.assertEqual(retained['outcome'], 'known')
@@ -101,6 +102,23 @@ class LiveNative(CustodyFixture):
                              'session=?', ('worker',)).fetchone()
         self.assertEqual(row, ('running', ''))
 
+    def test_unpersisted_receipt_keeps_recorded_task_facts(self):
+        # Recorded task facts do not depend on the terminal receipt: losing
+        # the status bytes after the reap leaves taskCompletion, session
+        # state and inputs identical to the pre-loss snapshot.
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        _child, directory = self.hold()
+        pid = self.birth_pid(directory)
+        self.kill_native(pid, signal.SIGTERM, directory)
+        self.wait_settled_status(directory)
+        before = self.envelope()['recordedExecution']
+        (directory / 'status').unlink()
+        recorded = self.envelope()['recordedExecution']
+        self.assertEqual(recorded['taskCompletion'], before['taskCompletion'])
+        self.assertEqual(recorded['sessionState'], before['sessionState'])
+        self.assertEqual(recorded['inputs'], before['inputs'])
+        self.assertEqual(recorded['inputs'][0]['body'], 'do the work')
+
     def test_signal_death_decodes_without_core(self):
         child, directory = self.hold()
         pid = self.birth_pid(directory)
@@ -115,6 +133,13 @@ class LiveNative(CustodyFixture):
         self.assertIsNone(retained['exitCode'])
         self.assertEqual(retained['signal'], 15)
         self.assertFalse(retained['coreDumped'])
+        custody = payload['custody']
+        # Release needs an explicit release RPC after the exit, so a bare
+        # death leaves release pending and drain unknown rather than
+        # completing either from the wait value alone.
+        self.assertEqual(custody['release'], 'pending')
+        self.assertEqual(custody['drain'], 'unknown')
+        self.assertIsNone(custody['drainSource'])
 
     def test_status_file_beside_a_live_native_conflicts(self):
         child, directory = self.hold()
@@ -138,34 +163,49 @@ class LiveNative(CustodyFixture):
         self.assertEqual(retained['fileRawWait'], 0)
         self.assertEqual(retained['ownerRawWait'], 15)
 
-    def test_swapped_births_end_both_generations(self):
+    def test_reused_pid_shape_ends_the_saved_generation(self):
+        # True PID reuse is the same PID with a different start time. Flipping
+        # the birth stamps while keeping the live PID reproduces exactly that
+        # shape from the retained bytes; the observer must end the saved
+        # generation rather than report the live PID as its own work.
+        _child, directory = self.hold()
+        birth = directory / 'native.birth'
+        saved = birth.read_bytes()
+        pid, first, second = struct.unpack('=i4xQQ', saved)
+        reused = struct.pack('=i4xQQ', pid, first ^ 1, second)
+        try:
+            birth.write_bytes(reused)
+            state = self.envelope()['nativeGeneration']
+            self.assertEqual(state['state'], 'ended')
+            self.assertEqual(state['readiness'], 'saved-generation-ended')
+            self.assertEqual(state['comparison'], 'mismatched')
+        finally:
+            birth.write_bytes(saved)
+        self.assertEqual(self.envelope()['nativeGeneration']['state'], 'alive')
+
+    def test_cross_attempt_birth_copy_is_detected_as_unbound(self):
+        # Copying another live attempt's whole birth tuple points the record
+        # at that other live process, so kernel sampling agrees with it. No
+        # retained witness binds a birth file to its session, and the
+        # envelope reports that link unavailable instead of laundering the
+        # substitution into a qualified generation.
         self.register('worker2')
         _first, first_dir = self.hold(session='worker', attempt='first',
                                       name='retained-first')
         _second, second_dir = self.hold(session='worker2', attempt='second',
                                         name='retained-second')
         first_birth = first_dir / 'native.birth'
-        second_birth = second_dir / 'native.birth'
         saved_first = first_birth.read_bytes()
-        saved_second = second_birth.read_bytes()
         try:
-            first_birth.write_bytes(saved_second)
-            second_birth.write_bytes(saved_first)
-            for session in ('worker', 'worker2'):
-                state = self.envelope(session)['nativeGeneration']
-                self.assertEqual(state['state'], 'ended', session)
-                self.assertEqual(state['readiness'], 'saved-generation-ended',
-                                 session)
-                self.assertEqual(state['comparison'], 'mismatched', session)
-            self.assertNotEqual(
-                self.envelope('worker')['nativeGeneration']['savedBirth'],
-                self.envelope('worker2')['nativeGeneration']['savedBirth'])
+            first_birth.write_bytes((second_dir / 'native.birth').read_bytes())
+            payload = self.envelope('worker')
+            self.assertEqual(
+                payload['nativeGeneration']['sampledState'], 'alive')
+            self.assertEqual(
+                payload['binding']['links']['birthToSession'], 'unavailable')
         finally:
             first_birth.write_bytes(saved_first)
-            second_birth.write_bytes(saved_second)
         self.assertEqual(self.envelope('worker')['nativeGeneration']['state'],
-                         'alive')
-        self.assertEqual(self.envelope('worker2')['nativeGeneration']['state'],
                          'alive')
 
     def test_corrupt_birth_is_a_typed_error_not_an_exit(self):
@@ -184,9 +224,14 @@ class LiveNative(CustodyFixture):
 
 
 class OwnerMatrix(CustodyFixture):
-    def test_absent_owner_is_absent_with_unknown_keeper(self):
+    def absent_payload(self):
+        self.ensure_no_owner()
         self.row()
-        payload = self.envelope()
+        return self.envelope()
+
+    def test_absent_owner_is_absent_with_unknown_keeper(self):
+        # No record file at all: the discovery search finds nothing.
+        payload = self.absent_payload()
         custody = payload['custody']
         self.assertEqual(custody['ownerQuery'], 'absent')
         self.assertEqual(custody['job'], 'unknown')
@@ -196,12 +241,34 @@ class OwnerMatrix(CustodyFixture):
         self.assertIsNone(custody['drainSource'])
         self.assertIsNone(custody['ownerStatusUnavailable'])
 
+    def test_stale_record_with_dead_owner_is_absent(self):
+        # A lingering record whose socket refuses is absence too, distinct
+        # from an answering owner with no registered job.
+        self.row()
+        record = self.owner_record_path()
+        if record.exists():
+            raw = record.read_bytes()
+            if len(raw) == 144:
+                pid = struct.unpack_from('=i', raw, 32)[0]
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.wait_socket_closed()
+        payload = self.envelope()
+        self.assertEqual(payload['custody']['ownerQuery'], 'absent')
+        self.assertEqual(payload['custody']['job'], 'unknown')
+
     def test_restarted_owner_answers_with_job_missing(self):
-        self.hold()
+        _child, directory = self.hold()
         first = self.envelope()
         old_token = first['custody']['ownerToken']
         self.assertEqual(first['custody']['job'], 'registered')
+        worker_pid = self.birth_pid(directory)
         os.kill(self.owner_pid(), signal.SIGKILL)
+        # The orphaned native sees EOF and exits on its own; waiting for its
+        # death keeps the ended assertion deterministic.
+        self.wait_native_dead(worker_pid)
         self.register('worker2')
         self.hold(session='worker2', attempt='second', name='retained-second')
         payload = self.envelope('worker')
@@ -234,6 +301,7 @@ class OwnerMatrix(CustodyFixture):
         self.assertEqual(payload['custody']['job'], 'unknown')
 
     def test_legacy_keeper_liveness_stays_unknown(self):
+        self.ensure_no_owner()
         directory = self.root / 'retained-legacy'
         self.row(directory=directory)
         script = self.root / 'native-legacy.py'
@@ -273,6 +341,7 @@ def _kill(pid):
 
 class StatusGrammar(CustodyFixture):
     def write_status(self, data):
+        self.ensure_no_owner()
         gone = self.root / 'retained-grammar'
         gone.mkdir(exist_ok=True)
         (gone / 'status').write_bytes(data)
@@ -306,6 +375,7 @@ class StatusGrammar(CustodyFixture):
 
     @unittest.skipIf(os.geteuid() == 0, 'unreadable files stay readable for root')
     def test_unreadable_status_is_unreadable(self):
+        self.ensure_no_owner()
         gone = self.root / 'retained-locked'
         gone.mkdir()
         path = gone / 'status'
