@@ -1,0 +1,204 @@
+"""Headless Muse continuation input: admission, delivery and handling stay separate (issue #671).
+
+The supported headless path carries no live steer channel: `muse exec`
+reads its task from the prompt file with stdin closed, and peer messaging
+excludes headless surfaces. Committed guidance waits for the
+same-conversation continuation after native settlement. This suite proves,
+against the real coordinator binary, that guidance admitted while a Muse
+turn is live stays pending with no new native launch, that the settled
+turn's continuation resumes the same native conversation with the complete
+bodies in its prompt, that the carried set is recorded per attempt, and
+that only the recipient-owned ack records handling.
+"""
+import importlib.util
+import json
+import os
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+EXE = ROOT / '.scratch/bend2/baton2'
+
+spec = importlib.util.spec_from_file_location('receive_fixture', pathlib.Path(__file__).with_name('receive.py'))
+receive = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(receive)
+
+# The fixture speaks the Muse adapter's `exec --json` stream with the prompt
+# file as its only input, as the supported headless launch does. Each turn
+# records its prompt and waits for the release level to pass its own index,
+# so the test observes the continuation prompt before handling. It
+# acknowledges prompt markers only after the test creates the ack file, so
+# delivery without handling is an observable state rather than a race.
+MUSE_FIXTURE = '''#!__PYTHON__
+import json,os,pathlib,re,subprocess,sys,time
+EXE=__EXE__
+DB=__DB__
+CALLS=pathlib.Path(__CALLS__)
+RELEASE=pathlib.Path(__RELEASE__)
+ACK=pathlib.Path(__ACK__)
+args=sys.argv[1:]
+assert args[0]=='exec', args
+prompt=pathlib.Path(args[args.index('--prompt-file')+1]).read_text()
+native=args[args.index('--session-id')+1] if '--session-id' in args else 'native-muse-fresh'
+prior=CALLS.read_text().splitlines() if CALLS.exists() else []
+index=len([line for line in prior if line.strip()])
+with CALLS.open('a') as output:
+    output.write(json.dumps({'index':index,'pid':os.getpid(),'args':args,'cwd':os.getcwd(),
+                             'prompt':prompt,'native':native})+chr(10))
+print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'turn.input.user',
+                  'payload':{'kind':'turn_input_user','command_id':'muse-primary'}}),flush=True)
+while True:
+    try:
+        level=int(RELEASE.read_text().strip() or '0')
+    except OSError:
+        level=0
+    if level>index:
+        break
+    time.sleep(0.05)
+if ACK.exists():
+    for ident in re.findall(r'\\[id: (.*?)\\]:',prompt):
+        accepted=subprocess.run([EXE,DB,'ack',ident,'root','muse reviewed this input'],
+                                capture_output=True,text=True)
+        assert accepted.returncode==0, accepted.stderr
+print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'run.terminal.completed',
+                  'payload':{'kind':'run_terminal','terminal':'completed','command_id':'muse-primary',
+                             'text':'Muse reviewed the continuation input.'}}),flush=True)
+'''
+
+
+class MuseHeadlessContinuation(unittest.TestCase):
+    """Guidance admitted mid-turn rides the same-conversation continuation."""
+
+    close_children = receive.Receive.close_children
+    owned_processes = receive.Receive.owned_processes
+
+    def setUp(self):
+        if not EXE.exists():
+            self.skipTest(f'Coordinator not built at {EXE}')
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
+        self.directory = pathlib.Path(self.temp.name)
+        self.children = []
+        self.controls = []
+        self.home = self.directory / 'isolated-home'
+        self.home.mkdir()
+        self.environment = dict(os.environ, HOME=str(self.home))
+        self.environment.pop('BATON2_GIT_REGISTRY', None)
+        self.repo = self.directory / 'repository'
+        self.repo.mkdir()
+        self.checkouts = self.directory / 'checkouts'
+        self.checkouts.mkdir()
+        for argv in (['init', '-q', '-b', 'main'], ['config', 'user.email', 'fixture@example.invalid'],
+                     ['config', 'user.name', 'Muse continuation fixture']):
+            subprocess.run(['git', '-C', str(self.repo), *argv], check=True, capture_output=True,
+                           env=self.environment)
+        (self.repo / 'seed.txt').write_text('seed\n')
+        subprocess.run(['git', '-C', str(self.repo), 'add', 'seed.txt'], check=True,
+                       capture_output=True, env=self.environment)
+        subprocess.run(['git', '-C', str(self.repo), 'commit', '-q', '-m', 'seed'], check=True,
+                       capture_output=True, env=self.environment)
+        self.db = self.directory / 'state.db'
+        self.calls = self.directory / 'muse-calls.jsonl'
+        self.release = self.directory / 'release-level'
+        self.ack = self.directory / 'ack-now'
+        self.log = self.directory / 'root.jsonl'
+        self.native = self.directory / 'muse fixture'
+        self.native.write_text(MUSE_FIXTURE
+                               .replace('__PYTHON__', sys.executable)
+                               .replace('__EXE__', repr(str(EXE)))
+                               .replace('__DB__', repr(str(self.db)))
+                               .replace('__CALLS__', repr(str(self.calls)))
+                               .replace('__RELEASE__', repr(str(self.release)))
+                               .replace('__ACK__', repr(str(self.ack))))
+        self.native.chmod(0o700)
+        self.task = self.directory / 'start-task.txt'
+        self.task.write_text('Start the Muse worker.\n')
+
+    def tearDown(self):
+        self.close_children()
+        self.temp.cleanup()
+
+    def coord(self, *args, ok=True):
+        child = subprocess.run([str(EXE), str(self.db), *map(str, args)], env=self.environment,
+                               text=True, capture_output=True)
+        if ok:
+            self.assertEqual(child.returncode, 0, child.stderr)
+        return child.stdout.strip()
+
+    def calls_made(self):
+        if not self.calls.exists():
+            return []
+        return [json.loads(line) for line in self.calls.read_text().splitlines() if line.strip()]
+
+    def eventually(self, observation, description):
+        deadline = time.time() + 60
+        while True:
+            result = observation()
+            if result:
+                return result
+            self.assertLess(time.time(), deadline, description)
+            time.sleep(0.05)
+
+    def query(self, sql):
+        with sqlite3.connect(self.db) as database:
+            return database.execute(sql).fetchall()
+
+    def carried_inputs(self, message):
+        tables = self.query("SELECT name FROM sqlite_master WHERE name='attempt_inputs'")
+        if not tables:
+            return []
+        return self.query("SELECT attempt, message FROM attempt_inputs WHERE message='%s'" % message)
+
+    def test_live_guidance_waits_for_the_same_conversation_continuation(self):
+        launched = json.loads(self.coord('start', 'root', 'muse', str(self.native), 'muse-model',
+                                         'low', str(self.repo), str(self.log), 'task-1',
+                                         str(self.task)))
+        self.assertEqual(launched['state'], 'launched')
+        self.eventually(lambda: self.calls_made()[:1], 'The Muse turn did not start.')
+
+        # Admission while the turn is live: the row is stored, unhandled, and
+        # starts no new native conversation.
+        self.coord('message', 'g1', 'root', 'root', 'guidance', 'Live correction body.')
+        self.assertEqual(len(self.calls_made()), 1)
+        self.assertIsNone(json.loads(self.coord('delivery', 'g1'))['receipt'])
+        self.assertEqual(self.carried_inputs('g1'), [])
+        admitted = json.loads(self.coord('input', 'g1'))
+        self.assertEqual(admitted['admission']['status'], 'admitted')
+        self.assertEqual(admitted['handling']['status'], 'pending')
+
+        # Settlement drives the continuation in the recorded conversation.
+        self.release.write_text('1\n')
+        second = self.eventually(lambda: self.calls_made()[1:2], 'No continuation turn started.')
+        self.assertEqual(second[0]['args'][second[0]['args'].index('--session-id') + 1],
+                         'native-muse-fresh')
+        self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-muse-fresh')
+        self.assertIn('Live correction body.', second[0]['prompt'])
+
+        # Transport is a recorded fact while handling is still owed: the
+        # carried set names this attempt, and the receipt is still null.
+        attempts = self.query("SELECT directory FROM executions WHERE session='root'")
+        self.assertEqual(len(attempts), 1)
+        rows = self.carried_inputs('g1')
+        self.assertEqual(rows, [(attempts[0][0], 'g1')])
+        self.assertIsNone(json.loads(self.coord('delivery', 'g1'))['receipt'])
+        delivered = json.loads(self.coord('input', 'g1'))
+        self.assertEqual(delivered['handling']['status'], 'pending')
+
+        # Only the recipient-owned ack records handling; the delivery row
+        # survives it as evidence.
+        self.ack.write_text('ack\n')
+        self.release.write_text('2\n')
+        self.eventually(lambda: json.loads(self.coord('delivery', 'g1'))['receipt'] ==
+                        'muse reviewed this input', 'The recipient never acknowledged.')
+        handled = json.loads(self.coord('input', 'g1'))
+        self.assertEqual(handled['handling']['status'], 'acknowledged')
+        self.assertEqual(handled['handling']['receipt'], 'muse reviewed this input')
+        self.assertEqual(self.carried_inputs('g1'), rows)
+
+
+if __name__ == '__main__':
+    unittest.main()

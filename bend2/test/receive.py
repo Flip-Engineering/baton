@@ -70,41 +70,6 @@ while True:
     executable.chmod(0o700)
 
 
-def write_public_queue_muse(directory, calls):
-    executable = pathlib.Path(directory) / 'muse'
-    executable.write_text('#!' + sys.executable + '\n' + r'''
-import json,pathlib,sys
-args = sys.argv[1:]
-assert args[:2] == ['session-message', 'send'], args
-assert '--json' in args, args
-target = args[args.index('--target') + 1]
-body = sys.stdin.read()
-assert body.startswith('Baton input is pending.'), body
-with pathlib.Path(__CALLS__).open('a') as output:
-    output.write(json.dumps({'target': target, 'pointer': body}) + chr(10))
-refuse = pathlib.Path(__DIR__, 'muse-refuse')
-if refuse.exists():
-    sys.stderr.write('fixture peer channel refuses headless target: ' + target + chr(10))
-    raise SystemExit(1)
-print(json.dumps({'ok': True, 'target': target}))
-'''.replace('__CALLS__', repr(str(calls))).replace('__DIR__', repr(str(directory))))
-    executable.chmod(0o700)
-
-
-def install_public_queue_muse(testcase, directory):
-    directory = pathlib.Path(directory)
-    calls = directory / 'public-queue-muse-calls.jsonl'
-    write_public_queue_muse(directory, calls)
-    previous = os.environ.get('PATH')
-    if previous is None:
-        testcase.addCleanup(os.environ.pop, 'PATH', None)
-        os.environ['PATH'] = str(directory)
-    else:
-        testcase.addCleanup(os.environ.__setitem__, 'PATH', previous)
-        os.environ['PATH'] = str(directory) + os.pathsep + previous
-    return calls
-
-
 def install_public_queue_codex(testcase, directory):
     directory = pathlib.Path(directory)
     calls = directory / 'public-queue-calls.jsonl'

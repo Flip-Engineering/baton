@@ -2,7 +2,6 @@ import Base
 import ../coordinator/commands.bend as C
 import ../host/sqlite.bend as DB
 import ../host/process.bend as P
-import ./delivery.bend as Delivery
 
 def relevant(+kind: String, omp: Bool) -> Bool:
   Bool.or(Bool.not(omp),Bool.or(String.eq(kind,"response\n"),
@@ -54,14 +53,6 @@ def drain_pending(+db: String, +player: String, +handle: U32, +cursor: String) -
 
 def awake_pending(db: String, player: String, handle: U32, +cursor: String, woke: Bool) -> IO(String):
   Bool.pick(IO(String),woke,drain_pending(db,player,handle,cursor),IO.pure(String,cursor))
-
-# A commit notice during a live headless Muse attempt carries pending
-# guidance the OMP stdin drain cannot reach: the native stdin stays closed.
-# The Muse inbox queue attempts one peer-message pointer delivery and leaves
-# the forwarding cursor unchanged, so the input stays owed until the
-# recipient's own acknowledgement.
-def awake_pending_muse(+db: String, +player: String, +cursor: String, woke: Bool) -> IO(String):
-  Bool.pick(IO(String),woke,Delivery.muse_live_wake(db,player,cursor),IO.pure(String,cursor))
 
 def terminal_sql(+event: String) -> String:
   "SELECT CASE WHEN " ++ C.terminal(event) ++ " THEN 1 ELSE 0 END;"
