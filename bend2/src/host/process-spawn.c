@@ -1989,6 +1989,34 @@ static int br_owner_reply(BrOwnerControl *control,BrInstanceFrame frame,const vo
 /* Fills the job facts a caller addresses an attempt by: the retained output
    extent, the committed checkpoint offset, the terminal status when it is
    recorded, and whether an observer holds the attempt. */
+/* A status file is one unsigned terminal wait value and an optional LF. */
+static int br_wait_value(unsigned value) {
+  if(value>65535u)return 0;
+  if((value&255u)==0)return 1;
+  unsigned signal=value&127u;
+  return !(value&65280u) && signal>0 && signal<(unsigned)NSIG && signal!=127u;
+}
+static int br_status_fd(int fd,int *value) {
+  unsigned number=0;size_t digits=0;int newline=0;unsigned char byte;
+  for(;;) {
+    ssize_t n=read(fd,&byte,1);
+    if(n<0 && errno==EINTR)continue;
+    if(n<0)return errno;
+    if(!n)break;
+    if(byte=='\n' && digits && !newline){newline=1;continue;}
+    if(newline || byte<'0' || byte>'9' || digits>=5)return EINVAL;
+    number=number*10+(unsigned)(byte-'0');digits++;
+  }
+  if(!digits || !br_wait_value(number))return EINVAL;
+  *value=(int)number;return 0;
+}
+static int br_status_file(const char *directory,int *value) {
+  char *path=br_path(directory,"status");
+  if(!path)return ENOMEM;
+  int fd=open(path,O_RDONLY|O_CLOEXEC);free(path);
+  if(fd<0)return errno;
+  int error=br_status_fd(fd,value);close(fd);return error;
+}
 static void br_owner_state(BrOwner *owner,BrKeeper *keeper,BrOwnerState *state) {
   *state=(BrOwnerState){.owner=owner->token,.epoch=owner->epoch,
     .attempts=br_owner_attempts(owner)};
@@ -2001,14 +2029,13 @@ static void br_owner_state(BrOwner *owner,BrKeeper *keeper,BrOwnerState *state) 
   free(spool);
   uint64_t offset=0;
   if(!br_checkpoint_offset(keeper->directory,&offset))state->checkpoint_offset=offset;
-  char *status=br_path(keeper->directory,"status");
-  FILE *file=status?fopen(status,"r"):NULL;
-  if(file) {
-    int value=0;
-    if(fscanf(file,"%d",&value)==1) {state->status=value;state->status_known=1;}
-    fclose(file);
-  }
-  free(status);
+  state->status=keeper->status;
+  state->status_known=keeper->exited && !keeper->status_unavailable && br_wait_value((unsigned)keeper->status);
+  /* The high bit admits this version of the passive custody facts. */
+  state->reserved=0x80000000u | (keeper->exited?1u:0u) |
+    (keeper->released?2u:0u) | (keeper->ready?4u:0u) |
+    (keeper->status_unavailable?8u:0u) | (keeper->input_closed?16u:0u);
+
 }
 /* The committed-change cursor is durable across owner incarnations, so a
    replacement owner never reports a high-water below the one its predecessor
@@ -3291,7 +3318,9 @@ static int br_instance_socket_for(const char *database,char **socket_out) {
    connecting, so a socket left behind by an earlier owner incarnation is
    refused. When no listener answers and `spawn` is set, the client starts one
    owner and waits for it, so adding a session adds no custody process. */
+static int br_observation_connect(const char *database,BrOwnerRecord *record,int *socket_out);
 static int br_instance_connect(const char *database,int spawn,BrOwnerRecord *record,int *socket_out) {
+  if(!spawn)return br_observation_connect(database,record,socket_out);
   char *canonical=realpath(database,NULL);
   if(!canonical)return errno;
   int socket_fd=-1,started=0,error=0;
@@ -3727,7 +3756,7 @@ static int br_instance_job(BatonProcessCall *call) {
   BrOwnerRecord record={0};
   BrInstanceFrame reply={0};
   BrOwnerState state={0};
-  int owner_known=0,socket_fd=-1,absent=0,malformed=0;
+  int owner_known=0,job_registered=0,socket_fd=-1,absent=0,malformed=0;
   int error=br_instance_connect(call->database,0,&record,&socket_fd);
   /* ENOENT/ECONNREFUSED are a genuinely absent owner; EINVAL is malformed
      owner metadata and stays distinguishable from absence. */
@@ -3743,10 +3772,10 @@ static int br_instance_job(BatonProcessCall *call) {
       /* An answering owner must answer with its own incarnation and a complete
          payload; anything else is a typed error, never silently unknown facts. */
       if(reply.owner!=record.token || reply.epoch!=record.epoch)error=ESTALE;
-      else if(reply.error) {if(reply.error!=ENOENT)error=reply.error;}
+      else if(reply.error) {if(reply.error!=ENOENT)error=reply.error;else owner_known=1;}
       else if(reply.length!=sizeof(state))error=EPROTO;
       else if((error=br_read_all(socket_fd,&state,sizeof(state)))) {}
-      else owner_known=1;
+      else {owner_known=1;job_registered=1;}
     }
   }
   if(socket_fd>=0)close(socket_fd);
@@ -3762,10 +3791,7 @@ static int br_instance_job(BatonProcessCall *call) {
     checkpoint_verified=1;
   if(spool_fd>=0)close(spool_fd);
   free(spool);
-  char *status_path=br_path(directory,"status");
-  FILE *file=status_path?fopen(status_path,"r"):NULL;
-  if(file) {if(fscanf(file,"%d",&status)==1)status_known=1;fclose(file);}
-  free(status_path);
+  status_known=br_status_file(directory,&status)==0;
   if(!spool_bytes && owner_known)spool_bytes=state.spool_bytes;
   if(!checkpoint_verified && owner_known)checkpoint_offset=state.checkpoint_offset;
   if(!status_known && owner_known) {status=state.status;status_known=(int)state.status_known;}
@@ -3773,11 +3799,11 @@ static int br_instance_job(BatonProcessCall *call) {
      owner record (token, epoch, device, inode), so a path replaced after
      the query cannot claim this reply. */
   int database_bound=owner_known;
-  char text[320];
+  char text[768];
   int written=snprintf(text,sizeof(text),
     "{\"attempt\":%llu,\"generation\":%llu,\"spool_bytes\":%llu,\"checkpoint_offset\":%llu,"
     "\"checkpoint_verified\":%s,\"status\":%d,\"status_known\":%s,\"observing\":%s,"
-    "\"owner_known\":%s,\"owner_query\":\"%s\",\"database_dev\":%lld,\"database_ino\":%lld}",
+    "\"owner_known\":%s,\"owner_query\":\"%s\",\"job_registered\":%s,\"database_dev\":%lld,\"database_ino\":%lld}",
     (unsigned long long)(owner_known?state.attempt:0),
     (unsigned long long)(owner_known?state.generation:0),
     (unsigned long long)spool_bytes,(unsigned long long)checkpoint_offset,
@@ -3785,7 +3811,7 @@ static int br_instance_job(BatonProcessCall *call) {
     status_known?"true":"false",
     owner_known&&state.observing?"true":"false",
     owner_known?"true":"false",
-    owner_known?"known":malformed?"malformed":"absent",
+    owner_known?"known":malformed?"malformed":"absent",job_registered?"true":"false",
     database_bound?(long long)record.device:-1LL,
     database_bound?(long long)record.inode:-1LL);
   if(written<0 || (size_t)written>=sizeof(text)) {free(directory);return EOVERFLOW;}
@@ -3886,23 +3912,12 @@ static int br_observe(BatonProcessCall *call) {
            integer parse rejects trailing garbage; an unreadable file is
            reported separately from a genuinely absent one, and a malformed
            or nonterminal value keeps the observation uncertain. */
-        char *path=br_path(call->directory,"status");FILE *file=path?fopen(path,"r"):NULL;int open_errno=errno;free(path);
-        if(!file && open_errno!=ENOENT){state=0;reason="retained status unreadable";}
-        else if(file) {
-          char line_status[32];
-          if(fgets(line_status,sizeof(line_status),file)) {
-            char *end;errno=0;long recorded=strtol(line_status,&end,10);
-            if(errno==ERANGE || recorded<(long)INT_MIN || recorded>(long)INT_MAX)end=line_status;
-            /* The whole file must be exactly this one integer line; any
-               further byte is trailing content and stays malformed. */
-            int trailing=getc(file);
-            if(trailing!=EOF)ungetc(trailing,file);
-            if(end==line_status || (*end!='\n' && *end!='\0') || trailing!=EOF){state=0;reason="retained status malformed";}
-            else if(WIFEXITED((int)recorded))snprintf(status,sizeof(status),"exit %d",WEXITSTATUS((int)recorded));
-            else if(WIFSIGNALED((int)recorded))snprintf(status,sizeof(status),"signal %d",WTERMSIG((int)recorded));
-            else {state=0;reason="retained status malformed";}
-          } else {state=0;reason=ferror(file)?"retained status unreadable":"retained status malformed";}
-          fclose(file);
+        int recorded=0;int status_error=br_status_file(call->directory,&recorded);
+        if(!status_error) {
+          if(WIFEXITED(recorded))snprintf(status,sizeof(status),"exit %d",WEXITSTATUS(recorded));
+          else snprintf(status,sizeof(status),"signal %d",WTERMSIG(recorded));
+        } else if(status_error!=ENOENT) {
+          reason=status_error==EINVAL?"retained status malformed":"retained status unreadable";
         }
       }
     }
@@ -4372,7 +4387,8 @@ static void baton_retained_begin_call(BatonProcessCall *call) {
       call->kind==BP_CONTROL_WRITE?"control_write":call->kind==BP_CONTROL_SIGNAL?"control_signal":
       call->kind==BP_INSTANCE_OWNER?"owner":call->kind==BP_INSTANCE_ADMIT?"admit":
       call->kind==BP_INSTANCE_ATTACH?"instance_attach":call->kind==BP_INSTANCE_ATTACH_OWNED?"instance_attach_owned":
-      call->kind==BP_INSTANCE_SHUTDOWN?"shutdown":call->kind==BP_INSTANCE_RETIRE?"retire":"keeper";
+      call->kind==BP_INSTANCE_SHUTDOWN?"shutdown":call->kind==BP_INSTANCE_RETIRE?"retire":
+      call->kind==BP_INSTANCE_JOB?"job":call->kind==BP_OBSERVE?"observe":"keeper";
     char *socket=NULL;
     int have_socket=call->database && !br_instance_socket_for(call->database,&socket);
     const char *format=have_socket?
@@ -5056,3 +5072,5 @@ static Term baton_session_lock_executable(Env e,Term *f,IoWork *w) {return baton
 static void __attribute__((constructor)) baton_session_lock_use_executable(void) {io_eff(CID_SESSIONLOCK_EXECUTABLE,baton_session_lock_executable,0);}
 #endif
 #endif
+
+#include "custody-read.c"

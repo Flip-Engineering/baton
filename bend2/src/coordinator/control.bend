@@ -6,7 +6,7 @@ import ./knowledge.bend as Knowledge
 import ./delivery.bend as Delivery
 import ../host/sqlite.bend as DB
 import ../host/process.bend as P
-import ./custody-observation.bend as CustodyObs
+import ./attempt-custody.bend as Observation
 import ../host/instance.bend as Custody
 import ../host/text.bend as Text
 import ../host/session-lock.bend as Lock
@@ -319,114 +319,13 @@ def dispatch_turn(+db: String, +player: String, +id: String, +cmd: String, log: 
     checked : String & String <- identity_checked(identity,model)
     IO.try(String,Host.Control.launch(Tx.enc_argv(identity_args([executable,database,"turn",player,id,harness_cmd,model,effort,cwd,path,output,native],model,checked)),database,id))
 
-# --- passive custody observation overlay (issue #712) ----------------------
-#
-# One read-only host probe per recorded running or starting attempt. Each
-# attempt is rechecked against the current session, id, directory and phase
-# before its observation is composed, so a replaced execution never receives
-# another attempt's evidence; a failed probe surfaces as per-row
-# uncertainty. A surviving native keeps its recorded phase regardless of
-# keeper evidence, and no observation settles, retires or rewrites the
-# stored row.
-
-def probe_line(probed: Result<&1,&1,U32 & String,String>) -> IO(String):
-  match probed:
-    case Done{+text}: IO.pure(String,text)
-    case Fail{+error}: IO.pure(String,CustodyObs.probe_failed(error))
-
-# Each overlay entry binds the session and directory it was observed for,
-# so the projection applies an observation only to the exact row it came
-# from; a replaced execution never inherits another row's evidence.
-def observed_entry(presentation: CustodyObs.Presentation, session: String, attempt: String, directory: String, phase: String, evidence: String) -> IO(String):
-  match presentation:
-    case CustodyObs.KeepRecorded{}:
-      # A surviving native keeps its recorded phase and status, and the
-      # reader still sees the positive observation evidence.
-      match CustodyObs.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"session\":\"", CustodyObs.json_string(session), "\",\"directory\":\"", CustodyObs.json_string(directory), "\",\"observedPhase\":\"", CustodyObs.json_string(phase), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
-        case False{}: IO.pure(String,"")
-    case CustodyObs.PresentEnded{+outcome}:
-      match CustodyObs.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"session\":\"", CustodyObs.json_string(session), "\",\"directory\":\"", CustodyObs.json_string(directory), "\",\"observedPhase\":\"", CustodyObs.json_string(phase), "\",\"phase\":\"exited\",\"status\":\"", CustodyObs.json_string(outcome), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
-        case False{}: IO.pure(String,"")
-    case CustodyObs.PresentUncertain{+reason}:
-      match CustodyObs.path_safe(attempt):
-        case True{}: IO.pure(String,String.concat(["\"", CustodyObs.json_string(attempt), "\":{\"session\":\"", CustodyObs.json_string(session), "\",\"directory\":\"", CustodyObs.json_string(directory), "\",\"observedPhase\":\"", CustodyObs.json_string(phase), "\",\"status\":\"", CustodyObs.json_string(reason), "\",\"evidence\":\"", CustodyObs.json_string(evidence), "\"}"]))
-        case False{}: IO.pure(String,"")
-
-def row_unchanged(confirmed: String, +directory: String) -> Bool:
-  String.eq(Tx.trim_nl(confirmed),directory)
-
-# The existing passive owner query: br_instance_connect prohibits spawning,
-# BI_ATTACH reads the keeper facts for this database and directory without
-# adopting or replacing any observer, and the reply binds the owner
-# token/epoch. Its text joins the observation evidence; a failed query is
-# evidence of an unavailable owner, never a custody verdict.
-def owner_evidence(db: String, directory: String) -> IO(String):
-  queried : Result<&1,&1,U32 & String,String> <- Custody.Instance.job(db,directory)
-  match queried:
-    case Done{+state}: IO.pure(String,state)
-    case Fail{+error}: IO.pure(String,CustodyObs.probe_failed(error))
-
-def observed_attempt(db: String, session: String, attempt: String, directory: String, phase: String, evidence: String) -> IO(String):
-  do IO<String>:
-    probed : Result<&1,&1,U32 & String,String> <- P.ProcessChild.observe(directory)
-    line : String <- probe_line(probed)
-    owned : String <- owner_evidence(db,directory)
-    confirmed : String <- IO.try(String,DB.Sql.read(db,"SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
-    owner : CustodyObs.OwnerQuery <- IO.pure(CustodyObs.OwnerQuery,CustodyObs.decode_owner(owned))
-    entry : String <- observed_entry(CustodyObs.decide(CustodyObs.parse(line),owner),session,attempt,directory,phase,String.concat([line, " | owner ", owned]))
-    IO.pure(String,Bool.pick(String,Bool.and(row_unchanged(confirmed,directory),Bool.not(String.is_empty(entry))),entry,""))
-
-def observed_entries(db: String, session: String, lines: List<String>, joined: String) -> IO(String):
-  match lines:
-    case Nil{}: IO.pure(String,joined)
-    case head <> tail:
-      match String.split(head,Char.from_u32(9)):
-        case attempt <> directory <> phase <> Nil{}:
-          do IO<String>:
-            entry : String <- observed_attempt(db,session,attempt,directory,phase,"")
-            observed_entries(db,session,tail,Bool.pick(String,Bool.and(Bool.not(String.is_empty(joined)),Bool.not(String.is_empty(entry))),joined ++ "," ++ entry,Bool.pick(String,String.is_empty(joined),entry,joined)))
-        case other: observed_entries(db,session,tail,joined)
-
-def entries_for(db: String, session: String) -> IO(String):
-  do IO<String>:
-    rows : String <- IO.try(String,DB.Sql.read(db,"SELECT id || char(9) || directory || char(9) || phase FROM executions WHERE session=" ++ C.q(session) ++ " AND phase IN ('running','starting');"))
-    observed_entries(db,session,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
-
-def observed_rows(db: String, session: String) -> IO(String):
-  do IO<String>:
-    entries : String <- entries_for(db,session)
-    IO.pure(String,Bool.pick(String,String.is_empty(entries),"{}","{" ++ entries ++ "}"))
-
-def observed_merges(db: String, lines: List<String>, joined: String) -> IO(String):
-  match lines:
-    case Nil{}: IO.pure(String,joined)
-    case head <> tail:
-      match String.split(head,Char.from_u32(9)):
-        case session <> Nil{}:
-          do IO<String>:
-            own : String <- entries_for(db,session)
-            observed_merges(db,tail,Bool.pick(String,String.is_empty(joined),own,Bool.pick(String,String.is_empty(own),joined,joined ++ "," ++ own)))
-        case other: observed_merges(db,tail,joined)
-
-def observed_json(db: String) -> IO(String):
-  do IO<String>:
-    rows : String <- IO.try(String,DB.Sql.read(db,"SELECT DISTINCT session FROM executions WHERE phase IN ('running','starting');"))
-    entries : String <- observed_merges(db,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
-    IO.pure(String,Bool.pick(String,String.is_empty(entries),"{}","{" ++ entries ++ "}"))
-
-def observed_for(db: String, command: C.Command) -> IO(String):
-  match command:
-    case C.Session{id}: observed_rows(db,id)
-    case C.PlayerRead{id}: observed_rows(db,id)
-    case C.Players{}: observed_json(db)
-    case C.Orchestra{}: observed_json(db)
-    case other: IO.pure(String,"{}")
+# Public reads use one bound observation and final projection effect.
+def read_observed(+db: String, +command: C.Command) -> IO(String):
+  Observation.read_command(db,command)
 
 def status_pretty(+db: String) -> IO(String):
   do IO<String>:
-    saved : String <- IO.try(String,Store.read(db,C.Status{}))
+    saved : String <- read_observed(db,C.Status{})
     IO.try(String,DB.Sql.query(":memory:","SELECT baton_json_pretty(json(" ++ C.q(Tx.trim_nl(saved)) ++ "));"))
 
 def pretty_saved(db: String, saved: String, empty: Bool) -> IO(String):
@@ -446,8 +345,7 @@ def read_snapshot(db: String, command: C.Command) -> IO(String):
     case C.KnowledgeScopeDetail{reader,scope,subject,id}: Knowledge.detail_value(db,reader,scope,subject,id)
     case other:
       do IO<String>:
-        observations : String <- observed_for(db,other)
-        IO.try(String,Store.read_observed(db,other,observations))
+        read_observed(db,other)
 
 def pretty(+db: String, command: C.Command) -> IO(String):
   do IO<String>:

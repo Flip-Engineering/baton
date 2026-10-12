@@ -1,44 +1,24 @@
-# Public read of one session's recorded execution and its passive host job
-# reference. The host response is retained as a complete JSON object. Read
-# failures retain their host or database code and text through IO.try.
 import Base
 import ../coordinator/commands.bend as C
-import ../host/instance.bend as Custody
-import ../host/sqlite.bend as DB
-import ../git/text.bend as Tx
+import ../host/instance.bend as Host
 
-def snapshot_sql(session: String) -> String:
-  "SELECT json_object('session',s.id,'execution',json_object('attempt',e.id,'mode',e.mode,'phase',e.phase,'status',e.status,'directory',e.directory,'qualification','recorded')) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ";"
+# Columns are read structurally by the host. JSON encodes complete stored facts;
+# text columns bind the session route and full execution tuple through projection.
+def selection(condition: String) -> String:
+  "SELECT s.id,e.id,e.mode,e.directory,e.phase,e.status,s.native,s.harness,s.model,s.effort,s.endpoint,s.workspace,s.parent,s.branch,s.base,json_object('session',s.id,'nativeConversation',s.native,'attempt',e.id,'mode',e.mode,'directory',e.directory,'phase',e.phase,'status',e.status,'taskCompletion'," ++ C.task_state_sql("s.id") ++ ",'sessionState'," ++ C.session_state_sql("s.id") ++ ",'inputs',(SELECT coalesce(json_group_array(json_object('id',m.id,'sender',m.sender,'recipient',m.recipient,'kind',m.kind,'body',m.body,'receipt',m.receipt)),json('[]')) FROM messages m WHERE m.recipient=s.id)) FROM sessions s JOIN executions e ON e.session=s.id WHERE " ++ condition ++ " ORDER BY s.id;"
 
-def recorded_directory(db: String, snapshot: String) -> IO(String):
-  do IO<String>:
-    path : String <- IO.try(String,DB.Sql.read(db,"SELECT json_extract(" ++ C.q(snapshot) ++ ",'$.execution.directory');"))
-    IO.pure(String,Tx.trim_nl(path))
+def scope(command: C.Command) -> String:
+  match command:
+    case C.Session{id}: "s.id=" ++ C.q(id)
+    case C.PlayerRead{id}: "s.id=" ++ C.q(id) ++ " AND " ++ C.assigned_role("s.id") ++ "<>'operator'"
+    case C.Players{}: C.assigned_role("s.id") ++ "<>'operator'"
+    case C.Orchestra{}: "1"
+    case C.Status{}: "1"
+    case C.AttemptCustody{session}: "s.id=" ++ C.q(session)
+    case other: "0"
 
-def render_sql(snapshot: String, body: String) -> String:
-  "WITH payload(meta,raw) AS (VALUES(" ++ C.q(snapshot) ++ "," ++ C.q(body) ++ ")) SELECT json_patch(json(meta),CASE WHEN json_valid(raw) THEN json_object('jobRead','read','job',json(raw)) ELSE json_object('jobRead','corrupt','jobRaw',raw) END) FROM payload;"
+def read_command(+db: String, +command: C.Command) -> IO(String):
+  IO.try(String,Host.Instance.observe(db,selection(scope(command)),C.sql_observed(command,"")))
 
-def render(db: String, snapshot: String, body: String) -> IO(String):
-  do IO<String>:
-    answer : String <- IO.try(String,DB.Sql.read(db,render_sql(snapshot,body)))
-    IO.pure(String,Tx.trim_nl(answer))
-
-def read_host(+db: String, snapshot: String, directory: String) -> IO(String):
-  do IO<String>:
-    body : String <- IO.try(String,Custody.Instance.job(db,directory))
-    render(db,snapshot,body)
-
-def read_recorded_case(+db: String, +snapshot: String, empty: Bool) -> IO(String):
-  match empty:
-    case True{}: IO.die(String,1,"No recorded execution for this session.")
-    case False{}: do IO<String>:
-      directory : String <- recorded_directory(db,snapshot)
-      read_host(db,snapshot,directory)
-
-def read_recorded(+db: String, +snapshot: String) -> IO(String):
-  read_recorded_case(db,snapshot,String.is_empty(snapshot))
-
-def read(+db: String, session: String) -> IO(String):
-  do IO<String>:
-    snapshot : String <- IO.try(String,DB.Sql.read(db,snapshot_sql(session)))
-    read_recorded(db,Tx.trim_nl(snapshot))
+def read(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,String>):
+  Host.Instance.observe(db,selection("s.id=" ++ C.q(session)),"SELECT baton_observation(s.id,e.id) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ";")

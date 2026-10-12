@@ -115,12 +115,6 @@ def commit(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, St
 def read(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
   DB.Sql.read(db,C.sql(command))
 
-# Reads a command with a passive custody observation overlay (issue #712).
-# The overlay is bound as one quoted JSON literal; surfaces without an
-# observed projection ignore it and read exactly as before.
-def read_observed(db: String, command: C.Command, observations: String) -> IO(Result<&1, &1, U32 & String, String>):
-  DB.Sql.read(db,C.sql_observed(command,C.q(observations)))
-
 def apply(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     result : Result<&1,&1,U32 & String,String> <- commit(db,command)

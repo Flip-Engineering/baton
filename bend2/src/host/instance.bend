@@ -159,3 +159,9 @@ def Instance.admit(database: String, directory: String, argv: String, cwd: Strin
     case Some{value_lock}: do IO<Result<&1,&1,U32 & String,P.RetainedStart>>:
       result : Result<&1,&1,U32 & String,Maybe<U32> & String> <- Instance.admit_start(database,directory,argv,cwd,stderr,initial,keep_stdin,value_lock,recovery_argv)
       IO.pure(Result<&1,&1,U32 & String,P.RetainedStart>,Instance.started(result))
+
+# Holds a read-only database connection and observation descriptors through the
+# selected rows' final identity checks and public projection. Each host stage
+# produces typed JSON facts; lifecycle evidence never passes through text parsing.
+def Instance.observe(database: String, selection: String, projection: String) -> IO(Result<&1,&1,U32 & String,String>):
+  import "./process-spawn.c"
