@@ -83,6 +83,23 @@ def parse_fields(fields: List<String>, observation: CustodyObservation) -> Custo
 def parse(line: String) -> CustodyObservation:
   parse_fields(String.split(line, Char.from_u32(59)), Observed{"", "", "", ""})
 
+# A structural text containment check over verified string primitives, used
+# to consume the structured owner-state facts the passive query reports.
+def starts_with(s: String, prefix: String) -> Bool:
+  match prefix:
+    case SNil{}: True{}
+    case SCon{ph, ptail}:
+      match s:
+        case SNil{}: False{}
+        case SCon{sh, stail}:
+          Bool.and(Char.is_eq(sh,ph),starts_with(stail,ptail))
+
+def has_text(s: String, needle: String) -> Bool:
+  match s:
+    case SNil{}: False{}
+    case SCon{+h, tail}:
+      Bool.or(starts_with(s,needle),has_text(tail,needle))
+
 # The presentation decision. A generation-validated surviving native keeps
 # the recorded row untouched even without keeper evidence. An ended native
 # presents the retained status when one exists; without a status and with a
@@ -90,7 +107,11 @@ def parse(line: String) -> CustodyObservation:
 # stays with that keeper; without a control file the ended-unknown outcome
 # presents. Everything else presents an explicit uncertainty beside the
 # recorded phase.
-def decide(observation: CustodyObservation) -> Presentation:
+# The composed decision: the directory probe supplies the native facts and
+# the passive owner query supplies a live-owner fact. An answering owner
+# that reports observing retains settlement; a control file alone only says
+# keeper custody is possible; otherwise the ended-unknown outcome presents.
+def decide_with_owner(observation: CustodyObservation, owner_observing: Bool) -> Presentation:
   match observation:
     case Observed{+native, +status, keeper, +reason}:
       match native:
@@ -98,7 +119,10 @@ def decide(observation: CustodyObservation) -> Presentation:
         case "ended":
           match String.is_empty(status):
             case True{}:
-              Bool.pick(Presentation, String.eq(keeper, "file-present"), PresentUncertain{"native ended; keeper custody possible"}, PresentEnded{"unknown (native ended; exit status not retained)"})
+              match owner_observing:
+                case True{}: PresentUncertain{"native ended, owner retains custody"}
+                case False{}:
+                  Bool.pick(Presentation, String.eq(keeper, "file-present"), PresentUncertain{"native ended; keeper custody possible"}, PresentEnded{"unknown (native ended; exit status not retained)"})
             case False{}: PresentEnded{status}
         case other:
           Bool.pick(Presentation, String.is_empty(reason), PresentUncertain{"custody state unreported"}, PresentUncertain{"custody uncertain: " ++ reason})

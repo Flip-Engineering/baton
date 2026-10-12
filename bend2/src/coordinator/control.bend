@@ -371,7 +371,8 @@ def observed_attempt(db: String, session: String, attempt: String, directory: St
     line : String <- probe_line(probed)
     owned : String <- owner_evidence(db,directory)
     confirmed : String <- IO.try(String,DB.Sql.read(db,"SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
-    entry : String <- observed_entry(CustodyObs.decide(CustodyObs.parse(line)),attempt,String.concat([line, " | owner ", owned]))
+    owner_observing : Bool <- IO.pure(Bool,Bool.and(CustodyObs.has_text(owned,"\"owner_known\":true"),CustodyObs.has_text(owned,"\"observing\":true")))
+    entry : String <- observed_entry(CustodyObs.decide_with_owner(CustodyObs.parse(line),owner_observing),attempt,String.concat([line, " | owner ", owned]))
     IO.pure(String,Bool.pick(String,Bool.and(row_unchanged(confirmed,directory),Bool.not(String.is_empty(entry))),entry,""))
 
 def observed_entries(db: String, session: String, lines: List<String>, joined: String) -> IO(String):
