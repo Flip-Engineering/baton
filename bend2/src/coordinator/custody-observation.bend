@@ -92,65 +92,109 @@ type OwnerQuery is Data:
   OwnerMalformed{}
   OwnerQueryFailed{reason: String}
 
-# Typed decode of the owner query text. Keys compare as the exact quoted
-# JSON token; a quoted value is the exact text between its quotes and any
-# content after the closing quote is malformed; an unquoted value compares
-# as true or false. Punctuation is never stripped blindly: a mismatched or
-# malformed field reports OwnerQueryFailed with its exact reason.
-def quoted(text: String) -> String:
-  String.concat(["\"", text, "\""])
-
-def split_pair(head: String) -> (String & String):
-  match String.split(head, Char.from_u32(58)):
-    case key <> rest: (key, join_colon(rest))
-    case other: ("", "")
-
-def quoted_value(raw: String) -> String:
-  match String.split(raw, Char.from_u32(34)):
-    case before <> inside <> after <> Nil{}: inside
-    case other: ""
-
-def trailing_clean(raw: String) -> Bool:
-  match String.split(raw, Char.from_u32(34)):
-    case before <> inside <> after <> Nil{}: String.is_empty(after)
-    case other: False{}
-
-def json_field(parts: List<String>, name: String) -> String:
+def join_colon(parts: List<String>) -> String:
   match parts:
     case Nil{}: ""
     case head <> tail:
-      (key, raw)=split_pair(head)
-      match String.eq(key, quoted(name)):
-        case True{}: Bool.pick(String, String.is_empty(raw), "", raw)
-        case False{}: json_field(tail, name)
+      match tail:
+        case Nil{}: head
+        case other: String.concat([head, ":", join_colon(tail)])
 
-def owner_query_text(parts: List<String>) -> String:
-  match json_field(parts, "owner_query"):
-    case raw:
-      match String.is_empty(raw):
-        case True{}: ""
-        case False{}:
-          match String.split(raw, Char.from_u32(34)):
-            case before <> inside <> after <> Nil{}: inside
+# Structural decode of the owner query object. The text must be one JSON
+# object: it starts with '{', ends with '}', and each field is a quoted key,
+# a colon, and either a quoted value with no inner quote or the bare tokens
+# true/false or digits. The opening brace is required structure on the
+# first key, never stripped blindly. Duplicate keys and any other shape are
+# a typed failure; observing accepts only true or false.
+def unquoted_value(raw: String) -> Bool:
+  match String.split(raw, Char.from_u32(34)):
+    case before <> inside <> after <> Nil{}:
+      Bool.and(String.is_empty(before), Bool.or(String.eq(after,""), Bool.eq(after,"}")))
+    case other: False{}
+
+def digits_only(s: String) -> Bool:
+  match s:
+    case SNil{}: True{}
+    case SCon{+h, tail}: Bool.and(Char.is_digit(h),digits_only(tail))
+
+def value_tail(raw: String) -> Bool:
+  Bool.or(Bool.eq(raw,""), Bool.eq(raw,"}"))
+
+def field_key(head: String) -> String:
+  match String.split(head, Char.from_u32(58)):
+    case key <> rest: key
+    case other: ""
+
+def key_is_quoted_name(key: String, name: String) -> Bool:
+  Bool.or(String.eq(key, quoted(name)), String.eq(key, String.concat(["{", quoted(name)])))
+
+def find_field(parts: List<String>, name: String) -> String:
+  match parts:
+    case Nil{}: ""
+    case head <> tail:
+      match key_is_quoted_name(field_key(head), name):
+        case True{}:
+          match String.split(head, Char.from_u32(58)):
+            case key <> rest: join_colon(rest)
             case other: ""
+        case False{}: find_field(tail, name)
 
-def observing_text(parts: List<String>) -> String:
-  json_field(parts, "observing")
+def count_field(parts: List<String>, name: String) -> U32:
+  match parts:
+    case Nil{}: 0
+    case head <> tail:
+      match key_is_quoted_name(field_key(head), name):
+        case True{}: U32.add(count_field(tail,name),1)
+        case False{}: count_field(tail,name)
+
+def object_shape(state: String) -> Bool:
+  match state:
+    case SNil{}: False{}
+    case SCon{+h, tail}:
+      Bool.and(Char.is_eq(h,Char.from_u32(123)),Bool.and(Bool.not(String.is_empty(tail)),last_is_brace(tail)))
+
+def last_is_brace(s: String) -> Bool:
+  match s:
+    case SNil{}: False{}
+    case SCon{+h, Nil{}}: Char.is_eq(h,Char.from_u32(125))
+    case SCon{+h, tail}: last_is_brace(tail)
 
 def decode_owner_known(parts: List<String>) -> OwnerQuery:
-  match owner_query_text(parts):
-    case "known": OwnerKnown{String.eq(observing_text(parts), "true")}
-    case "absent": OwnerAbsent{}
-    case "malformed": OwnerMalformed{}
-    case other:
-      match String.is_empty(other):
-        case True{}: OwnerQueryFailed{"owner query unreported"}
-        case False{}: OwnerQueryFailed{"owner query reported: " ++ other}
+  match count_field(parts,"owner_query"):
+    case 0: OwnerQueryFailed{"owner query key missing"}
+    case 1:
+      match owner_value(parts):
+        case "known":
+          match count_field(parts,"observing"):
+            case 1:
+              match observing_value(parts):
+                case "true": OwnerKnown{True{}}
+                case "false": OwnerKnown{False{}}
+                case other: OwnerQueryFailed{"observing is not a boolean"}
+            case other: OwnerQueryFailed{"observing key missing or duplicated"}
+        case "absent": OwnerAbsent{}
+        case "malformed": OwnerMalformed{}
+        case other: OwnerQueryFailed{"owner query value malformed"}
+    case other: OwnerQueryFailed{"owner query key duplicated"}
+
+and owner_value(parts: List<String>) -> String:
+  find_quoted(find_field(parts,"owner_query"))
+
+and observing_value(parts: List<String>) -> String:
+  find_field(parts,"observing")
+
+def find_quoted(raw: String) -> String:
+  match String.split(raw, Char.from_u32(34)):
+    case before <> inside <> after <> Nil{}: Bool.pick(String,Bool.and(String.is_empty(before),value_tail(after)),inside,"")
+    case other: ""
 
 def decode_owner(state: String) -> OwnerQuery:
   match String.is_empty(state):
     case True{}: OwnerQueryFailed{"owner query returned no state"}
-    case False{}: decode_owner_known(String.split(state, Char.from_u32(44)))
+    case False{}:
+      match object_shape(state):
+        case False{}: OwnerQueryFailed{"owner state is not one object"}
+        case True{}: decode_owner_known(String.split(state, Char.from_u32(44)))
 
 # The composed decision: the directory probe supplies the native facts and
 # the typed owner query supplies the custody facts. An answering owner

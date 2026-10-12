@@ -549,17 +549,7 @@ def execution_object(obs: String, session_expr: String) -> String:
 # inherits another row evidence. Overrides are NULL-safe: an overlay entry
 # without a phase or status keeps the recorded value, and qualification and
 # evidence sit behind the same fence.
-def observed_fence(obs: String, session_expr: String) -> String:
-  String.concat(["json_extract(", obs, ",'$."' || id || '".directory')=directory AND json_extract(", obs, ",'$."' || id || '".session')=", session_expr, " AND json_extract(", obs, ",'$."' || id || '".observedPhase')=phase"])
 
-def execution_object(obs: String, session_expr: String) -> String:
-  String.concat([
-    "json_object('attempt',id,'mode',mode,",
-    "'phase',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN json_extract(", obs, ",'$."' || id || '".phase') END,phase),",
-    "'status',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN json_extract(", obs, ",'$."' || id || '".status') END,status),",
-    "'recordedPhase',phase,'recordedStatus',status,",
-    "'qualification',CASE WHEN ", observed_fence(obs,session_expr), " THEN 'observed' ELSE 'recorded' END,",
-    "'evidence',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN json_extract(", obs, ",'$."' || id || '".evidence') END,''))"])
 
 def players_json_observed(condition: String, obs: String) -> String:
   "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',s.id,'kind'," ++ session_kind("s.id") ++ ",'role'," ++ public_role("s.id") ++ ",'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'observedHarness',s.observed_harness,'observedModel',s.observed_model,'observedEffort',s.observed_effort,'execution',(SELECT " ++ execution_object(obs,"s.id") ++ " FROM executions WHERE session=s.id),'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ") AS item FROM sessions s WHERE " ++ condition ++ " ORDER BY s.id))"

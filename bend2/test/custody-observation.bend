@@ -75,10 +75,8 @@ def checks() -> IO(Unit):
     decodedmalformed : Unit <- check("decode-owner-malformed",decode_malformed_result("{\"owner_query\":\"malformed\"}"))
     decodedempty : Unit <- check("decode-owner-empty-fails-typed",decode_failed_result(""))
     decodedmalformedvalue : Unit <- check("decode-owner-malformed-query-value",decode_other_result("{\"owner_query\":42}"))
-    decodedduplicate : Unit <- check("decode-owner-duplicate-key-takes-first",decode_absent_result("{\"owner_query\":\"absent\",\"owner_query\":\"known\"}"))
-    decodedbadbool : Unit <- check("decode-owner-unquoted-owner-known-is-known-not-observing",match Custody.decode_owner("{\"owner_known\":true,\"observing\":maybe,\"owner_query\":\"known\"}"):
-      case Custody.OwnerKnown{+observing}: Bool.not(observing)
-      case other: False{})
+    decodedduplicate : Unit <- check("decode-owner-duplicate-key-fails-typed",decode_other_result("{\"owner_query\":\"absent\",\"owner_query\":\"known\"}"))
+    decodedbadbool : Unit <- check("decode-owner-nonboolean-observing-fails-typed",decode_other_result("{\"owner_known\":true,\"observing\":maybe,\"owner_query\":\"known\"}"))
     decodedquoted : Unit <- check("decode-owner-quoted-escape-value-reports-typed",decode_other_result("{\"owner_query\":\"abs\"ent\"}"))
     IO.print("custody-observation-ok\n")
 
