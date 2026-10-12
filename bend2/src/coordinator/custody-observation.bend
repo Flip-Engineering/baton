@@ -85,7 +85,13 @@ def decide(observation: CustodyObservation) -> Presentation:
       match native:
         case "alive": KeepRecorded{}
         case "ended":
-          Bool.pick(Presentation, String.is_empty(status), PresentEnded{"unknown (native ended; exit status not retained)"}, PresentEnded{status})
+          match String.is_empty(status):
+            case True{}:
+              # An ended native with no retained status and a live keeper
+              # leaves settlement to that keeper; only a lost keeper with no
+              # retained terminal presents the ended-unknown outcome.
+              Bool.pick(Presentation, String.eq(keeper, "present"), PresentUncertain{"native ended; keeper custody retained"}, PresentEnded{"unknown (native ended; exit status not retained)"})
+            case False{}: PresentEnded{status}
         case other:
           Bool.pick(Presentation, String.is_empty(reason), PresentUncertain{"custody state unreported"}, PresentUncertain{"custody uncertain: " ++ reason})
 
