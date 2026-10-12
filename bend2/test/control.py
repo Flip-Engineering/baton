@@ -1650,6 +1650,46 @@ else:
                 shutdown_fixture_owner(self)
                 self.settle_fixtures()
 
+    def test_isolated_configure_from_codex_to_muse_keeps_receive_argv_and_native(self):
+        # Isolated configure boundary from the retained current-Control
+        # observation: a same-route configure returned an empty endpoint and
+        # the fixture then waited in accept. This case begins with codex,
+        # configures to muse over the route the suite already uses, and
+        # checks the exact receive argv and the saved native identity before
+        # accept, so an empty endpoint is observed at its source.
+        self.root()
+        session = 'configure-codex-to-muse'
+        assignment = self.recruit(session, 'codex')
+        native = 'saved-' + session
+        self.call('connect', session, native, '')
+        message = session + '-owed'
+        body = 'Configure boundary input pending before the route change.'
+        self.call('message', message, 'root', session, 'task', body)
+        self.assertEqual(self.call('session', session)['endpoint'], '')
+        log = self.directory / (session + '.jsonl')
+        configured = self.call('configure', session, 'muse', session, 'low',
+                               self.fixture, log, 'muse', session, 'low')
+        expected = [str(EXE.resolve()), str(self.db.resolve()), 'receive',
+                    session, str(self.fixture.resolve()), '', '', '',
+                    str(log.resolve())]
+        self.assertEqual(configured['endpoint'], expected)
+        self.assertEqual(self.call('session', session)['endpointArgv'], expected)
+        self.assertEqual(self.call('player', session)['native'], native)
+        stream, start = self.accept(session)
+        self.assertEqual(start['resume'], native)
+        self.assertEqual(start['native'], native)
+        self.assertEqual(start['cwd'], assignment['workspace'])
+        self.assertIn('[id: ' + message + ']', start['prompt'])
+        self.assertIn(body, start['prompt'])
+        self.finish(stream, 'The configured route completed the owed input.')
+        self.exited(session)
+        self.assertEqual(self.call('delivery', message)['receipt'],
+                         'fixture-native-reviewed')
+        self.assertEqual(self.call('session', session)['native'], native)
+        self.assertEqual(len(self.call('turns', session)), 1)
+        shutdown_fixture_owner(self)
+        self.settle_fixtures()
+
     def test_completed_turn_replay_repairs_an_absent_receiver_and_delivers_pending_input(self):
         self.root()
         assignment = self.recruit('legacy-muse', 'muse')
