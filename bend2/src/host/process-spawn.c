@@ -3786,8 +3786,8 @@ static int br_instance_job(BatonProcessCall *call) {
     owner_known&&state.observing?"true":"false",
     owner_known?"true":"false",
     owner_known?"known":malformed?"malformed":"absent",
-    database_bound?(long long)database_info.st_dev:-1LL,
-    database_bound?(long long)database_info.st_ino:-1LL);
+    database_bound?(long long)record.device:-1LL,
+    database_bound?(long long)record.inode:-1LL);
   if(written<0 || (size_t)written>=sizeof(text)) {free(directory);return EOVERFLOW;}
   call->text=malloc((size_t)written+1);
   if(!call->text) {free(directory);return ENOMEM;}
@@ -3873,8 +3873,9 @@ static int br_observe(BatonProcessCall *call) {
         int ready;
         do {ready=poll(&sample,1,0);} while(ready<0 && errno==EINTR);
         if(ready<0) {state=0;reason="lifetime poll failed";}
-        else if(sample.revents&(POLLIN|POLLHUP)) {state=2;reason="exited unreaped, status not yet recorded";}
+        else if(sample.revents&POLLNVAL) {state=0;reason="lifetime descriptor invalid";}
         else if(sample.revents&POLLERR) {state=0;reason="lifetime descriptor error";}
+        else if(sample.revents&(POLLIN|POLLHUP)) {state=2;reason="lifetime event, generation ended, status not yet recorded";}
         else {state=1;reason="sampled alive, exit not yet observed";}
         close(fd);
       }
