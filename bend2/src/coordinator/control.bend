@@ -357,7 +357,7 @@ def observed_attempt(db: String, session: String, attempt: String, directory: St
   do IO<String>:
     probed : Result<&1,&1,U32 & String,String> <- P.ProcessChild.observe(directory)
     line : String <- probe_line(probed)
-    confirmed : String <- IO.try(String,DB.Sql.query(db,"SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
+    confirmed : String <- IO.try(String,DB.Sql.read(db,"SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
     entry : String <- observed_entry(Custody.decide(Custody.parse(line)),attempt,line)
     IO.pure(String,Bool.pick(String,Bool.and(row_unchanged(confirmed,directory),Bool.not(String.is_empty(entry))),entry,""))
 
@@ -374,7 +374,7 @@ def observed_entries(db: String, session: String, lines: List<String>, joined: S
 
 def entries_for(db: String, session: String) -> IO(String):
   do IO<String>:
-    rows : String <- IO.try(String,DB.Sql.query(db,"SELECT id || char(9) || directory FROM executions WHERE session=" ++ C.q(session) ++ " AND phase IN ('running','starting');"))
+    rows : String <- IO.try(String,DB.Sql.read(db,"SELECT id || char(9) || directory FROM executions WHERE session=" ++ C.q(session) ++ " AND phase IN ('running','starting');"))
     observed_entries(db,session,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
 
 def observed_rows(db: String, session: String) -> IO(String):
@@ -395,7 +395,7 @@ def observed_merges(db: String, lines: List<String>, joined: String) -> IO(Strin
 
 def observed_json(db: String) -> IO(String):
   do IO<String>:
-    rows : String <- IO.try(String,DB.Sql.query(db,"SELECT DISTINCT session FROM executions WHERE phase IN ('running','starting');"))
+    rows : String <- IO.try(String,DB.Sql.read(db,"SELECT DISTINCT session FROM executions WHERE phase IN ('running','starting');"))
     entries : String <- observed_merges(db,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
     IO.pure(String,Bool.pick(String,String.is_empty(entries),"{}","{" ++ entries ++ "}"))
 

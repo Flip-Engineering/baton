@@ -3852,20 +3852,27 @@ static int br_observe(BatonProcessCall *call) {
       if(fd<0 && !ended)return errno;
       if(fd>=0) {
         BrBirth current;int current_error=br_birth(saved.pid,&current);
-        if(current_error==0 && br_same_birth(saved,current)){close(fd);state=1;reason="";}
+        if(current_error==0 && br_same_birth(saved,current)) {close(fd);state=1;reason="sampled alive; exit not yet observed";}
         else{close(fd);if(current_error&&current_error!=ESRCH)return current_error;state=2;reason="exit status not retained";}
       } else {state=2;reason="exit status not retained";}
       if(state==2) {
-        /* The file stores the raw waitpid encoding; malformed or absent
-           status stays empty and the reason keeps the evidence honest. */
-        char *path=br_path(call->directory,"status");FILE *file=path?fopen(path,"r"):NULL;free(path);
-        int recorded=0;
-        if(file && fscanf(file,"%d",&recorded)==1) {
-          if(WIFEXITED(recorded))snprintf(status,sizeof(status),"exit %d",WEXITSTATUS(recorded));
-          else if(WIFSIGNALED(recorded))snprintf(status,sizeof(status),"signal %d",WTERMSIG(recorded));
-          else {state=0;reason="retained status malformed";}
+        /* The file stores the raw waitpid encoding. A strict full-line
+           integer parse rejects trailing garbage; an unreadable file is
+           reported separately from a genuinely absent one, and a malformed
+           or nonterminal value keeps the observation uncertain. */
+        char *path=br_path(call->directory,"status");FILE *file=path?fopen(path,"r"):NULL;int open_errno=errno;free(path);
+        if(!file && open_errno!=ENOENT){state=0;reason="retained status unreadable";}
+        else if(file) {
+          char line_status[32];
+          if(fgets(line_status,sizeof(line_status),file)) {
+            char *end;errno=0;long recorded=strtol(line_status,&end,10);
+            if(errno || end==line_status || (*end!='\n' && *end!='\0')){state=0;reason="retained status malformed";}
+            else if(WIFEXITED((int)recorded))snprintf(status,sizeof(status),"exit %d",WEXITSTATUS((int)recorded));
+            else if(WIFSIGNALED((int)recorded))snprintf(status,sizeof(status),"signal %d",WTERMSIG((int)recorded));
+            else {state=0;reason="retained status malformed";}
+          } else if(ferror(file)){state=0;reason="retained status unreadable";}
+          fclose(file);
         }
-        if(file)fclose(file);
       }
     }
   }

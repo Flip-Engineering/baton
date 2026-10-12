@@ -21,7 +21,7 @@ class CustodyObservation(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix='custody-observation-')
         self.db = os.path.join(self.root, 'orchestra.db')
-        exe = os.environ.get('BATON2_EXE', 'baton2')
+        exe = os.environ.get('BATON2_EXE', str(pathlib.Path(__file__).resolve().parents[2] / '.scratch/bend2/baton2'))
         self.exe = [exe, self.db]
         subprocess.run(self.exe + ['attach', 'observer-seat', 'omp',
                                    'native-observation-test', '["unused"]'],
