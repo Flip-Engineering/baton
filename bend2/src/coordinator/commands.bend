@@ -44,6 +44,7 @@ type Command is Data:
   Session{id: String}
   Delivery{id: String}
   InputDetail{id: String}
+  AttemptCustody{session: String}
   DeliveryBatch{input: String}
   DeliveryBatchFile{path: String}
   Pending{}
@@ -700,6 +701,7 @@ def sql(command: Command) -> String:
     case ContextInstall{module_id,source}: ""
     case ContextQueryFile{owner,query,path}: ""
     case ContextResult{query}: ""
+    case AttemptCustody{session}: ""
     case Serve{}: ""
     case OwnerStatus{}: ""
     case Help{}: ""
@@ -747,6 +749,7 @@ def parse_verb_id(+verb: String, +id: String) -> Command:
     case "session": Session{id}
     case "delivery": Delivery{id}
     case "input": InputDetail{id}
+    case "attempt-custody": AttemptCustody{id}
     case "delivery-batch": DeliveryBatch{id}
     case "delivery-batch-file": DeliveryBatchFile{id}
     case "worktree": Worktree{id}

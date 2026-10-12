@@ -17,6 +17,7 @@ import ../context/native.bend as ContextNative
 import ../context/native-runtime.bend as ContextRuntime
 import ./ui-view.bend as UiView
 import ./control.bend as Control
+import ./attempt-custody.bend as AttemptCustody
 import ./wake.bend as Wake
 import ./message-batch.bend as MessageBatch
 import ../host/text.bend as T
@@ -97,6 +98,10 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
     case C.RoleRead{session}: read_command(db,C.RoleRead{session})
     case C.EnsembleRead{id}: read_command(db,C.EnsembleRead{id})
     case C.Session{id}: read_command(db,C.Session{id})
+    case C.AttemptCustody{session}:
+      do IO<Unit>:
+        answer : String <- IO.try(String,AttemptCustody.read(db,session))
+        print_result(answer)
     case C.Delivery{id}: read_command(db,C.Delivery{id})
     case C.InputDetail{id}: read_command(db,C.InputDetail{id})
     case C.DeliveryBatch{input}: MessageBatch.read_text(db,input)

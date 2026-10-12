@@ -31,8 +31,14 @@ class AttemptCustodyRead(unittest.TestCase):
             [EXE, self.db, 'attach', 'observer-seat', 'omp',
              'native-observation-test', '["unused"]'],
             check=True, capture_output=True)
+        # Valid public actors: a registered parent conductor sends the task
+        # to the registered observer session over the ordinary message route.
         subprocess.run(
-            [EXE, self.db, 'message', 'task-1', 'native-instance-conductor',
+            [EXE, self.db, 'attach', 'conductor-seat', 'codex',
+             'native-observation-conductor', '["unused"]'],
+            check=True, capture_output=True)
+        subprocess.run(
+            [EXE, self.db, 'message', 'task-1', 'conductor-seat',
              'observer-seat', 'task', 'do the work'],
             check=True, capture_output=True)
 
