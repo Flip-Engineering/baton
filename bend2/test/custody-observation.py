@@ -24,7 +24,7 @@ class CustodyObservation(unittest.TestCase):
         exe = os.environ.get('BATON2_EXE', 'baton2')
         self.exe = [exe, self.db]
         subprocess.run(self.exe + ['attach', 'observer-seat', 'omp',
-                                   'native-observation-test', 'endpoint:unused'],
+                                   'native-observation-test', '["unused"]'],
                        check=True, capture_output=True)
 
     def record_execution(self, session, directory, phase='running', status=''):
@@ -46,7 +46,13 @@ class CustodyObservation(unittest.TestCase):
     def surface(self, command, session):
         out = subprocess.run(self.exe + command, check=True,
                              capture_output=True, text=True)
-        items = json.loads(out.stdout)
+        payload = json.loads(out.stdout)
+        if command[0] == 'orchestra':
+            items = payload['players']
+        elif command[0] in ('session', 'player'):
+            items = [payload]
+        else:
+            items = payload
         for item in items:
             if item['id'] == session:
                 return item['execution']

@@ -3828,8 +3828,9 @@ static int br_instance_retire(BatonProcessCall *call) {
    uncertain, and a generation-validated native end does not by itself prove
    that keeper or owner drain custody ended. The result line reports the
    evidence as native=alive|ended|uncertain, the retained status text when
-   one exists, keeper=present|absent|unknown for the control file, and a
-   reason for every non-live outcome. */
+   one exists, keeper=file-present|absent|unknown for the control
+   file; file existence alone proves no live keeper, and a reason is
+   reported for every non-live outcome. */
 static int br_observe(BatonProcessCall *call) {
   char line[192];char status[32]="";const char *reason="native birth absent";
   int state=0; /* 0 uncertain, 1 alive, 2 ended */
@@ -3841,7 +3842,7 @@ static int br_observe(BatonProcessCall *call) {
   else if(!present) {
     char *root=br_path(call->directory,"");
     int directory_absent=root?(stat(root,&st)<0&&errno==ENOENT):0;free(root);
-    if(directory_absent){reason="retained directory absent; native generation unobserved";keeper="absent";}
+    if(directory_absent){reason="retained directory absent, native generation unobserved";keeper="absent";}
     else if(br_exists(call->directory,"launch"))reason="starting before birth";
   } else {
     BrBirth saved;int error=br_read_file(call->directory,"native.birth",&saved,sizeof(saved));
@@ -3855,14 +3856,20 @@ static int br_observe(BatonProcessCall *call) {
         else{close(fd);if(current_error&&current_error!=ESRCH)return current_error;state=2;reason="exit status not retained";}
       } else {state=2;reason="exit status not retained";}
       if(state==2) {
+        /* The file stores the raw waitpid encoding; malformed or absent
+           status stays empty and the reason keeps the evidence honest. */
         char *path=br_path(call->directory,"status");FILE *file=path?fopen(path,"r"):NULL;free(path);
         int recorded=0;
-        if(file && fscanf(file,"%d",&recorded)==1)snprintf(status,sizeof(status),"exit %d",recorded);
+        if(file && fscanf(file,"%d",&recorded)==1) {
+          if(WIFEXITED(recorded))snprintf(status,sizeof(status),"exit %d",WEXITSTATUS(recorded));
+          else if(WIFSIGNALED(recorded))snprintf(status,sizeof(status),"signal %d",WTERMSIG(recorded));
+          else {state=0;reason="retained status malformed";}
+        }
         if(file)fclose(file);
       }
     }
   }
-  if(!strcmp(keeper,"unknown") && br_exists(call->directory,"control"))keeper="present";
+  if(!strcmp(keeper,"unknown") && br_exists(call->directory,"control"))keeper="file-present";
   const char *name=state==1?"alive":state==2?"ended":"uncertain";
   int n=snprintf(line,sizeof(line),"native=%s;status=%s;keeper=%s;reason=%s",name,status,keeper,reason);
   if(n<0||(size_t)n>=sizeof(line))return EOVERFLOW;
@@ -4365,6 +4372,7 @@ static void baton_process_call(IoWork *w) {
   if(call->kind==BP_INSTANCE_UNSUBSCRIBE) { br_instance_unsubscribe_call(call);return; }
   if(call->kind==BP_INSTANCE_PUBLISH) { br_instance_publish_call(call);return; }
   if(call->kind==BP_RETAIN || call->kind==BP_ATTACH || call->kind==BP_ATTACH_OWNED || call->kind==BP_RECOVERY || call->kind==BP_OBSERVE || call->kind==BP_KEEPER || call->kind==BP_CONTROL_WRITE || call->kind==BP_CONTROL_SIGNAL ||
+     call->kind==BP_INSTANCE_OWNER || call->kind==BP_INSTANCE_ADMIT || call->kind==BP_INSTANCE_ATTACH || call->kind==BP_INSTANCE_ATTACH_OWNED ||
      call->kind==BP_INSTANCE_PREPARE || call->kind==BP_INSTANCE_PREPARE_WITH_FILE ||
      call->kind==BP_INSTANCE_SHUTDOWN || call->kind==BP_INSTANCE_RETIRE ||
      call->kind==BP_RETAIN_WITH_FILE || call->kind==BP_INSTANCE_ADMIT_WITH_FILE) {

@@ -321,54 +321,86 @@ def dispatch_turn(+db: String, +player: String, +id: String, +cmd: String, log: 
 # --- passive custody observation overlay (issue #712) ----------------------
 #
 # One read-only host probe per recorded running or starting attempt. Each
-# attempt is rechecked against the current row before its observation is
-# composed, so a replaced execution never receives another attempt's
-# evidence; a failed probe surfaces as per-row uncertainty. A surviving
-# native keeps its recorded phase regardless of keeper presence, and no
-# observation settles, retires or rewrites the stored row.
+# attempt is rechecked against the current session, id, directory and phase
+# before its observation is composed, so a replaced execution never receives
+# another attempt's evidence; a failed probe surfaces as per-row
+# uncertainty. A surviving native keeps its recorded phase regardless of
+# keeper evidence, and no observation settles, retires or rewrites the
+# stored row.
 
-def observed_for(db: String, command: C.Command) -> IO(String):
-  match command:
-    case C.Players{}: observed_json(db)
-    case C.Orchestra{}: observed_json(db)
-    case C.PlayerRead{id}: observed_json(db)
-    case C.Session{id}: observed_json(db)
-    case other: IO.pure(String,"{}")
+def probe_line(probed: Result<&1,&1,U32 & String,String>) -> IO(String):
+  match probed:
+    case Done{+text}: IO.pure(String,text)
+    case Fail{+error}: IO.pure(String,Custody.probe_failed(error))
 
-def observed_entry(presentation: Custody.Presentation, attempt: String) -> String:
+def observed_entry(presentation: Custody.Presentation, attempt: String, evidence: String) -> IO(String):
   match presentation:
-    case Custody.KeepRecorded{}: ""
-    case Custody.PresentEnded{+outcome}: String.concat(["\"", attempt, "\":{\"phase\":\"exited\",\"status\":\"", outcome, "\"}"])
-    case Custody.PresentUncertain{+reason}: String.concat(["\"", attempt, "\":{\"status\":\"", reason, "\"}"])
+    case Custody.KeepRecorded{}: IO.pure(String,"")
+    case Custody.PresentEnded{+outcome}:
+      match Custody.path_safe(attempt):
+        case True{}: IO.pure(String,String.concat(["\"", Custody.json_string(attempt), "\":{\"phase\":\"exited\",\"status\":\"", Custody.json_string(outcome), "\",\"evidence\":\"", Custody.json_string(evidence), "\"}"]))
+        case False{}: IO.pure(String,"")
+    case Custody.PresentUncertain{+reason}:
+      match Custody.path_safe(attempt):
+        case True{}: IO.pure(String,String.concat(["\"", Custody.json_string(attempt), "\":{\"status\":\"", Custody.json_string(reason), "\",\"evidence\":\"", Custody.json_string(evidence), "\"}"]))
+        case False{}: IO.pure(String,"")
 
-def observed_attempt(db: String, attempt: String, directory: String) -> IO(String):
+def row_unchanged(confirmed: String, +directory: String) -> Bool:
+  String.eq(Tx.trim_nl(confirmed),directory)
+
+def observed_attempt(db: String, session: String, attempt: String, directory: String, evidence: String) -> IO(String):
   do IO<String>:
     probed : Result<&1,&1,U32 & String,String> <- P.ProcessChild.observe(directory)
-    line : String <- match probed:
-      case Done{+text}: IO.pure(String,text)
-      case Fail{+error}: IO.pure(String,Custody.probe_failed(error))
-    confirmed : String <- IO.try(String,DB.Sql.query(db,"SELECT directory FROM executions WHERE id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
-    fence : Bool <- String.eq(Tx.trim_nl(confirmed),directory)
-    entry : String <- observed_entry(Custody.decide(Custody.parse(line)),attempt)
-    IO.pure(String,Bool.pick(String,Bool.and(fence,Bool.not(String.is_empty(entry))),entry,""))
+    line : String <- probe_line(probed)
+    confirmed : String <- IO.try(String,DB.Sql.query(db,"SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND phase IN ('running','starting');"))
+    entry : String <- observed_entry(Custody.decide(Custody.parse(line)),attempt,line)
+    IO.pure(String,Bool.pick(String,Bool.and(row_unchanged(confirmed,directory),Bool.not(String.is_empty(entry))),entry,""))
 
-def observed_entries(db: String, lines: List<String>, joined: String) -> IO(String):
+def observed_entries(db: String, session: String, lines: List<String>, joined: String) -> IO(String):
   match lines:
     case Nil{}: IO.pure(String,joined)
     case head <> tail:
       match String.split(head,Char.from_u32(9)):
         case attempt <> directory <> Nil{}:
           do IO<String>:
-            entry : String <- observed_attempt(db,attempt,directory)
-            observed_entries(db,tail,Bool.pick(String,Bool.and(Bool.not(String.is_empty(joined)),Bool.not(String.is_empty(entry))),joined ++ "," ++ entry,Bool.pick(String,String.is_empty(joined),entry,joined)))
-        case other: observed_entries(db,tail,joined)
+            entry : String <- observed_attempt(db,session,attempt,directory,"")
+            observed_entries(db,session,tail,Bool.pick(String,Bool.and(Bool.not(String.is_empty(joined)),Bool.not(String.is_empty(entry))),joined ++ "," ++ entry,Bool.pick(String,String.is_empty(joined),entry,joined)))
+        case other: observed_entries(db,session,tail,joined)
+
+def entries_for(db: String, session: String) -> IO(String):
+  do IO<String>:
+    rows : String <- IO.try(String,DB.Sql.query(db,"SELECT id || char(9) || directory FROM executions WHERE session=" ++ C.q(session) ++ " AND phase IN ('running','starting');"))
+    observed_entries(db,session,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
+
+def observed_rows(db: String, session: String) -> IO(String):
+  do IO<String>:
+    entries : String <- entries_for(db,session)
+    IO.pure(String,Bool.pick(String,String.is_empty(entries),"{}","{" ++ entries ++ "}"))
+
+def observed_merges(db: String, lines: List<String>, joined: String) -> IO(String):
+  match lines:
+    case Nil{}: IO.pure(String,joined)
+    case head <> tail:
+      match String.split(head,Char.from_u32(9)):
+        case session <> Nil{}:
+          do IO<String>:
+            own : String <- entries_for(db,session)
+            observed_merges(db,tail,Bool.pick(String,String.is_empty(joined),own,Bool.pick(String,String.is_empty(own),joined,joined ++ "," ++ own)))
+        case other: observed_merges(db,tail,joined)
 
 def observed_json(db: String) -> IO(String):
   do IO<String>:
-    rows : String <- IO.try(String,DB.Sql.query(db,"SELECT id || char(9) || directory FROM executions WHERE phase IN ('running','starting');"))
-    entries : String <- observed_entries(db,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
+    rows : String <- IO.try(String,DB.Sql.query(db,"SELECT DISTINCT session FROM executions WHERE phase IN ('running','starting');"))
+    entries : String <- observed_merges(db,String.split(Tx.trim_nl(rows),Char.from_u32(10)),"")
     IO.pure(String,Bool.pick(String,String.is_empty(entries),"{}","{" ++ entries ++ "}"))
 
+def observed_for(db: String, command: C.Command) -> IO(String):
+  match command:
+    case C.Session{id}: observed_rows(db,id)
+    case C.PlayerRead{id}: observed_rows(db,id)
+    case C.Players{}: observed_json(db)
+    case C.Orchestra{}: observed_json(db)
+    case other: IO.pure(String,"{}")
 
 def status_pretty(+db: String) -> IO(String):
   do IO<String>:
