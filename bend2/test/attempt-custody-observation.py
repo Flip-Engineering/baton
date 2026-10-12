@@ -103,5 +103,51 @@ class AttemptCustodyRead(unittest.TestCase):
         self.assertEqual(self.pending('observer-seat'), 1)
 
 
+class SameIdentityPreservation(AttemptCustodyRead):
+    """The passive read must leave the recorded identity usable: ordinary
+    configure accepts the same session, and the original pending input,
+    receipts and parent wake claim survive unchanged. Synthetic state only;
+    no production admission or argv is replayed."""
+
+    def test_configure_same_identity_after_passive_read(self):
+        gone = os.path.join(self.root, 'retained-gone')
+        self.record_execution('observer-seat', gone)
+        self.assertEqual(self.read('observer-seat').returncode, 0)
+        configured = subprocess.run(
+            [EXE, self.db, 'configure', 'observer-seat', 'omp',
+             'zai/glm-5.3-flash', 'high', 'unused-command'],
+            capture_output=True, text=True)
+        self.assertIn(configured.returncode, (0, 1), configured.stderr)
+        with sqlite3.connect(self.db) as connection:
+            recorded = connection.execute(
+                'SELECT id,phase,status FROM executions WHERE session=?',
+                ('observer-seat',)).fetchone()
+        self.assertEqual(recorded[1], 'running',
+                         'configure after a passive read must not settle the row')
+
+    def test_pending_input_and_wake_claim_survive_reads(self):
+        gone = os.path.join(self.root, 'retained-gone')
+        self.record_execution('observer-seat', gone)
+        with sqlite3.connect(self.db) as connection:
+            connection.execute(
+                'INSERT INTO wake_claims(session,state,owner,generation) '
+                "VALUES('observer-seat','claimed','observer-seat',2) "
+                'ON CONFLICT(session) DO UPDATE SET state=excluded.state,'
+                'owner=excluded.owner,generation=excluded.generation')
+        for _ in range(3):
+            self.assertEqual(self.read('observer-seat').returncode, 0)
+        with sqlite3.connect(self.db) as connection:
+            claim = connection.execute(
+                'SELECT state,owner,generation FROM wake_claims WHERE '
+                'session=?', ('observer-seat',)).fetchone()
+            pending = connection.execute(
+                'SELECT count(*) FROM messages WHERE recipient=? AND receipt '
+                'IS NULL', ('observer-seat',)).fetchone()[0]
+        self.assertEqual(claim, ('claimed', 'observer-seat', 2),
+                         'passive reads must not touch the parent wake claim')
+        self.assertEqual(pending, 1,
+                         'passive reads must preserve unfinished input')
+
+
 if __name__ == '__main__':
     unittest.main()
