@@ -42,6 +42,11 @@ def decode_malformed_result(state: String) -> Bool:
     case Custody.OwnerMalformed{}: True{}
     case other: False{}
 
+def decode_other_result(state: String) -> Bool:
+  match Custody.decode_owner(state):
+    case Custody.OwnerQueryFailed{+reason}: Bool.not(String.eq(reason,""))
+    case other: False{}
+
 def decode_failed_result(state: String) -> Bool:
   match Custody.decode_owner(state):
     case Custody.OwnerQueryFailed{+reason}: String.eq(reason,"owner query returned no state")
@@ -65,10 +70,16 @@ def checks() -> IO(Unit):
     malformedstatus : Unit <- uncertain_with("malformed-retained-status-stays-uncertain",Custody.decide(Custody.parse("native=uncertain;status=;keeper=unknown;reason=retained status malformed"),Custody.OwnerAbsent{}),"custody uncertain: retained status malformed")
     failed : Unit <- uncertain_with("failed-probe-stays-uncertain",Custody.decide(Custody.parse(Custody.probe_failed((13,"Permission denied"))),Custody.OwnerAbsent{}),"custody uncertain: observation failed: 13 Permission denied")
     equaled : Unit <- uncertain_with("reason-with-equals-keeps-text",Custody.decide(Custody.parse("native=uncertain;status=;keeper=unknown;reason=observation failed: 5 Input/output error=x"),Custody.OwnerAbsent{}),"custody uncertain: observation failed: 5 Input/output error=x")
-    decodedknown : Unit <- check("decode-owner-known",decode_known_result("{\"attempt\":7,\"generation\":2,\"observing\":true,\"owner_known\":true,\"owner_query\":\"known\"}"))
+    decodedknown : Unit <- check("decode-owner-production-shaped-known",decode_known_result("{\"attempt\":7,\"generation\":2,\"spool_bytes\":0,\"checkpoint_offset\":0,\"checkpoint_verified\":false,\"status\":0,\"status_known\":false,\"observing\":true,\"owner_known\":true,\"owner_query\":\"known\",\"database_dev\":16777234,\"database_ino\":998877}"))
     decodedabsent : Unit <- check("decode-owner-absent",decode_absent_result("{\"owner_query\":\"absent\"}"))
     decodedmalformed : Unit <- check("decode-owner-malformed",decode_malformed_result("{\"owner_query\":\"malformed\"}"))
     decodedempty : Unit <- check("decode-owner-empty-fails-typed",decode_failed_result(""))
+    decodedmalformedvalue : Unit <- check("decode-owner-malformed-query-value",decode_other_result("{\"owner_query\":42}"))
+    decodedduplicate : Unit <- check("decode-owner-duplicate-key-takes-first",decode_absent_result("{\"owner_query\":\"absent\",\"owner_query\":\"known\"}"))
+    decodedbadbool : Unit <- check("decode-owner-unquoted-owner-known-is-known-not-observing",match Custody.decode_owner("{\"owner_known\":true,\"observing\":maybe,\"owner_query\":\"known\"}"):
+      case Custody.OwnerKnown{+observing}: Bool.not(observing)
+      case other: False{})
+    decodedquoted : Unit <- check("decode-owner-quoted-escape-value-reports-typed",decode_other_result("{\"owner_query\":\"abs\"ent\"}"))
     IO.print("custody-observation-ok\n")
 
 def main() -> IO(Unit):

@@ -92,30 +92,54 @@ type OwnerQuery is Data:
   OwnerMalformed{}
   OwnerQueryFailed{reason: String}
 
-# Structural field decode over the owner query text: each field is
-# name:value on a comma boundary; values are true/false or a quoted word.
-def join_colon(parts: List<String>) -> String:
-  match parts:
-    case Nil{}: ""
-    case head <> tail:
-      match tail:
-        case Nil{}: head
-        case other: String.concat([head, ":", join_colon(tail)])
+# Typed decode of the owner query text. Keys compare as the exact quoted
+# JSON token; a quoted value is the exact text between its quotes and any
+# content after the closing quote is malformed; an unquoted value compares
+# as true or false. Punctuation is never stripped blindly: a mismatched or
+# malformed field reports OwnerQueryFailed with its exact reason.
+def quoted(text: String) -> String:
+  String.concat(["\"", text, "\""])
 
-def json_value(parts: List<String>, name: String) -> String:
+def split_pair(head: String) -> (String & String):
+  match String.split(head, Char.from_u32(58)):
+    case key <> rest: (key, join_colon(rest))
+    case other: ("", "")
+
+def quoted_value(raw: String) -> String:
+  match String.split(raw, Char.from_u32(34)):
+    case before <> inside <> after <> Nil{}: inside
+    case other: ""
+
+def trailing_clean(raw: String) -> Bool:
+  match String.split(raw, Char.from_u32(34)):
+    case before <> inside <> after <> Nil{}: String.is_empty(after)
+    case other: False{}
+
+def json_field(parts: List<String>, name: String) -> String:
   match parts:
     case Nil{}: ""
     case head <> tail:
-      match String.split(head, Char.from_u32(58)):
-        case key <> rest:
-          match String.eq(key, name):
-            case True{}: join_colon(rest)
-            case False{}: json_value(tail, name)
-        case other: json_value(tail, name)
+      (key, raw)=split_pair(head)
+      match String.eq(key, quoted(name)):
+        case True{}: Bool.pick(String, String.is_empty(raw), "", raw)
+        case False{}: json_field(tail, name)
+
+def owner_query_text(parts: List<String>) -> String:
+  match json_field(parts, "owner_query"):
+    case raw:
+      match String.is_empty(raw):
+        case True{}: ""
+        case False{}:
+          match String.split(raw, Char.from_u32(34)):
+            case before <> inside <> after <> Nil{}: inside
+            case other: ""
+
+def observing_text(parts: List<String>) -> String:
+  json_field(parts, "observing")
 
 def decode_owner_known(parts: List<String>) -> OwnerQuery:
-  match json_value(parts, "owner_query"):
-    case "known": OwnerKnown{String.eq(json_value(parts, "observing"), "true")}
+  match owner_query_text(parts):
+    case "known": OwnerKnown{String.eq(observing_text(parts), "true")}
     case "absent": OwnerAbsent{}
     case "malformed": OwnerMalformed{}
     case other:
