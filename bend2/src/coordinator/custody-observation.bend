@@ -49,7 +49,10 @@ def path_safe(s: String) -> Bool:
 def join_value(parts: List<String>) -> String:
   match parts:
     case Nil{}: ""
-    case head <> tail: String.concat([head, "=", join_value(tail)])
+    case head <> tail:
+      match tail:
+        case Nil{}: head
+        case other: String.concat([head, "=", join_value(tail)])
 
 def field_value(fields: List<String>, name: String) -> String:
   match fields:
@@ -109,7 +112,7 @@ def join_colon(parts: List<String>) -> String:
 def unquoted_value(raw: String) -> Bool:
   match String.split(raw, Char.from_u32(34)):
     case before <> inside <> after <> Nil{}:
-      Bool.and(String.is_empty(before), Bool.or(String.eq(after,""), Bool.eq(after,"}")))
+      Bool.and(String.is_empty(before), Bool.or(String.eq(after,""), String.eq(after,"}")))
     case other: False{}
 
 def digits_only(s: String) -> Bool:
@@ -124,6 +127,9 @@ def field_key(head: String) -> String:
   match String.split(head, Char.from_u32(58)):
     case key <> rest: key
     case other: ""
+
+def quoted(text: String) -> String:
+  String.concat(["\"", text, "\""])
 
 def key_is_quoted_name(key: String, name: String) -> Bool:
   Bool.or(String.eq(key, quoted(name)), String.eq(key, String.concat(["{", quoted(name)])))
@@ -156,7 +162,7 @@ def object_shape(state: String) -> Bool:
 def last_is_brace(s: String) -> Bool:
   match s:
     case SNil{}: False{}
-    case SCon{+h, Nil{}}: Char.is_eq(h,Char.from_u32(125))
+    case SCon{+h, +tail}: Bool.and(String.is_empty(tail),Char.is_eq(h,Char.from_u32(125)))
     case SCon{+h, tail}: last_is_brace(tail)
 
 def decode_owner_known(parts: List<String>) -> OwnerQuery:

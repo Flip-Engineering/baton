@@ -533,16 +533,20 @@ def orchestra_sql() -> String:
 # without a phase or status keeps the recorded value, and qualification and
 # evidence sit behind the same fence.
 def observed_fence(obs: String, session_expr: String) -> String:
-  String.concat(["json_extract(", obs, ",'$."' || id || '".directory')=directory AND json_extract(", obs, ",'$."' || id || '".session')=", session_expr, " AND json_extract(", obs, ",'$."' || id || '".observedPhase')=phase"])
+  String.concat([
+    "EXISTS(SELECT 1 FROM json_each(", obs, ") o WHERE o.key=id AND ",
+    "json_extract(o.value,'$.directory')=directory AND ",
+    "json_extract(o.value,'$.session')=", session_expr, " AND ",
+    "json_extract(o.value,'$.observedPhase')=phase)"])
 
 def execution_object(obs: String, session_expr: String) -> String:
   String.concat([
     "json_object('attempt',id,'mode',mode,",
-    "'phase',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN json_extract(", obs, ",'$."' || id || '".phase') END,phase),",
-    "'status',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN json_extract(", obs, ",'$."' || id || '".status') END,status),",
+    "'phase',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.phase') FROM json_each(", obs, ") o WHERE o.key=id) END,phase),",
+    "'status',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.status') FROM json_each(", obs, ") o WHERE o.key=id) END,status),",
     "'recordedPhase',phase,'recordedStatus',status,",
     "'qualification',CASE WHEN ", observed_fence(obs,session_expr), " THEN 'observed' ELSE 'recorded' END,",
-    "'evidence',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN json_extract(", obs, ",'$."' || id || '".evidence') END,''))"])
+    "'evidence',coalesce(CASE WHEN ", observed_fence(obs,session_expr), " THEN (SELECT json_extract(o.value,'$.evidence') FROM json_each(", obs, ") o WHERE o.key=id) END,''))"])
 
 # The shared observed execution object. The observation applies only under
 # the full fence: the row's directory, session and the phase captured at
