@@ -469,6 +469,9 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     } else if (message.params?.threadId === threadId && message.method === 'thread/status/changed' &&
       message.params.status.type !== 'active') events.push({ method: message.method, params: message.params });
   };
+  const historyFailures = [];
+  const turnReportOperations = new Map();
+  const pendingTurnReports = new Set();
   const retainTurn = async turnId => {
     const { turn, result } = await terminalTurn(proxy, threadId, turnId);
     const reportId = 'codex-managed:' + session + ':' + turn.id;
@@ -499,6 +502,28 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     if (observationFailure) await notifyFailure(observationFailure);
     return boundary;
   };
+  const ownTurnReport = turnId => {
+    if (turnReportOperations.has(turnId)) return turnReportOperations.get(turnId);
+    let operation;
+    operation = retainTurn(turnId).then(
+      boundary => ({ boundary }),
+      error => {
+        historyFailures.push(error);
+        record({ type: 'codexInboxTerminalNotificationRefused', session, threadId, turnId,
+          reportId: 'codex-managed:' + session + ':' + turnId,
+          cause: String(error.stack || error) });
+        return { error };
+      },
+    );
+    turnReportOperations.set(turnId, operation);
+    pendingTurnReports.add(operation);
+    operation.then(() => {
+      pendingTurnReports.delete(operation);
+      if (turnReportOperations.get(turnId) === operation) turnReportOperations.delete(turnId);
+      events.push({ turnReportReconciled: turnId });
+    });
+    return operation;
+  };
   const reconcileHistory = async () => {
     let cursor, failures = [];
     do {
@@ -507,8 +532,8 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       const page = await proxy.rpc('thread/turns/list', params);
       for (const turn of page.data || []) {
         if (['completed', 'failed', 'interrupted'].includes(turn.status)) {
-          try { await retainTurn(turn.id); }
-          catch (error) { failures.push({ turnId: turn.id, error: String(error.stack || error) }); }
+          const outcome = await ownTurnReport(turn.id);
+          if (outcome.error) failures.push({ turnId: turn.id, error: String(outcome.error.stack || outcome.error) });
         }
       }
       cursor = page.nextCursor;
@@ -519,18 +544,41 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
   let failure;
   const attemptedInputs = new Map();
   const reportedUncertain = new Set();
-  const historyFailures = [];
   const pendingFailureNotices = new Set();
   const failureNoticeFailures = [];
   const historyCause = () => new Error('Managed Codex turn history has unnotified outcomes: ' +
     JSON.stringify(historyFailures.map(error => String(error.stack || error))));
+  let historyReconciliation;
+  const startHistoryReconciliation = () => {
+    if (historyReconciliation) return historyReconciliation;
+    let operation;
+    operation = reconcileHistory().catch(error => {
+      historyFailures.push(error);
+      record({ type: 'codexInboxHistoryReconciliationRefused', session, threadId,
+        cause: String(error.stack || error) });
+    }).finally(() => {
+      if (historyReconciliation === operation) historyReconciliation = null;
+      events.push({ historyReconciled: true });
+    });
+    historyReconciliation = operation;
+    return operation;
+  };
+  const settleHistoryReconciliation = async () => {
+    while (historyReconciliation) await historyReconciliation;
+  };
+  const settleTurnReports = async () => {
+    while (pendingTurnReports.size) await Promise.all([...pendingTurnReports]);
+  };
   const ownFailureNotice = error => {
     let operation;
     operation = notifyFailure(error).catch(noticeError => {
       failureNoticeFailures.push(noticeError);
       record({ type: 'codexInboxFailureNoticeRefused', session, threadId,
         cause: String(noticeError.stack || noticeError) });
-    }).finally(() => pendingFailureNotices.delete(operation));
+    }).finally(() => {
+      pendingFailureNotices.delete(operation);
+      events.push({ failureNoticeSettled: true });
+    });
     pendingFailureNotices.add(operation);
   };
   const settleFailureNotices = async () => {
@@ -548,14 +596,23 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       attempted.status === 'admitted' && attempted.turnId === turn.id);
     for (const [key, attempted] of matching)
       attemptedInputs.set(key, { ...attempted, status: 'settled' });
-    const after = await readCommittedInbox(inbox, events, session, threadId);
+    let after, readFailure;
+    try { after = await readCommittedInbox(inbox, events, session, threadId); }
+    catch (error) { readFailure = error; }
+    const terminalSettles = turn.status === 'completed' || recoverableTurn(turn);
     for (const [key, attempted] of matching) {
-      const stillOwed = after.inputIds.some(id => attempted.ids.includes(id));
-      if (!stillOwed || turn.status === 'completed' || recoverableTurn(turn)) {
+      const stillOwed = after?.inputIds.some(id => attempted.ids.includes(id));
+      if (terminalSettles || (after && !stillOwed)) {
         attemptedInputs.delete(key);
         if (stillOwed) record({ type: 'codexInboxSettledInputStillOwed', session, threadId,
           turnId: turn.id, messageIds: attempted.ids, reportId });
       }
+    }
+    if (readFailure) {
+      record({ type: 'codexInboxTerminalSettlementReadRefused', session, threadId,
+        turnId: turn.id, reportId, settledKnownAdmission: terminalSettles,
+        cause: String(readFailure.stack || readFailure) });
+      throw readFailure;
     }
   };
   const admitOwed = async row => {
@@ -599,17 +656,8 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     if (row.stopped) return;
     await proxy.rpc('thread/resume', { threadId });
     record({ type: 'codexInboxSubscribed', session, threadId });
-    try { await reconcileHistory(); }
-    catch (error) {
-      historyFailures.push(error);
-      record({ type: 'codexInboxHistoryReconciliationRefused', session, threadId,
-        cause: String(error.stack || error) });
-    }
+    startHistoryReconciliation();
     row = await readCommittedInbox(inbox, events, session, threadId);
-    if (!row.pendingCount && !await unconfirmedTask(row)) {
-      if (historyFailures.length) throw historyCause();
-      return;
-    }
     let event = { initial: true };
     for (;;) {
       if (event.error) throw event.error;
@@ -619,12 +667,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           status: event.params.turn.status, ...(event.params.turn.error ? { error: event.params.turn.error } : {}) });
         if (['completed', 'failed', 'interrupted'].includes(event.params.turn.status)) {
           const reportId = 'codex-managed:' + session + ':' + event.params.turn.id;
-          try { await retainTurn(event.params.turn.id); }
-          catch (error) {
-            historyFailures.push(error);
-            record({ type: 'codexInboxTerminalNotificationRefused', session, threadId,
-              turnId: event.params.turn.id, reportId, cause: String(error.stack || error) });
-          }
+          ownTurnReport(event.params.turn.id);
           await settleKnownAdmission(event.params.turn, reportId);
           if (event.params.turn.status !== 'completed' && !recoverableTurn(event.params.turn)) {
             record({ type: 'codexInboxTurnRetained', session, threadId, turn: event.params.turn,
@@ -632,9 +675,33 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           }
         }
       }
-      if (row.stopped || (!row.pendingCount && !await unconfirmedTask(row))) {
-        record({ type: 'codexInboxReleased', session, threadId, stopped: Boolean(row.stopped), pendingCount: row.pendingCount });
+      if (row.stopped) {
+        record({ type: 'codexInboxReleased', session, threadId, stopped: true, pendingCount: row.pendingCount });
+        await settleHistoryReconciliation();
+        await settleTurnReports();
         await settleFailureNotices();
+        if (historyFailures.length) throw historyCause();
+        return;
+      }
+      if (!row.pendingCount && !await unconfirmedTask(row)) {
+        if (historyReconciliation || pendingTurnReports.size || pendingFailureNotices.size) {
+          event = await events.next();
+          continue;
+        }
+        await settleHistoryReconciliation();
+        await settleTurnReports();
+        await settleFailureNotices();
+        row = await readCommittedInbox(inbox, events, session, threadId);
+        if (row.stopped) {
+          record({ type: 'codexInboxReleased', session, threadId, stopped: true, pendingCount: row.pendingCount });
+          if (historyFailures.length) throw historyCause();
+          return;
+        }
+        if (row.pendingCount || await unconfirmedTask(row)) {
+          event = { initial: true };
+          continue;
+        }
+        record({ type: 'codexInboxReleased', session, threadId, stopped: false, pendingCount: 0 });
         if (historyFailures.length) throw historyCause();
         return;
       }
@@ -686,16 +753,14 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     failure = historyFailures.length ? new Error(String(error.stack || error) + '\n' + historyCause().message, { cause: error }) : error;
     if (error !== notificationFailure) ownFailureNotice(failure);
     try {
+      let recoveryHistoryStarted = false;
       for (;;) {
         const owed = await readCommittedInbox(inbox, events, session, threadId);
         if (owed.stopped) break;
         const { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
-        if (thread.status.type === 'idle') {
-          try { await reconcileHistory(); }
-          catch (historyError) {
-            failure = new Error(String(failure.stack || failure) +
-              '\nManaged turn history also failed: ' + String(historyError.stack || historyError));
-          }
+        if (thread.status.type === 'idle' && !recoveryHistoryStarted) {
+          recoveryHistoryStarted = true;
+          startHistoryReconciliation();
         }
         if (owed.pendingCount && !attemptedInputs.has(owed.inputKey) &&
           (thread.status.type === 'idle' || thread.status.type === 'active')) {
@@ -705,7 +770,29 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           continue;
         }
         if (thread.status.type === 'idle') {
-          if (!owed.pendingCount) break;
+          if (!owed.pendingCount) {
+            if (historyReconciliation || pendingTurnReports.size || pendingFailureNotices.size) {
+              record({ type: 'codexInboxRecoveryWaitingForOwnedOperations', session, threadId,
+                pendingInputIds: owed.inputIds, pendingTurnIds: [...turnReportOperations.keys()],
+                historyReconciliation: Boolean(historyReconciliation),
+                pendingFailureNotices: pendingFailureNotices.size });
+              const next = await events.next();
+              if (next.error) throw next.error;
+              if (next.method === 'turn/completed') {
+                const turn = next.params?.turn;
+                if (turn?.id && ['completed', 'failed', 'interrupted'].includes(turn.status)) {
+                  const reportId = 'codex-managed:' + session + ':' + turn.id;
+                  ownTurnReport(turn.id);
+                  await settleKnownAdmission(turn, reportId);
+                }
+              }
+              continue;
+            }
+            const finalOwed = await readCommittedInbox(inbox, events, session, threadId);
+            if (finalOwed.stopped) break;
+            if (finalOwed.pendingCount) continue;
+            break;
+          }
           if (attemptedInputs.has(owed.inputKey))
             throw new Error('Managed Codex input remains unacknowledged after its attempted admission: ' +
               JSON.stringify({ session, threadId, messageIds: owed.inputIds,
@@ -720,13 +807,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           const turn = next.params?.turn;
           if (turn?.id && ['completed', 'failed', 'interrupted'].includes(turn.status)) {
             const reportId = 'codex-managed:' + session + ':' + turn.id;
-            try { await retainTurn(turn.id); }
-            catch (terminalError) {
-              record({ type: 'codexInboxTerminalNotificationRefusedAfterNoticeFailure',
-                session, threadId, turnId: turn.id, cause: String(terminalError.stack || terminalError) });
-              failure = new Error(String(failure.stack || failure) +
-                '\nTerminal notification also failed: ' + String(terminalError.stack || terminalError));
-            }
+            ownTurnReport(turn.id);
             await settleKnownAdmission(turn, reportId);
           }
         }
@@ -737,6 +818,13 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       failure = new Error(String(failure.stack || failure) +
         '\nOwed input continuation also failed: ' + String(continuationError.stack || continuationError));
     }
+    try { await settleHistoryReconciliation(); await settleTurnReports(); }
+    catch (historyError) {
+      failure = new Error(String(failure.stack || failure) +
+        '\nManaged turn history also failed: ' + String(historyError.stack || historyError));
+    }
+    if (historyFailures.length && !String(failure.stack || failure).includes(historyCause().message))
+      failure = new Error(String(failure.stack || failure) + '\n' + historyCause().message, { cause: failure });
     try { await settleFailureNotices(); }
     catch (noticeError) {
       failure = new Error(String(failure.stack || failure) +
