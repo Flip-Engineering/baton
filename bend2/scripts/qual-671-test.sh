@@ -15,6 +15,7 @@
 #   QUAL_EXPECTED_ROOT_SHA      sha256 of bend2/test/muse-root.py
 #   QUAL_EXPECTED_MSG_SHA       sha256 of bend2/test/messaging.py
 #   QUAL_EXPECTED_ACCEPT_SHA    sha256 of bend2/test/accept-receive-recovery.py
+#   QUAL_EXPECTED_PYTHON_SHA    sha256 of the resolved python3 executable bytes
 # Optional environment:
 #   QUAL_DIR   qualification directory (default /mnt/nvme4tb/tmp/671-headless-qual)
 #   QUAL_TREE  source tree under QUAL_DIR (default v4)
@@ -35,6 +36,7 @@ pwd > "$Q/$R.cwd" || fail "cannot write $R.cwd" 5
 : "${QUAL_EXPECTED_ROOT_SHA:?QUAL_EXPECTED_ROOT_SHA is required}"
 : "${QUAL_EXPECTED_MSG_SHA:?QUAL_EXPECTED_MSG_SHA is required}"
 : "${QUAL_EXPECTED_ACCEPT_SHA:?QUAL_EXPECTED_ACCEPT_SHA is required}"
+: "${QUAL_EXPECTED_PYTHON_SHA:?QUAL_EXPECTED_PYTHON_SHA is required}"
 export BEND=/home/atari2036/baton-logging-686/toolchain-home/bin/bend
 export CC=/usr/bin/clang-19
 export LD_LIBRARY_PATH=/home/atari2036/baton-sqlite-3460100
@@ -47,12 +49,13 @@ sha256sum "$SCRIPT_ABS" > "$Q/$R-script.sha" || fail "cannot write $R-script.sha
 PYTHON3=$(command -v python3) || fail "python3 is not on PATH" 3
 printf '%s\n' "$PYTHON3" > "$Q/$R-python.path" || fail "cannot write $R-python.path" 5
 "$PYTHON3" --version > "$Q/$R-python.version" 2>&1 || fail "python3 --version failed" 3
+actual_python=$(sha256sum "$PYTHON3") || fail "cannot hash python3 executable" 6
 actual_bin=$(sha256sum .scratch/bend2/baton2) || fail "test binary is missing: .scratch/bend2/baton2" 6
 actual_cont=$(sha256sum bend2/test/muse-continuation.py) || fail "cannot hash muse-continuation.py" 6
 actual_root=$(sha256sum bend2/test/muse-root.py) || fail "cannot hash muse-root.py" 6
 actual_msg=$(sha256sum bend2/test/messaging.py) || fail "cannot hash messaging.py" 6
 actual_accept=$(sha256sum bend2/test/accept-receive-recovery.py) || fail "cannot hash accept-receive-recovery.py" 6
-printf '%s\n%s\n%s\n%s\n%s\n' "$actual_bin" "$actual_cont" "$actual_root" "$actual_msg" "$actual_accept" > "$Q/$R-pins.sha" || fail "cannot write $R-pins.sha" 5
+printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$actual_python" "$actual_bin" "$actual_cont" "$actual_root" "$actual_msg" "$actual_accept" > "$Q/$R-pins.sha" || fail "cannot write $R-pins.sha" 5
 require_sha64() {
   case "$1" in
     *[!0-9a-f]*|"") fail "expected value for $2 is not lowercase hex" 6 ;;
@@ -64,6 +67,7 @@ check_pin() {
   digest=${1%% *}
   [ "$digest" = "$2" ] || fail "pin mismatch for $3: $1" 6
 }
+check_pin "$actual_python" "$QUAL_EXPECTED_PYTHON_SHA" "python3 executable"
 check_pin "$actual_bin" "$QUAL_EXPECTED_BIN_SHA" ".scratch/bend2/baton2"
 check_pin "$actual_cont" "$QUAL_EXPECTED_CONT_SHA" "muse-continuation.py"
 check_pin "$actual_root" "$QUAL_EXPECTED_ROOT_SHA" "muse-root.py"
