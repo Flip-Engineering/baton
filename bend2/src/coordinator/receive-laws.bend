@@ -699,15 +699,9 @@ law the_holder_releases_only_its_own_ticket:
   for +session: String
   for +handle: U32
   {Receive.settle_owned(db,session,Some{handle}) == (do IO<Unit>:
-    +owner : String <- Store.claim_owner(db,session)
-    +generation : String <- Store.claim_generation(db,session)
-    pending : String <- IO.try(String,DB.Sql.query(db,Receive.pending_count_sql(session,"0")))
-    dir : String <- IO.try(String,DB.Sql.query(db,Receive.attempt_dir_sql(session)))
-    +trimmed : String <- IO.pure(String,Tx.trim_nl(dir))
-    dead : Bool <- Receive.custody_dead(db,trimmed,String.is_empty(trimmed))
-    left : Unit <- Receive.release_if_ticket(db,session,Tx.trim_nl(owner),generation,Bool.and(String.eq(pending,"0\n"),dead))
-    unlocked : Unit <- IO.try(Unit,Lock.SessionLock.release(handle))
-    IO.pure(Unit,Unit{})) : IO(Unit)}
+    settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Receive.settle_claim(db,session))
+    unlocked : Result<&1,&1,U32 & String,Unit> <- Receive.captured_unit(Lock.SessionLock.release(handle))
+    IO.pass(Unit,Turn.combine(settled,unlocked))) : IO(Unit)}
 
 def the_holder_releases_only_its_own_ticket(db,session,handle):
   {==}
@@ -727,8 +721,10 @@ def a_held_session_lock_never_launches_the_wake(db,session,cursor,launch):
 
 def owned_wake_fences_under_the_lock(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), +lock: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    owed : Bool <- Receive.wake_owed(db,session,cursor)
-    Receive.wake_fenced(db,session,cursor,launch,lock,owed)
+    owed : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Receive.wake_owed(db,session,cursor))
+    match owed:
+      case Fail{error}: Receive.prelaunch_refused(lock,error)
+      case Done{pending}: Receive.wake_fenced(db,session,cursor,launch,lock,pending)
 
 law an_owned_wake_admits_through_the_fence:
   for +db: String
@@ -743,12 +739,10 @@ def an_owned_wake_admits_through_the_fence(db,session,cursor,launch,lock):
 
 def fenced_admission_reads_claim_and_custody(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), +lock: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    state : String <- Store.claim_state(db,session)
-    dir : String <- IO.try(String,DB.Sql.query(db,Receive.attempt_dir_sql(session)))
-    +trimmed : String <- IO.pure(String,Tx.trim_nl(dir))
-    +dead : Bool <- Receive.custody_dead(db,trimmed,String.is_empty(trimmed))
-    recovered : Unit <- Receive.recover_if_dead(db,session,dead)
-    Receive.wake_admit(db,session,cursor,launch,lock,state,dead)
+    prepared : Result<&1,&1,U32 & String,String & Bool & String> <- Store.capture(String & Bool & String,Receive.wake_preflight(db,session,cursor))
+    match prepared:
+      case Fail{error}: Receive.prelaunch_refused(lock,error)
+      case Done{(state,dead,replay_cursor)}: Receive.wake_admit(db,session,replay_cursor,launch,lock,state,dead)
 
 law the_wake_admits_on_claim_and_custody:
   for +db: String
@@ -797,17 +791,18 @@ law a_failed_recovery_read_keeps_the_obligation:
 def a_failed_recovery_read_keeps_the_obligation():
   {==}
 
-law a_held_obligation_launches_nothing:
+law a_retained_obligation_uses_recorded_public_adoption:
   for +db: String
   for +session: String
   for +cursor: String
   for launch: String -> IO(Result<&1,&1,U32 & String,Unit>)
   for lock: U32
   {Receive.wake_stand(db,session,cursor,launch,lock,True{}) == (do IO<Result<&1,&1,U32 & String,Unit>>:
-    released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-    IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})) : IO(Result<&1,&1,U32 & String,Unit>)}
+    found : Result<&1,&1,U32 & String,String> <- Store.capture(String,Receive.wake_found(db,session,cursor))
+    released : Result<&1,&1,U32 & String,Unit> <- Receive.captured_unit(Lock.SessionLock.release(lock))
+    Receive.wake_released(found,released,target => Receive.wake_launch(db,target))) : IO(Result<&1,&1,U32 & String,Unit>)}
 
-def a_held_obligation_launches_nothing(db,session,cursor,launch,lock):
+def a_retained_obligation_uses_recorded_public_adoption(db,session,cursor,launch,lock):
   {==}
 
 law a_released_obligation_proceeds_to_claim_and_launch:
@@ -826,9 +821,7 @@ law an_absent_wake_target_never_claims_the_obligation:
   for +session: String
   for launch: String -> IO(Result<&1,&1,U32 & String,Unit>)
   for lock: U32
-  {Receive.wake_target(db,session,"",launch,lock,True{}) == (do IO<Result<&1,&1,U32 & String,Unit>>:
-    released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-    IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})) : IO(Result<&1,&1,U32 & String,Unit>)}
+  {Receive.wake_target(db,session,"",launch,lock,True{}) == Receive.captured_unit(Lock.SessionLock.release(lock)) : IO(Result<&1,&1,U32 & String,Unit>)}
 
 def an_absent_wake_target_never_claims_the_obligation(db,session,launch,lock):
   {==}

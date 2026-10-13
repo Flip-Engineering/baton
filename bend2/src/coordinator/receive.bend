@@ -116,6 +116,9 @@ def result_ok(result: Result<&1,&1,U32 & String,Unit>) -> Bool:
     case Fail{error}: False{}
     case Done{unit}: True{}
 
+def captured_unit(action: IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+  Store.capture(Unit,IO.try(Unit,action))
+
 def continue_if(again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), present: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match present:
     case False{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
@@ -137,15 +140,23 @@ def wake_found(db: String, session: String, cursor: String) -> IO(String):
 # The continuation takes the session lock and re-reads the count while holding
 # it, so the in-invocation continuation and the wake driver cannot both proceed
 # for one session. The claim records the driver that took the obligation.
+def continue_preflight(+db: String, +session: String, +cursor: String) -> IO(Bool):
+  do IO<Bool>:
+    pending : String <- IO.try(String,DB.Sql.query(db,pending_count_sql(session,cursor)))
+    head : String <- wake_found(db,session,cursor)
+    claimed : Unit <- Store.claim(db,session,head)
+    IO.pure(Bool,Bool.not(String.eq(pending,"0\n")))
+
 def continue_owned(+db: String, +session: String, +cursor: String, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), lock: Maybe<U32>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match lock:
     case None{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
     case Some{handle}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      pending : String <- IO.try(String,DB.Sql.query(db,pending_count_sql(session,cursor)))
-      head : String <- wake_found(db,session,cursor)
-      claimed : Unit <- Store.claim(db,session,head)
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(handle))
-      continue_if(again,Bool.not(String.eq(pending,"0\n")))
+      prepared : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,continue_preflight(db,session,cursor))
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(handle))
+      match (prepared,released):
+        case (Fail{error},release): IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{error},release))
+        case (Done{present},Fail{error}): IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+        case (Done{present},Done{unit}): continue_if(again,present)
 
 def continue_locked(+db: String, +session: String, +cursor: String, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), owed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match owed:
@@ -235,7 +246,7 @@ def settle_owned(+db: String, +session: String, lock: Maybe<U32>) -> IO(Unit):
     case None{}: IO.pure(Unit,Unit{})
     case Some{handle}: do IO<Unit>:
       settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,settle_claim(db,session))
-      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(handle)
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(handle))
       IO.pass(Unit,Turn.combine(settled,released))
 
 def claim_left(+db: String, +session: String) -> IO(Unit):
@@ -262,41 +273,52 @@ def wake_refused(+db: String, +session: String, launched: Result<&1,&1,U32 & Str
   match launched:
     case Done{unit}: IO.pure(Result<&1,&1,U32 & String,Unit>,launched)
     case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      settled : Unit <- claim_left(db,session)
-      IO.pure(Result<&1,&1,U32 & String,Unit>,launched)
+      settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,claim_left(db,session))
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{error},settled))
 
 # A target that is absent or already handed over leaves the obligation as it
 # stands. A refused launch settles through the lock-gated sweep, which skips
 # when a live owner has taken the obligation in the meantime.
+def wake_claim(+db: String, +session: String, +target: String) -> IO(String):
+  do IO<String>:
+    claimed : Unit <- Store.claim(db,session,target)
+    IO.pure(String,target)
+
+def wake_released(prepared: Result<&1,&1,U32 & String,String>, released: Result<&1,&1,U32 & String,Unit>, launch: String -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match (prepared,released):
+    case (Fail{error},release): IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{error},release))
+    case (Done{target},Fail{error}): IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+    case (Done{+target},Done{unit}):
+      match String.is_empty(target):
+        case True{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+        case False{}: captured_unit(launch(target))
+
 def wake_target(+db: String, +session: String, +target: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), lock: U32, empty: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match empty:
-    case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+    case True{}: captured_unit(Lock.SessionLock.release(lock))
     case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      claimed : Unit <- Store.claim(db,session,target)
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      launched : Result<&1,&1,U32 & String,Unit> <- launch(target)
+      prepared : Result<&1,&1,U32 & String,String> <- Store.capture(String,wake_claim(db,session,target))
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(lock))
+      launched : Result<&1,&1,U32 & String,Unit> <- wake_released(prepared,released,launch)
       wake_refused(db,session,launched)
 
 def wake_decided(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), lock: U32, owed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match owed:
-    case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+    case False{}: captured_unit(Lock.SessionLock.release(lock))
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      +found : String <- wake_found(db,session,cursor)
-      wake_target(db,session,found,launch,lock,String.eq(found,""))
+      found : Result<&1,&1,U32 & String,String> <- Store.capture(String,wake_found(db,session,cursor))
+      match found:
+        case Fail{error}: prelaunch_refused(lock,error)
+        case Done{+target}: wake_target(db,session,target,launch,lock,String.is_empty(target))
 
 # A claimed retained attempt with an available session lock is adopted through
 # detached public delivery. Adoption preserves its claim and native process.
 def wake_stand(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), lock: U32, owned: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match owned:
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      +found : String <- wake_found(db,session,cursor)
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),String.is_empty(found),
-        IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),wake_launch(db,found))
+      found : Result<&1,&1,U32 & String,String> <- Store.capture(String,wake_found(db,session,cursor))
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(lock))
+      wake_released(found,released,target => wake_launch(db,target))
     case False{}: wake_decided(db,session,cursor,launch,lock,True{})
 
 # The obligation is held exactly when the claim row names an owner while host
@@ -317,26 +339,33 @@ def wake_admit(+db: String, +session: String, +cursor: String, launch: String ->
 # The wake reads the claim and retained attempt under the session lock. A
 # retained attempt with unknown native status keeps its claim for public receive
 # adoption. Observed native death updates the execution and admits the message.
+def wake_preflight(+db: String, +session: String, +cursor: String) -> IO(String & Bool & String):
+  do IO<String & Bool & String>:
+    state : String <- Store.claim_state(db,session)
+    dir : String <- IO.try(String,DB.Sql.query(db,attempt_dir_sql(session)))
+    +trimmed : String <- IO.pure(String,Tx.trim_nl(dir))
+    +dead : Bool <- custody_dead(db,trimmed,String.is_empty(trimmed))
+    recovered : Unit <- recover_if_dead(db,session,dead)
+    replay_cursor : String = Bool.pick(String,Bool.and(dead,Bool.not(String.is_empty(trimmed))),"0",cursor)
+    IO.pure(String & Bool & String,(state,dead,replay_cursor))
+
 def wake_fenced(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), lock: U32, owed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match owed:
-    case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+    case False{}: captured_unit(Lock.SessionLock.release(lock))
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      state : String <- Store.claim_state(db,session)
-      dir : String <- IO.try(String,DB.Sql.query(db,attempt_dir_sql(session)))
-      +trimmed : String <- IO.pure(String,Tx.trim_nl(dir))
-      +dead : Bool <- custody_dead(db,trimmed,String.is_empty(trimmed))
-      recovered : Unit <- recover_if_dead(db,session,dead)
-      replay_cursor : String = Bool.pick(String,Bool.and(dead,Bool.not(String.is_empty(trimmed))),"0",cursor)
-      wake_admit(db,session,replay_cursor,launch,lock,state,dead)
+      prepared : Result<&1,&1,U32 & String,String & Bool & String> <- Store.capture(String & Bool & String,wake_preflight(db,session,cursor))
+      match prepared:
+        case Fail{error}: prelaunch_refused(lock,error)
+        case Done{(state,dead,replay_cursor)}: wake_admit(db,session,replay_cursor,launch,lock,state,dead)
 
 def wake_owned(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), lock: Maybe<U32>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match lock:
     case None{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
     case Some{handle}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      owed : Bool <- wake_owed(db,session,cursor)
-      wake_fenced(db,session,cursor,launch,handle,owed)
+      owed : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,wake_owed(db,session,cursor))
+      match owed:
+        case Fail{error}: prelaunch_refused(handle,error)
+        case Done{pending}: wake_fenced(db,session,cursor,launch,handle,pending)
 
 def wake_locked(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), owed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match owed:
@@ -776,7 +805,7 @@ def started(+db: String, +session: String, +id: String, +log: String, cursor: St
       +outcome : Turn.Outcome <- IO.pure(Turn.Outcome,Turn.Ended{"start failed","","Player process could not start: " ++ error,True{}})
       exited : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.record_exit(db,session,id,log,"",attempt ++ "/native.stderr",outcome))
       prepared : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.prepare(db,session,id,log,attempt ++ "/native.stderr",outcome))
-      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(lock))
       finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,finish_pending(db,session,id,log,cursor,outcome,Nil{},again,u => IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),False{})))
       IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,Turn.combine(prepared,Turn.combine(released,finished))))
 
@@ -794,7 +823,7 @@ def admitted_prelaunch(+db: String, +session: String) -> IO(String):
 def start_admitted(+db: String, +session: String, +id: String, +cmd: String, route: String, thinking: String, +workspace: String, +log: String, +lock: U32, cursor: String, +native: String, +attempt: String, +harness: String, storage: String, prompt: String, recovery: String, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), allowed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match allowed:
     case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(lock))
       IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{(2,"Session is terminally stopped; queued input will not execute. Read its session and retained inbox.")},released))
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
       prepared : Result<&1,&1,U32 & String,String> <- Store.capture(String,admitted_prelaunch(db,session))
@@ -808,7 +837,7 @@ def start_admitted(+db: String, +session: String, +id: String, +cmd: String, rou
 
 def prelaunch_refused(lock: U32, error: U32 & String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+    released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(lock))
     IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{error},released))
 
 def selected_preflight(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +cursor: String) -> IO(SelectedReceive):
@@ -840,9 +869,9 @@ def selected_prompt(executable: String, db: String, session: String, body: Strin
 def selected(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +lock: U32, +cursor: String, present: Bool, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match present:
     case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
-      empty : Result<&1,&1,U32 & String,Unit> <- receive_status(db,session,"empty")
-      continued : Result<&1,&1,U32 & String,Unit> <- continue_pending(db,session,cursor,again)
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(lock))
+      empty : Result<&1,&1,U32 & String,Unit> <- captured_unit(receive_status(db,session,"empty"))
+      continued : Result<&1,&1,U32 & String,Unit> <- captured_unit(continue_pending(db,session,cursor,again))
       IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(released,Turn.combine(empty,continued)))
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
       prepared : Result<&1,&1,U32 & String,SelectedReceive> <- Store.capture(SelectedReceive,selected_preflight(db,session,cmd,model,effort,cwd,log,cursor))
@@ -961,9 +990,9 @@ def run(+db: String, +session: String, +cmd: String, +model: String, +effort: St
     recorded : String <- IO.try(String,DB.Sql.read(db,"SELECT id FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     exists : Unit <- registered(Bool.not(String.is_empty(recorded)))
     closed : Bool <- Stop.stopped(db,session)
-    result : Result<&1,&1,U32 & String,Unit> <- available(db,session,cmd,model,effort,cwd,log,u => continue_selected(db,session,cmd,model,effort,cwd,log,current_cmd => current_model => current_effort => current_cwd => current_log => run(db,session,current_cmd,current_model,current_effort,current_cwd,current_log,"")),closed)
-    settled : Unit <- claim_left(db,session)
-    IO.pure(Result<&1,&1,U32 & String,Unit>,result)
+    result : Result<&1,&1,U32 & String,Unit> <- captured_unit(available(db,session,cmd,model,effort,cwd,log,u => continue_selected(db,session,cmd,model,effort,cwd,log,current_cmd => current_model => current_effort => current_cwd => current_log => run(db,session,current_cmd,current_model,current_effort,current_cwd,current_log,"")),closed))
+    settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,claim_left(db,session))
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(result,settled))
 
 def continue_receiver(+db: String, +session: String, cmd: String, model: String, effort: String, cwd: String, log: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   continue_selected(db,session,cmd,model,effort,cwd,log,current_cmd => current_model => current_effort => current_cwd => current_log => run(db,session,current_cmd,current_model,current_effort,current_cwd,current_log,""))
@@ -971,9 +1000,15 @@ def continue_receiver(+db: String, +session: String, cmd: String, model: String,
 def serve_acquired(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, lock: U32, closed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match closed:
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      receive_status(db,session,"stopped")
+      released : Result<&1,&1,U32 & String,Unit> <- captured_unit(Lock.SessionLock.release(lock))
+      status : Result<&1,&1,U32 & String,Unit> <- captured_unit(receive_status(db,session,"stopped"))
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(released,status))
     case False{}: acquired_recorded(db,session,cmd,model,effort,cwd,log,lock,u => continue_receiver(db,session,cmd,model,effort,cwd,log))
+
+def serve_checked(db: String, session: String, cmd: String, model: String, effort: String, cwd: String, log: String, lock: U32, closed: Result<&1,&1,U32 & String,Bool>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match closed:
+    case Fail{error}: prelaunch_refused(lock,error)
+    case Done{stopped}: serve_acquired(db,session,cmd,model,effort,cwd,log,lock,stopped)
 
 # The coordinator waits for physical ownership, then reads stops and pending input.
 @unsafe
@@ -983,10 +1018,10 @@ def serve(+db: String, +session: String, +cmd: String, +model: String, +effort: 
     recorded : String <- IO.try(String,Store.commit(canonical,C.Session{session}))
     exists : Unit <- registered(Bool.not(String.is_empty(recorded)))
     lock : U32 <- IO.try(U32,Lock.SessionLock.wait_acquire(canonical,session))
-    closed : Bool <- Stop.stopped(canonical,session)
-    result : Result<&1,&1,U32 & String,Unit> <- serve_acquired(canonical,session,cmd,model,effort,cwd,log,lock,closed)
-    settled : Unit <- claim_left(canonical,session)
-    IO.pure(Result<&1,&1,U32 & String,Unit>,result)
+    closed : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Stop.stopped(canonical,session))
+    result : Result<&1,&1,U32 & String,Unit> <- captured_unit(serve_checked(canonical,session,cmd,model,effort,cwd,log,lock,closed))
+    settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,claim_left(canonical,session))
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(result,settled))
 
 def recover_observer_acquired(+db: String, +session: String, id: String, cursor: String, +cmd: String, model: String, effort: String, cwd: String, +log: String, harness: String, directory: String, native: String, acquired: U32 & U32) -> IO(Result<&1,&1,U32 & String,Unit>):
   match acquired:
@@ -1013,9 +1048,9 @@ def recover_observer_pid(+db: String, +session: String, observer: Maybe<&2,U32>)
       found : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='retained'),'');"))
       +directory : String <- IO.pure(String,Tx.trim_nl(found))
       recovery : Maybe<String> <- IO.try(Maybe<String>,P.ProcessChild.recovery_argv(directory))
-      result : Result<&1,&1,U32 & String,Unit> <- recover_observer_recorded(db,session,directory,pid,recovery)
-      settled : Unit <- claim_left(db,session)
-      IO.pure(Result<&1,&1,U32 & String,Unit>,result)
+      result : Result<&1,&1,U32 & String,Unit> <- captured_unit(recover_observer_recorded(db,session,directory,pid,recovery))
+      settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,claim_left(db,session))
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(result,settled))
 
 # The selected observer holds a completed native attempt.
 # Adoption reads its recorded recovery arguments and restores its checkpoint.
