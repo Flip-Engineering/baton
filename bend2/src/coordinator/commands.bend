@@ -213,7 +213,7 @@ def task_assignment_sql(+session: String) -> String:
   "(SELECT a.seq FROM messages a JOIN sessions assigned_worker ON assigned_worker.id=a.recipient WHERE a.recipient=" ++ session
   ++ " AND ((assigned_worker.parent IS NULL AND ((a.sender<>a.recipient AND a.kind IN ('task','guidance','recovery')) OR a.kind='task-assignment'))"
   ++ " OR (assigned_worker.parent IS NOT NULL AND ((a.sender=assigned_worker.parent AND a.kind IN ('task','guidance','recovery','task-assignment'))"
-  ++ " OR (a.sender=a.recipient AND a.kind='task-assignment' AND length(a.id)>11 AND substr(a.id,-11)=':task-input'))))"
+  ++ " OR (a.sender=a.recipient AND a.kind='task-assignment' AND substr(a.id,-11)=':task-input'))))"
   ++ " ORDER BY a.seq DESC LIMIT 1)"
 
 def task_request_sql(+session: String) -> String:
