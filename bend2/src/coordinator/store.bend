@@ -4,6 +4,15 @@ import ../host/instance.bend as Custody
 import ../coordinator/commands.bend as C
 import ../git/text.bend as Tx
 
+# Convert a coordinator IO refusal to a value before an owner forks or releases
+# its native operation. The caller retains the original error and still joins
+# its other owned channels.
+def capture(-A: Type, action: IO(A)) -> IO(Result<&1,&1,U32 & String,A>):
+  R => k =>
+    match action(Result<&1,&1,U32 & String,A>, value => Emit{Done{value}}):
+      case Emit{value}: k(value)
+      case Halt{code,message}: k(Fail{(code,message)})
+
 def accepted(saved: String, stopped: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   match stopped:
     case True{}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Session is terminally stopped; input was not committed. Read its session and retained inbox, or recruit a new session.")})

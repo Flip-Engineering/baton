@@ -367,6 +367,26 @@ def acknowledge_if_observed(incomplete: Bool, acknowledge: Unit -> IO(Result<&1,
     case True{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
     case False{}: acknowledge(Unit{})
 
+def stopped_ack_incomplete(stopped: Result<&1,&1,U32 & String,Bool>, outcome: Turn.Outcome) -> Bool:
+  match stopped:
+    case Fail{error}: True{}
+    case Done{value}: Bool.and(native_observation_failed(outcome),Bool.not(value))
+
+def stopped_ack_result(stopped: Result<&1,&1,U32 & String,Bool>) -> Result<&1,&1,U32 & String,Unit>:
+  match stopped:
+    case Fail{error}: Fail{error}
+    case Done{value}: Done{Unit{}}
+
+def observed_bool(value: Result<&1,&1,U32 & String,Bool>, fallback: Bool) -> Bool:
+  match value:
+    case Fail{error}: fallback
+    case Done{found}: found
+
+def observed_bool_result(value: Result<&1,&1,U32 & String,Bool>) -> Result<&1,&1,U32 & String,Unit>:
+  match value:
+    case Fail{error}: Fail{error}
+    case Done{found}: Done{Unit{}}
+
 # The terminal event carried by an Ended outcome.
 def terminal_event(outcome: Turn.Outcome) -> String:
   match outcome:
@@ -400,17 +420,21 @@ def finish_pending_result(finished: Result<&1,&1,U32 & String,Unit>, questions: 
 # advance was recorded runs the advance's own continuation instead of the ordinary one.
 def finish_pending(+db: String, +session: String, id: String, log: String, +cursor: String, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), acknowledge: Unit -> IO(Result<&1,&1,U32 & String,Unit>), +superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    +failed : Bool <- outcome_failed(db,outcome)
-    owed : Bool <- wake_owed(db,session,cursor)
-    delivery_task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,Turn.finish(db,session,id,log,outcome))
-    continued_task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),superseded,IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),continue_pending(db,session,cursor,again)))
-    finished : Result<&1,&1,U32 & String,Unit> <- IO.join(Result<&1,&1,U32 & String,Unit>,delivery_task)
-    questions : Result<&1,&1,U32 & String,Unit> <- NativeRequests.settle(deliveries)
-    stopped : Bool <- Stop.stopped(db,session)
-    ack : Result<&1,&1,U32 & String,Unit> <- acknowledge_if_observed(Bool.and(native_observation_failed(outcome),Bool.not(stopped)),acknowledge)
-    next : Result<&1,&1,U32 & String,Unit> <- IO.join(Result<&1,&1,U32 & String,Unit>,continued_task)
-    transient : Bool <- transient_provider_error(db,outcome)
-    finish_pending_result(finished,questions,ack,failed,superseded,outcome,transient,owed,next)
+    +failed_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,outcome_failed(db,outcome))
+    +failed : Bool <- IO.pure(Bool,observed_bool(failed_read,True{}))
+    +owed_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,wake_owed(db,session,cursor))
+    +owed : Bool <- IO.pure(Bool,observed_bool(owed_read,False{}))
+    delivery_task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,Turn.finish(db,session,id,log,outcome))))
+    continued_task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),superseded,IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),continue_pending(db,session,cursor,again)))))
+    finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,IO.join(Result<&1,&1,U32 & String,Unit>,delivery_task)))
+    questions : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,NativeRequests.settle(deliveries)))
+    +stopped : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Stop.stopped(db,session))
+    ack : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,acknowledge_if_observed(stopped_ack_incomplete(stopped,outcome),acknowledge)))
+    next : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,IO.join(Result<&1,&1,U32 & String,Unit>,continued_task)))
+    +transient_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,transient_provider_error(db,outcome))
+    +transient : Bool <- IO.pure(Bool,observed_bool(transient_read,False{}))
+    settled : Result<&1,&1,U32 & String,Unit> <- finish_pending_result(finished,questions,ack,failed,superseded,outcome,transient,owed,next)
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(observed_bool_result(failed_read),Turn.combine(observed_bool_result(owed_read),Turn.combine(stopped_ack_result(stopped),Turn.combine(observed_bool_result(transient_read),settled)))))
 
 # Retirement follows acknowledgment on the same attempt handle: the shared
 # owner frees the attempt slot and advances its generation once the attempt
@@ -439,14 +463,17 @@ def wake_if_kept(db: String, session: String, cursor: String, superseded: Bool, 
 # its own continuation, and completion operations preserve their results.
 def completed(+db: String, +session: String, +id: String, +log: String, stderr: String, +cursor: String, +handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), +superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    failed : Bool <- outcome_failed(db,outcome)
-    transient : Bool <- transient_provider_error(db,outcome)
+    +failed_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,outcome_failed(db,outcome))
+    +failed : Bool <- IO.pure(Bool,observed_bool(failed_read,True{}))
+    +transient_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,transient_provider_error(db,outcome))
+    +transient : Bool <- IO.pure(Bool,observed_bool(transient_read,False{}))
     +pending_cursor : String <- IO.pure(String,Bool.pick(String,Bool.and(failed,Bool.not(Bool.and(transient,observation_clear(outcome)))),cursor,"0"))
-    prepared : Unit <- Turn.prepare(db,session,id,log,stderr,outcome)
-    observer_released : Unit <- release_observer(lock)
-    native_released : Unit <- IO.try(Unit,P.ProcessChild.release(handle))
-    finished : Result<&1,&1,U32 & String,Unit> <- finish_pending(db,session,id,log,pending_cursor,outcome,deliveries,again,u => ack_then_retire(handle),superseded)
-    wake_if_kept(db,session,pending_cursor,superseded,finished)
+    prepared : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.prepare(db,session,id,log,stderr,outcome))
+    observer_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,release_observer(lock))
+    native_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,P.ProcessChild.release(handle)))
+    finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,finish_pending(db,session,id,log,pending_cursor,outcome,deliveries,again,u => ack_then_retire(handle),superseded)))
+    woken : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,wake_if_kept(db,session,pending_cursor,superseded,Turn.combine(prepared,Turn.combine(observer_released,Turn.combine(native_released,finished))))))
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(observed_bool_result(failed_read),Turn.combine(observed_bool_result(transient_read),woken)))
 
 # The recovery input records the workspace state and makes clearing the refused
 # identity atomic. Replaying the old attempt preserves a later native identity.
@@ -465,20 +492,50 @@ def record_recovery(db: String, session: String, id: String, native: String, cwd
       note : String <- Turn.refused_note(cwd,"")
       recovery_input(db,session,id,native,note)
 
+def recovery_recorded(value: Result<&1,&1,U32 & String,String>) -> Bool:
+  match value:
+    case Fail{error}: False{}
+    case Done{row}: String.eq(row,"1\n")
+
+def recovery_read_result(value: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,Unit>:
+  match value:
+    case Fail{error}: Fail{error}
+    case Done{row}: Done{Unit{}}
+
+def recovery_delivery(db: String, id: String, saved: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
+  match saved:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
+    case Done{unit}: Delivery.deliver(db,id ++ ":recovery","1","")
+
+def recovery_continue(saved: Result<&1,&1,U32 & String,Unit>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match saved:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+    case Done{unit}: again(Unit{})
+
+def recovery_wake(db: String, session: String, cursor: String, saved: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match saved:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+    case Done{unit}: wake_due(db,session,cursor,launch => wake_launch(db,launch))
+
+def recovery_retire(handle: U32, acknowledged: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match acknowledged:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+    case Done{unit}: Custody.Instance.retire(handle)
+
 def restart_pending(+db: String, +session: String, +id: String, +cursor: String, native: String, cwd: String, +handle: U32, lock: Maybe<U32>, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    recorded : String <- IO.try(String,DB.Sql.query(db,"SELECT EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":recovery-input") ++ ");"))
-    saved : Unit <- record_recovery(db,session,id,native,cwd,String.eq(recorded,"1\n"))
-    observer_released : Unit <- release_observer(lock)
-    native_released : Unit <- IO.try(Unit,P.ProcessChild.release(handle))
-    delivery_task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,Delivery.deliver(db,id ++ ":recovery","1",""))
-    next : Result<&1,&1,U32 & String,Unit> <- again(Unit{})
-    woken : Result<&1,&1,U32 & String,Unit> <- wake_due(db,session,cursor,launch => wake_launch(db,launch))
-    delivered : Result<&1,&1,U32 & String,String> <- IO.join(Result<&1,&1,U32 & String,String>,delivery_task)
-    questions : Result<&1,&1,U32 & String,Unit> <- NativeRequests.settle(deliveries)
-    acknowledged : Unit <- IO.try(Unit,P.ProcessChild.acknowledge(handle))
-    retired : Unit <- IO.try(Unit,Custody.Instance.retire(handle))
-    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Delivery.wake_result(delivered),Turn.combine(questions,Turn.combine(next,woken))))
+    +recorded : Result<&1,&1,U32 & String,String> <- Store.capture(String,IO.try(String,DB.Sql.query(db,"SELECT EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":recovery-input") ++ ");")))
+    +saved : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,record_recovery(db,session,id,native,cwd,recovery_recorded(recorded)))
+    observer_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,release_observer(lock))
+    native_released : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.release(handle)
+    delivery_task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,Store.capture(String,IO.try(String,recovery_delivery(db,id,saved))))
+    next : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,recovery_continue(saved,again)))
+    woken : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,recovery_wake(db,session,cursor,saved)))
+    delivered : Result<&1,&1,U32 & String,String> <- Store.capture(String,IO.try(String,IO.join(Result<&1,&1,U32 & String,String>,delivery_task)))
+    questions : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,NativeRequests.settle(deliveries)))
+    +acknowledged : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.acknowledge(handle)
+    retired : Result<&1,&1,U32 & String,Unit> <- recovery_retire(handle,acknowledged)
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(recovery_read_result(recorded),Turn.combine(saved,Turn.combine(observer_released,Turn.combine(native_released,Turn.combine(Delivery.wake_result(delivered),Turn.combine(questions,Turn.combine(next,Turn.combine(woken,Turn.combine(acknowledged,retired)))))))))
 
 def complete_or_restart(db: String, session: String, id: String, log: String, stderr: String, cursor: String, native: String, cwd: String, handle: U32, lock: Maybe<U32>, outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), gone: Bool, superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match gone:
@@ -487,10 +544,21 @@ def complete_or_restart(db: String, session: String, id: String, log: String, st
 
 def observed(+db: String, +session: String, +id: String, +log: String, cursor: String, +native: String, cwd: String, +attempt: String, handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    exited : Unit <- Turn.record_exit(db,session,id,log,attempt ++ "#handle:" ++ U32.show(handle),attempt ++ "/native.stderr",outcome)
-    closed : Bool <- Stop.stopped(db,session)
-    gone : Bool <- Turn.refusal(attempt ++ "/native.stderr",Bool.not(String.is_empty(native)),outcome)
-    complete_or_restart(db,session,id,log,attempt ++ "/native.stderr",cursor,native,cwd,handle,lock,outcome,deliveries,again,Bool.and(gone,Bool.not(closed)),superseded)
+    exited : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.record_exit(db,session,id,log,attempt,attempt ++ "/native.stderr",outcome))
+    closed : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Stop.stopped(db,session))
+    gone : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Turn.refusal(attempt ++ "/native.stderr",Bool.not(String.is_empty(native)),outcome))
+    match closed:
+      case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        settled : Result<&1,&1,U32 & String,Unit> <- completed(db,session,id,log,attempt ++ "/native.stderr",cursor,handle,lock,outcome,deliveries,again,True{})
+        IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,Turn.combine(Fail{error},settled)))
+      case Done{stopped}:
+        match gone:
+          case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
+            settled : Result<&1,&1,U32 & String,Unit> <- completed(db,session,id,log,attempt ++ "/native.stderr",cursor,handle,lock,outcome,deliveries,again,True{})
+            IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,Turn.combine(Fail{error},settled)))
+          case Done{refused}: do IO<Result<&1,&1,U32 & String,Unit>>:
+            settled : Result<&1,&1,U32 & String,Unit> <- complete_or_restart(db,session,id,log,attempt ++ "/native.stderr",cursor,native,cwd,handle,lock,outcome,deliveries,again,Bool.and(refused,Bool.not(stopped)),superseded)
+            IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,settled))
 
 def reconciled_cursor(cursor: String, adopted: Bool, outcome: Turn.Outcome) -> String:
   match adopted:
@@ -668,15 +736,16 @@ def completed_observation(+db: String, +session: String, +id: String, log: Strin
 def started(+db: String, +session: String, +id: String, +log: String, cursor: String, native: String, cwd: String, +attempt: String, harness: String, level: String, lock: U32, start: P.RetainedStart, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), cmd: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   match start:
     case P.Retained{+handle}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      reconciled : Unit <- Stop.started(db,session,id,attempt)
+      reconciled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Stop.started(db,session,id,attempt))
       observation : Turn.Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- Turn.retained_output(db,session,id,log,harness,attempt,handle,Omp.filter_events(level))
-      completed_observation(db,session,id,log,cursor,native,cwd,attempt,handle,Some{lock},observation,again,False{},cmd)
+      completed_observation(db,session,id,log,cursor,native,cwd,attempt,handle,Some{lock},Turn.with_start_record(reconciled,observation),again,False{},cmd)
     case P.Unstarted{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
       +outcome : Turn.Outcome <- IO.pure(Turn.Outcome,Turn.Ended{"start failed","","Player process could not start: " ++ error,True{}})
-      exited : Unit <- Turn.record_exit(db,session,id,log,attempt ++ "#unstarted",attempt ++ "/native.stderr",outcome)
-      prepared : Unit <- Turn.prepare(db,session,id,log,attempt ++ "/native.stderr",outcome)
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      finish_pending(db,session,id,log,cursor,outcome,Nil{},again,u => IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),False{})
+      exited : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.record_exit(db,session,id,log,"",attempt ++ "/native.stderr",outcome))
+      prepared : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.prepare(db,session,id,log,attempt ++ "/native.stderr",outcome))
+      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+      finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,finish_pending(db,session,id,log,cursor,outcome,Nil{},again,u => IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),False{})))
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,Turn.combine(prepared,Turn.combine(released,finished))))
 
 # An admitted start takes the obligation under the held session lock before the
 # native process exists: the claim names the head unacknowledged message as

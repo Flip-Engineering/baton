@@ -386,6 +386,44 @@ class Coordinator(unittest.TestCase):
             history = db.execute('SELECT report_id,worker,event,body,recipient FROM historical_turns ORDER BY report_id').fetchall()
         self.assertEqual([row[0] for row in history], ['historical-handled', 'historical-open'])
 
+    def test_intermediate_outcome_and_notification_schema_preserves_retained_rows(self):
+        event = json.dumps({'type': 'result', 'result': 'Existing complete report.'})
+        self.observe('migration-report', 'worker', event)
+        with sqlite3.connect(self.db) as db:
+            db.execute('DROP TABLE turn_outcomes')
+            db.execute('CREATE TABLE turn_outcomes (id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                       'report_id TEXT NOT NULL, player TEXT NOT NULL, invocation TEXT NOT NULL, '
+                       'status TEXT NOT NULL, error TEXT NOT NULL, incomplete INTEGER NOT NULL, '
+                       'output TEXT NOT NULL, stderr TEXT NOT NULL, UNIQUE(report_id,invocation))')
+            db.execute('INSERT INTO turn_outcomes VALUES (?,?,?,?,?,?,?,?,?)',
+                       (41, 'migration-report', 'worker', 'attempt#handle:2', 'exit 7',
+                        'Original provider failure.', 1, 'original-output', 'original-stderr'))
+            db.execute('DROP TABLE turn_notification_attempts')
+            db.execute('CREATE TABLE turn_notification_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, '
+                       'report_id TEXT NOT NULL REFERENCES messages(id), recipient TEXT NOT NULL, '
+                       'stage TEXT NOT NULL, code INTEGER NOT NULL, cause TEXT NOT NULL)')
+            db.execute('INSERT INTO turn_notification_attempts VALUES (?,?,?,?,?,?)',
+                       (23, 'migration-report', 'root', 'endpoint-refused', 7,
+                        'Original endpoint failure.'))
+        self.call('message', 'migration-trigger', 'root', 'worker', 'guidance',
+                  'Retain the earlier outcome and notification evidence.')
+        with sqlite3.connect(self.db) as db:
+            outcome = db.execute('SELECT id,report_id,player,invocation,status,error,incomplete,output,stderr '
+                                 'FROM turn_outcomes WHERE id=41').fetchone()
+            attempt = db.execute('SELECT id,report_id,recipient,stage,code,cause,route,log,host_result '
+                                 'FROM turn_notification_attempts WHERE id=23').fetchone()
+            versions = {row[0] for row in db.execute('SELECT version FROM coordinator_upgrade')}
+        self.assertEqual(outcome, (41, 'migration-report', 'worker', 'attempt#handle:2',
+                                   'exit 7', 'Original provider failure.', 1,
+                                   'original-output', 'original-stderr'))
+        self.assertEqual(attempt, (23, 'migration-report', 'root', 'endpoint-refused', 7,
+                                   'Original endpoint failure.', '', '', ''))
+        self.assertIn(2, versions)
+        boundary = self.call('turn-boundary', 'migration-report')
+        self.assertEqual(boundary['outcomes'][0]['invocation'], 'attempt#handle:2')
+        self.assertEqual(boundary['outcomes'][0]['invocationQualification'], 'unavailable')
+        self.assertEqual(boundary['notificationAttempts'][0]['cause'], 'Original endpoint failure.')
+
     def test_public_terminal_refuses_another_players_retained_direct_request(self):
         self.player('other')
         with sqlite3.connect(self.db) as db:
@@ -400,6 +438,25 @@ class Coordinator(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertIsNone(db.execute('SELECT id FROM turns WHERE id=?', ('shared-direct',)).fetchone())
         self.assertEqual(self.call('inbox', 'root'), [])
+
+    def test_exact_direct_terminal_replay_uses_its_sealed_request_after_harness_change(self):
+        with sqlite3.connect(self.db) as db:
+            db.execute('INSERT INTO direct_turn_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       ('replayed-direct', 'worker', 'requested-harness', 'fixture-command',
+                        'requested-model', 'high', str(self.repo), 'task.txt',
+                        'The original direct request.', 'output.jsonl', 'native-worker',
+                        'attempt-worker'))
+        event = json.dumps({'type': 'result', 'result': 'The original direct result.',
+                            'session_id': 'native-worker'})
+        self.observe('replayed-direct', 'worker', event)
+        sealed = self.call('turn-boundary', 'replayed-direct')
+        self.assertEqual(sealed['snapshot']['directRequest']['harness'], 'requested-harness')
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE sessions SET harness='omp' WHERE id='worker'")
+        replayed = self.observe('replayed-direct', 'worker', event)
+        self.assertEqual(replayed['reportId'], 'replayed-direct')
+        self.assertEqual(self.call('turn-boundary', 'replayed-direct')['snapshot'], sealed['snapshot'])
+        self.assertEqual(self.call('turn-boundary', 'replayed-direct')['event'], sealed['event'])
 
     def test_worker_completion_requires_its_immediate_coordinator_and_current_assignment(self):
         self.player('leaf', parent='worker', harness='omp')
@@ -660,9 +717,32 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'delivery-returned')
         self.assertIn('retry-report', calls.read_text())
 
+    def test_uncertain_codex_attempt_record_refuses_replay_without_a_second_admission(self):
+        from receive import install_public_queue_codex
+        calls = install_public_queue_codex(self, self.temp.name)
+        self.call('attach', 'root', 'codex', 'root-native', '')
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TRIGGER refuse_codex_attempt_update BEFORE UPDATE ON "
+                       "turn_notification_attempts WHEN OLD.route LIKE 'codex-inbox:%' "
+                       "BEGIN SELECT RAISE(FAIL,'fixture-attempt-update-refused'); END")
+        event = json.dumps({'type': 'result', 'result': 'A retained result with uncertain admission.'})
+        failed = self.observe('uncertain-codex-report', 'worker', event, success=False)
+        self.assertIn('fixture-attempt-update-refused', failed.stderr + failed.stdout)
+        first = [json.loads(line) for line in calls.read_text().splitlines() if line]
+        self.assertEqual(len(first), 1)
+        boundary = self.call('turn-boundary', 'uncertain-codex-report')
+        attempted = [row for row in boundary['notificationAttempts']
+                     if (row['route'] or '').startswith('codex-inbox:')]
+        self.assertEqual(attempted[-1]['stage'], 'endpoint-started')
+        self.assertIsNone(boundary['receipt'])
+        refused = self.call('notify-turn', 'uncertain-codex-report', success=False)
+        self.assertIn('fixture-attempt-update-refused', refused.stderr + refused.stdout)
+        self.assertEqual(len([line for line in calls.read_text().splitlines() if line]), 1)
+        self.assertEqual(self.call('turn-boundary', 'uncertain-codex-report')['event'], boundary['event'])
+
     def test_occupied_stopped_handoff_id_cannot_suppress_the_original_report(self):
         self.operator()
-        self.player('associate', parent='root')
+        self.player('associate', parent='root', harness='codex')
         self.call('role', 'associate', 'associate-conductor')
         self.player('child', parent='associate')
         self.call('stop', 'associate', 'associate-stop', 'Preserve the child result.')
@@ -700,6 +780,36 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(boundary['snapshot']['recipient'], 'associate')
         self.assertIsNone(boundary['receipt'])
         self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'handoff-id-conflict')
+
+    def test_handled_historical_handoff_uses_the_retained_stop_report_route(self):
+        self.player('associate', parent='root', harness='codex')
+        self.player('child', parent='associate')
+        report_id = 'historical-child-report'
+        body = 'The original child report remains complete.'
+        stopped_id = 'stopped-input:' + report_id.encode().hex()
+        old_handoff = {'type': 'stopped-recipient-input', 'recipient': 'associate',
+                       'stopId': 'historical-stop', 'originalMessage': report_id,
+                       'originalSender': 'child', 'originalKind': 'report',
+                       'originalBody': body, 'retainedWorkSession': 'child'}
+        self.call('message', stopped_id, 'associate', 'root', 'report', json.dumps(old_handoff))
+        self.call('ack', stopped_id, 'root', 'The original coordinator handled the stop handoff.')
+        stop_report = {'type': 'session-stopped', 'stopId': 'historical-stop'}
+        self.call('message', 'historical-stop-report', 'associate', 'root', 'report',
+                  json.dumps(stop_report))
+        self.call('stop', 'associate', 'historical-stop', 'Preserve the child report.')
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE session_stops SET report_id='historical-stop-report' "
+                       "WHERE session='associate' AND id='historical-stop'")
+            db.execute("DELETE FROM session_stop_routes WHERE session='associate' "
+                       "AND stop_id='historical-stop'")
+        event = json.dumps({'type': 'result', 'result': body})
+        self.observe(report_id, 'child', event)
+        boundary = self.call('turn-boundary', report_id)
+        self.assertEqual(boundary['snapshot']['recipient'], 'associate')
+        self.assertIsNone(boundary['receipt'])
+        self.assertEqual(self.call('delivery', stopped_id)['receipt'],
+                         'The original coordinator handled the stop handoff.')
+        self.assertEqual(self.call('turn-boundary', report_id)['event'], boundary['event'])
 
     def test_invalid_public_observation_preserves_session_and_report_state(self):
         before = self.call('session', 'worker')

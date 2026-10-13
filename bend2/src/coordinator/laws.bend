@@ -18,6 +18,7 @@ import ./guidance.bend as Guidance
 import ./land.bend as Land
 import ./recruit.bend as Recruit
 import ./store.bend as Store
+import ./stop.bend as Stop
 import ../host/sqlite.bend as DB
 import ../host/text.bend as HostText
 import ../harness/codex-player.bend as Codex
@@ -1113,9 +1114,10 @@ law completion_preparation_checks_the_upstream_recipient:
     case Turn.Ended{+status,+event,+error,+incomplete}: do IO<Unit>:
       +generation : String <- IO.pure(String,Turn.generation_log(log,id))
       recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
-      +early : Bool <- IO.pure(Bool,Bool.or(String.eq(status,"start failed"),String.eq(status,"input failed")))
+      +early : Bool <- IO.pure(Bool,Bool.or(String.eq(status,"setup failed"),Bool.or(String.eq(status,"start failed"),String.eq(status,"input failed"))))
       +body : String <- IO.pure(String,Bool.pick(String,early,error,"Player process ended without a native result (" ++ status ++ "). Output: " ++ generation ++ ". Stderr: " ++ stderr))
       sealed : String <- IO.try(String,DB.Sql.query(db,C.missing_terminal_boundary_sql(id,player,status,event,error,incomplete,body)))
+      exact : Unit <- Stop.error_result("Observer outcome " ++ id ++ " could not be bound to its exact message, turn and boundary.",String.eq(sealed,"1\n"))
       prepared : Unit <- Turn.prepare_parent(db,player,id,generation,stderr,Turn.Ended{status,event,error,incomplete},String.eq(recipient,"1\n"))
       IO.pure(Unit,Unit{})) : IO(Unit)}
 

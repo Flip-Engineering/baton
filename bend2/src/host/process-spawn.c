@@ -3764,18 +3764,27 @@ static int br_instance_job(BatonProcessCall *call) {
   if(!spool_bytes && owner_known)spool_bytes=state.spool_bytes;
   if(!checkpoint_verified && owner_known)checkpoint_offset=state.checkpoint_offset;
   if(!status_known && owner_known) {status=state.status;status_known=(int)state.status_known;}
-  char text[288];
+  BrManifest manifest={0};BrBirth birth={0};uint64_t manifest_digest=0;
+  int manifest_known=br_manifest_read(directory,&manifest)==0;
+  if(manifest_known)manifest_digest=br_manifest_digest(&manifest.header,manifest.field,manifest.count);
+  br_manifest_free(&manifest);
+  int birth_known=br_read_file(directory,"native.birth",&birth,sizeof(birth))==0;
+  char text[512];
   int written=snprintf(text,sizeof(text),
     "{\"attempt\":%llu,\"generation\":%llu,\"spool_bytes\":%llu,\"checkpoint_offset\":%llu,"
     "\"checkpoint_verified\":%s,\"status\":%d,\"status_known\":%s,\"observing\":%s,"
-    "\"owner_known\":%s}",
+    "\"owner_known\":%s,\"attemptManifest\":\"%016llx\",\"manifestKnown\":%s,"
+    "\"nativeBirth\":\"%d:%llu:%llu\",\"birthKnown\":%s}",
     (unsigned long long)(owner_known?state.attempt:0),
     (unsigned long long)(owner_known?state.generation:0),
     (unsigned long long)spool_bytes,(unsigned long long)checkpoint_offset,
     checkpoint_verified?"true":"false",status,
     status_known?"true":"false",
     owner_known&&state.observing?"true":"false",
-    owner_known?"true":"false");
+    owner_known?"true":"false",(unsigned long long)manifest_digest,
+    manifest_known?"true":"false",birth.pid,
+    (unsigned long long)birth.first,(unsigned long long)birth.second,birth_known?"true":"false");
+  if(written<0 || (size_t)written>=sizeof(text)) {free(directory);return EOVERFLOW;}
   call->text=malloc((size_t)written+1);
   if(!call->text) {free(directory);return ENOMEM;}
   memcpy(call->text,text,(size_t)written+1);
@@ -4185,6 +4194,11 @@ static void br_instance_state_call(BatonProcessCall *call) {
   pthread_mutex_unlock(&retained->state);
   if(retained->observer_only && status_unavailable)state="unavailable";
   uint64_t guard_device=0,guard_inode=0;
+  BrManifest manifest={0};BrBirth birth={0};uint64_t manifest_digest=0;
+  int manifest_known=br_manifest_read(retained->directory,&manifest)==0;
+  if(manifest_known)manifest_digest=br_manifest_digest(&manifest.header,manifest.field,manifest.count);
+  br_manifest_free(&manifest);
+  int birth_known=br_read_file(retained->directory,"native.birth",&birth,sizeof(birth))==0;
   struct stat info;
   if(retained->guard>=0 && !fstat(retained->guard,&info)) {
     guard_device=(uint64_t)info.st_dev;guard_inode=(uint64_t)info.st_ino;
@@ -4199,6 +4213,7 @@ static void br_instance_state_call(BatonProcessCall *call) {
     "{\"schema\":\"baton2-host-ready-v1\",\"state\":\"%s\",\"handle\":%u,\"directory\":\"%s\","
     "\"ownerIncarnation\":%llu,\"ownerEpoch\":%llu,\"ownerAttempt\":%llu,\"guardDevice\":%llu,\"guardInode\":%llu,\"guard\":\"%llu:%llu\","
     "\"observer_ready\":%s,\"native_pid\":%llu,\"status_known\":%s,\"status\":%d,"
+    "\"attemptManifest\":\"%016llx\",\"manifestKnown\":%s,\"nativeBirth\":\"%d:%llu:%llu\",\"birthKnown\":%s,"
     "\"spawn_latched\":%s,\"cancelled\":%s,\"identity\":\"%s\",\"expectedBinding\":\"%s\","
     "\"grant\":\"%s\",\"rejection\":\"%s\"}";
   int needed=snprintf(NULL,0,format,
@@ -4209,6 +4224,8 @@ static void br_instance_state_call(BatonProcessCall *call) {
     (unsigned long long)guard_device,(unsigned long long)guard_inode,
     retained->socket>=0 && record.observer_ready?"true":"false",(unsigned long long)pid,
     status_known?"true":"false",status,
+    (unsigned long long)manifest_digest,manifest_known?"true":"false",birth.pid,
+    (unsigned long long)birth.first,(unsigned long long)birth.second,birth_known?"true":"false",
     record.latched?"true":"false",record.cancelled?"true":"false",
     br_lifecycle_has_expected(&record)?"fixed":"none",
     br_lifecycle_has_expected(&record)?expected:"",grant,rejection);
@@ -4224,6 +4241,8 @@ static void br_instance_state_call(BatonProcessCall *call) {
     (unsigned long long)guard_device,(unsigned long long)guard_inode,
     retained->socket>=0 && record.observer_ready?"true":"false",(unsigned long long)pid,
     status_known?"true":"false",status,
+    (unsigned long long)manifest_digest,manifest_known?"true":"false",birth.pid,
+    (unsigned long long)birth.first,(unsigned long long)birth.second,birth_known?"true":"false",
     record.latched?"true":"false",record.cancelled?"true":"false",
     br_lifecycle_has_expected(&record)?"fixed":"none",
     br_lifecycle_has_expected(&record)?expected:"",grant,rejection);

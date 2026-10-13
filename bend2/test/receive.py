@@ -911,12 +911,14 @@ class Receive(unittest.TestCase):
             'row=subprocess.run([exe,db,"delivery",ident],check=True,capture_output=True,text=True)\n' +
             'document=json.loads(row.stdout)\n' +
             'if document["kind"]=="report":\n' +
-            '    sealed=subprocess.run([exe,db,"turn-boundary",ident],check=True,capture_output=True,text=True)\n' +
-            '    if sealed.stdout.strip():\n' +
+            '    sealed=subprocess.run([exe,db,"turn-boundary",ident],capture_output=True,text=True)\n' +
+            '    if sealed.returncode==0:\n' +
             '        boundary=json.loads(sealed.stdout)\n' +
             '        assert boundary["reportId"]==ident and boundary["body"]==document["body"]\n' +
             '        assert "taskCompletion" in boundary["snapshot"] and "owedInput" in boundary["snapshot"]\n' +
             '        document["sealedBoundary"]=boundary\n' +
+            '    else:\n' +
+            '        assert sealed.returncode==1 and not sealed.stdout and "No matching session or message" in sealed.stderr\n' +
             'with pathlib.Path(records).open("a") as out: out.write(json.dumps(document)+"\\n")\n' +
             'subprocess.run([exe,db,"ack",ident,"root","The coordinator handled the complete input."],check=True,capture_output=True,text=True)\n')
         parent_handler.chmod(0o700)
@@ -1074,7 +1076,9 @@ class Receive(unittest.TestCase):
         physical = self.coord('turn-boundary', first['id'])['outcome']
         self.assertEqual(physical['status'], 'exit 0')
         self.assertTrue(physical['stderrPath'].endswith('/native.stderr'))
-        self.assertIn('#handle:', physical['invocation'])
+        self.assertIn('#manifest:', physical['invocation'])
+        self.assertIn(':birth:', physical['invocation'])
+        self.assertEqual(physical['invocationQualification'], 'host-manifest-native-birth')
         self.assertEqual(boundary['snapshot']['enclosingInvocation']['invocation'], physical['invocation'])
 
     def test_ack_failure_still_joins_queued_continuation(self):

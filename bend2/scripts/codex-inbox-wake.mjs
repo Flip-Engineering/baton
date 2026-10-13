@@ -258,19 +258,23 @@ async function openInbox(executable, database, session, threadId) {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(database, { readOnly: true });
   const query = `SELECT s.native,s.parent,
-    EXISTS(SELECT 1 FROM session_stops WHERE session=s.id) AS stopped,
-    (SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL) AS pendingCount,
-    (SELECT max(seq) FROM messages WHERE recipient=s.id) AS inputSeq,
-    (SELECT id FROM messages WHERE recipient=s.id AND receipt IS NULL ORDER BY seq LIMIT 1) AS message
+    EXISTS(SELECT 1 FROM session_stops WHERE session=s.id) AS stopped
     FROM sessions s WHERE s.id=?`;
   let state;
   return {
-    read() {
+    async read() {
       state ??= db.prepare(query);
       const row = state.get(session);
       if (!row) throw new Error('Baton session is not recorded: ' + session);
       if (row.native !== threadId) throw new Error('Baton session now records another native conversation: ' + JSON.stringify({ session, native: row.native }));
-      return row;
+      // The public inbox index applies the coordinator's owed-input predicate.
+      // It excludes retained terminal placeholders while preserving actual input.
+      const owed = await coordinatorCommand(executable, database, ['inbox', session, '--index']);
+      const after = state.get(session);
+      if (!after || after.native !== threadId || after.stopped !== row.stopped)
+        throw new Error('Baton session changed while its owed input was read: ' + JSON.stringify({ session, before: row, after }));
+      return { ...after, pendingCount: owed.length, inputSeq: owed.at(-1)?.seq ?? null,
+        message: owed[0]?.id ?? null };
     },
     close() { db.close(); },
     pointer(row) {
@@ -310,7 +314,7 @@ async function readCommittedInbox(inbox, events, session, threadId) {
   let waiting = false;
   for (;;) {
     try {
-      const row = inbox.read();
+      const row = await inbox.read();
       if (waiting) record({ type: 'codexInboxDatabaseReady', session, threadId });
       return row;
     } catch (error) {
@@ -371,7 +375,7 @@ async function readOneShotInbox(inbox, executable, database, session, threadId) 
   let waiting = false;
   for (;;) {
     try {
-      const row = inbox.read();
+      const row = await inbox.read();
       if (waiting) record({ type: 'codexInboxDatabaseReady', session, threadId });
       return row;
     } catch (error) {
@@ -510,6 +514,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
   };
   const subscription = committedChanges(executable, database, events);
   let failure;
+  const attemptedInputs = new Set();
   try {
     await subscription.readiness;
     await proxy.connect();
@@ -555,11 +560,13 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         if (event.initial && (latest?.status === 'interrupted' ||
           (latest?.status === 'failed' && !recoverableTurn(latest)))) {
           lastAdmission = settlement;
+          attemptedInputs.add(row.inputSeq);
           record({ type: 'codexInboxTurnRetained', session, threadId, turn: latest });
-        } else if (settlement !== lastAdmission) {
+        } else if (settlement !== lastAdmission && !attemptedInputs.has(row.inputSeq)) {
           row = await readCommittedInbox(inbox, events, session, threadId);
           if (!row.stopped && row.pendingCount) {
             lastAdmission = settlement;
+            attemptedInputs.add(row.inputSeq);
             try { await deliver(proxy, threadId, inbox.pointer(row)); }
             catch (error) {
               if (proxy.readerError) throw error;
@@ -567,9 +574,10 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
             }
           }
         }
-      } else if (thread.status.type === 'active' && event.method === 'turn/completed') {
+      } else if (thread.status.type === 'active' && !attemptedInputs.has(row.inputSeq)) {
         row = await readCommittedInbox(inbox, events, session, threadId);
         if (!row.stopped && row.pendingCount) {
+          attemptedInputs.add(row.inputSeq);
           try { await deliver(proxy, threadId, inbox.pointer(row)); }
           catch (error) {
             if (proxy.readerError) throw error;
@@ -587,23 +595,31 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     catch (reportError) {
       record({ type: 'codexInboxNoticeFailureReportRefused', session, threadId,
         cause: String(reportError.stack || reportError) });
+      failure = new Error(String(failure.stack || failure) +
+        '\nParent/operator failure notification also failed: ' + String(reportError.stack || reportError));
     }
     try {
-      let deliveredAfterFailure = false;
       for (;;) {
         const owed = await readCommittedInbox(inbox, events, session, threadId);
         if (owed.stopped) break;
         const { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
-        if (thread.status.type === 'idle' && owed.pendingCount && !deliveredAfterFailure) {
-          await deliver(proxy, threadId, inbox.pointer(owed));
-          deliveredAfterFailure = true;
+        if (thread.status.type === 'idle') await reconcileHistory();
+        if (owed.pendingCount && !attemptedInputs.has(owed.inputSeq) &&
+          (thread.status.type === 'idle' || thread.status.type === 'active')) {
+          // Record the attempted input before the public RPC. An uncertain RPC
+          // result cannot authorize an automatic replay of the same message.
+          attemptedInputs.add(owed.inputSeq);
+          const admitted = await deliver(proxy, threadId, inbox.pointer(owed));
           record({ type: 'codexInboxOwedInputContinuedAfterNoticeFailure',
-            session, threadId, message: owed.message });
+            session, threadId, message: owed.message, admission: admitted });
           continue;
         }
-        if (thread.status.type === 'idle' && !owed.pendingCount) {
-          await reconcileHistory();
-          break;
+        if (thread.status.type === 'idle') {
+          if (!owed.pendingCount) break;
+          if (attemptedInputs.has(owed.inputSeq))
+            throw new Error('Managed Codex input remains unacknowledged after its attempted admission: ' +
+              JSON.stringify({ session, threadId, message: owed.message, inputSeq: owed.inputSeq }) +
+              '. The coordinator must inspect the retained turn and choose an explicit continuation.');
         }
         if (thread.status.type !== 'idle' && thread.status.type !== 'active')
           throw new Error('Managed Codex continuation lost its terminal observer: ' + JSON.stringify(thread.status));
@@ -616,6 +632,8 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
             catch (terminalError) {
               record({ type: 'codexInboxTerminalNotificationRefusedAfterNoticeFailure',
                 session, threadId, turnId, cause: String(terminalError.stack || terminalError) });
+              failure = new Error(String(failure.stack || failure) +
+                '\nTerminal notification also failed: ' + String(terminalError.stack || terminalError));
             }
           }
         }

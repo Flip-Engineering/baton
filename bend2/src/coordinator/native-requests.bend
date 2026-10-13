@@ -72,7 +72,7 @@ def fork_saved(db: String, id: String, tasks: List<Chan(Result<&1,&1,U32 & Strin
   match empty:
     case True{}: IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)>,tasks)
     case False{}: do IO<List<Chan(Result<&1,&1,U32 & String,String>)>>:
-      task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,deliver(db,id))
+      task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,Store.capture(String,IO.try(String,deliver(db,id))))
       IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)>,task <> tasks)
 
 # A failed transaction cannot publish a parent wake or send a stored answer.
@@ -89,17 +89,22 @@ def record(+db: String, player: String, turn: String, attempt: String, event: St
       shown : Result<&1,&1,U32 & String,Unit> <- Text.Text.control_output("Native OMP UI request is unsupported for a session without a registered parent; its full frame remains in the native log.\n")
       IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool,(tasks,("Native OMP UI request has no registered parent; interaction requires a registered parent.",False{})))
     case True{}: do IO<List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool>:
-      ready : String <- IO.try(String,prepare_projection(db))
-      result : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ schema() ++ request_sql(player,turn,attempt,event) ++ "COMMIT;")
-      accepted : Result<&1,&1,U32 & String,String> <- Store.committed(result)
-      saved(db,tasks,accepted)
+      ready : Result<&1,&1,U32 & String,String> <- prepare_projection(db)
+      match ready:
+        case Fail{(code,cause)}: IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool,(tasks,(U32.show(code) ++ ": " ++ cause,True{})))
+        case Done{value}: do IO<List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool>:
+          result : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ schema() ++ request_sql(player,turn,attempt,event) ++ "COMMIT;")
+          accepted : Result<&1,&1,U32 & String,String> <- Store.committed(result)
+          saved(db,tasks,accepted)
 
 def observe(+db: String, +player: String, turn: String, attempt: String, +event: String, tasks: List<Chan(Result<&1,&1,U32 & String,String>)>, enabled: Bool) -> IO(List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool):
   match enabled:
     case False{}: IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool,(tasks,("",False{})))
     case True{}: do IO<List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool>:
-      parent : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN parent IS NULL AND json_extract(" ++ C.q(event) ++ ",'$.method') IN ('input','select','confirm','editor') THEN 0 ELSE 1 END FROM sessions WHERE id=" ++ C.q(player) ++ ";"))
-      record(db,player,turn,attempt,event,tasks,String.eq(parent,"1\n"))
+      parent : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN parent IS NULL AND json_extract(" ++ C.q(event) ++ ",'$.method') IN ('input','select','confirm','editor') THEN 0 ELSE 1 END FROM sessions WHERE id=" ++ C.q(player) ++ ";")
+      match parent:
+        case Fail{(code,cause)}: IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool,(tasks,(U32.show(code) ++ ": " ++ cause,True{})))
+        case Done{value}: record(db,player,turn,attempt,event,tasks,String.eq(value,"1\n"))
 
 def closed(+db: String, attempt: String, enabled: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   match enabled:
@@ -110,17 +115,25 @@ def closed(+db: String, attempt: String, enabled: Bool) -> IO(Result<&1,&1,U32 &
 
 def combine(first: Result<&1,&1,U32 & String,Unit>, second: Result<&1,&1,U32 & String,Unit>) -> Result<&1,&1,U32 & String,Unit>:
   match first:
-    case Fail{error}: Fail{error}
+    case Fail{(code,cause)}:
+      match second:
+        case Fail{(other_code,other_cause)}: Fail{(code,cause ++ "\nAnother owned operation failed (" ++ U32.show(other_code) ++ "): " ++ other_cause)}
+        case Done{unit}: Fail{(code,cause)}
     case Done{unit}: second
+
+def joined_request(result: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>>) -> Result<&1,&1,U32 & String,String>:
+  match result:
+    case Fail{error}: Fail{error}
+    case Done{settled}: settled
 
 @unsafe
 def settle(tasks: List<Chan(Result<&1,&1,U32 & String,String>)>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match tasks:
     case Nil{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
     case task <> rest: do IO<Result<&1,&1,U32 & String,Unit>>:
-      result : Result<&1,&1,U32 & String,String> <- IO.join(Result<&1,&1,U32 & String,String>,task)
+      captured : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,IO.join(Result<&1,&1,U32 & String,String>,task))
       others : Result<&1,&1,U32 & String,Unit> <- settle(rest)
-      IO.pure(Result<&1,&1,U32 & String,Unit>,combine(Delivery.wake_result(result),others))
+      IO.pure(Result<&1,&1,U32 & String,Unit>,combine(Delivery.wake_result(joined_request(captured)),others))
 
 # The native ID and destination are read from the original request. A response
 # contains exactly one method value or an explicit cancellation.

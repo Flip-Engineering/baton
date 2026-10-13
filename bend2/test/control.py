@@ -1066,6 +1066,22 @@ else:
                     self.assertEqual(setup['outcome']['status'], 'setup failed')
                     self.assertTrue(setup['outcome']['incomplete'])
                     self.assertTrue(setup['outcome']['stderrPath'].endswith('/native.stderr'))
+                    self.assertEqual(setup['snapshot']['directRequest']['id'], ident)
+                    if harness == 'omp' and not interrupted:
+                        again = self.call('turn', session, ident, self.fixture,
+                                          assignment['model'], assignment['effort'],
+                                          assignment['workspace'], task, log, native,
+                                          ok=False)
+                        self.assertIn('Native control setup failed', again['stderr'])
+                        setup_ids = [row['id'] for row in self.rows(
+                            'SELECT id FROM messages WHERE id LIKE ? ORDER BY seq',
+                            (ident + ':setup%',))]
+                        self.assertEqual(len(setup_ids), 2)
+                        self.assertEqual(setup_ids[0], ident + ':setup')
+                        self.assertNotEqual(setup_ids[1], setup_ids[0])
+                        second = self.call('turn-boundary', setup_ids[1])
+                        self.assertEqual(second['snapshot']['directRequest']['id'], ident)
+                        self.assertEqual(second['outcome']['status'], 'setup failed')
                     if interrupted:
                         # Restore the durable admission left when the caller exits
                         # before retry setup has returned. The recorded conversation

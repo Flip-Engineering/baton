@@ -1046,13 +1046,39 @@ finally:
         self.assertEqual(boundary['snapshot']['native'], 'native-w1')
         selected = [attempt for attempt in boundary['notificationAttempts']
                     if attempt['route'] and attempt['route'].startswith('codex-inbox:')]
-        self.assertTrue(selected)
-        self.assertIn('native-w1', selected[0]['route'])
+        self.assertFalse(selected)
+        selected = [attempt for attempt in boundary['notificationAttempts']
+                    if attempt['route'] and str(self.directory / 'parent-handler.py') in attempt['route']]
+        self.assertTrue(selected, 'the retained report did not select the parent handler')
         self.eventually(lambda: (row := self.coord('turn-boundary', report_id)) and
                         isinstance(row, dict) and row['receipt'],
                         'the parent did not handle the retained completed turn')
         self.assertTrue(self.coord('session', 'w1')['taskCompletion']['open'])
         self.coord('stop', 'w1', 'managed-recovery-stop', 'Retain the original assignment.')
+        self.shutdown()
+
+    def test_unrouted_terminal_placeholder_does_not_start_a_managed_worker(self):
+        self.coord('attach', 'bare', 'codex', 'bare-native', '')
+        self.recruit('active', 'omp')
+        self.queue('active', {'body': 'A separate committed task completed.'})
+        self.receiver('active')
+        self.start_owner()
+        self.start_serve()
+        frame = self.directory / 'bare-terminal.json'
+        frame.write_text(json.dumps({'type': 'result', 'session_id': 'bare-native',
+                                     'result': 'Retained without an upstream recipient.'}))
+        self.coord('observe-file', 'bare-terminal', 'bare', frame)
+        boundary = self.coord('turn-boundary', 'bare-terminal')
+        self.assertEqual(boundary['snapshot']['routeStatus'], 'missing-recipient')
+        self.assertEqual(self.inbox('bare'), [])
+        self.dispatch('active-task', 'active', 'Run the separate task.')
+        self.await_inbox('root', lambda rows: (
+            rows if any(row['body'] == 'A separate committed task completed.' for row in rows) else None),
+            'the separate committed task did not cross the coordinator subscription')
+        self.assertEqual(self.connections('bare'), [])
+        self.assertFalse(any('bare-native' in process['command'] and '--follow' in process['command']
+                             for process in self.owned_processes()))
+        self.assertEqual(self.coord('turn-boundary', 'bare-terminal')['event'], boundary['event'])
         self.shutdown()
 
     def test_11_owner_drain_leaves_no_duplicate_serve_admission(self):
@@ -1176,6 +1202,29 @@ finally:
         print('failed-session continuation: shutting down the fixture owner', flush=True)
         self.shutdown(expect_serve=1)
         print('failed-session continuation: fixture owner shut down', flush=True)
+
+    def test_input_committed_during_failed_native_rearms_after_task_done(self):
+        self.recruit('worker', 'codex')
+        self.queue('worker', {'fail': True, 'fail_message': 'The retained native turn failed.',
+                              'hold_exit': True},
+                   {'body': 'Later guidance was handled by a new owned turn.'})
+        self.receiver('worker')
+        self.dispatch('original-task', 'worker', 'Run the original turn.')
+        self.start_owner()
+        self.start_serve()
+        first, _ = self.stream_for('worker')
+        self.assertEqual(json.loads(first.readline()), {'terminal_written': True})
+        self.dispatch('later-guidance', 'worker', 'Continue after the original result.', kind='guidance')
+        self.assertEqual(self.query("SELECT receipt FROM messages WHERE id='later-guidance'"), [(None,)])
+        self.release('worker')
+        self.stream_for('worker', 1)
+        self.await_inbox('root', lambda rows: (
+            rows if any(row['body'] == 'Later guidance was handled by a new owned turn.'
+                        for row in rows) else None),
+            'guidance committed before TaskDone was left without an owned continuation')
+        self.assertEqual(len(self.connections('worker')), 2)
+        self.assertNotEqual(self.query("SELECT receipt FROM messages WHERE id='later-guidance'"), [(None,)])
+        self.shutdown(expect_serve=1)
 
     def test_13_endpointless_codex_continues_owed_input_after_settlement(self):
         self.recruit('w1', 'codex')

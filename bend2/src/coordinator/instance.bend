@@ -1,5 +1,6 @@
 import Base
 import ../coordinator/commands.bend as C
+import ../coordinator/store.bend as Store
 import ./receive.bend as Receive
 import ../host/session-lock.bend as Lock
 import ../host/sqlite.bend as DB
@@ -15,13 +16,13 @@ import ./delivery.bend as Delivery
 # committed input falls between the snapshot and the subscriber registration.
 # The main loop blocks only on one shared event channel. Every native task
 # carries a relay that joins only its own task and reports TaskDone; one
-# independent owner-notice waiter reports Committed, Gap or Closed and the loop
-# rearms it on consumption. Every event replays the full pending snapshot, so
+# independent owner-notice waiter reports Committed, Gap or Closed. Every
+# event replays the full pending snapshot, so
 # a late commit starts while older tasks are still held, and older actionable
 # IDs replay after any restart. The owner publishes the high-water; this loop
 # only reads rows and never publishes.
 type Event is Type:
-  TaskDone{session: String, result: Result<&1,&1,U32 & String,Unit>}
+  TaskDone{session: String, startedSeq: String, result: Result<&1,&1,U32 & String,Unit>}
   Committed{}
   Gap{}
   Closed{}
@@ -55,7 +56,7 @@ def native_receiver_sql() -> String:
   Delivery.native_receiver_sql()
 
 def dirty_session_sql() -> String:
-  "SELECT DISTINCT m.recipient || '|' || s.harness || '|' || CASE WHEN (" ++ native_receiver_sql() ++ ") OR (" ++ managed_receiver_sql() ++ ") THEN 'serve' ELSE 'refuse' END FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.receipt IS NULL AND m.recipient <> '' AND NOT " ++ C.stopped_session_sql("m.recipient") ++ " AND s.harness IN ('codex','omp','muse','claude-code') ORDER BY m.recipient;"
+  "SELECT DISTINCT m.recipient || '|' || s.harness || '|' || CASE WHEN (" ++ native_receiver_sql() ++ ") OR (" ++ managed_receiver_sql() ++ ") THEN 'serve' ELSE 'refuse' END FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.receipt IS NULL AND " ++ C.owed_input_sql("m") ++ " AND m.recipient <> '' AND NOT " ++ C.stopped_session_sql("m.recipient") ++ " AND s.harness IN ('codex','omp','muse','claude-code') ORDER BY m.recipient;"
 
 def split_triple_parts(parts: List<&2,String>, +line: String) -> (String & String) & String:
   match parts:
@@ -194,6 +195,19 @@ def serve_task(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,Un
     row : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ managed_receiver_sql() ++ " FROM sessions s WHERE s.id=" ++ C.q(session) ++ ";"))
     serve_selected(db,session,String.eq(Tx.trim_nl(row),"1"))
 
+def captured_serve_task(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  do IO<Result<&1,&1,U32 & String,Unit>>:
+    captured : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>> <- Store.capture(Result<&1,&1,U32 & String,Unit>,serve_task(db,session))
+    match captured:
+      case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+      case Done{result}: IO.pure(Result<&1,&1,U32 & String,Unit>,result)
+
+def owed_cursor_expr(+session: String) -> String:
+  "coalesce((SELECT max(seq) FROM messages m WHERE m.recipient=" ++ C.q(session) ++ " AND m.receipt IS NULL AND " ++ C.owed_input_sql("m") ++ "),0)"
+
+def owed_cursor_sql(+session: String) -> String:
+  "SELECT " ++ owed_cursor_expr(session) ++ ";"
+
 def report_send(sent: Bool) -> IO(Event):
   match sent:
     case True{}: IO.pure(Event, Committed{})
@@ -210,14 +224,19 @@ def send_or_die(chan: Chan(Event), event: Event) -> IO(Event):
     report_send(sent)
 
 # Each relay sends its task's actual result through the shared event channel.
-def relay_done(+session: String, +chan: Chan(Event), done: Result<&1,&1,U32 & String,Unit>) -> IO(Event):
-  send_or_die(chan, TaskDone{session,done})
+def relay_done(+session: String, +startedSeq: String, +chan: Chan(Event), done: Result<&1,&1,U32 & String,Unit>) -> IO(Event):
+  send_or_die(chan, TaskDone{session,startedSeq,done})
+
+def relay_joined(result: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>>) -> Result<&1,&1,U32 & String,Unit>:
+  match result:
+    case Fail{error}: Fail{error}
+    case Done{done}: done
 
 @unsafe
-def relay(task: Chan(Result<&1,&1,U32 & String,Unit>), +session: String, +chan: Chan(Event)) -> IO(Event):
+def relay(task: Chan(Result<&1,&1,U32 & String,Unit>), +session: String, +startedSeq: String, +chan: Chan(Event)) -> IO(Event):
   do IO<Event>:
-    done : Result<&1,&1,U32 & String,Unit> <- IO.join(Result<&1,&1,U32 & String,Unit>, task)
-    relay_done(session, chan, done)
+    joined : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>> <- Store.capture(Result<&1,&1,U32 & String,Unit>,IO.join(Result<&1,&1,U32 & String,Unit>, task))
+    relay_done(session, startedSeq, chan, relay_joined(joined))
 
 def kind_commit(commit: Bool) -> IO(Event):
   match commit:
@@ -232,35 +251,61 @@ def classify(db: String, text: String) -> IO(Event):
     saved : String <- IO.try(String, DB.Sql.query(db, "SELECT json_extract(" ++ C.q(text) ++ ",'$.kind');"))
     kind_commit(String.eq(Tx.trim_nl(saved), "commit"))
 
-def await_notice(db: String, result: Result<&1,&1,U32 & String,String>, chan: Chan(Event)) -> IO(Event):
-  match result:
-    case Fail{error}: send_or_die(chan, Closed{})
-    case Done{text}: do IO<Event>:
-      event : Event <- classify(db, text)
-      send_or_die(chan, event)
-
-# The single independent owner-notice waiter: one notice becomes one event,
-# then this task ends and the loop rearms a fresh waiter. A failed notice
-# means the owner is gone; the loop closes the subscription and exits with
-# the carried status instead of acting for a stale owner.
+# The single owner-notice waiter stays attached to the subscription. Each
+# notice sends one event before the next read. A failed notice sends Closed.
 @unsafe
 def waiter(db: String, handle: U32, chan: Chan(Event)) -> IO(Event):
   do IO<Event>:
     result : Result<&1,&1,U32 & String,String> <- Custody.Instance.notice(handle)
-    await_notice(db, result, chan)
+    match result:
+      case Fail{error}: send_or_die(chan, Closed{})
+      case Done{text}: do IO<Event>:
+        classified : Result<&1,&1,U32 & String,Event> <- Store.capture(Event,classify(db,text))
+        match classified:
+          case Fail{error}: do IO<Event>:
+            sent : Event <- send_or_die(chan, Gap{})
+            waiter(db,handle,chan)
+          case Done{event}: do IO<Event>:
+            sent : Event <- send_or_die(chan, event)
+            waiter(db,handle,chan)
 
 def drop_chan(chan: Chan(Event)) -> IO(Unit):
   IO.pure(Unit, Unit{})
 
+def relayless_task_status(result: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>>) -> String:
+  match result:
+    case Fail{(code,cause)}: "Task join failed " ++ U32.show(code) ++ ": " ++ cause
+    case Done{settled}:
+      match settled:
+        case Fail{(code,cause)}: "Task failed " ++ U32.show(code) ++ ": " ++ cause
+        case Done{unit}: "Task completed"
+
 @unsafe
-def fork_each(+db: String, +chan: Chan(Event), pairs: List<(String & String)>, flying: List<String>) -> IO(List<String>):
+def fork_each(+db: String, +chan: Chan(Event), pairs: List<(String & String)>, flying: List<String>, failed: Bool) -> IO(List<String> & Bool):
   match pairs:
-    case Nil{}: IO.pure(List<String>, flying)
-    case (+session, harness) <> rest: do IO<List<String>>:
-      task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>, serve_task(db, session))
-      relay_task : Chan(Event) <- IO.fork(Event, relay(task, session, chan))
-      dropped : Unit <- drop_chan(relay_task)
-      fork_each(db, chan, rest, Con{session, flying})
+    case Nil{}: IO.pure(List<String> & Bool,(flying,failed))
+    case (+session, harness) <> rest: do IO<List<String> & Bool>:
+      started : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,owed_cursor_sql(session))
+      match started:
+        case Fail{(code,cause)}: do IO<List<String> & Bool>:
+          logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not read its owed-input cursor: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+          fork_each(db,chan,rest,flying,True{})
+        case Done{cursor}: do IO<List<String> & Bool>:
+          task_start : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Unit>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Unit>),IO.fork(Result<&1,&1,U32 & String,Unit>, captured_serve_task(db, session)))
+          match task_start:
+            case Fail{(code,cause)}: do IO<List<String> & Bool>:
+              logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not start: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+              fork_each(db,chan,rest,flying,True{})
+            case Done{task}: do IO<List<String> & Bool>:
+              relay_start : Result<&1,&1,U32 & String,Chan(Event)> <- Store.capture(Chan(Event),IO.fork(Event, relay(task, session, Tx.trim_nl(cursor), chan)))
+              match relay_start:
+                case Fail{(code,cause)}: do IO<List<String> & Bool>:
+                  completed : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>> <- Store.capture(Result<&1,&1,U32 & String,Unit>,IO.join(Result<&1,&1,U32 & String,Unit>,task))
+                  logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " finished without its event relay: " ++ U32.show(code) ++ ": " ++ cause ++ "; " ++ relayless_task_status(completed) ++ "\n"))
+                  fork_each(db,chan,rest,flying,True{})
+                case Done{relay_task}: do IO<List<String> & Bool>:
+                  dropped : Unit <- drop_chan(relay_task)
+                  fork_each(db,chan,rest,Con{session,flying},failed)
 
 # Sessions outside the receive route are refused aloud whenever no native
 # holds them: the refusal names the session, its harness and the route that
@@ -297,11 +342,16 @@ def refuse_each(+db: String, pairs: List<(String & String)>, refused: List<Strin
     canonical : String <- IO.try(String, Lock.SessionLock.canonical(db))
     refuse_loop(canonical, pairs, refused)
 
-def fork_both(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, fresh_refuse: List<(String & String)>, flying: List<String>, refused: List<String>, failed: Bool, again: Bool -> List<String> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def fork_both(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, fresh_refuse: List<(String & String)>, flying: List<String>, +refused: List<String>, failed: Bool, again: Bool -> List<String> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    flying_now : List<String> <- fork_each(db, chan, fresh_serve, flying)
-    refused_now : List<String> <- refuse_each(db, fresh_refuse, refused)
-    again(failed, flying_now, refused_now)
+    forked : List<String> & Bool <- fork_each(db, chan, fresh_serve, flying, failed)
+    (flying_now,failed_now)=forked
+    refused_result : Result<&1,&1,U32 & String,List<String>> <- Store.capture(List<String>,refuse_each(db,fresh_refuse,refused))
+    match refused_result:
+      case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve refusal inspection failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+        again(True{},flying_now,refused)
+      case Done{refused_now}: again(failed_now,flying_now,refused_now)
 
 def fork_refusing(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, stripped_refuse: List<(String & String)> & List<String>, flying: List<String>, failed: Bool, again: Bool -> List<String> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match stripped_refuse:
@@ -344,36 +394,83 @@ def close_guarded(handle: U32, guard: U32, failed: Bool) -> IO(Result<&1,&1,U32 
     failed_now : Bool <- release_guard(guard, failed)
     close_subscription(handle, failed_now)
 
-def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +session: String, result: Result<&1,&1,U32 & String,Unit>, failed: Bool, flying: List<String>, refused: List<String>, again: Bool -> List<String> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +session: String, +startedSeq: String, result: Result<&1,&1,U32 & String,Unit>, failed: Bool, flying: List<String>, refused: List<String>, again: Bool -> List<String> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match result:
     case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      logged : Unit <- IO.write("Serve task " ++ session ++ " failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n")
-      fresh : List<(String & String)> & List<(String & String)> <- snapshot(db)
-      fork_fresh(db,chan,fresh,without_id(flying,session),Con{session,without_id(refused,session)},True{},again)
+      logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+      fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
+      match fresh:
+        case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not inspect pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
+          again(True{},without_id(flying,session),Con{session,without_id(refused,session)})
+        case Done{snapshot_now}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          latest : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN " ++ owed_cursor_expr(session) ++ " > CAST(" ++ C.q(startedSeq) ++ " AS INTEGER) THEN 1 ELSE 0 END;")
+          match latest:
+            case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+              noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not compare pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
+              fork_fresh(db,chan,snapshot_now,without_id(flying,session),Con{session,without_id(refused,session)},True{},again)
+            case Done{value}:
+              match String.eq(Tx.trim_nl(value),"1"):
+                case True{}: fork_fresh(db,chan,snapshot_now,without_id(flying,session),without_id(refused,session),True{},again)
+                case False{}: fork_fresh(db,chan,snapshot_now,without_id(flying,session),Con{session,without_id(refused,session)},True{},again)
     case Done{unit}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      fresh : List<(String & String)> & List<(String & String)> <- snapshot(db)
-      fork_fresh(db,chan,fresh,without_id(flying,session),refused,failed,again)
+      fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
+      match fresh:
+        case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not inspect pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
+          again(True{},without_id(flying,session),refused)
+        case Done{snapshot_now}: fork_fresh(db,chan,snapshot_now,without_id(flying,session),refused,failed,again)
+
+def settled_task_failed(result: Result<&1,&1,U32 & String,Unit>) -> IO(Bool):
+  match result:
+    case Done{unit}: IO.pure(Bool,False{})
+    case Fail{(code,cause)}: do IO<Bool>:
+      logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task settled during coordinator close: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+      IO.pure(Bool,True{})
+
+@unsafe
+def drain_flying(handle: U32, guard: U32, chan: Chan(Event), flying: List<String>, failed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match flying:
+    case Nil{}: close_guarded(handle,guard,failed)
+    case current <> rest: do IO<Result<&1,&1,U32 & String,Unit>>:
+      received : Maybe<&1,Event> <- Chan.recv(Event,chan)
+      match received:
+        case None{}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The coordinator event channel closed before its owned tasks reported completion.\n"))
+          close_guarded(handle,guard,True{})
+        case Some{event}:
+          match event:
+            case TaskDone{session,startedSeq,result}: do IO<Result<&1,&1,U32 & String,Unit>>:
+              task_failed : Bool <- settled_task_failed(result)
+              drain_flying(handle,guard,chan,without_id(Con{current,rest},session),Bool.or(failed,task_failed))
+            case Committed{}: drain_flying(handle,guard,chan,Con{current,rest},failed)
+            case Gap{}: drain_flying(handle,guard,chan,Con{current,rest},failed)
+            case Closed{}: drain_flying(handle,guard,chan,Con{current,rest},failed)
 
 # TaskDone releases the in-flight entry and replays pending input. A failed
-# session prints its actual cause and waits for Committed or Gap reconsideration;
-# the shared subscription and other sessions remain active.
-# Committed and Gap re-arm the notice waiter and replay the current snapshot.
+# session prints its actual cause. Input committed while that task was flying
+# is reconsidered from its sequence; the same attempted input awaits explicit
+# coordinator guidance. Committed and Gap replay the current snapshot.
 # Closed releases the coordinator role and closes its subscription.
 @unsafe
 def on_event(+db: String, handle: U32, guard: U32, +chan: Chan(Event), event: Event, failed: Bool, flying: List<String>, refused: List<String>, again: Bool -> List<String> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match event:
-    case TaskDone{session, result}: task_completed(db,handle,guard,chan,session,result,failed,flying,refused,again)
+    case TaskDone{session, startedSeq, result}: task_completed(db,handle,guard,chan,session,startedSeq,result,failed,flying,refused,again)
     case Committed{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      waiter_task : Chan(Event) <- IO.fork(Event, waiter(db, handle, chan))
-      dropped : Unit <- drop_chan(waiter_task)
-      fresh : List<(String & String)> & List<(String & String)> <- snapshot(db)
-      fork_fresh(db, chan, fresh, flying, Nil{}, failed, again)
+      fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
+      match fresh:
+        case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve could not inspect committed input: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+          again(True{},flying,refused)
+        case Done{rows}: fork_fresh(db,chan,rows,flying,Nil{},failed,again)
     case Gap{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      waiter_task : Chan(Event) <- IO.fork(Event, waiter(db, handle, chan))
-      dropped : Unit <- drop_chan(waiter_task)
-      fresh : List<(String & String)> & List<(String & String)> <- snapshot(db)
-      fork_fresh(db, chan, fresh, flying, Nil{}, failed, again)
-    case Closed{}: close_guarded(handle, guard, failed)
+      fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
+      match fresh:
+        case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve could not inspect changed input: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+          again(True{},flying,refused)
+        case Done{rows}: fork_fresh(db,chan,rows,flying,Nil{},failed,again)
+    case Closed{}: drain_flying(handle, guard, chan, flying, True{})
 
 def dispatch_maybe(db: String, handle: U32, guard: U32, chan: Chan(Event), failed: Bool, flying: List<String>, refused: List<String>, event: Maybe<&1,Event>, again: Bool -> List<String> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match event:
@@ -392,26 +489,53 @@ def drive(+db: String, +handle: U32, +guard: U32, +chan: Chan(Event), failed: Bo
     event : Maybe<&1,Event> <- Chan.recv(Event, chan)
     dispatch_maybe(db, handle, guard, chan, failed, flying, refused, event, failed_next => flying_next => refused_next => drive(db, handle, guard, chan, failed_next, flying_next, refused_next))
 
-def arm(db: String, handle: U32, chan: Chan(Event)) -> IO(Unit):
-  do IO<Unit>:
-    waiter_task : Chan(Event) <- IO.fork(Event, waiter(db, handle, chan))
-    drop_chan(waiter_task)
+def arm(db: String, handle: U32, chan: Chan(Event)) -> IO(Result<&1,&1,U32 & String,Unit>):
+  do IO<Result<&1,&1,U32 & String,Unit>>:
+    started : Result<&1,&1,U32 & String,Chan(Event)> <- Store.capture(Chan(Event),IO.fork(Event, waiter(db, handle, chan)))
+    match started:
+      case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+      case Done{waiter_task}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        dropped : Unit <- drop_chan(waiter_task)
+        IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+
+def initial_failure_cause(code: U32, cause: String, label: String, result: Result<&1,&1,U32 & String,Unit>) -> U32 & String:
+  match result:
+    case Done{unit}: (code,cause)
+    case Fail{(other_code,other_cause)}: (code,cause ++ " " ++ label ++ " failed: " ++ U32.show(other_code) ++ ": " ++ other_cause)
+
+def close_initial(handle: U32, guard: U32, code: U32, cause: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  do IO<Result<&1,&1,U32 & String,Unit>>:
+    released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(guard)
+    closed : Result<&1,&1,U32 & String,Unit> <- Custody.Instance.unsubscribe(handle)
+    +first : U32 & String <- IO.pure(U32 & String,initial_failure_cause(code,cause,"Coordinator guard release",released))
+    match first:
+      case (original_code,original_cause): IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{initial_failure_cause(original_code,original_cause,"Coordinator subscription close",closed)})
 
 def drive_new(+db: String, +handle: U32, guard: U32, +chan: Chan(Event), failed: Bool, fresh: List<(String & String)> & List<(String & String)>) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    armed : Unit <- arm(db, handle, chan)
-    fork_fresh(db, chan, fresh, Nil{}, Nil{}, failed, failed_next => flying_next => refused_next => drive(db, handle, guard, chan, failed_next, flying_next, refused_next))
+    armed : Result<&1,&1,U32 & String,Unit> <- arm(db, handle, chan)
+    match armed:
+      case Fail{(code,cause)}: close_initial(handle,guard,code,"Coordinator notice waiter failed to start: " ++ cause)
+      case Done{unit}: fork_fresh(db, chan, fresh, Nil{}, Nil{}, failed, failed_next => flying_next => refused_next => drive(db, handle, guard, chan, failed_next, flying_next, refused_next))
 
 def admitted(+db: String, guard: U32, subscribed: Result<&1,&1,U32 & String,U32 & String>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match subscribed:
-    case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Bool <- release_guard(guard, False{})
-      IO.pure(Result<&1,&1,U32 & String,Unit>, Fail{error})
+    case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(guard)
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{initial_failure_cause(code,cause,"Coordinator guard release",released)})
     case Done{(handle, readiness)}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      ready : Unit <- IO.write(readiness ++ "\n")
-      chan : Chan(Event) <- Chan.new(Event, 1024)
-      fresh : List<(String & String)> & List<(String & String)> <- snapshot(db)
-      drive_new(db, handle, guard, chan, False{}, fresh)
+      ready : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write(readiness ++ "\n"))
+      match ready:
+        case Fail{(code,cause)}: close_initial(handle,guard,code,"Coordinator readiness output failed: " ++ cause)
+        case Done{unit}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          channel : Result<&1,&1,U32 & String,Chan(Event)> <- Store.capture(Chan(Event),Chan.new(Event,1024))
+          match channel:
+            case Fail{(code,cause)}: close_initial(handle,guard,code,"Coordinator event channel failed: " ++ cause)
+            case Done{chan}: do IO<Result<&1,&1,U32 & String,Unit>>:
+              fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
+              match fresh:
+                case Fail{(code,cause)}: close_initial(handle,guard,code,"The initial coordinator snapshot failed: " ++ cause)
+                case Done{rows}: drive_new(db,handle,guard,chan,False{},rows)
 
 def enter(+db: String, guarded: Result<&1,&1,U32 & String,U32>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match guarded:
