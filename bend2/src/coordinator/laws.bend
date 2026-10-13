@@ -1183,3 +1183,26 @@ law stopped_handoff_uses_its_selected_notification_identity:
 
 def stopped_handoff_uses_its_selected_notification_identity(db,id,notification,next):
   {==}
+
+law malformed_observation_retains_raw_bytes_for_typed_classification:
+  for +event: String
+  {C.observation_frame_sql(event) == ("CREATE TEMP TABLE baton_observation_frame(raw TEXT NOT NULL,value TEXT NOT NULL,valid INTEGER NOT NULL);INSERT INTO temp.baton_observation_frame(raw,value,valid) SELECT raw,CASE WHEN json_valid(raw) THEN raw ELSE '{}' END,json_valid(raw) FROM (SELECT " ++ C.q(event) ++ " AS raw);") : String}
+
+def malformed_observation_retains_raw_bytes_for_typed_classification(event):
+  {==}
+
+law codex_claim_retry_requires_positive_prestart_evidence:
+  for recipient: String
+  for id: String
+  {Delivery.queue_retry_sql(recipient,id,True{}) == ("DELETE FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND substr(token,1,instr(token,':')-1)=lower(hex(" ++ C.q(id) ++ ")) AND EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=" ++ C.q(id) ++ " AND a.route='codex-inbox:' || codex_inbox_wakes.session || ':' || codex_inbox_wakes.native || ':' || codex_inbox_wakes.token AND a.stage='endpoint-refused' AND coalesce(a.host_result,'')='codex-inbox-prestart') AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=" ++ C.q(id) ++ " AND a.route='codex-inbox:' || codex_inbox_wakes.session || ':' || codex_inbox_wakes.native || ':' || codex_inbox_wakes.token AND NOT (a.stage='endpoint-refused' AND coalesce(a.host_result,'')='codex-inbox-prestart'));") : String}
+
+def codex_claim_retry_requires_positive_prestart_evidence(recipient,id):
+  {==}
+
+law generic_host_attempt_identity_blocks_replay:
+  for +id: String
+  for +argv: String
+  {Delivery.route_start_sql(id,argv,True{}) == ("INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report' AND m.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'');SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;") : String}
+
+def generic_host_attempt_identity_blocks_replay(id,argv):
+  {==}
