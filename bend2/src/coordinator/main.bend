@@ -20,7 +20,7 @@ import ./control.bend as Control
 import ./wake.bend as Wake
 import ./message-batch.bend as MessageBatch
 import ./agent-command.bend as AgentCommand
-import ./agent-actions.bend as AgentActions
+import ./agent-route.bend as AgentRoute
 import ../host/text.bend as T
 import ../host/process.bend as P
 import ../host/instance.bend as Custody
@@ -231,17 +231,9 @@ def keeper(directory: String, lock: Maybe<&2,U32>) -> IO(Unit):
 
 def normal_cli(args: List<String>) -> IO(Unit):
   match args:
-    case "as" <> session <> rest: AgentCommand.as_context(".",session,rest)
-    case "--project" <> path <> "as" <> session <> rest: AgentCommand.project(path,session,rest)
-    case "--project" <> path <> "inbox" <> Nil{}: AgentCommand.implicit(path,True{},AgentActions.Inbox{})
-    case "--project" <> path <> "read" <> rest: AgentCommand.implicit(path,True{},AgentActions.parse(Con{"read",rest}))
-    case "--project" <> path <> "send" <> rest: AgentCommand.implicit(path,True{},AgentActions.parse(Con{"send",rest}))
-    case "--project" <> path <> "acknowledge" <> rest: AgentCommand.implicit(path,True{},AgentActions.parse(Con{"acknowledge",rest}))
-    case "--project" <> path <> "help" <> rest: AgentCommand.implicit(path,True{},AgentActions.parse(Con{"help",rest}))
     case "--project" <> path <> rest: do IO<Unit>:
       db : String <- Project.database(path)
       execute(db,C.parse(rest))
-    case db <> "as" <> session <> rest: AgentCommand.database(db,session,rest)
     case +verb <> Nil{}:
       Bool.pick(IO(Unit),Bool.or(String.eq(verb,"help"),Bool.or(String.eq(verb,"-h"),String.eq(verb,"--help"))),execute("",C.Help{}),execute(verb,C.Invalid{}))
     case db <> rest: execute(db,C.parse(rest))
@@ -293,20 +285,9 @@ def observe_context_runtime_cli(+flag: String, +db: String, +owner: String,
     ContextRuntime.runtime_recover(db, owner, launch_query, target_dir, adapter_dir),
     normal_cli([flag, db, owner, launch_query, target_dir, adapter_dir]))
 
-def cli(args: List<String>) -> IO(Unit):
+def legacy_cli(args: List<String>) -> IO(Unit):
   match args:
-    case "as" <> session <> rest: AgentCommand.as_context(".",session,rest)
-    case "inbox" <> rest: AgentCommand.implicit(".",False{},AgentActions.parse(Con{"inbox",rest}))
-    case "read" <> rest: AgentCommand.implicit(".",False{},AgentActions.parse(Con{"read",rest}))
-    case "send" <> rest: AgentCommand.implicit(".",False{},AgentActions.parse(Con{"send",rest}))
-    case "acknowledge" <> rest: AgentCommand.implicit(".",False{},AgentActions.parse(Con{"acknowledge",rest}))
-    case "help" <> rest: AgentCommand.implicit(".",False{},AgentActions.parse(Con{"help",rest}))
     case "--project" <> path <> rest: normal_cli(Con{"--project",Con{path,rest}})
-    case db <> "inbox" <> Nil{}: AgentCommand.in_database(db,AgentActions.Inbox{})
-    case db <> "read" <> rest: AgentCommand.in_database(db,AgentActions.parse(Con{"read",rest}))
-    case db <> "send" <> rest: AgentCommand.in_database(db,AgentActions.parse(Con{"send",rest}))
-    case db <> "acknowledge" <> rest: AgentCommand.in_database(db,AgentActions.parse(Con{"acknowledge",rest}))
-    case db <> "as" <> session <> rest: AgentCommand.database(db,session,rest)
     case flag <> database <> Nil{}: instance_owner_cli(database,flag)
     case flag <> db <> owner <> launch_query <> target_dir <> adapter_dir <> Nil{}:
       observe_context_runtime_cli(flag, db, owner, launch_query, target_dir, adapter_dir)
@@ -320,6 +301,11 @@ def cli(args: List<String>) -> IO(Unit):
     case flag <> db <> session <> id <> cursor <> cmd <> model <> effort <> cwd <> log <> harness <> directory <> native <> Nil{}:
       recover_cli(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,String.eq(flag,"--recover-receive"))
     case other: normal_cli(other)
+
+def cli(args: List<String>) -> IO(Unit):
+  match AgentRoute.parse(args):
+    case AgentRoute.Action{context}: AgentCommand.route(context)
+    case AgentRoute.Legacy{args}: legacy_cli(args)
 
 def main() -> IO(Unit):
   do IO<Unit>:

@@ -1,5 +1,6 @@
 import Base
 import ./agent-actions.bend as A
+import ./agent-route.bend as Route
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
 import ./message-batch.bend as Batch
@@ -217,3 +218,11 @@ def in_database(+db: String, action: A.Action) -> IO(Unit):
     case valid: do IO<Unit>:
       session : String <- implicit_session(db)
       execute(db,session,valid)
+
+def route(request: Route.Context) -> IO(Unit):
+  match request:
+    case Route.Explicit{db,session,args}: database(db,session,args)
+    case Route.Project{path,session,args}: project(path,session,args)
+    case Route.Current{session,args}: as_context(".",session,args)
+    case Route.Implicit{path,registered,action}: implicit(path,registered,action)
+    case Route.InDatabase{db,action}: in_database(db,action)
