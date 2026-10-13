@@ -394,6 +394,7 @@ state=pathlib.Path(__STATE__)
 calls=pathlib.Path(__CALLS__)
 write_lock=threading.Lock()
 control=None
+refusal_counts={}
 def read_state():
     return json.loads(state.read_text())
 def save_state(value):
@@ -455,6 +456,14 @@ try:
             continue
         thread=request.get('params',{}).get('threadId')
         current=read_state() if thread=='native-w1' else {'status':'active','turn':'fixture-turn'}
+        refusal=current.get('rpc_refusal')
+        if refusal and method==refusal['method']:
+            refusal_counts[method]=refusal_counts.get(method,0)+1
+            if refusal_counts[method]==refusal['occurrence']:
+                request['_fixtureRefusal']=refusal['message']
+                with calls.open('a') as output:output.write(json.dumps(request)+'\n')
+                reply({'id':request['id'],'error':{'code':-32071,'message':refusal['message']}})
+                continue
         if method=='initialize':result={}
         elif method in ('thread/read','thread/resume'):
             result={'thread':{'id':thread,'status':{'type':current['status']},'turns':[]}}
@@ -1123,7 +1132,7 @@ finally:
         self.assertIn('managed-fresh-guidance', admitted)
         self.assertEqual(self.query("SELECT receipt FROM messages WHERE id='managed-fresh-guidance'"),
                          [(None,)], 'managed admission changed the recipient receipt')
-        received = [json.loads(line) for line in self.parent_received.read_text().splitlines()
+        received = [json.loads(line) for line in self.parent_received.read_text().splitlines(keepends=True)
                     if line.endswith('\n')]
         held_notices = [row for row in received if row['id'].startswith('codex-inbox-failure:')]
         self.assertEqual(len(held_notices), 1)
@@ -1140,6 +1149,78 @@ finally:
                         'the managed observer did not finish after the explicit stop')
         self.assertEqual(self.query("SELECT receipt FROM messages WHERE id='managed-fresh-guidance'"),
                          [(None,)], 'the turn report ACK fabricated a guidance receipt')
+        self.shutdown()
+
+    def test_managed_prestart_rpc_refusal_keeps_serving_during_held_failure_notice(self):
+        self.recruit('w1', 'codex')
+        self.managed_app_proxy()
+        state = self.directory / 'managed-app.json'
+        state.write_text(json.dumps({'status': 'idle', 'turn': 'app-idle', 'number': 0,
+                                     'rpc_refusal': {'method': 'thread/read', 'occurrence': 2,
+                                                     'message': 'controlled prestart thread/read refusal'}}))
+        self.queue('w1-app', {'controlReady': True})
+        self.failure_notice_hold.touch()
+        self.dispatch('managed-prestart-refused-task', 'w1',
+                      'Keep this original task owed until the parent reviews the refusal.')
+        self.start_owner()
+        self.start_serve()
+        control, _ = self.stream_for('w1-app')
+        self.eventually(lambda: self.failure_notice_entered.exists(),
+                        'the prestart RPC refusal did not reach the held parent')
+
+        def app_calls(method):
+            if not self.codex_calls.exists(): return []
+            return [call for line in self.codex_calls.read_text().splitlines(keepends=True)
+                    if line.endswith('\n') for call in [json.loads(line)]
+                    if call['method'] == method and call.get('params', {}).get('threadId') == 'native-w1']
+
+        refused_calls = [call for call in app_calls('thread/read') if call.get('_fixtureRefusal')]
+        self.assertEqual(len(refused_calls), 1, 'the controlled prestart RPC refusal was not exact')
+        self.assertEqual(app_calls('turn/start'), [],
+                         'the failure notice commit retried the unchanged prestart refusal')
+        reports = self.eventually(
+            lambda: [row for row in self.inbox('root') if row['id'].startswith('codex-inbox-failure:')],
+            'the prestart refusal notice was not committed to the parent')
+        self.assertEqual(len(reports), 1)
+        report = self.coord('delivery', reports[0]['id'])
+        self.assertEqual(report['body'], reports[0]['body'])
+        self.assertIn('controlled prestart thread/read refusal', report['body'])
+        self.assertIsNone(report['receipt'], 'the held parent notice received a premature receipt')
+        physically_read = [json.loads(line) for line in self.parent_received.read_text().splitlines(keepends=True)
+                           if line.endswith('\n')]
+        held = [row for row in physically_read if row['id'] == report['id']]
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]['body'], report['body'])
+        self.assertIsNone(self.coord('delivery', 'managed-prestart-refused-task')['receipt'])
+
+        self.dispatch('managed-prestart-authorized-guidance', 'w1',
+                      'The parent reviewed the refusal. Continue the retained task with this guidance.', kind='guidance')
+        self.eventually(lambda: app_calls('turn/start'),
+                        'new authorized guidance waited for the held prestart failure notice')
+        starts = app_calls('turn/start')
+        self.assertEqual(len(starts), 1, 'the unchanged refusal was retried before new guidance arrived')
+        self.assertIn('managed-prestart-authorized-guidance', starts[0]['params']['input'][0]['text'])
+        self.assertIsNone(self.coord('delivery', 'managed-prestart-authorized-guidance')['receipt'])
+
+        self.coord('stop', 'w1', 'managed-prestart-refusal-stop',
+                   'Stop this managed observer with the authorized guidance still unhandled.')
+        self.assertIsNone(self.coord('delivery', report['id'])['receipt'],
+                          'the held notice was acknowledged before releasing its parent handler')
+        self.failure_notice_hold.unlink()
+        self.eventually(lambda: self.coord('delivery', report['id'])['receipt'],
+                        'the parent did not record its receipt for the complete refusal notice')
+        self.eventually(lambda: not any('--follow' in process['command'] and str(self.db) in process['command']
+                                        for process in self.owned_processes()),
+                        'the managed observer did not join the held notice after explicit stop')
+        settled = [row for line in self.app_follow_events.read_text().splitlines(keepends=True)
+                   if line.endswith('\n') for row in [json.loads(line)]
+                   if row['type'] == 'codexInboxFailureNoticeSettled']
+        self.assertEqual(len(settled), 1)
+        self.assertIn('controlled prestart thread/read refusal', settled[0]['cause'])
+        self.assertEqual(settled[0]['result']['code'], 0)
+        self.assertIn(report['id'], settled[0]['result']['output'])
+        self.assertIsNone(self.coord('delivery', 'managed-prestart-refused-task')['receipt'])
+        self.assertIsNone(self.coord('delivery', 'managed-prestart-authorized-guidance')['receipt'])
         self.shutdown()
 
     def test_managed_explicit_follow_attach_services_guidance_during_unnotified_history_report(self):
@@ -1689,7 +1770,7 @@ finally:
         self.assertIn('owed-input cursor ' + str(original_sequence[0][0]), report['body'])
         self.assertIn('send new guidance', report['body'])
         self.assertIsNone(report['receipt'])
-        physically_read = [json.loads(line) for line in self.parent_received.read_text().splitlines()
+        physically_read = [json.loads(line) for line in self.parent_received.read_text().splitlines(keepends=True)
                            if line.endswith('\n')]
         handled_report = [row for row in physically_read if row['id'] == report['id']]
         self.assertEqual(len(handled_report), 1)
