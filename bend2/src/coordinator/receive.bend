@@ -271,7 +271,7 @@ def wake_launch(+db: String, +id: String) -> IO(Result<&1,&1,U32 & String,Unit>)
 
 def wake_refused(+db: String, +session: String, launched: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match launched:
-    case Done{unit}: IO.pure(Result<&1,&1,U32 & String,Unit>,launched)
+    case Done{unit}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{unit})
     case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
       settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,claim_left(db,session))
       IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{error},settled))
@@ -347,7 +347,7 @@ def wake_preflight(+db: String, +session: String, +cursor: String) -> IO(String 
     +dead : Bool <- custody_dead(db,trimmed,String.is_empty(trimmed))
     recovered : Unit <- recover_if_dead(db,session,dead)
     replay_cursor : String = Bool.pick(String,Bool.and(dead,Bool.not(String.is_empty(trimmed))),"0",cursor)
-    IO.pure(String & Bool & String,(state,dead,replay_cursor))
+    IO.pure(String & Bool & String,(state,(dead,replay_cursor)))
 
 def wake_fenced(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), lock: U32, owed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match owed:
@@ -356,7 +356,7 @@ def wake_fenced(+db: String, +session: String, +cursor: String, launch: String -
       prepared : Result<&1,&1,U32 & String,String & Bool & String> <- Store.capture(String & Bool & String,wake_preflight(db,session,cursor))
       match prepared:
         case Fail{error}: prelaunch_refused(lock,error)
-        case Done{(state,dead,replay_cursor)}: wake_admit(db,session,replay_cursor,launch,lock,state,dead)
+        case Done{(state,(dead,replay_cursor))}: wake_admit(db,session,replay_cursor,launch,lock,state,dead)
 
 def wake_owned(+db: String, +session: String, +cursor: String, launch: String -> IO(Result<&1,&1,U32 & String,Unit>), lock: Maybe<U32>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match lock:

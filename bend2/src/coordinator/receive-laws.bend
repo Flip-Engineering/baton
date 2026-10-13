@@ -742,7 +742,7 @@ def fenced_admission_reads_claim_and_custody(+db: String, +session: String, +cur
     prepared : Result<&1,&1,U32 & String,String & Bool & String> <- Store.capture(String & Bool & String,Receive.wake_preflight(db,session,cursor))
     match prepared:
       case Fail{error}: Receive.prelaunch_refused(lock,error)
-      case Done{(state,dead,replay_cursor)}: Receive.wake_admit(db,session,replay_cursor,launch,lock,state,dead)
+      case Done{(state,(dead,replay_cursor))}: Receive.wake_admit(db,session,replay_cursor,launch,lock,state,dead)
 
 law the_wake_admits_on_claim_and_custody:
   for +db: String
