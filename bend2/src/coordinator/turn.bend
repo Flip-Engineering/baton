@@ -34,6 +34,12 @@ type RetainedLaunch is Data:
 type DirectSetup is Data:
   Ready{launch: RetainedLaunch, recovery: String, level: String}
 
+type DirectSelection is Data:
+  SelectedDirect{directory: String, prompt: String, replay: Bool}
+
+type DirectRelaunch is Data:
+  PreparedAgain{directory: String, prompt: String, setup: DirectSetup}
+
 type DirectRequest is Data:
   Saved{id: String, harness: String, command: String, model: String, effort: String, workspace: String, task_path: String, task: String, output: String, native: String, directory: String, original_directory: String}
 
@@ -1217,19 +1223,6 @@ def direct_setup_failure(-A: Type, +db: String, +player: String, +id: String, lo
     worker : Result<&1,&1,U32 & String,Unit> <- direct_join_owned(worker_task)
     IO.die(A,code,append_write_error(cause,combine(released,combine(report,worker))))
 
-def direct_retained_prepared(+db: String, +player: String, +directory: String, +cwd: String, +prompt: String, +lock: U32, +recovery: String, prepared: Result<&1,&1,U32 & String,RetainedLaunch>) -> IO(Result<&1,&1,U32 & String,P.RetainedStart>):
-  match prepared:
-    case Done{launch}: retained_admit(db,directory,cwd,prompt,lock,recovery,launch)
-    case Fail{error}: do IO<Result<&1,&1,U32 & String,P.RetainedStart>>:
-      id : String <- IO.try(String,DB.Sql.query(db,"SELECT id FROM executions WHERE session=" ++ C.q(player) ++ " AND mode='direct';"))
-      log : String <- IO.try(String,DB.Sql.query(db,"SELECT r.output FROM direct_turn_requests r JOIN executions e ON e.id=r.id AND e.session=r.session WHERE e.session=" ++ C.q(player) ++ " AND e.mode='direct';"))
-      direct_setup_failure(Result<&1,&1,U32 & String,P.RetainedStart>,db,player,Tx.trim_nl(id),Tx.trim_nl(log),lock,error)
-
-def direct_retained(+db: String, +player: String, +directory: String, +cmd: String, +model: String, +effort: String, +cwd: String, +session: String, +harness: String, +sessions: String, +prompt: String, +lock: U32, +recovery: String, +level: String) -> IO(Result<&1,&1,U32 & String,P.RetainedStart>):
-  do IO<Result<&1,&1,U32 & String,P.RetainedStart>>:
-    prepared : Result<&1,&1,U32 & String,RetainedLaunch> <- Store.capture(RetainedLaunch,IO.try(RetainedLaunch,retained_prepare(db,player,directory,cmd,model,effort,session,harness,sessions,prompt,level,True{})))
-    direct_retained_prepared(db,player,directory,cwd,prompt,lock,recovery,prepared)
-
 def claude_launch(cmd: String, model: String, effort: String, cwd: String, stderr: String, session: String, fresh: Bool) -> IO(Result<&1,&1,U32 & String,U32>):
   match fresh:
     case True{}: Claude.start_player(cmd,model,effort,cwd,stderr)
@@ -1395,12 +1388,6 @@ def direct_acknowledge(+handle: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
     retired : Result<&1,&1,U32 & String,Unit> <- Custody.Instance.retire(handle)
     IO.pure(Result<&1,&1,U32 & String,Unit>,combine(acknowledged,retired))
 
-def direct_replay_finished(+db: String, +player: String, +lock: U32, output: Result<&1,&1,U32 & String,Unit>) -> IO(Unit):
-  do IO<Unit>:
-    released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-    wake : Result<&1,&1,U32 & String,Unit> <- Delivery.wake_pending(db,player,"0")
-    IO.pass(Unit,combine(output,wake))
-
 def direct_cleanup(+handle: U32, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>) -> IO(Unit):
   do IO<Unit>:
     released : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.release(handle)
@@ -1512,15 +1499,14 @@ def direct_parallel_finish_wake(+db: String, +player: String, +id: String, +log:
     worker : Result<&1,&1,U32 & String,Unit> <- direct_join_owned(worker_task)
     IO.pure(Result<&1,&1,U32 & String,Unit>,combine(prior,combine(parent,worker)))
 
-def direct_finish_wake(+db: String, +player: String, +id: String, +log: String, +outcome: Outcome, prior: Result<&1,&1,U32 & String,Unit>, route: Result<&1,&1,U32 & String,Bool>) -> IO(Result<&1,&1,U32 & String,Unit>):
+# Already owed input starts before the owner joins deferred notification children.
+# Route continuation requires all owned settlement results.
+def direct_route_after_due(+db: String, +player: String, +id: String, +log: String, +outcome: Outcome, settled: Result<&1,&1,U32 & String,Unit>, route: Result<&1,&1,U32 & String,Bool>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match route:
-    case Fail{error}: direct_parallel_finish_wake(db,player,id,log,outcome,combine(prior,Fail{error}))
-    case Done{routed}:
-      match routed:
-        case False{}: direct_parallel_finish_wake(db,player,id,log,outcome,prior)
-        case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-          finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,finish(db,player,id,log,outcome)))
-          direct_settled_wake(db,player,id,log,outcome,combine(prior,finished))
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,combine(settled,Fail{error}))
+    case Done{routed}: match routed:
+      case False{}: IO.pure(Result<&1,&1,U32 & String,Unit>,settled)
+      case True{}: direct_settled_wake(db,player,id,log,outcome,settled)
 
 def direct_completed(+db: String, +player: String, +id: String, +log: String, +directory: String, +handle: U32, lock: Maybe<U32>, observation: Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>) -> IO(Unit):
   (+outcome,deliveries)=observation
@@ -1529,10 +1515,13 @@ def direct_completed(+db: String, +player: String, +id: String, +log: String, +d
     prepared : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,prepare(db,player,id,log,directory ++ "/native.stderr",outcome))
     observer_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,direct_release_lock(lock))
     native_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,P.ProcessChild.release(handle)))
+    worker_task : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Unit>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Unit>),IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,direct_wake(db,player,id,outcome)))))
     questions : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,NativeRequests.settle(deliveries)))
     acknowledged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,direct_acknowledge(handle)))
     route : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,direct_route_decided(db,player,id,outcome))
-    settled : Result<&1,&1,U32 & String,Unit> <- direct_finish_wake(db,player,id,log,outcome,combine(exited,combine(prepared,combine(observer_released,combine(native_released,combine(questions,acknowledged))))),route)
+    parent : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,finish(db,player,id,log,outcome)))
+    worker : Result<&1,&1,U32 & String,Unit> <- direct_join_owned(worker_task)
+    settled : Result<&1,&1,U32 & String,Unit> <- direct_route_after_due(db,player,id,log,outcome,combine(exited,combine(prepared,combine(observer_released,combine(native_released,combine(questions,combine(acknowledged,combine(parent,worker))))))),route)
     IO.pass(Unit,settled)
 
 def direct_unstarted(+db: String, +player: String, +id: String, +log: String, +directory: String, lock: Maybe<U32>, error: String) -> IO(Unit):
@@ -1541,9 +1530,8 @@ def direct_unstarted(+db: String, +player: String, +id: String, +log: String, +d
     exited : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,record_exit(db,player,id,log,"",directory ++ "/native.stderr",outcome))
     prepared : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,prepare(db,player,id,log,directory ++ "/native.stderr",outcome))
     released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,direct_release_lock(lock))
-    finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,finish(db,player,id,log,outcome)))
-    wake : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,direct_wake(db,player,id,outcome)))
-    IO.pass(Unit,combine(exited,combine(prepared,combine(released,combine(finished,wake)))))
+    settled : Result<&1,&1,U32 & String,Unit> <- direct_parallel_finish_wake(db,player,id,log,outcome,combine(exited,combine(prepared,released)))
+    IO.pass(Unit,settled)
 
 # Pass the delivery channels and lock to the selected continuation: the verdict is the
 # account-handoff decision on the outer call and the same-account rate-retry decision
@@ -1594,46 +1582,43 @@ def direct_second_started(+db: String, +player: String, +id: String, +log: Strin
                           cleaned : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,direct_recorded_cleanup(db,player,id,log,directory,handle,inner_deliveries,Ended{status,event,error,incomplete}))
                           match cleaned:
                             case Fail{cause}: direct_cleanup_failed(db,player,id,Ended{status,event,error,incomplete},inner_lock,cause)
-                            case Done{unit}: do IO<Unit>:
-                              +retry : String <- IO.pure(String,directory ++ ".retry")
-                              allowed : Bool <- Stop.admit(db,player,id,"direct",retry)
-                              admitted : Unit <- Stop.admitted(allowed)
-                              +executable : String <- IO.try(String,Lock.SessionLock.executable())
-                              +recovery : String <- IO.pure(String,direct_recovery_argv(executable,db,player,id,cmd,model,effort,cwd,log,harness,retry,conversation))
-                              +policy : Logs.Policy <- Logs.policy(db,player)
-                              +level : String <- IO.pure(String,policy_level(policy))
-                              next : P.RetainedStart <- IO.try(P.RetainedStart,direct_retained(db,player,retry,cmd,model,effort,cwd,conversation,harness,db ++ ".sessions",prompt,held,recovery,level))
-                              direct_second_started(db,player,id,log,retry,harness,Omp.filter_events(level),cmd,model,effort,cwd,task,prompt,conversation,inner_lock,next)),
+                            case Done{unit}: direct_transient_relaunch_locked(db,player,id,cmd,model,effort,cwd,task,log,harness,directory ++ ".retry",prompt,conversation,held)),
                   moved_deliveries => moved_lock => do IO<Unit>:
                     cleaned : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,direct_recorded_cleanup(db,player,id,log,directory,handle,moved_deliveries,Ended{status,event,error,incomplete}))
                     match cleaned:
                       case Fail{cause}: direct_cleanup_failed(db,player,id,Ended{status,event,error,incomplete},moved_lock,cause)
-                      case Done{unit}: do IO<Unit>:
-                        +continued : String <- direct_continued_directory(db,player,directory)
-                        allowed : Bool <- Stop.admit(db,player,id,"direct",continued)
-                        admitted : Unit <- Stop.admitted(allowed)
-                        +executable : String <- IO.try(String,Lock.SessionLock.executable())
-                        +recovery : String <- IO.pure(String,direct_recovery_argv(executable,db,player,id,cmd,model,effort,cwd,log,harness,continued,conversation))
-                        +policy : Logs.Policy <- Logs.policy(db,player)
-                        +level : String <- IO.pure(String,policy_level(policy))
-                        next : P.RetainedStart <- IO.try(P.RetainedStart,direct_retained(db,player,continued,cmd,model,effort,cwd,conversation,harness,db ++ ".sessions",prompt,held,recovery,level))
-                        direct_second_started(db,player,id,log,continued,harness,Omp.filter_events(level),cmd,model,effort,cwd,task,prompt,conversation,Some{held},next)))
+                      case Done{unit}: direct_handoff_relaunch_locked(db,player,id,cmd,model,effort,cwd,task,log,harness,directory,prompt,conversation,held)))
     case P.Unstarted{error}: direct_unstarted(db,player,id,log,directory,lock,error)
 
 
-def direct_restart_with_lock(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, +outcome: Outcome, +lock: U32) -> IO(Unit):
-  do IO<Unit>:
-    +fresh : String <- IO.pure(String,directory ++ ".fresh")
-    +note : String <- refused_note(cwd,prompt)
-    noted : Unit <- report(db,player,id ++ ":recovery","The recorded conversation could not be resumed; the turn restarted in a fresh conversation that names the workspace's current state.")
-    allowed : Bool <- Stop.admit(db,player,id,"direct",fresh)
+# Every fallible relaunch preparation step completes under capture before host admission.
+def direct_relaunch_prepare(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +harness: String, +directory: String, +prompt: String, +conversation: String, mode: String) -> IO(DirectRelaunch):
+  do IO<DirectRelaunch>:
+    +next_directory : String <- Bool.pick(IO(String),String.eq(mode,"continued"),direct_continued_directory(db,player,directory),IO.pure(String,Bool.pick(String,String.eq(mode,"fresh"),directory ++ ".fresh",directory)))
+    +next_prompt : String <- Bool.pick(IO(String),String.eq(mode,"fresh"),refused_note(cwd,prompt),IO.pure(String,prompt))
+    noted : Unit <- Bool.pick(IO(Unit),String.eq(mode,"fresh"),report(db,player,id ++ ":recovery","The recorded conversation could not be resumed; the turn restarted in a fresh conversation that names the workspace's current state."),IO.pure(Unit,Unit{}))
+    allowed : Bool <- Stop.admit(db,player,id,"direct",next_directory)
     admitted : Unit <- Stop.admitted(allowed)
-    +executable : String <- IO.try(String,Lock.SessionLock.executable())
-    +recovery : String <- IO.pure(String,direct_recovery_argv(executable,db,player,id,cmd,model,effort,cwd,log,harness,fresh,""))
-    +policy : Logs.Policy <- Logs.policy(db,player)
+    executable : String <- IO.try(String,Lock.SessionLock.executable())
+    recovery : String <- IO.pure(String,direct_recovery_argv(executable,db,player,id,cmd,model,effort,cwd,log,harness,next_directory,conversation))
+    policy : Logs.Policy <- Logs.policy(db,player)
     +level : String <- IO.pure(String,policy_level(policy))
-    start : P.RetainedStart <- IO.try(P.RetainedStart,direct_retained(db,player,fresh,cmd,model,effort,cwd,"",harness,db ++ ".sessions",note,lock,recovery,level))
-    direct_second_started(db,player,id,log,fresh,harness,Omp.filter_events(level),cmd,model,effort,cwd,task,prompt,"",Some{lock},start)
+    launch : RetainedLaunch <- IO.try(RetainedLaunch,retained_prepare(db,player,next_directory,cmd,model,effort,conversation,harness,db ++ ".sessions",next_prompt,level,True{}))
+    IO.pure(DirectRelaunch,PreparedAgain{next_directory,next_prompt,Ready{launch,recovery,level}})
+
+def direct_relaunch_locked(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, +conversation: String, +lock: U32, mode: String) -> IO(Unit):
+  do IO<Unit>:
+    prepared : Result<&1,&1,U32 & String,DirectRelaunch> <- Store.capture(DirectRelaunch,direct_relaunch_prepare(db,player,id,cmd,model,effort,cwd,log,harness,directory,prompt,conversation,mode))
+    match prepared:
+      case Fail{error}: direct_setup_failure(Unit,db,player,id,log,lock,error)
+      case Done{PreparedAgain{+next_directory,+next_prompt,Ready{launch,recovery,level}}}: do IO<Unit>:
+        admitted : Result<&1,&1,U32 & String,P.RetainedStart> <- Store.capture(P.RetainedStart,IO.try(P.RetainedStart,retained_admit(db,next_directory,cwd,next_prompt,lock,recovery,launch)))
+        match admitted:
+          case Fail{error}: direct_setup_failure(Unit,db,player,id,log,lock,error)
+          case Done{start}: direct_second_started(db,player,id,log,next_directory,harness,Omp.filter_events(level),cmd,model,effort,cwd,task,prompt,conversation,Some{lock},start)
+
+def direct_restart_with_lock(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, outcome: Outcome, +lock: U32) -> IO(Unit):
+  direct_relaunch_locked(db,player,id,cmd,model,effort,cwd,task,log,harness,directory,prompt,"",lock,"fresh")
 
 def direct_restart_acquired(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, +outcome: Outcome, lock: Maybe<U32>) -> IO(Unit):
   match lock:
@@ -1647,16 +1632,7 @@ def direct_restart_cleaned(+db: String, +player: String, +id: String, +cmd: Stri
 
 # Start the next account on the same conversation while holding the session lock.
 def direct_handoff_relaunch_locked(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, +conversation: String, +lock: U32) -> IO(Unit):
-  do IO<Unit>:
-    +continued : String <- direct_continued_directory(db,player,directory)
-    allowed : Bool <- Stop.admit(db,player,id,"direct",continued)
-    admitted : Unit <- Stop.admitted(allowed)
-    +executable : String <- IO.try(String,Lock.SessionLock.executable())
-    +recovery : String <- IO.pure(String,direct_recovery_argv(executable,db,player,id,cmd,model,effort,cwd,log,harness,continued,conversation))
-    +policy : Logs.Policy <- Logs.policy(db,player)
-    +level : String <- IO.pure(String,policy_level(policy))
-    start : P.RetainedStart <- IO.try(P.RetainedStart,direct_retained(db,player,continued,cmd,model,effort,cwd,conversation,harness,db ++ ".sessions",prompt,lock,recovery,level))
-    direct_second_started(db,player,id,log,continued,harness,Omp.filter_events(level),cmd,model,effort,cwd,task,prompt,conversation,Some{lock},start)
+  direct_relaunch_locked(db,player,id,cmd,model,effort,cwd,task,log,harness,directory,prompt,conversation,lock,"continued")
 
 # Keeper recovery reacquires the session lock before starting the next account.
 def direct_handoff_acquired(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, +conversation: String, lock: Maybe<U32>) -> IO(Unit):
@@ -1675,15 +1651,7 @@ def direct_handoff_settled(+db: String, +player: String, +id: String, +cmd: Stri
 # spawn rebinds the unchanged profile. The held lock is already in hand on the observed
 # path; keeper recovery reacquires it the same way a handoff does.
 def direct_transient_relaunch_locked(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +retry: String, +prompt: String, +conversation: String, +lock: U32) -> IO(Unit):
-  do IO<Unit>:
-    allowed : Bool <- Stop.admit(db,player,id,"direct",retry)
-    admitted : Unit <- Stop.admitted(allowed)
-    +executable : String <- IO.try(String,Lock.SessionLock.executable())
-    +recovery : String <- IO.pure(String,direct_recovery_argv(executable,db,player,id,cmd,model,effort,cwd,log,harness,retry,conversation))
-    +policy : Logs.Policy <- Logs.policy(db,player)
-    +level : String <- IO.pure(String,policy_level(policy))
-    start : P.RetainedStart <- IO.try(P.RetainedStart,direct_retained(db,player,retry,cmd,model,effort,cwd,conversation,harness,db ++ ".sessions",prompt,lock,recovery,level))
-    direct_second_started(db,player,id,log,retry,harness,Omp.filter_events(level),cmd,model,effort,cwd,task,prompt,conversation,Some{lock},start)
+  direct_relaunch_locked(db,player,id,cmd,model,effort,cwd,task,log,harness,retry,prompt,conversation,lock,"retry")
 
 # Keeper recovery reacquires the session lock before retrying the same account.
 def direct_transient_acquired(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +retry: String, +prompt: String, +conversation: String, lock: Maybe<U32>) -> IO(Unit):
@@ -1778,19 +1746,27 @@ def direct_setup_result(+db: String, +player: String, +id: String, +cmd: String,
         case Fail{error}: direct_setup_failure(Unit,db,player,id,log,lock,error)
         case Done{owned}: direct_first_started(db,player,id,cmd,model,effort,cwd,task,log,harness,directory,session,prompt,Omp.filter_events(level),Some{lock},owned)
 
+def direct_replay_output(+db: String, +player: String, +id: String, cmd: String, model: String, effort: String, cwd: String, log: String) -> IO(Unit):
+  do IO<Unit>:
+    receiver : Unit <- Control.default_receiver(db,player,cmd,model,effort,cwd,log)
+    +saved : String <- IO.try(String,Store.commit(db,C.Delivery{id}))
+    notified : Result<&1,&1,U32 & String,String> <- Delivery.turn_report_replay(db,id,saved)
+    written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
+    IO.pass(Unit,combine(Delivery.wake_result(notified),written))
+
+def direct_admission_setup(+db: String, +player: String, +id: String, cmd: String, model: String, effort: String, cwd: String, log: String, session: String, harness: String, +directory: String, prompt: String) -> IO(DirectSetup):
+  do IO<DirectSetup>:
+    allowed : Bool <- Stop.admit(db,player,id,"direct",directory)
+    admitted : Unit <- Stop.admitted(allowed)
+    IO.try(DirectSetup,direct_setup(db,player,id,cmd,model,effort,cwd,log,session,harness,directory,prompt))
+
 def choose(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +session: String, +harness: String, +directory: String, +prompt: String, +lock: U32, replay: Bool) -> IO(Unit):
   match replay:
-    case True{}:
-      do IO<Unit>:
-        receiver : Unit <- Control.default_receiver(db,player,cmd,model,effort,cwd,log)
-        +saved : String <- IO.try(String,Store.commit(db,C.Delivery{id}))
-        notified : Result<&1,&1,U32 & String,String> <- Delivery.turn_report_replay(db,id,saved)
-        written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
-        direct_replay_finished(db,player,lock,combine(delivery_result(remember("",notified)),written))
+    case True{}: do IO<Unit>:
+      output : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,direct_replay_output(db,player,id,cmd,model,effort,cwd,log))
+      replay_finished(db,player,lock,output)
     case False{}: do IO<Unit>:
-      allowed : Bool <- Stop.admit(db,player,id,"direct",directory)
-      admitted : Unit <- Stop.admitted(allowed)
-      setup : Result<&1,&1,U32 & String,DirectSetup> <- Store.capture(DirectSetup,IO.try(DirectSetup,direct_setup(db,player,id,cmd,model,effort,cwd,log,session,harness,directory,prompt)))
+      setup : Result<&1,&1,U32 & String,DirectSetup> <- Store.capture(DirectSetup,direct_admission_setup(db,player,id,cmd,model,effort,cwd,log,session,harness,directory,prompt))
       direct_setup_result(db,player,id,cmd,model,effort,cwd,task,log,session,harness,directory,prompt,lock,setup)
 
 def supported_harness(supported: Bool) -> IO(Unit):
@@ -1812,20 +1788,26 @@ def id_owner_sql(id: String, player: String) -> String:
 def turn_present_sql(id: String) -> String:
   "SELECT count(*) FROM messages WHERE id=" ++ C.q(id) ++ ";"
 
-def player_checked(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +session: String, +harness: String, +lock: U32, missing: Bool) -> IO(Unit):
+def player_preflight(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +session: String, +harness: String, missing: Bool) -> IO(DirectSelection):
   match missing:
-    case True{}: IO.die(Unit,2,"Player is not registered; register it before starting a turn.")
-    case False{}:
-      do IO<Unit>:
-        supported : Unit <- supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),String.eq(harness,"muse\n")))))
-        foreign : String <- IO.try(String,DB.Sql.query(db,id_owner_sql(id,player)))
-        identity : Unit <- matching_turn(String.eq(foreign,"0\n"))
-        +prompt : String <- IO.try(String,T.Text.read(task))
-        +directory : String <- direct_directory(db,id)
-        request : Unit <- direct_request_checked(db,id,player,Tx.trim_nl(harness),cmd,model,effort,cwd,task,prompt,log,session,directory)
-        found : String <- IO.try(String,DB.Sql.query(db,turn_present_sql(id)))
-        launched_prompt : String <- direct_task_prompt(db,player,id,prompt)
-        choose(db,player,id,cmd,model,effort,cwd,task,log,session,harness,directory,launched_prompt,lock,String.eq(found,"1\n"))
+    case True{}: IO.die(DirectSelection,2,"Player is not registered; register it before starting a turn.")
+    case False{}: do IO<DirectSelection>:
+      supported : Unit <- supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),String.eq(harness,"muse\n")))))
+      foreign : String <- IO.try(String,DB.Sql.query(db,id_owner_sql(id,player)))
+      identity : Unit <- matching_turn(String.eq(foreign,"0\n"))
+      +prompt : String <- IO.try(String,T.Text.read(task))
+      +directory : String <- direct_directory(db,id)
+      request : Unit <- direct_request_checked(db,id,player,Tx.trim_nl(harness),cmd,model,effort,cwd,task,prompt,log,session,directory)
+      found : String <- IO.try(String,DB.Sql.query(db,turn_present_sql(id)))
+      launched_prompt : String <- direct_task_prompt(db,player,id,prompt)
+      IO.pure(DirectSelection,SelectedDirect{directory,launched_prompt,String.eq(found,"1\n")})
+
+def player_checked(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +session: String, +harness: String, +lock: U32, missing: Bool) -> IO(Unit):
+  do IO<Unit>:
+    prepared : Result<&1,&1,U32 & String,DirectSelection> <- Store.capture(DirectSelection,player_preflight(db,player,id,cmd,model,effort,cwd,task,log,session,harness,missing))
+    match prepared:
+      case Fail{error}: replay_finished(db,player,lock,Fail{error})
+      case Done{SelectedDirect{directory,prompt,replay}}: choose(db,player,id,cmd,model,effort,cwd,task,log,session,harness,directory,prompt,lock,replay)
 
 def replay_finished(db: String, player: String, lock: U32, output: Result<&1,&1,U32 & String,Unit>) -> IO(Unit):
   do IO<Unit>:
@@ -1878,14 +1860,20 @@ def unresolved_direct_execution_guard(+db: String, player: String) -> IO(Unit):
     active : String <- IO.try(String,DB.Sql.query(db,"SELECT count(*) FROM executions WHERE session=" ++ C.q(player) ++ " AND mode='direct' AND phase<>'exited';"))
     Stop.error_result("Session retains an unresolved native attempt; observe its recorded receive or direct recovery before starting another turn.",String.eq(active,"0\n"))
 
+def acquired_harness(+db: String, +player: String) -> IO(String):
+  do IO<String>:
+    retained : Unit <- retained_receive_guard(db,player)
+    direct : Unit <- unresolved_direct_execution_guard(db,player)
+    IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(player) ++ ";"))
+
 def acquired(+db: String, +player: String, +id: String, cmd: String, model: String, effort: String, cwd: String, task: String, +log: String, session: String, missing: Bool, lock: Maybe<U32>) -> IO(Unit):
   match lock:
     case None{}: IO.die(Unit,2,"Session already has an active native turn; send a message to queue input.")
     case Some{handle}: do IO<Unit>:
-      retained : Unit <- retained_receive_guard(db,player)
-      direct : Unit <- unresolved_direct_execution_guard(db,player)
-      harness : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(player) ++ ";"))
-      player_checked(db,player,id,cmd,model,effort,cwd,task,log,session,harness,handle,missing)
+      checked : Result<&1,&1,U32 & String,String> <- Store.capture(String,acquired_harness(db,player))
+      match checked:
+        case Fail{error}: replay_finished(db,player,handle,Fail{error})
+        case Done{harness}: player_checked(db,player,id,cmd,model,effort,cwd,task,log,session,harness,handle,missing)
 
 def direct_decoded(decoded: Req.Scalar) -> IO(String):
   match decoded:
@@ -1956,10 +1944,19 @@ def direct_resume_acquired(+db: String, +player: String, lock: Maybe<U32>) -> IO
   match lock:
     case None{}: IO.pure(Maybe<String>,None{})
     case Some{handle}: do IO<Maybe<String>>:
-      request : Maybe<DirectRequest> <- direct_pending(db,player,"")
-      dispatched : Result<&1,&1,U32 & String,Maybe<String>> <- direct_resume_dispatch(db,player,request)
+      request : Result<&1,&1,U32 & String,Maybe<DirectRequest>> <- Store.capture(Maybe<DirectRequest>,direct_pending(db,player,""))
+      dispatched : Result<&1,&1,U32 & String,Maybe<String>> <- direct_resume_selected(db,player,request)
       released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(handle)
       direct_resume_released(dispatched,released)
+
+def direct_resume_selected(db: String, player: String, request: Result<&1,&1,U32 & String,Maybe<DirectRequest>>) -> IO(Result<&1,&1,U32 & String,Maybe<String>>):
+  match request:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Maybe<String>>,Fail{error})
+    case Done{saved}: do IO<Result<&1,&1,U32 & String,Maybe<String>>>:
+      dispatched : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Maybe<String>>> <- Store.capture(Result<&1,&1,U32 & String,Maybe<String>>,direct_resume_dispatch(db,player,saved))
+      match dispatched:
+        case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Maybe<String>>,Fail{error})
+        case Done{result}: IO.pure(Result<&1,&1,U32 & String,Maybe<String>>,result)
 
 # Public resume dispatches the saved request; native custody still owns any
 # launched attempt. The recovery child acquires the session guard before setup.
@@ -1986,20 +1983,22 @@ def direct_saved_prompt(db: String, player: String, id: String, directory: Strin
 
 def direct_prelaunch_request(+db: String, +player: String, +lock: U32, request: Maybe<DirectRequest>) -> IO(Unit):
   match request:
-    case None{}: do IO<Unit>:
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      IO.die(Unit,2,"The session has no interrupted direct setup to resume; inspect its current execution and input.")
+    case None{}: replay_finished(db,player,lock,Fail{(2,"The session has no interrupted direct setup to resume; inspect its current execution and input.")})
     case Some{Saved{+id,+harness,+command,+model,+effort,+workspace,task_path,+task,+output,+native,+directory,original_directory}}: do IO<Unit>:
       retained : Result<&1,&1,U32 & String,String> <- T.Text.read(directory ++ "/prompt.txt")
-      prompt : String <- direct_saved_prompt(db,player,id,directory,original_directory,workspace,task,retained)
-      choose(db,player,id,command,model,effort,workspace,task_path,output,native,harness ++ "\n",directory,prompt,lock,False{})
+      prepared : Result<&1,&1,U32 & String,String> <- Store.capture(String,direct_saved_prompt(db,player,id,directory,original_directory,workspace,task,retained))
+      match prepared:
+        case Fail{error}: direct_setup_failure(Unit,db,player,id,output,lock,error)
+        case Done{prompt}: choose(db,player,id,command,model,effort,workspace,task_path,output,native,harness ++ "\n",directory,prompt,lock,False{})
 
-def direct_prelaunch(+db: String, +player: String, id: String) -> IO(Unit):
+def direct_prelaunch(+db: String, +player: String, +id: String, +log: String) -> IO(Unit):
   do IO<Unit>:
     +database : String <- IO.try(String,Lock.SessionLock.canonical(db))
-    handle : U32 <- IO.try(U32,Lock.SessionLock.wait_acquire(database,player))
-    request : Maybe<DirectRequest> <- direct_pending(database,player,id)
-    direct_prelaunch_request(database,player,handle,request)
+    +handle : U32 <- IO.try(U32,Lock.SessionLock.wait_acquire(database,player))
+    request : Result<&1,&1,U32 & String,Maybe<DirectRequest>> <- Store.capture(Maybe<DirectRequest>,direct_pending(database,player,id))
+    match request:
+      case Fail{error}: direct_setup_failure(Unit,database,player,id,log,handle,error)
+      case Done{saved}: direct_prelaunch_request(database,player,handle,saved)
 
 # The retained owner invokes this entry after the original observer exits. It
 # attaches to the same native process and completes the same public turn ID.
@@ -2009,15 +2008,15 @@ def recover_retained(+db: String, +player: String, +id: String, +cmd: String, +m
     valid_harness : Unit <- Stop.error_result("Recorded direct recovery harness differs from the current session; preserve the attempt and inspect its manifest.",String.eq(Tx.trim_nl(recorded_harness),harness))
     prompt : String <- IO.try(String,T.Text.read(directory ++ "/prompt.txt"))
     +handle : U32 <- IO.try(U32,Custody.Instance.attach(db,directory))
-    reconciled : Unit <- Stop.observing(db,player,id,directory)
+    reconciled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Stop.observing(db,player,id,directory))
     observation : Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- retained_output(db,player,id,log,recorded_harness,directory,handle,"unknown")
-    direct_first_observed(db,player,id,cmd,model,effort,cwd,"",log,recorded_harness,directory,session,prompt,handle,None{},observation)
+    direct_first_observed(db,player,id,cmd,model,effort,cwd,"",log,recorded_harness,directory,session,prompt,handle,None{},with_start_record(reconciled,observation))
 
 def recover_launch(+db: String, +player: String, +id: String, cmd: String, model: String, effort: String, cwd: String, log: String, harness: String, directory: String, session: String, launch: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match launch:
     case Done{marker}: recover_retained(db,player,id,cmd,model,effort,cwd,log,harness,directory,session)
     case Fail{(+code,cause)}:
-      Bool.pick(IO(Unit),U32.is_eq(code,2),direct_prelaunch(db,player,id),IO.die(Unit,code,cause))
+      Bool.pick(IO(Unit),U32.is_eq(code,2),direct_prelaunch(db,player,id,log),IO.die(Unit,code,cause))
 
 def recover(+db: String, +player: String, +id: String, cmd: String, model: String, effort: String, cwd: String, log: String, +harness: String, +directory: String, session: String) -> IO(Unit):
   do IO<Unit>:

@@ -20,7 +20,7 @@ import ../host/text.bend as Text
 import ../context/request.bend as Req
 
 type SelectedReceive is Type:
-  SelectedReceive{id: String, native: String, route: String, thinking: String, workspace: String, attempt: String, harness: String, storage: String, prompt: String, recovery: String, allowed: Bool}
+  SelectedReceive{id: String, native: String, route: String, thinking: String, workspace: String, attempt: String, harness: String, storage: String, prompt: Result<&1,&1,U32 & String,String>, recovery: String, allowed: Bool}
 
 def field(+db: String, session: String, name: String, +supplied: String) -> IO(String):
   do IO<String>:
@@ -220,19 +220,23 @@ def custody_dead(+db: String, +directory: String, empty: Bool) -> IO(Bool):
 # takes the lock may claim again once custody is observed dead, so a dead
 # owner never suppresses the wake. Acknowledging the owed input deletes the row
 # on the acknowledgement path; an admitted stop deletes it on the stop path.
+def settle_claim(+db: String, +session: String) -> IO(Unit):
+  do IO<Unit>:
+    +owner : String <- Store.claim_owner(db,session)
+    +generation : String <- Store.claim_generation(db,session)
+    pending : String <- IO.try(String,DB.Sql.query(db,pending_count_sql(session,"0")))
+    dir : String <- IO.try(String,DB.Sql.query(db,attempt_dir_sql(session)))
+    +trimmed : String <- IO.pure(String,Tx.trim_nl(dir))
+    dead : Bool <- custody_dead(db,trimmed,String.is_empty(trimmed))
+    release_if_ticket(db,session,Tx.trim_nl(owner),generation,Bool.and(String.eq(pending,"0\n"),dead))
+
 def settle_owned(+db: String, +session: String, lock: Maybe<U32>) -> IO(Unit):
   match lock:
     case None{}: IO.pure(Unit,Unit{})
     case Some{handle}: do IO<Unit>:
-      +owner : String <- Store.claim_owner(db,session)
-      +generation : String <- Store.claim_generation(db,session)
-      pending : String <- IO.try(String,DB.Sql.query(db,pending_count_sql(session,"0")))
-      dir : String <- IO.try(String,DB.Sql.query(db,attempt_dir_sql(session)))
-      +trimmed : String <- IO.pure(String,Tx.trim_nl(dir))
-      dead : Bool <- custody_dead(db,trimmed,String.is_empty(trimmed))
-      left : Unit <- release_if_ticket(db,session,Tx.trim_nl(owner),generation,Bool.and(String.eq(pending,"0\n"),dead))
-      unlocked : Unit <- IO.try(Unit,Lock.SessionLock.release(handle))
-      IO.pure(Unit,Unit{})
+      settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,settle_claim(db,session))
+      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(handle)
+      IO.pass(Unit,Turn.combine(settled,released))
 
 def claim_left(+db: String, +session: String) -> IO(Unit):
   Lock.SessionLock.acquire_session(Unit,db,session,
@@ -807,7 +811,7 @@ def prelaunch_refused(lock: U32, error: U32 & String) -> IO(Result<&1,&1,U32 & S
     released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
     IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{error},released))
 
-def selected_preflight(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, cursor: String) -> IO(SelectedReceive):
+def selected_preflight(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +cursor: String) -> IO(SelectedReceive):
   do IO<SelectedReceive>:
     +executable : String <- IO.try(String,Lock.SessionLock.executable())
     +harness : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
@@ -824,8 +828,14 @@ def selected_preflight(+db: String, +session: String, +cmd: String, +model: Stri
     +attempt : String <- IO.pure(String,Tx.trim_nl(directory))
     recovery : String <- IO.pure(String,P.argv([executable,"--recover-receive",db,session,id,cursor,cmd,route,thinking,workspace,log,harness,attempt,native]))
     allowed : Bool <- Stop.admit(db,session,id,"retained",attempt)
-    orientation : String <- orientation_text(db,session)
-    IO.pure(SelectedReceive,SelectedReceive{id,native,route,thinking,workspace,attempt,harness,Tx.trim_nl(storage),instructions(executable,db,session,orientation) ++ body,recovery,allowed})
+    orientation : Result<&1,&1,U32 & String,String> <- Store.capture(String,orientation_text(db,session))
+    prompt : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,selected_prompt(executable,db,session,body,orientation))
+    IO.pure(SelectedReceive,SelectedReceive{id,native,route,thinking,workspace,attempt,harness,Tx.trim_nl(storage),prompt,recovery,allowed})
+
+def selected_prompt(executable: String, db: String, session: String, body: String, orientation: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,String>:
+  match orientation:
+    case Fail{error}: Fail{error}
+    case Done{text}: Done{instructions(executable,db,session,text) ++ body}
 
 def selected(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +lock: U32, +cursor: String, present: Bool, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match present:
@@ -839,7 +849,11 @@ def selected(+db: String, +session: String, +cmd: String, +model: String, +effor
       match prepared:
         case Fail{error}: prelaunch_refused(lock,error)
         case Done{SelectedReceive{id,native,route,thinking,workspace,attempt,harness,storage,prompt,recovery,allowed}}:
-          start_admitted(db,session,id,cmd,route,thinking,workspace,log,lock,cursor,native,attempt,harness,storage,prompt,recovery,again,allowed)
+          match prompt:
+            case Done{body}: start_admitted(db,session,id,cmd,route,thinking,workspace,log,lock,cursor,native,attempt,harness,storage,body,recovery,again,allowed)
+            case Fail{error}: match allowed:
+              case False{}: prelaunch_refused(lock,error)
+              case True{}: started(db,session,id,log,cursor,native,workspace,attempt,harness,"unknown",lock,P.Unstarted{"Receive orientation failed: " ++ error_text(error)},again,cmd)
 
 def acquired_pending(+db: String, +session: String, cmd: String, model: String, effort: String, cwd: String, log: String, lock: U32, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:

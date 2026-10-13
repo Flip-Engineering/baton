@@ -1010,17 +1010,31 @@ class Receive(unittest.TestCase):
                     self.assertEqual(self.coord('delivery', name + '-confirmed')['receipt'], 'native-reviewed')
 
     def test_direct_queued_guidance_starts_while_parent_report_endpoint_is_held(self):
+        self.direct_guidance_with_held_report(False)
+
+    def test_direct_queued_guidance_starts_while_deferred_report_endpoint_is_held(self):
+        self.direct_guidance_with_held_report(True)
+
+    def direct_guidance_with_held_report(self, deferred):
         entered = self.directory / 'held-parent-entered'
         release = self.directory / 'release-held-parent'
+        records = self.directory / 'held-parent-boundaries'
+        records.mkdir()
         handler = self.directory / 'held-parent-handler.py'
         handler.write_text('#!' + sys.executable + '\n' +
             'import json,pathlib,subprocess,sys,time\n' +
             f'exe={str(EXE)!r}; db={str(self.db)!r}; entered=pathlib.Path({str(entered)!r}); '
-            f'release=pathlib.Path({str(release)!r})\n' +
+            f'release=pathlib.Path({str(release)!r}); records=pathlib.Path({str(records)!r})\n' +
             'message=json.loads(subprocess.check_output([exe,db,"delivery",sys.argv[1]],text=True))\n' +
-            'assert message["kind"]=="report" and message["body"]=="First direct result."\n' +
-            'entered.write_text(message["id"])\n' +
-            'while not release.exists(): time.sleep(0.02)\n' +
+            'boundary=json.loads(subprocess.check_output([exe,db,"turn-boundary",sys.argv[1]],text=True))\n' +
+            'assert message["kind"]=="report" and message["body"] in '
+            '("First direct result.","Initial direct result.","Guidance was handled.")\n' +
+            'assert boundary["reportId"]==message["id"] and boundary["body"]==message["body"]\n' +
+            'assert "taskCompletion" in boundary["snapshot"] and "owedInput" in boundary["snapshot"]\n' +
+            '(records/(message["id"].encode().hex()+".json")).write_text(json.dumps(boundary))\n' +
+            'if message["body"]=="First direct result.":\n' +
+            '    entered.write_text(message["id"])\n' +
+            '    while not release.exists(): time.sleep(0.02)\n' +
             'subprocess.run([exe,db,"ack",message["id"],"root","Parent accepted report."],'
             'check=True,capture_output=True,text=True)\n')
         handler.chmod(0o700)
@@ -1035,7 +1049,16 @@ class Receive(unittest.TestCase):
         self.coord('message', 'direct-held-guidance', 'root', 'parent', 'guidance',
                    'Continue while the parent reviews the first report.')
         try:
-            self.action(first, body='First direct result.', complete_task=False)
+            if deferred:
+                self.action(first, body='Initial direct result.', complete_task=False, hold_exit=True)
+                self.assertEqual(json.loads(first.readline()), {'terminal_written': True})
+                later = json.dumps({'type': 'result', 'result': 'First direct result.', 'is_error': False})
+                self.action(first, stdout_line=later)
+                self.assertEqual(json.loads(first.readline()), {'line_written': later})
+                self.eventually(lambda: entered.exists(), 'the deferred parent endpoint was not entered')
+                self.action(first, exit_fixture=True)
+            else:
+                self.action(first, body='First direct result.', complete_task=False)
             self.assertEqual(first.readline(), b'')
             self.eventually(lambda: entered.exists(), 'the parent report endpoint was not entered')
             self.assertIsNone(direct.poll(), 'the direct owner ended while parent delivery was held')
@@ -1044,14 +1067,22 @@ class Receive(unittest.TestCase):
             second, continued = self.accept('parent')
             self.assertEqual(continued['native'], started['native'])
             self.assertIn('[id: direct-held-guidance]', continued['prompt'])
-            self.assertIsNone(self.coord('delivery', entered.read_text())['receipt'])
+            report_id = entered.read_text()
+            if deferred:
+                self.assertEqual(report_id, 'direct-held-parent:episode:1')
+            boundary = json.loads((records / (report_id.encode().hex() + '.json')).read_text())
+            self.assertEqual(boundary['body'], 'First direct result.')
+            self.assertFalse(boundary['snapshot']['taskCompletion']['confirmed'])
+            self.assertIsNone(self.coord('delivery', report_id)['receipt'])
         finally:
             release.write_text('Parent may settle.\n')
         self.action(second, body='Guidance was handled.', complete_task=False)
         self.assertEqual(second.readline(), b'')
         self.finish(direct)
         self.shutdown_idle_database_owner('The queued direct continuation did not settle.')
-        self.assertIsNotNone(self.coord('delivery', entered.read_text())['receipt'])
+        self.assertIsNotNone(self.coord('delivery', report_id)['receipt'])
+        retained = [json.loads(path.read_text()) for path in records.iterdir()]
+        self.assertIn('Guidance was handled.', [row['body'] for row in retained])
 
     def test_turn_report_keeps_the_parent_record_when_notification_has_no_endpoint(self):
         self.coord('attach', 'root', 'muse', 'native-root', '')
@@ -1134,6 +1165,34 @@ class Receive(unittest.TestCase):
         self.assertIn(':birth:', physical['invocation'])
         self.assertEqual(physical['invocationQualification'], 'host-manifest-native-birth')
         self.assertEqual(boundary['snapshot']['enclosingInvocation']['invocation'], physical['invocation'])
+
+    def test_admitted_orientation_failure_retains_not_started_boundary(self):
+        self.player()
+        self.prepare_input('orientation-task', 'parent', 'Preserve this complete task.', kind='task')
+        self.coord('connect', 'root', 'native-root', json.dumps(['/usr/bin/false']))
+        with sqlite3.connect(self.db) as database:
+            database.execute('ALTER TABLE sections RENAME TO retained_sections')
+            database.execute('CREATE VIEW sections AS SELECT * FROM orientation_unavailable')
+        try:
+            observer = self.spawn(*self.receive_args('parent'))
+            stdout, stderr = self.finish(observer, ok=False)
+            self.assertIn('orientation_unavailable', stdout + stderr)
+            self.assert_no_start()
+            reports = self.coord('turns', 'parent')
+            failure = next(row for row in reports if 'Receive orientation failed:' in row['reportBody'])
+            boundary = self.coord('turn-boundary', failure['id'])
+            self.assertEqual(boundary['outcome']['status'], 'start failed')
+            self.assertTrue(boundary['outcome']['incomplete'])
+            self.assertIsNone(boundary['outcome']['invocation'])
+            self.assertIn('orientation_unavailable', boundary['outcome']['error'])
+            self.assertIsNone(self.coord('delivery', 'orientation-task')['receipt'])
+            self.assertEqual(boundary['snapshot']['execution']['id'], failure['id'])
+            self.assertEqual(boundary['snapshot']['execution']['phase'], 'exited')
+            self.assertTrue(boundary['notificationAttempts'])
+        finally:
+            with sqlite3.connect(self.db) as database:
+                database.execute('DROP VIEW sections')
+                database.execute('ALTER TABLE retained_sections RENAME TO sections')
 
     def test_ack_failure_still_joins_queued_continuation(self):
         self.player()

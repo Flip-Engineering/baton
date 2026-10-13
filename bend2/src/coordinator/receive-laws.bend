@@ -487,10 +487,10 @@ def retired_slot_advances_only_after_acknowledgement(handle):
 # can replace its execution record or the direct task can launch a native.
 def direct_admission_checks_receive(+db: String, +player: String, +id: String, cmd: String, model: String, effort: String, cwd: String, task: String, +log: String, session: String, missing: Bool, handle: U32) -> IO(Unit):
   do IO<Unit>:
-    retained : Unit <- Turn.retained_receive_guard(db,player)
-    harness : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(player) ++ ";"))
-    result : Result<&1,&1,U32 & String,Maybe<Turn.Outcome>> <- Turn.player_checked(db,player,id,cmd,model,effort,cwd,task,log,session,harness,missing)
-    Turn.complete_locked(db,player,id,log,handle,result)
+    checked : Result<&1,&1,U32 & String,String> <- Store.capture(String,Turn.acquired_harness(db,player))
+    match checked:
+      case Fail{error}: Turn.replay_finished(db,player,handle,Fail{error})
+      case Done{harness}: Turn.player_checked(db,player,id,cmd,model,effort,cwd,task,log,session,harness,handle,missing)
 
 law direct_turn_checks_receive_before_admission:
   for +db: String
