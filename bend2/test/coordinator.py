@@ -828,8 +828,9 @@ class Coordinator(unittest.TestCase):
         install_public_queue_codex(self, self.temp.name)
         self.operator()
         self.call('attach', 'root', 'codex', 'root-native', '')
+        source_body = 'Original inspected report.'
         self.observe('changed-inspection', 'worker',
-                     json.dumps({'type': 'result', 'result': 'Original inspected report.'}),
+                     json.dumps({'type': 'result', 'result': source_body}),
                      success=False)
         selected = self.call('queue-attempt', 'changed-inspection')
         token = selected['claim']['token']
@@ -845,6 +846,12 @@ class Coordinator(unittest.TestCase):
         self.assertIn('queue-transfer-refused', wrong_recipient.stderr)
         with sqlite3.connect(self.db) as db:
             db.execute("UPDATE messages SET recipient=? WHERE id=?", (original_recipient, first['id']))
+            db.execute("UPDATE messages SET body='Replaced inspection source body.' "
+                       "WHERE id='changed-inspection'")
+        wrong_source = self.call('queue-transfer', 'changed-inspection', token, success=False)
+        self.assertIn('queue-transfer-refused', wrong_source.stderr)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE messages SET body=? WHERE id='changed-inspection'", (source_body,))
         replay = self.call('queue-transfer', 'changed-inspection', token)
         self.assertEqual(replay['id'], first['id'])
         self.assertEqual(replay['body'], first['body'])
