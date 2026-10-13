@@ -14,7 +14,12 @@ type Action is Type:
   Inbox{}
   Read{ids: List<String>}
   Send{items: List<Message>}
+  CompletionRequest{id: String, body: Body}
   Acknowledge{ids: List<String>, receipt: String}
+  Session{id: String}
+  Player{id: String}
+  Players{}
+  Assignment{id: String}
   Help{action: String}
   Invalid{cause: String}
 
@@ -97,6 +102,77 @@ def read_ids(args: List<String>, ids: List<String>) -> Action:
         Invalid{"read expects message IDs; use read --help for usage."},
         read_ids(rest,Con{id,ids}))
 
+def completion_request_options(args: List<String>, +id: String, body: Body) -> Action:
+  match args:
+    case "--id" <> +value <> rest:
+      Bool.pick(Action,Bool.or(Bool.not(String.is_empty(id)),String.is_empty(value)),
+        Invalid{"completion-request accepts one nonempty --id ID."},
+        completion_request_options(rest,value,body))
+    case "--text" <> value <> rest:
+      completion_request_options(rest,id,body_option(body,Text{value}))
+    case "--file" <> path <> rest:
+      completion_request_options(rest,id,body_option(body,File{path}))
+    case Nil{}:
+      match body:
+        case Missing{}: Invalid{"completion-request requires --text TEXT or --file PATH."}
+        case Bad{cause}: Invalid{cause}
+        case value: CompletionRequest{id,value}
+    case other: Invalid{"completion-request accepts --text TEXT or --file PATH and optional --id ID; use help completion-request."}
+
+def inspect_id(action: String, args: List<String>) -> Action:
+  match args:
+    case Nil{}: Bool.pick(Action,String.eq(action,"session"),Session{""},Assignment{""})
+    case +id <> Nil{}:
+      Bool.pick(Action,String.is_empty(id),Invalid{"inspection expects a nonempty session ID."},
+        Bool.pick(Action,String.eq(action,"session"),Session{id},Assignment{id}))
+    case other: Invalid{"inspection accepts at most one session ID; use help ACTION for usage."}
+
+def decision_options(action: String, kind: String, +recipient: String,
+                     +request: String, +id: String, body: Body) -> Action:
+  match body:
+    case Missing{}:
+      Bool.pick(Action,String.eq(action,"completion-confirmed"),
+        Bool.pick(Action,Bool.or(String.is_empty(recipient),String.is_empty(request)),
+          Invalid{"completion-confirmed requires --to PLAYER and --request REQUEST_ID."},
+          Send{Con{Item{recipient,id,kind,Text{request}},Nil{}}}),
+        Invalid{action ++ " requires --to SESSION and --text TEXT or --file PATH."})
+    case Bad{cause}: Invalid{cause}
+    case value:
+      Bool.pick(Action,String.is_empty(recipient),
+        Invalid{action ++ " requires --to SESSION."},
+        Bool.pick(Action,String.eq(action,"completion-confirmed"),
+          Invalid{"completion-confirmed accepts --to PLAYER and --request REQUEST_ID only."},
+          Send{Con{Item{recipient,id,kind,value},Nil{}}}))
+
+def decision_args(action: String, kind: String, args: List<String>,
+                  recipient: String, request: String, id: String, body: Body) -> Action:
+  match args:
+    case "--to" <> +value <> rest:
+      Bool.pick(Action,Bool.or(Bool.not(String.is_empty(recipient)),String.is_empty(value)),
+        Invalid{action ++ " accepts one nonempty --to SESSION."},
+        decision_args(action,kind,rest,value,request,id,body))
+    case "--request" <> +value <> rest:
+      Bool.pick(Action,Bool.or(Bool.not(String.eq(action,"completion-confirmed")),
+                               Bool.or(Bool.not(String.is_empty(request)),String.is_empty(value))),
+        Invalid{"--request is accepted once with a nonempty ID by completion-confirmed."},
+        decision_args(action,kind,rest,recipient,value,id,body))
+    case "--id" <> +value <> rest:
+      Bool.pick(Action,Bool.or(Bool.not(String.is_empty(id)),String.is_empty(value)),
+        Invalid{action ++ " accepts one nonempty --id ID."},
+        decision_args(action,kind,rest,recipient,request,value,body))
+    case "--text" <> value <> rest:
+      Bool.pick(Action,String.eq(action,"completion-confirmed"),
+        Invalid{"completion-confirmed body is the request ID."},
+        decision_args(action,kind,rest,recipient,request,id,body_option(body,Text{value})))
+    case "--file" <> path <> rest:
+      Bool.pick(Action,String.eq(action,"completion-confirmed"),
+        Invalid{"completion-confirmed body is the request ID."},
+        decision_args(action,kind,rest,recipient,request,id,body_option(body,File{path})))
+    case Nil{}:
+      decision_options(action,kind,recipient,request,id,body)
+    case other:
+      Invalid{action ++ " expects --to SESSION and its documented named arguments; use help " ++ action ++ "."}
+
 def parse(args: List<String>) -> Action:
   match args:
     case "help" <> Nil{}: Help{""}
@@ -107,14 +183,32 @@ def parse(args: List<String>) -> Action:
     case action <> "-h" <> Nil{}: Help{action}
     case "inbox" <> Nil{}: Inbox{}
     case "read" <> rest: read_ids(rest,Nil{})
+    case "session" <> rest: inspect_id("session",rest)
+    case "player" <> +id <> Nil{}:
+      Bool.pick(Action,String.is_empty(id),Invalid{"player requires a nonempty session ID."},Player{id})
+    case "player" <> other: Invalid{"player requires exactly one session ID; use help player for usage."}
+    case "players" <> Nil{}: Players{}
+    case "assignment" <> rest: inspect_id("assignment",rest)
+    case "completion-request" <> rest: completion_request_options(rest,"",Missing{})
+    case "completion-confirmed" <> rest:
+      decision_args("completion-confirmed","completion-confirmed",rest,"","","",Missing{})
+    case "guide" <> rest:
+      decision_args("guide","guidance",rest,"","","",Missing{})
     case "send" <> recipient <> rest: send_options(rest,recipient,"","",Missing{},Nil{})
     case "acknowledge" <> rest: acknowledge_ids(rest,Nil{})
-    case other: Invalid{"Choose inbox, read, send or acknowledge; use help ACTION for usage."}
+    case other: Invalid{"Choose inbox, read, session, player, players, assignment, send, completion-request, completion-confirmed, guide or acknowledge; use help ACTION for usage."}
 
 def help(action: String) -> String:
   match action:
     case "inbox": "inbox\nRead every pending message for the current agent with complete bodies. Reading preserves pending receipts.\n"
     case "read": "read ID...\nRead complete stored messages in argument order. Acknowledged messages remain readable. Each ID has its own result.\n"
+    case "session": "session [SESSION]\nRead the complete registered session record. Omitted SESSION selects the current agent.\n"
+    case "player": "player SESSION\nRead the complete registered Player record.\n"
+    case "players": "players\nRead the current Players projection.\n"
+    case "assignment": "assignment [SESSION]\nRead the registered session record, including its assignment and task-completion state. Omitted SESSION selects the current agent.\n"
+    case "completion-request": "completion-request (--text TEXT | --file PATH) [--id ID]\nSend the request to the current session's recorded immediate parent. The message body carries the completion report. A parentless session receives a structured refusal.\n"
+    case "completion-confirmed": "completion-confirmed --to PLAYER --request REQUEST_ID [--id ID]\nConfirm the named completion request by sending its exact ID as the completion-confirmed body.\n"
+    case "guide": "guide --to PLAYER (--text TEXT | --file PATH) [--id ID]\nSend guidance to a Player through the ordinary message admission path.\n"
     case "send": "send RECIPIENT --kind KIND (--text TEXT | --file PATH) [--id ID] [and RECIPIENT ...]\nEach clause supplies its own recipient, kind, body and optional ID. Omitted IDs are generated and returned. Explicit IDs retain existing exact-retry behavior. Each message reports admission, wake and receipt. PATH - reads stdin.\n"
     case "acknowledge": "acknowledge ID... --receipt TEXT\nRecord handling separately for each message owned by the current agent. Return each stored receipt; the first receipt remains retained.\n"
-    case other: "usage: baton ACTION ARGS\n       baton --project PATH ACTION ARGS\n       baton as SESSION ACTION ARGS\nActions: inbox, read ID..., send RECIPIENT --kind KIND (--text TEXT | --file PATH), acknowledge ID... --receipt TEXT.\nBaton reads the database and session from the agent launch context. Existing Codex conversations resolve their session through the registered project and native conversation ID. --project PATH selects another registered project; as SESSION selects an explicit actor. Read IDs retain the existing public read scope. Use baton help ACTION for action-specific help. Multiple reads, independent sends and acknowledgements fit one invocation and return an individual result for each item.\n"
+    case other: "usage: baton ACTION ARGS\n       baton --project PATH ACTION ARGS\n       baton as SESSION ACTION ARGS\nActions: inbox, read ID..., session [SESSION], player SESSION, players, assignment [SESSION], send RECIPIENT --kind KIND (--text TEXT | --file PATH), completion-request, completion-confirmed, guide, acknowledge ID... --receipt TEXT.\nBaton reads the database and session from the agent launch context. Existing Codex conversations resolve their session through the registered project and native conversation ID. --project PATH selects another registered project; as SESSION selects an explicit actor. Read IDs retain the existing public read scope. Use baton help ACTION for action-specific help. Multiple reads, independent sends and acknowledgements fit one invocation and return an individual result for each item. Completion actions use ordinary message admission and preserve the task-completion request ID.\n"

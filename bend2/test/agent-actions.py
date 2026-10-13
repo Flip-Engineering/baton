@@ -81,12 +81,81 @@ class AgentActions(unittest.TestCase):
 
     def test_help_actions_need_no_project_pointer(self):
         for args in [('help',), ('inbox', '--help'), ('read', '--help'),
-                     ('send', '--help'), ('acknowledge', '--help')]:
+                     ('send', '--help'), ('acknowledge', '--help'),
+                     ('session', '--help'), ('assignment', '--help'),
+                     ('completion-request', '--help'),
+                     ('completion-confirmed', '--help'), ('guide', '--help')]:
             with self.subTest(args=args):
                 result = subprocess.run([str(EXE), 'as', 'root', *args],
                                         cwd=self.directory, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue(result.stdout or result.stderr)
+
+    def test_contextual_session_player_and_assignment_reads_use_existing_views(self):
+        self.legacy('message', 'assignment-input', 'root', 'worker-a',
+                    'task-assignment', 'Implement the assigned change.')
+        self.assertEqual(self.action('worker-a', 'session'),
+                         self.legacy('session', 'worker-a'))
+        self.assertEqual(self.action('root', 'player', 'worker-a'),
+                         self.legacy('player', 'worker-a'))
+        self.assertEqual(self.action('root', 'players'), self.legacy('players'))
+        assignment = self.action('worker-a', 'assignment')
+        self.assertEqual(assignment, self.legacy('session', 'worker-a'))
+        self.assertEqual(assignment['taskCompletion']['assignmentId'],
+                         'assignment-input')
+        self.assertEqual(self.action('root', 'assignment', 'worker-a'), assignment)
+
+    def test_contextual_completion_request_and_confirmation_keep_request_identity(self):
+        self.legacy('message', 'completion-assignment', 'root', 'worker-a',
+                    'task-assignment', 'Implement and report the change.')
+        report = 'Completed the change.\nEvidence: retained source fixture.\n'
+        request = self.action('worker-a', 'completion-request', '--text', report)
+        self.assertEqual(request[0]['status'], 'admitted')
+        self.assertEqual(request[0]['delivery']['sender'], 'worker-a')
+        self.assertEqual(request[0]['delivery']['recipient'], 'root')
+        self.assertEqual(request[0]['delivery']['kind'], 'completion-request')
+        self.assertEqual(request[0]['delivery']['body'], report)
+
+        confirmation = self.action('root', 'completion-confirmed', '--to',
+                                   'worker-a', '--request', request[0]['id'])
+        self.assertEqual(confirmation[0]['status'], 'admitted')
+        self.assertEqual(confirmation[0]['delivery']['kind'], 'completion-confirmed')
+        self.assertEqual(confirmation[0]['delivery']['body'], request[0]['id'])
+        state = self.legacy('session', 'worker-a')['taskCompletion']
+        self.assertEqual(state['requestId'], request[0]['id'])
+        self.assertTrue(state['confirmed'])
+        self.assertFalse(state['open'])
+
+        before = self.stored_messages()
+        parentless = self.action('root', 'completion-request', '--text',
+                                 'A top-level session has no parent.')
+        self.assertEqual(parentless[0]['status'], 'refused')
+        self.assertEqual(parentless[0]['admission']['status'], 'refused')
+        self.assertEqual(parentless[0]['admission']['cause'],
+                         'The current session has no recorded immediate parent.')
+        self.assertEqual(self.stored_messages(), before)
+
+    def test_contextual_guidance_reads_complete_file_and_malformed_decisions_write_nothing(self):
+        body = "Continue the assigned work.\nKeep this line and λ🙂.\n"
+        path = self.directory / 'guidance.txt'
+        path.write_text(body)
+        before = self.stored_messages()
+        delivered = self.endpoint_output()
+        for args in (
+                ('completion-request',),
+                ('completion-confirmed', '--to', 'worker-a'),
+                ('guide', '--to', 'worker-a', '--text', 'first',
+                 '--text', 'duplicate')):
+            with self.subTest(args=args):
+                self.action('root', *args, success=False)
+                self.assertEqual(self.stored_messages(), before)
+                self.assertEqual(self.endpoint_output(), delivered)
+
+        guidance = self.action('root', 'guide', '--to', 'worker-a',
+                               '--file', path)
+        self.assertEqual(guidance[0]['status'], 'admitted')
+        self.assertEqual(guidance[0]['delivery']['kind'], 'guidance')
+        self.assertEqual(guidance[0]['delivery']['body'], body)
 
     def test_inbox_uses_named_session_and_selected_project(self):
         self.legacy('message', 'worker-input', 'root', 'worker-a', 'guidance',
