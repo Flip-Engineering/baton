@@ -1295,7 +1295,7 @@ def restart(+db: String, +player: String, +id: String, +log: String, +note: Stri
       case Fail{(code,cause)}:
         match noted:
           case Done{unit}: IO.die(Outcome,code,cause)
-          case Fail{(notice_code,notice_cause)}: IO.die(Outcome,notice_code,notice_cause ++ "\nNative recovery collection: " ++ U32.show(code) ++ ": " ++ cause)
+          case Fail{(notice_code,notice_cause)}: IO.die(Outcome,code,cause ++ "\nRecovery report control output failed (" ++ U32.show(notice_code) ++ "): " ++ notice_cause)
       case Done{outcome}:
         match noted:
           case Done{unit}: IO.pure(Outcome,outcome)
