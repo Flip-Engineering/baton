@@ -5327,18 +5327,24 @@ static int br_owner_reap_stuck(const char *database,const char *directory,const 
      state->observing>1 || state->status_known>1)return ESTALE;
   return 0;
 }
+/* Busy handler for the invocation recheck: wait briefly on locked pages. */
+static int br_stuck_busy(void *context,int count) {
+  (void)context;(void)count;
+  sqlite3_sleep(10);
+  return 1;
+}
 /* Re-verifies the invoking execution identity the Bend layer authorized:
    the current retained execution id, session route fields and stop state
    must still equal the expected values passed with this recovery. Runs on
    a fresh read-only connection with the canonical busy handler before any
    probe effect and again under the held lock at adoption, so Bend checks
    cannot go stale unnoticed. Mismatch refuses ESTALE with a detail naming
-   the changed fact; only a genuine query failure returns its own code. */
-static int br_stuck_busy(void *context,int count) {
-  (void)context;(void)count;
-  sqlite3_sleep(10);
-  return 1;
-}
+   the changed fact; only a genuine query failure returns its own code.
+   Visibility: each call opens its own connection, so each check sees the
+   newest committed snapshot rather than the held observation transaction's
+   older one. The two reads (pre-effect and under-lock) are therefore two
+   independent fresh witnesses; the later one never rewrites the earlier
+   evidence, it only refuses when they disagree. */
 static int br_stuck_verify_invocation(BatonSessionLock *call) {
   sqlite3 *db=NULL;
   int error=sqlite3_open_v2(call->database,&db,SQLITE_OPEN_READONLY,NULL);
@@ -5353,13 +5359,16 @@ static int br_stuck_verify_invocation(BatonSessionLock *call) {
   if(!error)error=sqlite3_bind_text(stmt,1,call->session,-1,SQLITE_STATIC);
   if(!error)error=sqlite3_bind_text(stmt,2,call->session,-1,SQLITE_STATIC);
   if(!error)error=sqlite3_step(stmt);
-  if(!error) {
+  /* This aggregate SELECT always yields exactly one row: SQLITE_ROW is the
+     row to consume, not an error. A missing invocation surfaces as NULL
+     columns, never as SQLITE_DONE. */
+  if(error==SQLITE_ROW) {
+    error=0;
     const char *want[5]={call->expected_id,call->expected_harness,call->expected_model,
       call->expected_effort,call->expected_native};
     for(int i=0;i<5 && !error;i++) {
       const char *got=(const char *)sqlite3_column_text(stmt,i);
-      if(!got)got="";
-      if(strcmp(got,want[i])) {
+      if(!got || strcmp(got,want[i])) {
         call->detail="The current execution or session route changed during recovery; retain the attempt and inspect its manifest.";
         error=ESTALE;
       }
@@ -5374,7 +5383,8 @@ static int br_stuck_verify_invocation(BatonSessionLock *call) {
   }
   int ended=sqlite3_finalize(stmt);
   if(!error)error=ended;
-  sqlite3_close(db);
+  int closed=sqlite3_close(db);
+  if(!error)error=closed;
   return error;
 }
 /* Adoption for a stuck attempt: the keeper is gone, the native observably
