@@ -468,8 +468,8 @@ def promotion_answer(id: String, promoter: String, source_kind: String, source: 
 # the shared outbox; delivery follows afterward as an ordinary message, so
 # undelivered, stopped or failed owed review surfaces through normal inbox
 # recovery. The deterministic id keeps explicit repeats idempotent against
-# every other trigger. Dispatch wiring for the request and decision verbs is
-# pending integration; the builders below are the reviewed candidate.
+# every other trigger. The CLI and MCP expose the request and decision
+# wrappers below.
 def eval_answer_row(+id_expr: String, +extra: String) -> String:
   "SELECT json_object('requestId',id,'recordTable',record_table,'recordId',record_id,'destinationKind',destination_kind,'destination',destination,'trigger',trigger,'requestedBy',requested_by,'decision',decision,'rationale',rationale,'decidedBy',decided_by) FROM knowledge_evaluations WHERE id=" ++ id_expr ++ extra ++ ";"
 
@@ -608,6 +608,7 @@ def record_linked(+db: String, +id: String, author: String, kind: String, claim:
 
 def tool_help() -> String:
   "\nrecord-linked ID AUTHOR KIND CLAIM EVIDENCE LIMITS LINKS_JSON\nrecord-v1 NODE_JSON records one knowledge-v1 node object with id, author, kind, statement, context, evidence, limits, uncertainty and typed details. relate-v1 EDGE_JSON records one knowledge-v1 edge object with id, kind, source, target, basis and rationale. Both refuse unknown kinds, malformed shapes, unresolvable references and conflicting IDs. New generation uses these v1 verbs with the ten closed node kinds and sixteen closed edge kinds; record, record-typed, record-linked and relate remain as legacy compatibility and their free-form kind and relation names are not advertised for new work.\nknowledge-search READER universal|worker|group|all SUBJECT QUERY [--pretty]\nknowledge-traverse READER universal|worker|group|all SUBJECT REFERENCE in|out|both RELATION neighbors|recursive [--pretty]\nLINKS_JSON is an array of authored {id,source,relation,target} links committed with the typed record under legacy compatibility. The free-form kind and relationship names below are retained for existing rows only; new generation uses record-v1 and relate-v1 with the closed knowledge-v1 vocabularies. Legacy rows use kinds such as evidence, finding, hypothesis, experiment, decision or principle and directed relationships such as Supports, Contradicts, Produced, Informed, DerivedFrom, TestedBy or Supersedes. Types and relationships remain authored strings. Search matches every space-separated term against ID, kind, claim, evidence, limits and retained evidence message bodies, ranks lexical matches and connectivity, and returns matches with typed neighbors and complete record reads. Traversal follows incoming, outgoing or both directions; an empty RELATION includes all relationships. Recursive traversal follows the connected subgraph and terminates on cycles. Structured evidence references appear as Cited edges. Scope selects the same explicit holdings as knowledge-scope.\n"
+  ++ "request-evaluation RECORD_ID session|group DESTINATION REQUESTER\ndecide-evaluation REQUEST_ID DECIDER DECISION RATIONALE\nEvaluation requests name a stored knowledge-v1 node or edge and a registered destination. Decisions retain the authored disposition and complete rationale; DECIDER must be the destination session or the destination Ensemble owner. The latest disposition is stored as review content.\n"
 
 def relate(db: String, id: String, author: String, source: String, relation: String, target: String) -> IO(Unit):
   do IO<Unit>:

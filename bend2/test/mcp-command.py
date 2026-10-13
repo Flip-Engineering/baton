@@ -104,6 +104,67 @@ class McpCommand(unittest.TestCase):
                 ['dispatch-turn', player, 'turn-λ', command, log, task]),
         }
 
+    def test_evaluation_tools_use_attached_requester_and_decider(self):
+        record_id = "Record's: λ"
+        request_id = "eval:v1:11:Record's: λ:session:11:Reviewer: λ:explicit"
+        rationale = "Full rationale's λ\n" + 'Retained alternatives and evidence.\n' * 1000
+        for session in (None, "Reviewer's λ", ''):
+            attached = 'root' if session is None else session
+            for kind in (None, 'group'):
+                arguments = {'recordId': record_id, 'destination': 'Reviewer: λ'}
+                if kind is not None:
+                    arguments['destinationKind'] = kind
+                with self.subTest(session=session, kind=kind):
+                    answer = self.command(stdout='{"requestId":"retained-λ"}\n',
+                        tool='baton2_knowledge_request_evaluation', arguments=arguments,
+                        session=session, expected_args=['request-evaluation', record_id,
+                            kind or 'session', 'Reviewer: λ', attached])
+                    self.assertEqual(answer['content'][0]['text'], '{"requestId":"retained-λ"}')
+            with self.subTest(session=session, decision=True):
+                self.command(tool='baton2_knowledge_decide_evaluation',
+                    arguments={'requestId': request_id, 'decision': 'retain alternatives',
+                               'rationale': rationale}, session=session,
+                    expected_args=['decide-evaluation', request_id, attached,
+                                   'retain alternatives', rationale])
+
+    def test_evaluation_tools_advertise_closed_typed_inputs(self):
+        self.command()
+        contracts = {
+            'baton2_knowledge_request_evaluation':
+                ({'recordId', 'destination'}, {'destinationKind'}),
+            'baton2_knowledge_decide_evaluation':
+                ({'requestId', 'decision', 'rationale'}, set()),
+        }
+        for name, (required, optional) in contracts.items():
+            with self.subTest(tool=name):
+                schema = self.tools[name]['inputSchema']
+                self.assertEqual(set(schema['required']), required)
+                self.assertEqual(set(schema['properties']), required | optional)
+                self.assertFalse(schema['additionalProperties'])
+                for field in schema['properties'].values():
+                    self.assertEqual(field['type'], 'string')
+        schema = self.tools['baton2_knowledge_request_evaluation']['inputSchema']
+        self.assertEqual(schema['properties']['destinationKind']['enum'], ['session', 'group'])
+        self.assertNotIn('enum', self.tools['baton2_knowledge_decide_evaluation']
+                         ['inputSchema']['properties']['decision'])
+
+    def test_evaluation_tools_retain_coordinator_failure_details(self):
+        for tool, arguments, argv, code, cause in (
+            ('baton2_knowledge_request_evaluation', {'recordId': 'missing', 'destination': 'root'},
+             ['request-evaluation', 'missing', 'session', 'root', 'root'], 2,
+             '{"error":"eval-unknown-record","recordId":"missing"}'),
+            ('baton2_knowledge_decide_evaluation',
+             {'requestId': 'missing', 'decision': 'reviewed', 'rationale': 'Complete rationale.'},
+             ['decide-evaluation', 'missing', 'root', 'reviewed', 'Complete rationale.'], 1,
+             'No knowledge row was written: inspect the author, finding and promotion IDs.'),
+        ):
+            with self.subTest(tool=tool):
+                answer = self.command(stderr=cause, code=code, tool=tool,
+                                      arguments=arguments, expected_args=argv)
+                self.assertTrue(answer['isError'])
+                self.assertIn(f'exit code: {code}', answer['content'][0]['text'])
+                self.assertIn(cause, answer['content'][0]['text'])
+
     def test_authored_completion_messages_use_the_attached_session(self):
         for kind,recipient,body in ((None,'worker','Continue the assigned work.'),
                                     ('completion-request','parent','The task result is ready.'),

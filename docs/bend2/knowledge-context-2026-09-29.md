@@ -52,3 +52,39 @@ Promoting a finding writes a `question` notice to the destination session or Ens
 Each notice is committed with its finding or promotion, then delivered through the coordinator's normal message path. If delivery fails, the database write remains committed and the notice remains available as pending input for inspection and retry. Stopped recipients follow the coordinator's existing stopped-input handoff behavior.
 
 Older promotion rows retain session endpoints. Reading an older database preserves its stored rows; its group holdings are empty until an explicit group promotion is written.
+
+## Knowledge-v1 evaluation
+
+```text
+baton2 DATABASE request-evaluation RECORD_ID session|group DESTINATION REQUESTER
+baton2 DATABASE decide-evaluation REQUEST_ID DECIDER DECISION RATIONALE
+```
+
+`RECORD_ID` names a stored knowledge-v1 node or edge. `REQUESTER` is a registered
+session. A session destination names a registered session; a group destination
+names a recorded Ensemble. The request and its destination notice commit in one
+transaction. Ordinary message delivery addresses the destination session or
+Ensemble owner. A delivery failure leaves the committed request and pending
+notice available for inspection and retry.
+
+The request answer contains `requestId`, `recordTable`, `recordId`,
+`destinationKind`, `destination`, `trigger`, `requestedBy`, `decision`,
+`rationale` and `decidedBy`. Repeating an explicit request for the same record,
+destination kind and destination returns the retained request. Historical
+requests keep their stored ID, notice body and receipt. Reusing an occupied
+notice identity with different content produces `eval-notice-occupied`.
+
+`DECIDER` must be the destination session or the recorded owner of the destination
+Ensemble. `DECISION` and `RATIONALE` are authored strings. Each authorized decision
+updates the retained disposition, rationale and decider and returns the complete
+request. Knowledge-v1 detail reads include these values in `evaluations`.
+Decisions supply review content; task execution, promotion and completion keep
+their existing authority and behavior.
+
+MCP exposes `baton2_knowledge_request_evaluation` with `recordId`, `destination`
+and optional `destinationKind` (default `session`).
+`baton2_knowledge_decide_evaluation` takes `requestId`, `decision` and `rationale`.
+Both tools supply the attached session as requester or decider and return the
+native command output. Request refusals include `eval-unknown-record`,
+`eval-unknown-destination` and `eval-unknown-requester`. Command failures retain
+their exit code, stdout and stderr in the MCP error result.

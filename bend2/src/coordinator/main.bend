@@ -165,6 +165,10 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
       Knowledge.record_v1(db,json)
     case C.KnowledgeRelateV1{json}:
       Knowledge.relate_v1(db,json)
+    case C.KnowledgeRequestEvaluation{record_id,destination_kind,destination,requester}:
+      Knowledge.request_evaluation(db,record_id,destination_kind,destination,requester)
+    case C.KnowledgeDecideEvaluation{request_id,decider,decision,rationale}:
+      Knowledge.decide_evaluation(db,request_id,decider,decision,rationale)
     case C.KnowledgeRead{reader}:
       Knowledge.read(db,reader)
     case C.KnowledgeReadScope{reader,scope,subject}:

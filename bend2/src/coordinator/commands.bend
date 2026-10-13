@@ -89,6 +89,8 @@ type Command is Data:
   KnowledgeRelate{id: String, author: String, source: String, relation: String, target: String}
   KnowledgeRecordV1{json: String}
   KnowledgeRelateV1{json: String}
+  KnowledgeRequestEvaluation{record_id: String, destination_kind: String, destination: String, requester: String}
+  KnowledgeDecideEvaluation{request_id: String, decider: String, decision: String, rationale: String}
   KnowledgeRead{reader: String}
   KnowledgeReadScope{reader: String, scope: String, subject: String}
   KnowledgeRelations{reader: String, scope: String, subject: String}
@@ -753,6 +755,8 @@ def sql(command: Command) -> String:
     case KnowledgeRelate{id,author,source,relation,target}: ""
     case KnowledgeRecordV1{json}: ""
     case KnowledgeRelateV1{json}: ""
+    case KnowledgeRequestEvaluation{record_id,destination_kind,destination,requester}: ""
+    case KnowledgeDecideEvaluation{request_id,decider,decision,rationale}: ""
     case KnowledgeRead{reader}: ""
     case KnowledgeReadScope{reader,scope,subject}: ""
     case KnowledgeRelations{reader,scope,subject}: ""
@@ -919,6 +923,8 @@ def parse_verb_three_args(+verb: String, +id: String, +one: String, +two: String
 
 def parse_verb_four_args(+verb: String, +id: String, +one: String, +two: String, +three: String) -> Command:
   match verb:
+    case "request-evaluation": KnowledgeRequestEvaluation{id,one,two,three}
+    case "decide-evaluation": KnowledgeDecideEvaluation{id,one,two,three}
     case "knowledge-search": KnowledgeSearch{id,one,two,three}
     case "knowledge":
       Bool.pick(Command,Bool.and(String.eq(one,"--id"),String.eq(three,"--pretty")),Pretty{KnowledgeDetail{id,two}},
