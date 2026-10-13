@@ -6,10 +6,13 @@ Baton2 follow-up work for contributors.
 
 - [#715: Simplify agent commands with a contextual action grammar](https://github.com/Flip-Engineering/baton/issues/715).
   Extend the context resolver and named actions in
-  [#714](https://github.com/Flip-Engineering/baton/issues/714) to session and
-  player inspection, assignments, completion, native attempts, managed commands,
-  worktrees, knowledge and project settings. Keep explicit context overrides,
-  per-item results, existing command forms and domain ownership.
+  [#714](https://github.com/Flip-Engineering/baton/issues/714). The source
+  candidate adds session and Player inspection, assignment state, completion
+  requests, completion confirmation and guidance through existing message
+  operations. Remaining scope includes native attempts, managed commands,
+  worktrees, knowledge, project settings and broader batches. Keep explicit
+  context overrides, per-item results, existing command forms and domain
+  ownership.
 
 - [#714: Simplify agent inbox commands with a contextual action grammar](https://github.com/Flip-Engineering/baton/issues/714).
   Provide short, named actions for complete inbox reads, multiple message reads,

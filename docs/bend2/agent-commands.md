@@ -37,6 +37,39 @@ baton as worker inbox
 baton help send
 ```
 
+Read session, Player and assignment state through the same launch context.
+`as SESSION` selects the actor; the database comes from the launch context or
+registered project:
+
+```sh
+baton as worker session
+baton as root player worker
+baton as root players
+baton as worker assignment
+```
+
+`session` and `assignment` accept an optional session ID. Their output uses the
+existing session projection, including `taskCompletion`. `player` reads one
+registered Player and `players` reads the current Players projection.
+
+Workers send a completion request with a complete report body. A coordinator
+confirms a request by sending its exact message ID as the confirmation body:
+
+```sh
+baton as worker completion-request --text 'The assigned work is complete.'
+baton as root completion-confirmed --request completion-request-id
+baton as root guide --to worker --text 'Continue the assigned work and report the result.'
+```
+
+The completion request uses the current session's recorded parent. A parentless
+session receives a structured refusal. The coordinator can use `guide` to send
+further work. Each decision action uses the ordinary message admission result,
+wake result and retained delivery. A confirmation names the request ID consumed
+by the existing task-completion projection. Use `--file PATH` for a complete
+text body and `--id ID` to choose a message ID. `completion-confirmed` resolves
+the target from the retained request. An optional `--to PLAYER` must match its
+author; the request must be addressed to the current session.
+
 Project registration uses `baton2 DATABASE project PATH`. Missing registration
 reports that command and the pointer path. Help works before project registration.
 The existing database-first commands remain available. `BATON_DATABASE` and
@@ -44,6 +77,7 @@ The existing database-first commands remain available. `BATON_DATABASE` and
 project or actor takes precedence over that part of the launch context. Missing
 context reports how to launch or select an actor before applying the command.
 
-[#714](https://github.com/Flip-Engineering/baton/issues/714) covers these inbox
-actions. [#715](https://github.com/Flip-Engineering/baton/issues/715) extends the
-contextual grammar to other agent commands.
+[#714](https://github.com/Flip-Engineering/baton/issues/714) covers these
+contextual reads, inbox actions and explicit task messages. [#715](https://github.com/Flip-Engineering/baton/issues/715)
+also tracks contextual managed commands, worktree operations, knowledge,
+project settings and broader batches.
