@@ -1,6 +1,6 @@
 import Base
 import ./agent-actions.bend as A
-import ./commands.bend as C
+import ../coordinator/commands.bend as C
 import ./store.bend as Store
 import ./message-batch.bend as Batch
 import ./project.bend as Project
@@ -148,3 +148,64 @@ def database(db: String, +session: String, args: List<String>) -> IO(Unit):
 
 def help() -> String:
   A.help("")
+
+def environment_result(result: Result<&1,&1,U32 & String,String>) -> IO(String):
+  match result:
+    case Done{value}: IO.pure(String,value)
+    case Fail{(+code,detail)}:
+      Bool.pick(IO(String),U32.is_eq(code,2),IO.pure(String,""),IO.die(String,code,detail))
+
+def environment(name: String) -> IO(String):
+  do IO<String>:
+    result : Result<&1,&1,U32 & String,String> <- IO.get_env(name)
+    environment_result(result)
+
+def native_rows(rows: List<String>) -> IO(String):
+  match rows:
+    case id <> Nil{}: Project.field(id)
+    case Nil{}: IO.die(String,2,"The current native conversation has no Baton session in this project. Launch the agent through Baton or use as SESSION.\n")
+    case other: IO.die(String,2,"The current native conversation matches multiple Baton sessions in this project. Use as SESSION to select one.\n")
+
+def native_session(+db: String, +native: String) -> IO(String):
+  Bool.pick(IO(String),String.is_empty(native),
+    IO.die(String,2,"No Baton agent context is available. Launch the agent through Baton or use as SESSION.\n"),
+    (do IO<String>:
+      rows : String <- IO.try(String,DB.Sql.read(db,"SELECT hex(id) FROM sessions WHERE harness='codex' AND native=" ++ C.q(native) ++ ";"))
+      native_rows(Tx.split_lines(rows))))
+
+def implicit_session(+db: String) -> IO(String):
+  do IO<String>:
+    +session : String <- environment("BATON_SESSION")
+    Bool.pick(IO(String),String.is_empty(session),
+      (do IO<String>:
+        native : String <- environment("CODEX_THREAD_ID")
+        native_session(db,native)),IO.pure(String,session))
+
+def implicit_database(+path: String, registered: Bool) -> IO(String):
+  match registered:
+    case True{}: Project.database(path)
+    case False{}: do IO<String>:
+      +db : String <- environment("BATON_DATABASE")
+      Bool.pick(IO(String),String.is_empty(db),Project.database(path),IO.pure(String,db))
+
+def implicit(path: String, registered: Bool, action: A.Action) -> IO(Unit):
+  match action:
+    case A.Help{action}: execute("","",A.Help{action})
+    case A.Invalid{cause}: execute("","",A.Invalid{cause})
+    case valid: do IO<Unit>:
+      +db : String <- implicit_database(path,registered)
+      session : String <- implicit_session(db)
+      execute(db,session,valid)
+
+def as_action(path: String, +session: String, action: A.Action) -> IO(Unit):
+  match action:
+    case A.Help{action}: execute("",session,A.Help{action})
+    case A.Invalid{cause}: execute("",session,A.Invalid{cause})
+    case valid: do IO<Unit>:
+      db : String <- implicit_database(path,False{})
+      execute(db,session,valid)
+
+def as_context(path: String, +session: String, args: List<String>) -> IO(Unit):
+  Bool.pick(IO(Unit),String.is_empty(session),
+    execute("","",A.Invalid{"as requires SESSION; use baton help."}),
+    as_action(path,session,A.parse(args)))

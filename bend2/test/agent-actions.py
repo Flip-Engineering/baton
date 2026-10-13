@@ -1,6 +1,7 @@
 """Exercise contextual native message actions against retained public records."""
 
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -50,9 +51,14 @@ class AgentActions(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def invoke(self, *args, cwd=None, success=True):
+    def invoke(self, *args, cwd=None, success=True, environment=None):
+        env = os.environ.copy()
+        for key in ('BATON_DATABASE', 'BATON_SESSION', 'CODEX_THREAD_ID'):
+            env.pop(key, None)
+        if environment:
+            env.update(environment)
         result = subprocess.run([str(EXE), *map(str, args)], cwd=cwd,
-                                capture_output=True, text=True)
+                                env=env, capture_output=True, text=True)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return json.loads(result.stdout)
@@ -103,6 +109,99 @@ class AgentActions(unittest.TestCase):
                                      cwd=self.directory), root_inbox)
         self.assertEqual(self.invoke('--project', nested, 'inbox', 'root',
                                      cwd=self.directory), root_inbox)
+
+    def test_implicit_context_selects_database_and_session_with_overrides(self):
+        self.legacy('message', 'implicit-report', 'worker-a', 'root', 'report',
+                    'Full report for the inferred root.\n')
+        self.legacy('message', 'other-inbox', 'root', 'worker-a', 'guidance',
+                    'Input owned by worker-a.')
+        root_inbox = self.legacy('inbox', 'root')
+        worker_inbox = self.legacy('inbox', 'worker-a')
+        env = {'BATON_DATABASE': str(self.db), 'BATON_SESSION': 'root'}
+        self.assertEqual(self.invoke('inbox', cwd=self.directory,
+                                     environment=env), root_inbox)
+        self.assertEqual(self.invoke('as', 'worker-a', 'inbox', cwd=self.directory,
+                                     environment=env), worker_inbox)
+        self.assertEqual(self.invoke(self.db, 'inbox', cwd=self.directory,
+                                     environment={'BATON_SESSION': 'root',
+                                                  'BATON_DATABASE': str(self.directory / 'absent.db')}),
+                         root_inbox)
+
+        self.legacy('project', self.repo)
+        nested = self.repo / 'nested'
+        nested.mkdir()
+        self.assertEqual(self.invoke('inbox', cwd=nested,
+                                     environment={'BATON_SESSION': 'root'}), root_inbox)
+        self.assertEqual(self.invoke('--project', nested, 'inbox',
+                                     cwd=self.directory,
+                                     environment={'BATON_DATABASE': str(self.directory / 'absent.db'),
+                                                  'BATON_SESSION': 'root'}), root_inbox)
+        self.assertEqual(self.invoke('--project', nested, 'as', 'worker-a', 'inbox',
+                                     cwd=self.directory, environment=env), worker_inbox)
+        sent = self.invoke('send', 'worker-a', '--kind', 'guidance', '--text',
+                           'Sent from inferred root.', '--id', 'implicit-send',
+                           cwd=self.directory, environment=env)
+        self.assertEqual(sent[0]['delivery']['sender'], 'root')
+        acknowledged = self.invoke('acknowledge', 'implicit-report', '--receipt',
+                                    'Handled by inferred root.', cwd=self.directory,
+                                    environment=env)
+        self.assertEqual(acknowledged[0]['acknowledgement']['receipt'],
+                         'Handled by inferred root.')
+        self.assertEqual(self.legacy('delivery', 'implicit-report')['receipt'],
+                         'Handled by inferred root.')
+
+    def test_implicit_codex_native_requires_one_exact_session(self):
+        native = 'fixture-codex-thread-714'
+        self.legacy('attach', 'context-codex', 'codex', native, self.endpoint)
+        self.legacy('role', 'context-codex', 'principal-conductor')
+        self.legacy('message', 'context-report', 'worker-a', 'context-codex',
+                    'report', 'Retained Codex report.')
+        env = {'BATON_DATABASE': str(self.db), 'CODEX_THREAD_ID': native}
+        inbox = self.invoke('inbox', cwd=self.directory, environment=env)
+        self.assertEqual([row['id'] for row in inbox], ['context-report'])
+        read = self.invoke('read', 'context-report', cwd=self.directory,
+                           environment=env)
+        self.assertEqual(read[0]['delivery']['body'], 'Retained Codex report.')
+        self.assertEqual(self.invoke('as', 'root', 'inbox', cwd=self.directory,
+                                     environment=env), self.legacy('inbox', 'root'))
+        self.assertEqual(self.invoke('inbox', cwd=self.directory,
+                                     environment={**env, 'BATON_SESSION': 'root'}),
+                         self.legacy('inbox', 'root'))
+
+        before = self.stored_messages()
+        absent = self.invoke('send', 'worker-a', '--kind', 'guidance', '--text',
+                             'Never admitted.', cwd=self.directory, success=False,
+                             environment={'BATON_DATABASE': str(self.db)})
+        self.assertTrue(absent.stderr)
+        unknown = self.invoke('acknowledge', 'context-report', '--receipt', 'Never stored.',
+                              cwd=self.directory, success=False,
+                              environment={'BATON_DATABASE': str(self.db),
+                                           'CODEX_THREAD_ID': 'unknown-codex-thread'})
+        self.assertTrue(unknown.stderr)
+        self.assertEqual(self.stored_messages(), before)
+
+        self.legacy('attach', 'context-second', 'codex', native, self.endpoint)
+        ambiguous = self.invoke('send', 'worker-a', '--kind', 'guidance', '--text',
+                                'Never admitted under ambiguous native.',
+                                cwd=self.directory, success=False, environment=env)
+        self.assertTrue(ambiguous.stderr)
+        self.assertEqual(self.stored_messages(), before)
+        self.assertEqual(self.invoke('as', 'context-codex', 'inbox',
+                                     cwd=self.directory, environment=env)[0]['id'],
+                         'context-report')
+
+    def test_help_and_malformed_actions_resolve_before_implicit_context(self):
+        help_result = subprocess.run([str(EXE), 'help'], cwd=self.directory,
+                                     env={'PATH': os.environ.get('PATH', '')},
+                                     capture_output=True, text=True)
+        self.assertEqual(help_result.returncode, 0,
+                         help_result.stdout + help_result.stderr)
+        self.assertIn('send', help_result.stdout)
+        before = self.stored_messages()
+        invalid = self.invoke('send', 'worker-a', '--kind', 'report',
+                              cwd=self.directory, success=False)
+        self.assertIn('--text', invalid.stderr)
+        self.assertEqual(self.stored_messages(), before)
 
     def test_read_returns_complete_selected_records_in_order(self):
         large = "Report with apostrophe ' and λ🙂.\n" * 4000
