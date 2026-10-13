@@ -3095,7 +3095,8 @@ class Receive(unittest.TestCase):
         self.assertIn('Direct retained work.', resumed['prompt'])
         self.assertIn('previous native conversation lineage is saved-routed', resumed['prompt'])
         self.action(second)
-        self.finish(child)
+        stdout, stderr = self.finish(child, ok=False)
+        self.assertIn('no recorded coordinator or operator recipient', stdout + stderr)
         turns = self.coord('turns', 'routed')
         self.assertEqual(len(turns), 2)
         failed_turns = [turn for turn in turns if cause in turn['reportBody']]
