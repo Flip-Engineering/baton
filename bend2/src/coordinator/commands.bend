@@ -32,6 +32,8 @@ type Command is Data:
   MessageBatch{sender: String, input: String}
   MessageBatchFile{sender: String, path: String}
   TaskContinue{session: String, id: String}
+  TurnBoundary{id: String}
+  NotifyTurn{id: String}
   Observe{id: String, player: String, event: String, sealed: Bool}
   ObserveFile{id: String, player: String, path: String}
   Report{id: String, sender: String, body: String}
@@ -146,6 +148,9 @@ def schema() -> String:
   ++ "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY NOT NULL, parent TEXT REFERENCES sessions(id), harness TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', native TEXT NOT NULL DEFAULT '', observed_harness TEXT NOT NULL DEFAULT '', observed_model TEXT NOT NULL DEFAULT '', observed_effort TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '');"
   ++ "CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, sender TEXT NOT NULL REFERENCES sessions(id), recipient TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL, receipt TEXT);"
   ++ "CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id), worker TEXT NOT NULL REFERENCES sessions(id), event TEXT NOT NULL);"
+  ++ "CREATE TABLE IF NOT EXISTS turn_boundaries (report_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id), snapshot TEXT NOT NULL);"
+  ++ "CREATE TABLE IF NOT EXISTS turn_notification_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT NOT NULL REFERENCES messages(id), recipient TEXT NOT NULL, stage TEXT NOT NULL, code INTEGER NOT NULL, cause TEXT NOT NULL);"
+  ++ "CREATE TABLE IF NOT EXISTS direct_turn_requests(id TEXT PRIMARY KEY NOT NULL,session TEXT NOT NULL,harness TEXT NOT NULL,command TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,workspace TEXT NOT NULL,task_path TEXT NOT NULL,task TEXT NOT NULL,output TEXT NOT NULL,native TEXT NOT NULL,directory TEXT NOT NULL);"
   ++ "CREATE TABLE IF NOT EXISTS executions (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, mode TEXT NOT NULL, directory TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL DEFAULT '');"
   ++ "CREATE TABLE IF NOT EXISTS session_stops (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), id TEXT UNIQUE NOT NULL, reason TEXT NOT NULL, attempt TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', signal INTEGER NOT NULL DEFAULT 15, applied_signal INTEGER NOT NULL DEFAULT 0, control_error TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL, native_status TEXT NOT NULL DEFAULT '', report_id TEXT NOT NULL DEFAULT '');"
   ++ messaging_schema()
@@ -367,9 +372,16 @@ def completion_pending_sql(+player: String) -> String:
 def completion_oldest_sql(+player: String) -> String:
   "(SELECT id FROM messages WHERE recipient=" ++ q(player) ++ " AND receipt IS NULL AND NOT " ++ stopped_session_sql(q(player)) ++ " ORDER BY seq LIMIT 1)"
 
+# A turn boundary captures the facts the coordinator needs at settlement.
+# The native frame and authored result remain in turns.event and messages.body.
+# The snapshot records references and mutable state once, when the turn is new.
+def completion_boundary_sql(+id: String, +player: String) -> String:
+  "INSERT INTO turn_boundaries(report_id,snapshot) SELECT " ++ q(id) ++ ",json_object('reportId',m.id,'player',s.id,'recipient',m.recipient,'native',s.native,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'taskCompletion',json(" ++ task_state_sql("s.id") ++ "),'stop',(SELECT json_object('id',st.id,'reason',st.reason,'attempt',st.attempt,'outcome',st.outcome,'nativeStatus',st.native_status) FROM session_stops st WHERE st.session=s.id),'inputCursor',(SELECT coalesce(max(seq),0) FROM messages WHERE recipient=s.id),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL),'oldestPendingId',(SELECT id FROM messages WHERE recipient=s.id AND receipt IS NULL ORDER BY seq LIMIT 1),'owedInput',json(coalesce((SELECT json_group_array(json_object('id',owed.id,'seq',owed.seq,'sender',owed.sender,'kind',owed.kind,'receipt',owed.receipt)) FROM (SELECT id,seq,sender,kind,receipt FROM messages WHERE recipient=s.id AND receipt IS NULL ORDER BY seq) owed),'[]')),'execution',(SELECT json_object('id',e.id,'mode',e.mode,'directory',e.directory,'phase',e.phase,'status',e.status) FROM executions e WHERE e.session=s.id),'directRequest',(SELECT json_object('id',r.id,'native',r.native,'command',r.command,'model',r.model,'effort',r.effort,'workspace',r.workspace,'taskPath',r.task_path,'task',r.task,'output',r.output,'directory',r.directory) FROM direct_turn_requests r WHERE r.id=m.id),'authoredOperation',json_extract(t.event,'$.ownedOperation')) FROM turns t JOIN messages m ON m.id=t.id JOIN sessions s ON s.id=t.worker WHERE t.id=" ++ q(id) ++ " AND changes()=1;"
+
 def completion_sql_expr(+id: String, +player: String, +event: String) -> String:
   "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ ",id," ++ report_recipient("sessions.id") ++ ",'report'," ++ terminal_body_expr(event) ++ " FROM sessions WHERE id=" ++ q(player) ++ " AND " ++ report_recipient("sessions.id") ++ " IS NOT NULL AND " ++ terminal_expr(event) ++ message_upsert() ++ message_conflict_sql(q(id),q(player),report_recipient(q(player)),"'report'",terminal_body_expr(event),report_recipient(q(player)) ++ " IS NOT NULL AND " ++ terminal_expr(event))
   ++ "INSERT INTO turns(id,worker,event) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ event ++ " WHERE " ++ report_recipient(q(player)) ++ " IS NOT NULL AND " ++ terminal_expr(event) ++ " AND EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ " AND sender=" ++ q(player) ++ " AND recipient=" ++ report_recipient(q(player)) ++ " AND kind='report' AND body=" ++ terminal_body_expr(event) ++ ") ON CONFLICT(id) DO NOTHING;"
+  ++ completion_boundary_sql(id,player)
   ++ "SELECT json_object('player',id,'native',native,'eventType',coalesce(json_extract(" ++ event ++ ",'$.type'),json_extract(" ++ event ++ ",'$.payload_type')),'reportId',CASE WHEN " ++ report_recipient("sessions.id") ++ " IS NOT NULL AND " ++ terminal_expr(event) ++ " THEN " ++ q(id) ++ " ELSE NULL END,'reconciliation',CASE WHEN " ++ completion_pending_sql(player) ++ ">0 THEN json_object('pendingCount'," ++ completion_pending_sql(player) ++ ",'oldestPendingId'," ++ completion_oldest_sql(player) ++ ",'next','Reconcile the pending input before completion; wake the session or record the blocked cause.') ELSE NULL END) FROM sessions WHERE id=" ++ q(player) ++ ";"
 
 # The SQL query owns this temporary frame relation for its complete transaction.
@@ -519,6 +531,9 @@ def sql(command: Command) -> String:
   match command:
     case TaskContinue{+session,+id}:
       "SELECT json_object('error','task-continuation-retired','session'," ++ q(session) ++ ",'turn'," ++ q(id) ++ ",'next','The coordinator reads the retained turn report and sends ordinary task or guidance input when more work is owed.');"
+    case TurnBoundary{id}:
+      "SELECT json_object('reportId',b.report_id,'snapshot',json(b.snapshot),'event',json(t.event),'body',m.body,'recipient',m.recipient,'receipt',m.receipt,'notificationAttempts',json(coalesce((SELECT json_group_array(json_object('id',a.id,'recipient',a.recipient,'stage',a.stage,'code',a.code,'cause',a.cause)) FROM turn_notification_attempts a WHERE a.report_id=b.report_id),'[]'))) FROM turn_boundaries b JOIN turns t ON t.id=b.report_id JOIN messages m ON m.id=t.id WHERE b.report_id=" ++ q(id) ++ ";"
+    case NotifyTurn{id}: ""
     case Observe{id,player,event,sealed}: observe_sql(id,player,event,sealed)
     case Attach{+id, harness, native, endpoint}:
       "INSERT INTO sessions(id,harness,native,endpoint) VALUES(" ++ q(id) ++ "," ++ q(harness) ++ "," ++ q(native) ++ "," ++ q(endpoint) ++ ") ON CONFLICT(id) DO UPDATE SET harness=excluded.harness,native=excluded.native,endpoint=excluded.endpoint WHERE sessions.parent IS NULL;"
@@ -683,6 +698,8 @@ def parse_verb_id(+verb: String, +id: String) -> Command:
     case "delivery-batch-file": DeliveryBatchFile{id}
     case "worktree": Worktree{id}
     case "turns": Turns{id}
+    case "turn-boundary": TurnBoundary{id}
+    case "notify-turn": NotifyTurn{id}
     case "project": Project{id}
     case "project-sessions": ProjectSessions{id}
     case "resume": Resume{id,False{}}

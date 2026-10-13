@@ -901,6 +901,18 @@ class Receive(unittest.TestCase):
                          ['Original result complete.', 'Queued result complete.'])
 
     def test_parent_guidance_continues_open_work_in_the_same_native_conversation(self):
+        parent_records = self.directory / 'parent-report-records.jsonl'
+        parent_records.touch()
+        parent_handler = self.directory / 'parent-report-handler.py'
+        parent_handler.write_text('#!' + sys.executable + '\n' +
+            'import json,pathlib,subprocess,sys\n' +
+            f'exe={str(EXE)!r}; db={str(self.db)!r}; records={str(parent_records)!r}\n' +
+            'ident=sys.argv[1]\n' +
+            'row=subprocess.run([exe,db,"delivery",ident],check=True,capture_output=True,text=True)\n' +
+            'with pathlib.Path(records).open("a") as out: out.write(row.stdout.strip()+"\\n")\n' +
+            'subprocess.run([exe,db,"ack",ident,"root","The coordinator handled the complete input."],check=True,capture_output=True,text=True)\n')
+        parent_handler.chmod(0o700)
+        self.coord('connect', 'root', 'native-root', json.dumps([str(parent_handler)]))
         for harness in ('codex', 'omp', 'muse', 'claude-code'):
             for entry in ('receive', 'direct'):
                 with self.subTest(harness=harness, entry=entry):
@@ -926,6 +938,15 @@ class Receive(unittest.TestCase):
                     self.assertEqual(self.coord('inbox', name), [])
                     self.assertTrue(self.coord('session', name)['taskCompletion']['open'])
                     self.assertIsNotNone(self.coord('delivery', assignment)['receipt'])
+                    first_report = self.coord('turns', name)[0]
+                    sealed_boundary = self.coord('turn-boundary', first_report['id'])['snapshot']
+                    self.assertEqual(sealed_boundary['taskCompletion']['assignmentId'], assignment)
+                    self.assertEqual(sealed_boundary['recipient'], 'root')
+                    self.assertEqual(sealed_boundary['native'], started['native'])
+                    self.eventually(lambda: first_report['id'] in [json.loads(line)['id'] for line in parent_records.read_text().splitlines()],
+                                    'The coordinator did not read the complete first report.')
+                    self.eventually(lambda: self.coord('turn-boundary', first_report['id'])['receipt'],
+                                    'The coordinator did not acknowledge the first report.')
                     if entry == 'direct':
                         self.finish(observer)
 
@@ -941,6 +962,7 @@ class Receive(unittest.TestCase):
                     state = self.coord('session', name)['taskCompletion']
                     self.assertEqual(state['assignmentId'], guidance)
                     self.assertTrue(state['open'])
+                    self.assertEqual(self.coord('turn-boundary', first_report['id'])['snapshot'], sealed_boundary)
 
                     request = name + '-ready'
                     self.action(second, completion_request=[request, 'The task result is ready.'])
@@ -962,9 +984,7 @@ class Receive(unittest.TestCase):
                     reports = self.coord('turns', name)
                     self.assertEqual([report['reportBody'] for report in reports],
                                      ['Intermediate work is retained.', 'The coordinator confirmed this task.'])
-                    self.eventually(lambda: self.codex_calls.exists() and
-                                    reports[0]['id'] in self.codex_calls.read_text(),
-                                    'The first retained report did not notify the recorded parent.')
+                    self.assertIn(reports[0]['id'], [json.loads(line)['id'] for line in parent_records.read_text().splitlines()])
                     self.assertEqual(self.coord('delivery', name + '-confirmed')['receipt'], 'native-reviewed')
 
     def test_turn_report_keeps_the_parent_record_when_notification_has_no_endpoint(self):
@@ -974,7 +994,7 @@ class Receive(unittest.TestCase):
         self.connect('parent')
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept('parent')
-        self.action(stream, body='The work and remaining question are retained.')
+        self.action(stream, body='The work and remaining question are retained.', complete_task=False)
         self.assertEqual(stream.readline(), b'')
         stdout, stderr = self.finish(observer, ok=False)
         self.assertIn('no active delivery endpoint', stdout + stderr)
@@ -986,6 +1006,27 @@ class Receive(unittest.TestCase):
         self.assertEqual([row['id'] for row in self.coord('inbox', 'root') if row['id'] == report['id']],
                          [report['id']])
         self.assertEqual(self.coord('inbox', 'parent'), [])
+        self.assertTrue(self.coord('session', 'parent')['taskCompletion']['open'])
+        boundary = self.coord('turn-boundary', report['id'])
+        self.assertEqual(boundary['snapshot']['recipient'], 'root')
+        self.assertEqual(boundary['snapshot']['native'], started['native'])
+        self.assertTrue(boundary['snapshot']['taskCompletion']['open'])
+        self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'refused')
+        handler = self.directory / 'root-report-handler.py'
+        handler.write_text('#!' + sys.executable + '\n' +
+            'import json,subprocess,sys\n' +
+            f'exe={str(EXE)!r}; db={str(self.db)!r}\n' +
+            'row=subprocess.run([exe,db,"delivery",sys.argv[1]],check=True,capture_output=True,text=True)\n' +
+            'assert json.loads(row.stdout)["id"]==sys.argv[1]\n' +
+            'subprocess.run([exe,db,"ack",sys.argv[1],"root","Reviewed the retained turn."],check=True,capture_output=True,text=True)\n')
+        handler.chmod(0o700)
+        self.coord('connect', 'root', 'native-root', json.dumps([str(handler)]))
+        self.coord('notify-turn', report['id'])
+        replayed = self.coord('turn-boundary', report['id'])
+        self.assertEqual(replayed['body'], boundary['body'])
+        self.assertEqual(replayed['snapshot'], boundary['snapshot'])
+        self.assertIsNotNone(replayed['receipt'])
+        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'recipient-handled')
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
         self.shutdown_idle_database_owner('The unreachable parent fixture did not settle.')
 

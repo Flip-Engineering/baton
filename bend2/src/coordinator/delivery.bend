@@ -30,7 +30,10 @@ def result(saved: String, log: String, run: T.RunRes) -> Result<&1,&1,U32 & Stri
 # inspection: the endpoint ran, and the delivery record does not exist.
 def logged(saved: String, log: String, output: String, written: Result<&1,&1,U32 & String,Unit>) -> Result<&1,&1,U32 & String,String>:
   match written:
-    case Fail{(code,text)}: Fail{(1,"Message delivered; the delivery log " ++ log ++ " could not be written: " ++ U32.show(code) ++ ": " ++ text ++ ". Read the recipient's inbox and the retained native log.")}
+    case Fail{(code,text)}:
+      match result(saved,log,Tx.run_res(Done{output})):
+        case Done{value}: Fail{(1,"Endpoint admitted the message; delivery log " ++ log ++ " write failed: " ++ U32.show(code) ++ ": " ++ text ++ ". Recipient handling remains unconfirmed.")}
+        case Fail{(run_code,run_text)}: Fail{(run_code,run_text ++ " Delivery log " ++ log ++ " write failed: " ++ U32.show(code) ++ ": " ++ text)}
     case Done{unit}: result(saved,log,Tx.run_res(Done{output}))
 
 def failed_record(log: String, +code: U32, +detail: String, written: Result<&1,&1,U32 & String,Unit>) -> Result<&1,&1,U32 & String,String>:
@@ -60,19 +63,35 @@ def stopped_kind_sql(id: String, condition: String) -> String:
   "SELECT coalesce((SELECT m.kind FROM messages m JOIN session_stops st ON st.session=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NULL AND " ++ condition ++ "),'');"
 
 def handoff_sql(+id: String) -> String:
-  "BEGIN IMMEDIATE;INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'stopped-input:' || lower(hex(m.id)),s.id," ++ C.report_recipient("s.id") ++ ",'report',json_object('type','stopped-recipient-input','recipient',s.id,'stopId',st.id,'originalMessage',m.id,'originalSender',m.sender,'originalKind',m.kind,'originalBody',m.body,'retainedWorkSession',m.sender,'disposition','The original message and work remain available. The stopped recipient has not accepted or reviewed this input.') FROM messages m JOIN sessions s ON s.id=m.recipient JOIN session_stops st ON st.session=s.id WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NULL AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL" ++ C.message_upsert()
-  ++ "SELECT coalesce((SELECT n.id FROM messages n WHERE n.id='stopped-input:' || lower(hex(" ++ C.q(id) ++ ")) AND (n.receipt IS NOT NULL OR EXISTS(SELECT 1 FROM sessions p WHERE p.id=n.recipient AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=p.id) AND (CASE WHEN json_valid(p.endpoint) THEN json_type(p.endpoint)='array' AND json_array_length(p.endpoint)>0 ELSE 0 END OR p.harness='codex')))),'');COMMIT;"
+  "BEGIN IMMEDIATE;INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'stopped-input:' || lower(hex(m.id)),s.id," ++ C.report_recipient("s.id") ++ ",'report',json_object('type','stopped-recipient-input','recipient',s.id,'upstream'," ++ C.report_recipient("s.id") ++ ",'stopId',st.id,'originalMessage',m.id,'originalSender',m.sender,'originalKind',m.kind,'originalBody',m.body,'retainedWorkSession',m.sender,'disposition','The original message and work remain available. The stopped recipient has not accepted or reviewed this input.') FROM messages m JOIN sessions s ON s.id=m.recipient JOIN session_stops st ON st.session=s.id WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NULL AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL" ++ C.message_upsert()
+  ++ "SELECT coalesce((SELECT n.id FROM messages n JOIN messages m ON m.id=" ++ C.q(id) ++ " JOIN session_stops st ON st.session=m.recipient WHERE n.id='stopped-input:' || lower(hex(m.id)) AND n.sender=m.recipient AND n.kind='report' AND n.recipient=json_extract(n.body,'$.upstream') AND json_extract(n.body,'$.originalMessage')=m.id AND json_extract(n.body,'$.originalSender')=m.sender AND json_extract(n.body,'$.originalKind')=m.kind AND json_extract(n.body,'$.originalBody')=m.body AND json_extract(n.body,'$.stopId')=st.id AND (n.receipt IS NOT NULL OR EXISTS(SELECT 1 FROM sessions p WHERE p.id=n.recipient AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=p.id) AND (CASE WHEN json_valid(p.endpoint) THEN json_type(p.endpoint)='array' AND json_array_length(p.endpoint)>0 ELSE 0 END OR p.harness='codex')))),'');COMMIT;"
 
-def handoff_selected(id: String, notification: String, next: String -> IO(Result<&1,&1,U32 & String,String>), empty: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+def blocked_chain_sql(+id: String) -> String:
+  "WITH RECURSIVE chain(session,stop_id,upstream) AS (SELECT m.recipient,st.id," ++ C.report_recipient("s.id") ++ " FROM messages m JOIN sessions s ON s.id=m.recipient JOIN session_stops st ON st.session=s.id WHERE m.id=" ++ C.q(id) ++ " UNION SELECT s.id,st.id," ++ C.report_recipient("s.id") ++ " FROM chain c JOIN sessions s ON s.id=c.upstream JOIN session_stops st ON st.session=s.id) SELECT json_object('originalMessage'," ++ C.q(id) ++ ",'blockedStops',coalesce((SELECT json_group_array(json_object('session',session,'stopId',stop_id,'upstream',upstream)) FROM chain),'[]'),'accountableOperator',(SELECT id FROM sessions WHERE id='operator' AND parent IS NULL AND " ++ C.assigned_role("sessions.id") ++ "='operator')) ;"
+
+def handoff_conflict_sql(+id: String) -> String:
+  "SELECT CASE WHEN EXISTS(SELECT 1 FROM messages n WHERE n.id='stopped-input:' || lower(hex(" ++ C.q(id) ++ "))) AND NOT EXISTS(SELECT 1 FROM messages m JOIN messages n ON n.id='stopped-input:' || lower(hex(m.id)) JOIN session_stops st ON st.session=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND n.sender=m.recipient AND n.kind='report' AND n.recipient=json_extract(n.body,'$.upstream') AND json_extract(n.body,'$.originalMessage')=m.id AND json_extract(n.body,'$.originalSender')=m.sender AND json_extract(n.body,'$.originalKind')=m.kind AND json_extract(n.body,'$.originalBody')=m.body AND json_extract(n.body,'$.stopId')=st.id) THEN 1 ELSE 0 END;"
+
+def handoff_refused(db: String, id: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    conflict : String <- IO.try(String,DB.Sql.query(db,handoff_conflict_sql(id)))
+    chain : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,blocked_chain_sql(id))
+    match chain:
+      case Fail{(code,cause)}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,"Stopped-parent route for " ++ id ++ " could not be read: " ++ cause)})
+      case Done{+details}: do IO<Result<&1,&1,U32 & String,String>>:
+        +cause : String <- IO.pure(String,Bool.pick(String,String.eq(conflict,"1\n"),"Stopped handoff ID conflicts with the original report " ++ id ++ ". Retained obligations and accountable operator: " ++ Tx.trim_nl(details),"Stopped-parent notification is blocked. Retained obligations and accountable operator: " ++ Tx.trim_nl(details)))
+        IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,cause)})
+
+def handoff_selected(db: String, id: String, notification: String, next: String -> IO(Result<&1,&1,U32 & String,String>), empty: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   match empty:
     case False{}: next(notification)
-    case True{}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Message " ++ id ++ " is retained for a stopped session. Higher-parent delivery is unavailable; inspect the retained inbox and work.")})
+    case True{}: handoff_refused(db,id)
 
 def handoff(db: String, +id: String, next: String -> IO(Result<&1,&1,U32 & String,String>)) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     selected : String <- IO.try(String,DB.Sql.query(db,handoff_sql(id)))
     +notification : String <- IO.pure(String,Tx.trim_nl(selected))
-    handoff_selected(id,notification,next,String.is_empty(notification))
+    handoff_selected(db,id,notification,next,String.is_empty(notification))
 
 def stopped_delivery(db: String, id: String, next: String -> IO(Result<&1,&1,U32 & String,String>), retained: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   match retained:
@@ -90,18 +109,18 @@ def endpointless_recipient_sql(id: String, condition: String) -> String:
 
 # One notification names the recipient's whole durable inbox. Recipient-owned
 # acknowledgement clears its marker so a later admission can notify again.
-def queue_retry_sql(recipient: String, retry: Bool) -> String:
+def queue_retry_sql(recipient: String, id: String, retry: Bool) -> String:
   match retry:
     case False{}: ""
-    case True{}: "DELETE FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND cause<>'';"
+    case True{}: "DELETE FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND cause<>'' AND substr(token,1,instr(token,':')-1)=lower(hex(" ++ C.q(id) ++ "));"
 
 def queue_claim_sql(+id: String, +condition: String, +recipient: String, +native: String, retry: Bool) -> String:
   "BEGIN IMMEDIATE;"
   ++ "CREATE TABLE IF NOT EXISTS codex_inbox_wakes(session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),native TEXT NOT NULL,token TEXT NOT NULL,cause TEXT NOT NULL DEFAULT '');"
   ++ "CREATE TRIGGER IF NOT EXISTS codex_inbox_wake_receipt AFTER UPDATE OF receipt ON messages WHEN OLD.receipt IS NULL AND NEW.receipt IS NOT NULL BEGIN DELETE FROM codex_inbox_wakes WHERE session=NEW.recipient;END;"
   ++ "DELETE FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND native<>" ++ C.q(native) ++ ";"
-  ++ queue_retry_sql(recipient,retry)
-  ++ "INSERT INTO codex_inbox_wakes(session,native,token) SELECT s.id,s.native,lower(hex(randomblob(16))) FROM sessions s WHERE s.id=" ++ C.q(recipient) ++ " AND s.harness='codex' AND s.native=" ++ C.q(native) ++ " AND NOT " ++ C.stopped_session_sql("s.id") ++ " AND EXISTS(SELECT 1 FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.recipient=s.id AND m.receipt IS NULL AND " ++ condition ++ ") ON CONFLICT(session) DO NOTHING;"
+  ++ queue_retry_sql(recipient,id,retry)
+  ++ "INSERT INTO codex_inbox_wakes(session,native,token) SELECT s.id,s.native,lower(hex(" ++ C.q(id) ++ ")) || ':' || lower(hex(randomblob(16))) FROM sessions s WHERE s.id=" ++ C.q(recipient) ++ " AND s.harness='codex' AND s.native=" ++ C.q(native) ++ " AND NOT " ++ C.stopped_session_sql("s.id") ++ " AND EXISTS(SELECT 1 FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.recipient=s.id AND m.receipt IS NULL AND " ++ condition ++ ") ON CONFLICT(session) DO NOTHING;"
   ++ "SELECT CASE WHEN changes()=1 THEN (SELECT token FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ ") ELSE '' END;COMMIT;"
 
 def queue_pointer(db: String, id: String, recipient: String, pending: String) -> String:
@@ -241,39 +260,95 @@ def deliver(+db: String, +id: String, +condition: String, saved: String) -> IO(R
     +kind : String <- IO.pure(String,Tx.trim_nl(value))
     routed(db,id,condition,saved,kind,String.is_empty(kind))
 
-# A terminal report must reach a recipient's recorded delivery path. Ordinary
-# messages retain their endpointless storage behavior.
-def turn_endpointless(+db: String, +id: String, +condition: String, +saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+# A terminal report uses the recipient's recorded delivery path. General
+# messages use endpointless storage when that route is configured.
+def turn_endpointless(+db: String, +id: String, +condition: String, +saved: String, retry: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     row : String <- IO.try(String,DB.Sql.query(db,endpointless_harness_sql(id,condition)))
     +harness : String <- IO.pure(String,Tx.trim_nl(row))
     Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(harness,"codex"),
-      codex_queue_mode(db,id,condition,saved,False{}),
-      IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Turn report " ++ id ++ " is committed, but its coordinator has no active delivery endpoint. Inspect the retained report and recipient inbox.")}))
+      codex_queue_mode(db,id,condition,saved,retry),
+      do IO<Result<&1,&1,U32 & String,String>>:
+        handled : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NOT NULL) THEN 1 ELSE 0 END;"))
+        Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(handled,"1\n"),
+          IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}),
+          IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Turn report " ++ id ++ " is committed, but its coordinator has no active delivery endpoint. Inspect the retained report and recipient inbox.")})))
 
-def normal_turn_report(+db: String, +id: String, +condition: String, +saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+# A recipient can acknowledge a report between the first classification and
+# endpoint selection. Recheck the exact report before naming an absent route.
+def turn_report_no_endpoint(+db: String, +id: String, condition: String, +saved: String, retry: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    handled : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NOT NULL) THEN 1 ELSE 0 END;"))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(handled,"1\n"),
+      IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}),
+      turn_endpointless(db,id,condition,saved,retry))
+
+def normal_turn_report(+db: String, +id: String, +condition: String, +saved: String, retry: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     encoded : String <- IO.try(String,DB.Sql.query(db,endpoint_sql(id,condition)))
     +argv : String <- IO.pure(String,Tx.trim_nl(encoded))
     Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(argv),
-      turn_endpointless(db,id,condition,saved),launch(db,id,saved,argv))
+      turn_report_no_endpoint(db,id,condition,saved,retry),launch(db,id,saved,argv))
 
-def turn_report_pending(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+def turn_report_pending(+db: String, +id: String, saved: String, retry: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     value : String <- IO.try(String,DB.Sql.query(db,stopped_kind_sql(id,"1")))
     +kind : String <- IO.pure(String,Tx.trim_nl(value))
     Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(kind),
-      normal_turn_report(db,id,"1",saved),
-      stopped_delivery(db,id,notification => normal_turn_report(db,notification,"1",saved),Bool.or(String.eq(kind,"report"),String.eq(kind,"question"))))
+      normal_turn_report(db,id,"1",saved,retry),
+      stopped_delivery(db,id,notification => normal_turn_report(db,notification,"1",saved,retry),Bool.or(String.eq(kind,"report"),String.eq(kind,"question"))))
 
 def turn_report_handled_sql(+id: String) -> String:
-  "SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NOT NULL) OR EXISTS(SELECT 1 FROM messages WHERE id='stopped-input:' || lower(hex(" ++ C.q(id) ++ ")) AND receipt IS NOT NULL) THEN 1 ELSE 0 END;"
+  "SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM turns t JOIN messages m ON m.id=t.id JOIN turn_boundaries b ON b.report_id=t.id WHERE t.id=" ++ C.q(id) ++ " AND t.worker=m.sender AND m.kind='report' AND m.recipient=json_extract(b.snapshot,'$.recipient')) THEN -1 WHEN EXISTS(SELECT 1 FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NOT NULL) OR EXISTS(SELECT 1 FROM messages m JOIN messages n ON n.id='stopped-input:' || lower(hex(m.id)) JOIN session_stops st ON st.session=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND n.receipt IS NOT NULL AND n.sender=m.recipient AND n.kind='report' AND n.recipient=json_extract(n.body,'$.upstream') AND json_extract(n.body,'$.originalMessage')=m.id AND json_extract(n.body,'$.originalSender')=m.sender AND json_extract(n.body,'$.originalKind')=m.kind AND json_extract(n.body,'$.originalBody')=m.body AND json_extract(n.body,'$.stopId')=st.id) THEN 1 ELSE 0 END;"
 
-def turn_report(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+def notification_attempt_sql(+id: String, +stage: String, +code: U32, +cause: String) -> String:
+  +stage_expr = Bool.pick(String,String.eq(stage,"admitted-or-handled"),"CASE WHEN m.receipt IS NOT NULL THEN 'recipient-handled' WHEN EXISTS(SELECT 1 FROM session_stops WHERE session=m.recipient) THEN 'stopped-handoff-admitted' WHEN s.harness='codex' AND s.endpoint='' THEN 'codex-queue-admitted' ELSE 'endpoint-admitted' END",C.q(stage))
+  "INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause) SELECT m.id,m.recipient," ++ stage_expr ++ "," ++ U32.show(code) ++ "," ++ C.q(cause) ++ " FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report';SELECT changes();"
+
+def recorded_notification(db: String, id: String, result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+  match result:
+    case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,String>>:
+      +stage : String <- IO.pure(String,Bool.pick(String,Tx.starts_with(cause,"Stopped handoff ID conflicts"),"handoff-id-conflict",Bool.pick(String,Tx.starts_with(cause,"Stopped-parent notification is blocked."),"blocked-stopped-ancestor","refused")))
+      recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,notification_attempt_sql(id,stage,code,cause))
+      match recorded:
+        case Done{row}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,cause)})
+        case Fail{(record_code,record_error)}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,cause ++ " Notification record failed: " ++ U32.show(record_code) ++ ": " ++ record_error)})
+    case Done{+saved}: do IO<Result<&1,&1,U32 & String,String>>:
+      recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,notification_attempt_sql(id,"admitted-or-handled",0,"Recipient handling is recorded separately by its message receipt."))
+      match recorded:
+        case Done{row}: IO.pure(Result<&1,&1,U32 & String,String>,Done{saved})
+        case Fail{(record_code,record_error)}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(record_code,"Report delivery returned, but its notification record failed: " ++ record_error)})
+
+def turn_report_mode(+db: String, +id: String, saved: String, retry: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     row : String <- IO.try(String,DB.Sql.query(db,turn_report_handled_sql(id)))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"-1\n"),
+      IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Turn report " ++ id ++ " has no exact canonical message, turn and boundary.")}),
+      do IO<Result<&1,&1,U32 & String,String>>:
+        delivered : Result<&1,&1,U32 & String,String> <- Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),
+          IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}),turn_report_pending(db,id,saved,retry))
+        recorded_notification(db,id,delivered))
+
+def turn_report(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  turn_report_mode(db,id,saved,False{})
+
+def turn_report_replay(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  turn_report_mode(db,id,saved,True{})
+
+def strict_notice(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    row : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report') THEN 1 ELSE 0 END;"))
     Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),
-      IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}),turn_report_pending(db,id,saved))
+      do IO<Result<&1,&1,U32 & String,String>>:
+        handled : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report' AND receipt IS NOT NULL) THEN 1 ELSE 0 END;"))
+        outcome : Result<&1,&1,U32 & String,String> <- Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(handled,"1\n"),IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}),turn_report_pending(db,id,saved,False{}))
+        recorded_notification(db,id,outcome),
+      IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Report notice " ++ id ++ " was not committed.")}))
+
+def optional_notice(+db: String, +id: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    row : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report') THEN 1 ELSE 0 END;"))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),strict_notice(db,id,""),IO.pure(Result<&1,&1,U32 & String,String>,Done{""}))
 
 def wake_result(result: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,Unit>:
   match result:

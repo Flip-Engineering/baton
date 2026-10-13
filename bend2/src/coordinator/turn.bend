@@ -43,7 +43,7 @@ def error_text(error: U32 & String) -> String:
 
 def remember(+previous: String, result: Result<&1,&1,U32 & String,String>) -> String:
   match result:
-    case Fail{error}: Bool.pick(String,String.is_empty(previous),error_text(error),previous)
+    case Fail{error}: append_error(previous,error_text(error))
     case Done{value}: previous
 
 def remember_write(previous: String, result: Result<&1,&1,U32 & String,Unit>) -> String:
@@ -113,7 +113,10 @@ def failed(+status: String, +event: String, error: String) -> Bool:
 
 def combine(first: Result<&1,&1,U32 & String,Unit>, second: Result<&1,&1,U32 & String,Unit>) -> Result<&1,&1,U32 & String,Unit>:
   match first:
-    case Fail{error}: Fail{error}
+    case Fail{(code,cause)}:
+      match second:
+        case Fail{(+next_code,+next_cause)}: Fail{(code,cause ++ "\n" ++ U32.show(next_code) ++ ": " ++ next_cause)}
+        case Done{unit}: Fail{(code,cause)}
     case Done{unit}: second
 
 def shared_result(-A: Data, result: Result<&1,&1,U32 & String,A>) -> Result<&2,&2,Sigma<&2,&2,U32,_ => String>,A>:
@@ -172,7 +175,7 @@ def direct_wake(+db: String, +player: String, id: String, outcome: Outcome) -> I
     Delivery.wake_pending(db,player,Bool.pick(String,success,"0",Tx.trim_nl(cursor)))
 
 def task_instructions() -> String:
-  "A native turn ending records its result for your coordinator. Report unfinished work and the next action in your turn result. Read your inbox when your coordinator sends further task input or guidance. When your work is ready, use the ordinary message command to send kind completion-request from your session to its recorded parent, with your result and remaining work. The coordinator replies with kind completion-confirmed and the request ID alone as its body when the task is complete, or sends guidance for further work. Acknowledge handled input separately. A new task or guidance begins further work in the recorded native conversation. Explicit operator stops remain effective. A parentless Principal Conductor follows the operator's task.\n"
+  "A native turn ending records its result for your coordinator. Report unfinished work and the next action in your turn result. For an external operation, include its actual owner, handle, result location and validation gate; report an unknown result as unknown. Read your inbox when your coordinator sends further task input or guidance. When your work is ready, use the ordinary message command to send kind completion-request from your session to its recorded parent, with your result and remaining work. The coordinator replies with kind completion-confirmed and the request ID alone as its body when the task is complete, or sends guidance for further work. Acknowledge handled input separately. A new task or guidance begins further work in the recorded native conversation. Explicit operator stops remain effective. A parentless Principal Conductor follows the operator's task.\n"
 
 def knowledge_instructions() -> String:
   "Record authored evidence, finding, hypothesis, experiment, decision and principle items. Link Supports, Contradicts, Produced, Informed, DerivedFrom, TestedBy and Supersedes as appropriate to actual evidence. Keep uncertainty and complete retained evidence. record-linked ID AUTHOR KIND CLAIM EVIDENCE LIMITS LINKS_JSON records the item with an authored array of {id,source,relation,target} links. knowledge-search READER SCOPE SUBJECT QUERY matches all query terms across records and retained evidence messages and returns typed neighbors with detail reads. knowledge-traverse READER SCOPE SUBJECT REFERENCE in|out|both RELATION neighbors|recursive follows scoped holdings and cycles; an empty RELATION includes all links. MCP baton2_knowledge_record accepts links; baton2_knowledge_search and baton2_knowledge_traverse expose the same operations.\n"
@@ -201,12 +204,21 @@ def record_exit(db: String, player: String, +id: String, log: String, outcome: O
 def player_finished(+db: String, player: String, +id: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     +saved : String <- IO.try(String,Store.commit(db,C.Delivery{id}))
-    diagnostic_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id ++ ":observation","1","")
+    diagnostic_delivery : Result<&1,&1,U32 & String,String> <- Delivery.optional_notice(db,id ++ ":observation")
     delivered : Result<&1,&1,U32 & String,String> <- Delivery.turn_report(db,id,saved)
-    exit_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id ++ ":exit","1","")
+    exit_delivery : Result<&1,&1,U32 & String,String> <- Delivery.optional_notice(db,id ++ ":exit")
     stopped : Result<&1,&1,U32 & String,Unit> <- Stop.deliver(db,player,id)
     written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
     IO.pure(Result<&1,&1,U32 & String,Unit>,combine(delivery_result(remember(remember(remember("",diagnostic_delivery),delivered),exit_delivery)),combine(stopped,written)))
+
+# The managed Codex watcher calls this after committing an actual completed
+# turn frame. The stored boundary supplies the original report recipient.
+def notify_report(+db: String, +id: String) -> IO(Unit):
+  do IO<Unit>:
+    saved : String <- IO.try(String,Store.read(db,C.TurnBoundary{id}))
+    +report : String <- IO.pass(String,Bool.pick(Result<&1,&1,U32 & String,String>,String.is_empty(saved),Fail{(2,"Turn boundary " ++ id ++ " is absent.")},Done{saved}))
+    delivered : String <- IO.try(String,Delivery.turn_report_replay(db,id,report))
+    IO.try(Unit,T.Text.control_output(delivered))
 
 def finish_parent(db: String, player: String, id: String, log: String, outcome: Outcome, parent: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match outcome:
@@ -220,7 +232,7 @@ def finish_parent(db: String, player: String, id: String, log: String, outcome: 
 
 def finish(+db: String, +player: String, id: String, log: String, outcome: Outcome) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
+    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.id AND t.worker=m.sender JOIN turn_boundaries b ON b.report_id=t.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient')) THEN 1 ELSE 0 END;"))
     finish_parent(db,player,id,log,outcome,String.eq(recipient,"1\n"))
 
 def status_text(result: Result<&1,&1,U32 & String,String>) -> String:
@@ -407,7 +419,7 @@ def terminal_admitted(db: String, event: String, primary: String, candidate: Boo
 # terminal. Compare the report body before committing so the upsert guard never
 # turns a changed observation into a NOT NULL failure.
 def completion_state_expr(+id: String, +player: String, +event: String) -> String:
-  "CASE WHEN EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") AND EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND sender=" ++ C.q(player) ++ " AND kind='report' AND body=" ++ C.terminal_body_expr(event) ++ ") THEN 'same' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND sender=" ++ C.q(player) ++ " AND kind='report' AND body=" ++ C.terminal_body_expr(event) ++ ") THEN '' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ ") OR EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") THEN 'conflict' ELSE '' END"
+  "CASE WHEN EXISTS(SELECT 1 FROM turns t JOIN messages m ON m.id=t.id JOIN turn_boundaries b ON b.report_id=t.id WHERE t.id=" ++ C.q(id) ++ " AND t.worker=" ++ C.q(player) ++ " AND t.event=" ++ event ++ " AND m.sender=t.worker AND m.kind='report' AND m.body=" ++ C.terminal_body_expr(event) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient') AND (json_extract(b.snapshot,'$.directRequest.id') IS NULL OR (json_extract(b.snapshot,'$.directRequest.id')=m.id AND json_extract(b.snapshot,'$.directRequest.native')=(SELECT native FROM direct_turn_requests WHERE id=m.id)))) THEN 'same' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND sender=" ++ C.q(player) ++ " AND kind='report' AND body=" ++ C.terminal_body_expr(event) ++ ") AND NOT EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") THEN '' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ ") OR EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") THEN 'conflict' ELSE '' END"
 
 def completion_state_sql(+id: String, +player: String, +event: String) -> String:
   "WITH frame(value) AS (VALUES(" ++ C.q(event) ++ ")) SELECT " ++ completion_state_expr(id,player,"frame.value") ++ " FROM frame;"
@@ -476,7 +488,8 @@ def write_deferred(+db: String, +player: String, +id: String, +failure: String, 
     case True{}: IO.pure(Unit,Unit{})
     case False{}: do IO<Unit>:
       noted : Unit <- report(db,player,id ++ ":deferred",Bool.pick(String,String.is_empty(failure),deferred_text(id,pending),deferred_failure_text(id,failure,pending)))
-      IO.pure(Unit,Unit{})
+      delivered : Result<&1,&1,U32 & String,String> <- Delivery.strict_notice(db,id ++ ":deferred","")
+      IO.pass(Unit,Delivery.wake_result(delivered))
 
 # The episode sequence names later terminal positions across raw-spool replay.
 def deferred_report_id_sql(+id: String, +event: String, +episode: String) -> String:
@@ -493,9 +506,9 @@ def publish_deferred(+db: String, +player: String, +id: String, +event: String, 
       write_deferred(db,player,id,Tx.trim_nl(failure),Tx.trim_nl(pending),String.eq(presence,"1\n"))
     case True{}: do IO<Unit>:
       +saved : String <- IO.try(String,Store.apply(db,C.Observe{report_id,player,event,False{}}))
-      delivered : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,report_id,"1",saved)
+      delivered : Result<&1,&1,U32 & String,String> <- Delivery.turn_report(db,report_id,saved)
       written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
-      IO.pure(Unit,Unit{})
+      IO.pass(Unit,combine(Delivery.wake_result(delivered),written))
 
 def record_deferred(+db: String, +player: String, +id: String, +event: String, +episode: String, later: Bool) -> IO(String):
   match later:
@@ -1454,7 +1467,7 @@ def choose(+db: String, +player: String, +id: String, +cmd: String, +model: Stri
       do IO<Unit>:
         receiver : Unit <- Control.default_receiver(db,player,cmd,model,effort,cwd,log)
         +saved : String <- IO.try(String,Store.commit(db,C.Delivery{id}))
-        notified : Result<&1,&1,U32 & String,String> <- Delivery.turn_report(db,id,saved)
+        notified : Result<&1,&1,U32 & String,String> <- Delivery.turn_report_replay(db,id,saved)
         written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
         direct_replay_finished(db,player,lock,combine(delivery_result(remember("",notified)),written))
     case False{}: do IO<Unit>:

@@ -87,6 +87,19 @@ class FixedCoordinator(unittest.TestCase):
         self.coord('role', 'root', 'principal-conductor')
         self.coord('attach', 'operator', 'terminal', '', '')
         self.coord('role', 'operator', 'operator')
+        self.parent_received = self.directory / 'parent-received.jsonl'
+        parent_handler = self.directory / 'parent-handler.py'
+        parent_handler.write_text('#!' + sys.executable + '\n' +
+            'import json,pathlib,subprocess,sys\n' +
+            f'exe={str(EXE)!r}; db={str(self.db)!r}; received={str(self.parent_received)!r}\n' +
+            'ident=sys.argv[1]\n' +
+            'row=subprocess.run([exe,db,"delivery",ident],capture_output=True,text=True,check=True)\n' +
+            'with pathlib.Path(received).open("a") as out: out.write(row.stdout.strip()+"\\n")\n' +
+            'if ident.startswith("codex-managed:"):\n' +
+            '    subprocess.run([exe,db,"ack",ident,"root","The coordinator reviewed the complete managed turn."],check=True,capture_output=True,text=True)\n')
+        parent_handler.chmod(0o755)
+        self.coord('connect', 'root', '', json.dumps([str(parent_handler)]))
+        self.coord('connect', 'operator', '', json.dumps([str(parent_handler)]))
 
     def restore_path(self):
         if self.original_path is None:
@@ -373,7 +386,8 @@ def completion_events(stream):
         action=json.loads(line)
         if action.get('settle'):
             current=read_state()
-            terminal={'id':current['turn'],'status':action.get('status','completed'),'error':action.get('error')}
+            terminal={'id':current['turn'],'status':action.get('status','completed'),'error':action.get('error'),
+                      'items':[{'type':'agentMessage','text':action.get('result','Managed fixture result with unfinished work.')} ]}
             save_state({**current,'status':'idle','terminal':terminal})
             reply({'method':'turn/completed','params':{'threadId':'native-w1','turn':terminal}})
             reply({'method':'thread/status/changed','params':{'threadId':'native-w1','status':{'type':'idle'}}})
@@ -963,8 +977,16 @@ finally:
         self.assertEqual(self.inbox('w1'), [])
         self.assertTrue(self.coord('session', 'w1')['taskCompletion']['open'])
         self.assertTrue(any('--follow' in process['command'] for process in self.owned_processes()))
-        self.release('w1-app', settle=True)
+        self.release('w1-app', settle=True, result='The managed worker completed this turn and still owns the task.')
         self.eventually(lambda: self.coord('turns', 'w1'), 'The App settlement did not retain its report.')
+        boundary = self.coord('turn-boundary', 'codex-managed:w1:app-initial')
+        self.assertEqual(boundary['body'], 'The managed worker completed this turn and still owns the task.')
+        self.assertEqual(boundary['snapshot']['taskCompletion']['open'], True)
+        self.assertEqual(boundary['snapshot']['native'], 'native-w1')
+        self.eventually(lambda: self.parent_received.exists() and boundary['reportId'] in [json.loads(line)['id'] for line in self.parent_received.read_text().splitlines()],
+                        'The coordinator did not physically read the complete managed report.')
+        self.eventually(lambda: self.coord('turn-boundary', boundary['reportId'])['receipt'],
+                        'The coordinator did not acknowledge the complete managed report.')
         self.assertEqual(starts(), [])
         self.assertEqual(len(self.connections('w1-app')), 1)
         self.assertEqual(self.inbox('w1'), [])

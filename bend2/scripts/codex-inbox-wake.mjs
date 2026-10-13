@@ -400,6 +400,42 @@ async function coordinatorCommand(executable, database, args) {
   return JSON.parse(output);
 }
 
+async function coordinatorCommandInput(executable, database, args, body) {
+  const child = spawn(executable, [database, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let output = '', diagnostic = '', writeError;
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', part => { output += part; });
+  child.stderr.on('data', part => { diagnostic += part; });
+  child.stdin.on('error', error => { writeError = error; });
+  const exit = await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code, signal) => resolve({ code, signal }));
+    child.stdin.end(JSON.stringify(body));
+  });
+  if (writeError || exit.code !== 0 || exit.signal)
+    throw new Error('Baton coordinator input command failed: ' + JSON.stringify({ args, ...exit, output, diagnostic, writeError: String(writeError || '') }));
+  return JSON.parse(output);
+}
+
+async function completedTurn(proxy, threadId, turnId) {
+  let cursor, turn;
+  do {
+    const params = { threadId, sortDirection: 'desc', itemsView: 'full' };
+    if (cursor) params.cursor = cursor;
+    const response = await proxy.rpc('thread/turns/list', params);
+    turn = response.data?.find(item => item.id === turnId);
+    if (turn) break;
+    cursor = response.nextCursor;
+  } while (cursor);
+  if (turn?.status !== 'completed' || !Array.isArray(turn.items))
+    throw new Error('Managed Codex completed turn has no exact full item record: ' + turnId);
+  const messages = turn.items.filter(item => item.type === 'agentMessage' && typeof item.text === 'string');
+  if (!messages.length)
+    throw new Error('Managed Codex completed turn has no authored agent message: ' + turnId);
+  return { turn, result: messages.map(item => item.text).join('\n') };
+}
+
 async function follow(proxy, executable, database, session, threadId, inbox) {
   const events = new Events();
   let notificationFailure;
@@ -443,7 +479,23 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       if (event.method === 'turn/completed') {
         record({ type: 'codexInboxTurnSettled', session, threadId, turnId: event.params.turn.id,
           status: event.params.turn.status, ...(event.params.turn.error ? { error: event.params.turn.error } : {}) });
-        if (event.params.turn.status !== 'completed') {
+        if (event.params.turn.status === 'completed') {
+          const { turn, result } = await completedTurn(proxy, threadId, event.params.turn.id);
+          const reportId = 'codex-managed:' + session + ':' + turn.id;
+          const frame = { type: 'result', result, codexTurn: turn, native: threadId };
+          const history = await coordinatorCommand(executable, database, ['turns', session]);
+          if (history.some(item => item.id === reportId)) {
+            const sealed = await coordinatorCommand(executable, database, ['turn-boundary', reportId]);
+            if (JSON.stringify(sealed.event) !== JSON.stringify(frame) || sealed.snapshot.player !== session ||
+              sealed.snapshot.native !== threadId)
+              throw new Error('Managed Codex turn conflicts with its sealed boundary: ' + reportId);
+          } else {
+            await coordinatorCommandInput(executable, database, ['observe-file', reportId, session, '-'], frame);
+          }
+          const boundary = await coordinatorCommand(executable, database, ['notify-turn', reportId]);
+          record({ type: 'codexInboxTurnReported', session, threadId, reportId,
+            recipient: boundary.snapshot.recipient, receipt: boundary.receipt });
+        } else {
           await notifyFailure(new Error('Managed Codex turn settled with unfinished work: ' + JSON.stringify(event.params.turn)));
           if (!recoverableTurn(event.params.turn)) {
             lastAdmission = JSON.stringify([event.params.turn.id, row.inputSeq]);

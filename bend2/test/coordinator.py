@@ -2,6 +2,7 @@
 import concurrent.futures
 import json
 import pathlib
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -501,6 +502,118 @@ class Coordinator(unittest.TestCase):
         self.assertEqual((body['originalMessage'], body['originalBody'], body['originalSender']),
                          ('child-retained-report', 'Full child result λ.', 'stopped-child'))
         self.assertEqual(self.call('delivery', notice['id'])['receipt'], None)
+
+    def test_two_stopped_ancestors_retain_a_bound_notification_refusal(self):
+        self.operator()
+        self.player('principal', parent='root')
+        self.call('role', 'principal', 'associate-conductor')
+        self.player('child', parent='principal')
+        self.call('stop', 'principal', 'stop-associate', 'Preserve its owed work.')
+        self.call('stop', 'root', 'stop-root', 'Preserve the root decision.')
+        event = json.dumps({'type': 'result', 'result': 'The child result is retained.', 'is_error': False})
+        self.observe('child-boundary', 'child', event)
+        refused = self.call('notify-turn', 'child-boundary', success=False)
+        self.assertIn('Stopped-parent notification is blocked', refused.stderr)
+        boundary = self.call('turn-boundary', 'child-boundary')
+        self.assertEqual(boundary['snapshot']['recipient'], 'principal')
+        self.assertIsNone(boundary['receipt'])
+        self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'blocked-stopped-ancestor')
+        cause = boundary['notificationAttempts'][-1]['cause']
+        self.assertIn('stop-associate', cause)
+        self.assertIn('stop-root', cause)
+        self.assertIn('operator', cause)
+        self.assertEqual(self.call('delivery', 'child-boundary')['receipt'], None)
+
+    def test_equal_report_text_from_a_different_native_keeps_the_first_boundary(self):
+        first = json.dumps({'type': 'result', 'session_id': 'native-A',
+                            'result': 'Equal authored result.', 'is_error': False})
+        second = json.dumps({'type': 'result', 'session_id': 'native-B',
+                             'result': 'Equal authored result.', 'is_error': False})
+        self.observe('bound-report', 'worker', first)
+        sealed = self.call('turn-boundary', 'bound-report')
+        self.assertEqual(sealed['snapshot']['native'], 'native-A')
+        conflict = self.observe('bound-report', 'worker', second, success=False)
+        self.assertIn('message-id-conflict', conflict.stderr + conflict.stdout)
+        retained = self.call('turn-boundary', 'bound-report')
+        self.assertEqual(retained['snapshot'], sealed['snapshot'])
+        self.assertEqual(retained['event'], sealed['event'])
+        self.assertIsNone(retained['receipt'])
+
+    def test_handled_report_replay_uses_its_original_receipt_after_route_loss(self):
+        event = json.dumps({'type': 'result', 'result': 'Reviewed result.', 'is_error': False})
+        self.observe('handled-report', 'worker', event)
+        self.call('ack', 'handled-report', 'root', 'root-reviewed')
+        self.call('connect', 'root', '', '')
+        replayed = self.call('notify-turn', 'handled-report')
+        self.assertEqual(replayed['receipt'], 'root-reviewed')
+        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'recipient-handled')
+        self.assertEqual(replayed['snapshot']['recipient'], 'root')
+
+    def test_principal_report_keeps_its_sealed_operator_recipient_after_role_change(self):
+        self.operator()
+        event = json.dumps({'type': 'result', 'result': 'Principal result.', 'is_error': False})
+        self.observe('principal-bound-report', 'root', event)
+        self.assertEqual(self.call('turn-boundary', 'principal-bound-report')['snapshot']['recipient'], 'operator')
+        self.call('connect', 'operator', '', '["/usr/bin/true"]')
+        self.call('role', 'operator', 'player')
+        notified = self.call('notify-turn', 'principal-bound-report')
+        self.assertEqual(notified['snapshot']['recipient'], 'operator')
+        self.assertEqual(notified['notificationAttempts'][-1]['stage'], 'endpoint-admitted')
+        self.assertIsNone(notified['receipt'])
+
+    def test_authored_operation_evidence_is_captured_without_claiming_its_result(self):
+        operation = {'owner': 'remote-build-owner', 'handle': 'ssh-session-17',
+                     'gate': 'fullcheck', 'result': 'unknown', 'output': '/retained/build.log'}
+        event = json.dumps({'type': 'result', 'result': 'Build remains owned and active.',
+                            'ownedOperation': operation, 'is_error': False})
+        self.observe('held-operation-report', 'worker', event)
+        boundary = self.call('turn-boundary', 'held-operation-report')
+        self.assertEqual(boundary['snapshot']['authoredOperation'], operation)
+        self.assertEqual(boundary['body'], 'Build remains owned and active.')
+        self.assertIsNone(boundary['receipt'])
+
+    def test_explicit_replay_retries_the_same_failed_codex_report(self):
+        from receive import install_public_queue_codex
+        previous = os.environ.get('PATH', '')
+        self.addCleanup(os.environ.__setitem__, 'PATH', previous)
+        os.environ['PATH'] = self.temp.name + os.pathsep + previous
+        proxy = pathlib.Path(self.temp.name) / 'codex'
+        proxy.write_text('#!/bin/sh\nexit 9\n')
+        proxy.chmod(0o700)
+        self.call('attach', 'root', 'codex', 'root-native', '')
+        event = json.dumps({'type': 'result', 'result': 'One retained result.', 'is_error': False})
+        self.observe('retry-report', 'worker', event)
+        first = self.call('notify-turn', 'retry-report', success=False)
+        self.assertTrue(first.stderr.strip())
+        sealed = self.call('turn-boundary', 'retry-report')
+        self.assertEqual(sealed['notificationAttempts'][-1]['stage'], 'refused')
+        self.observe('other-report', 'worker', json.dumps({'type': 'result', 'result': 'Separate result.'}))
+        self.call('notify-turn', 'other-report', success=False)
+        calls = install_public_queue_codex(self, self.temp.name)
+        self.call('notify-turn', 'retry-report')
+        replayed = self.call('turn-boundary', 'retry-report')
+        self.assertEqual(replayed['snapshot'], sealed['snapshot'])
+        self.assertEqual(replayed['event'], sealed['event'])
+        self.assertIsNone(replayed['receipt'])
+        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'codex-queue-admitted')
+        self.assertIn('retry-report', calls.read_text())
+
+    def test_occupied_stopped_handoff_id_cannot_suppress_the_original_report(self):
+        self.operator()
+        self.player('associate', parent='root')
+        self.call('role', 'associate', 'associate-conductor')
+        self.player('child', parent='associate')
+        self.call('stop', 'associate', 'associate-stop', 'Preserve the child result.')
+        report_id = 'occupied-child-report'
+        occupied_id = 'stopped-input:' + report_id.encode().hex()
+        self.call('message', occupied_id, 'associate', 'root', 'report', 'Unrelated retained message.')
+        self.observe(report_id, 'child', json.dumps({'type': 'result', 'result': 'Actual child result.'}))
+        refused = self.call('notify-turn', report_id, success=False)
+        self.assertIn('Stopped handoff ID conflicts', refused.stderr)
+        boundary = self.call('turn-boundary', report_id)
+        self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'handoff-id-conflict')
+        self.assertIsNone(boundary['receipt'])
+        self.assertEqual(self.call('delivery', occupied_id)['body'], 'Unrelated retained message.')
 
     def test_player_connection_retains_parentage_and_requested_route(self):
         self.call('message', 'guide-1', 'root', 'worker', 'guide', 'Continue.')

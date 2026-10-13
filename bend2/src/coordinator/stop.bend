@@ -137,7 +137,7 @@ def exited(+db: String, +session: String, +attempt: String, +status: String, +ev
 def deliver(+db: String, +session: String, +attempt: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     id : String <- IO.try(String,DB.Sql.query(db,"WITH reports AS (SELECT id,seq,CASE WHEN json_valid(body) THEN body ELSE '{}' END AS document FROM messages WHERE sender=" ++ C.q(session) ++ " AND kind='report') SELECT coalesce((SELECT id FROM reports WHERE json_extract(document,'$.type')='session-stopped' AND json_extract(document,'$.attempt')=" ++ C.q(attempt) ++ " ORDER BY seq DESC LIMIT 1),'');"))
-    result : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,Tx.trim_nl(id),"1","")
+    result : Result<&1,&1,U32 & String,String> <- Delivery.optional_notice(db,Tx.trim_nl(id))
     IO.pure(Result<&1,&1,U32 & String,Unit>,Delivery.wake_result(result))
 
 def reconcile_request(+db: String, +session: String) -> IO(Unit):
