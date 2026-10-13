@@ -1186,7 +1186,7 @@ def direct_join_report(start: Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & 
         case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
         case Done{settled}: IO.pure(Result<&1,&1,U32 & String,Unit>,Delivery.wake_result(settled))
 
-def direct_setup_note(+db: String, +player: String, +id: String, log: String, +cause: String) -> IO(Result<&1,&1,U32 & String,Unit> & String):
+def direct_setup_note(+db: String, +player: String, +id: String, +log: String, +cause: String) -> IO(Result<&1,&1,U32 & String,Unit> & String):
   do IO<Result<&1,&1,U32 & String,Unit> & String>:
     raw_setup_id : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":setup") ++ ") THEN " ++ C.q(id ++ ":setup:") ++ " || lower(hex(randomblob(16))) ELSE " ++ C.q(id ++ ":setup") ++ " END;"))
     +setup_id : String <- IO.pure(String,Tx.trim_nl(raw_setup_id))
