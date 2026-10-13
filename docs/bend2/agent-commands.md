@@ -55,7 +55,7 @@ confirms a request by sending its exact message ID as the confirmation body:
 
 ```sh
 baton completion-request --text 'The assigned work is complete.'
-baton completion-confirmed --to worker --request completion-request-id
+baton completion-confirmed --request completion-request-id
 baton guide --to worker --text 'Continue the assigned work and report the result.'
 ```
 
@@ -64,7 +64,9 @@ session receives a structured refusal. The coordinator can use `guide` to send
 further work. Each decision action uses the ordinary message admission result,
 wake result and retained delivery. A confirmation names the request ID consumed
 by the existing task-completion projection. Use `--file PATH` for a complete
-text body and `--id ID` to choose a message ID.
+text body and `--id ID` to choose a message ID. `completion-confirmed` resolves
+the target from the retained request. An optional `--to PLAYER` must match its
+author; the request must be addressed to the current session.
 
 Project registration uses `baton2 DATABASE project PATH`. Missing registration
 reports that command and the pointer path. Help works before project registration.

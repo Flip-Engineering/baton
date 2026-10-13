@@ -108,6 +108,8 @@ class AgentActions(unittest.TestCase):
     def test_contextual_completion_request_and_confirmation_keep_request_identity(self):
         self.legacy('message', 'completion-assignment', 'root', 'worker-a',
                     'task-assignment', 'Implement and report the change.')
+        self.legacy('message', 'not-completion-request', 'worker-a', 'root',
+                    'guidance', 'This message cannot be confirmed as completion.')
         report = 'Completed the change.\nEvidence: retained source fixture.\n'
         request = self.action('worker-a', 'completion-request', '--text', report)
         self.assertEqual(request[0]['status'], 'admitted')
@@ -116,15 +118,48 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(request[0]['delivery']['kind'], 'completion-request')
         self.assertEqual(request[0]['delivery']['body'], report)
 
-        confirmation = self.action('root', 'completion-confirmed', '--to',
-                                   'worker-a', '--request', request[0]['id'])
+        before = self.stored_messages()
+        delivered = self.endpoint_output()
+        invalid = (
+            ('root', ('--request', 'unknown-completion-request'),
+             'No retained completion-request has the supplied ID.'),
+            ('root', ('--request', 'not-completion-request'),
+             'The supplied message is not a completion-request.'),
+            ('worker-b', ('--request', request[0]['id']),
+             'The completion-request is addressed to another coordinator.'),
+            ('root', ('--request', request[0]['id'], '--to', 'worker-b'),
+             '--to does not match the author of the completion-request.'),
+        )
+        for actor, args, cause in invalid:
+            with self.subTest(actor=actor, args=args):
+                refused = self.action(actor, 'completion-confirmed', *args)
+                self.assertEqual(refused[0]['status'], 'refused')
+                self.assertEqual(refused[0]['admission']['status'], 'refused')
+                self.assertEqual(refused[0]['admission']['cause'], cause)
+                self.assertEqual(self.stored_messages(), before)
+                self.assertEqual(self.endpoint_output(), delivered)
+
+        confirmation = self.action('root', 'completion-confirmed',
+                                   '--request', request[0]['id'])
         self.assertEqual(confirmation[0]['status'], 'admitted')
         self.assertEqual(confirmation[0]['delivery']['kind'], 'completion-confirmed')
+        self.assertEqual(confirmation[0]['delivery']['recipient'], 'worker-a')
         self.assertEqual(confirmation[0]['delivery']['body'], request[0]['id'])
         state = self.legacy('session', 'worker-a')['taskCompletion']
         self.assertEqual(state['requestId'], request[0]['id'])
         self.assertTrue(state['confirmed'])
         self.assertFalse(state['open'])
+
+        second_request = self.action('worker-a', 'completion-request', '--text',
+                                     'The recorded author may also be selected explicitly.',
+                                     '--id', 'completion-request-explicit')
+        explicit_confirmation = self.action(
+            'root', 'completion-confirmed', '--to', 'worker-a',
+            '--request', second_request[0]['id'])
+        self.assertEqual(explicit_confirmation[0]['status'], 'admitted')
+        self.assertEqual(explicit_confirmation[0]['delivery']['recipient'], 'worker-a')
+        self.assertEqual(explicit_confirmation[0]['delivery']['body'],
+                         second_request[0]['id'])
 
         before = self.stored_messages()
         parentless = self.action('root', 'completion-request', '--text',

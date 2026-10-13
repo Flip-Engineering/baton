@@ -15,6 +15,7 @@ type Action is Type:
   Read{ids: List<String>}
   Send{items: List<Message>}
   CompletionRequest{id: String, body: Body}
+  CompletionConfirmed{recipient: String, request: String, id: String}
   Acknowledge{ids: List<String>, receipt: String}
   Session{id: String}
   Player{id: String}
@@ -127,25 +128,18 @@ def inspect_id(action: String, args: List<String>) -> Action:
         Bool.pick(Action,String.eq(action,"session"),Session{id},Assignment{id}))
     case other: Invalid{"inspection accepts at most one session ID; use help ACTION for usage."}
 
-def decision_options(action: String, kind: String, +recipient: String,
-                     +request: String, +id: String, body: Body) -> Action:
+def decision_options(+action: String, kind: String, +recipient: String,
+                     +id: String, body: Body) -> Action:
   match body:
-    case Missing{}:
-      Bool.pick(Action,String.eq(action,"completion-confirmed"),
-        Bool.pick(Action,Bool.or(String.is_empty(recipient),String.is_empty(request)),
-          Invalid{"completion-confirmed requires --to PLAYER and --request REQUEST_ID."},
-          Send{Con{Item{recipient,id,kind,Text{request}},Nil{}}}),
-        Invalid{action ++ " requires --to SESSION and --text TEXT or --file PATH."})
+    case Missing{}: Invalid{action ++ " requires --text TEXT or --file PATH."}
     case Bad{cause}: Invalid{cause}
     case value:
       Bool.pick(Action,String.is_empty(recipient),
         Invalid{action ++ " requires --to SESSION."},
-        Bool.pick(Action,String.eq(action,"completion-confirmed"),
-          Invalid{"completion-confirmed accepts --to PLAYER and --request REQUEST_ID only."},
-          Send{Con{Item{recipient,id,kind,value},Nil{}}}))
+        Send{Con{Item{recipient,id,kind,value},Nil{}}})
 
-def decision_args(action: String, kind: String, args: List<String>,
-                  recipient: String, request: String, id: String, body: Body) -> Action:
+def decision_args(+action: String, +kind: String, args: List<String>,
+                  +recipient: String, +request: String, +id: String, body: Body) -> Action:
   match args:
     case "--to" <> +value <> rest:
       Bool.pick(Action,Bool.or(Bool.not(String.is_empty(recipient)),String.is_empty(value)),
@@ -169,9 +163,31 @@ def decision_args(action: String, kind: String, args: List<String>,
         Invalid{"completion-confirmed body is the request ID."},
         decision_args(action,kind,rest,recipient,request,id,body_option(body,File{path})))
     case Nil{}:
-      decision_options(action,kind,recipient,request,id,body)
+      decision_options(action,kind,recipient,id,body)
     case other:
       Invalid{action ++ " expects --to SESSION and its documented named arguments; use help " ++ action ++ "."}
+
+def confirmation_args(args: List<String>, +recipient: String, +request: String,
+                      +id: String) -> Action:
+  match args:
+    case "--to" <> +value <> rest:
+      Bool.pick(Action,Bool.or(Bool.not(String.is_empty(recipient)),String.is_empty(value)),
+        Invalid{"completion-confirmed accepts one nonempty --to PLAYER."},
+        confirmation_args(rest,value,request,id))
+    case "--request" <> +value <> rest:
+      Bool.pick(Action,Bool.or(Bool.not(String.is_empty(request)),String.is_empty(value)),
+        Invalid{"completion-confirmed requires one nonempty --request REQUEST_ID."},
+        confirmation_args(rest,recipient,value,id))
+    case "--id" <> +value <> rest:
+      Bool.pick(Action,Bool.or(Bool.not(String.is_empty(id)),String.is_empty(value)),
+        Invalid{"completion-confirmed accepts one nonempty --id ID."},
+        confirmation_args(rest,recipient,request,value))
+    case Nil{}:
+      Bool.pick(Action,String.is_empty(request),
+        Invalid{"completion-confirmed requires --request REQUEST_ID."},
+        CompletionConfirmed{recipient,request,id})
+    case other:
+      Invalid{"completion-confirmed accepts --request REQUEST_ID, optional --to PLAYER, and optional --id ID."}
 
 def parse(args: List<String>) -> Action:
   match args:
@@ -191,7 +207,7 @@ def parse(args: List<String>) -> Action:
     case "assignment" <> rest: inspect_id("assignment",rest)
     case "completion-request" <> rest: completion_request_options(rest,"",Missing{})
     case "completion-confirmed" <> rest:
-      decision_args("completion-confirmed","completion-confirmed",rest,"","","",Missing{})
+      confirmation_args(rest,"","","")
     case "guide" <> rest:
       decision_args("guide","guidance",rest,"","","",Missing{})
     case "send" <> recipient <> rest: send_options(rest,recipient,"","",Missing{},Nil{})
@@ -207,7 +223,7 @@ def help(action: String) -> String:
     case "players": "players\nRead the current Players projection.\n"
     case "assignment": "assignment [SESSION]\nRead the registered session record, including its assignment and task-completion state. Omitted SESSION selects the current agent.\n"
     case "completion-request": "completion-request (--text TEXT | --file PATH) [--id ID]\nSend the request to the current session's recorded immediate parent. The message body carries the completion report. A parentless session receives a structured refusal.\n"
-    case "completion-confirmed": "completion-confirmed --to PLAYER --request REQUEST_ID [--id ID]\nConfirm the named completion request by sending its exact ID as the completion-confirmed body.\n"
+    case "completion-confirmed": "completion-confirmed --request REQUEST_ID [--to PLAYER] [--id ID]\nResolve the Player from the retained request. An explicit --to PLAYER must match its author. The request must be a completion-request addressed to the current session. The confirmation body is the exact request ID.\n"
     case "guide": "guide --to PLAYER (--text TEXT | --file PATH) [--id ID]\nSend guidance to a Player through the ordinary message admission path.\n"
     case "send": "send RECIPIENT --kind KIND (--text TEXT | --file PATH) [--id ID] [and RECIPIENT ...]\nEach clause supplies its own recipient, kind, body and optional ID. Omitted IDs are generated and returned. Explicit IDs retain existing exact-retry behavior. Each message reports admission, wake and receipt. PATH - reads stdin.\n"
     case "acknowledge": "acknowledge ID... --receipt TEXT\nRecord handling separately for each message owned by the current agent. Return each stored receipt; the first receipt remains retained.\n"

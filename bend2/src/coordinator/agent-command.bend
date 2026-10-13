@@ -120,13 +120,47 @@ def completion_request(+db: String, +session: String, +id: String, body: A.Body)
   do IO<String>:
     raw_parent : String <- IO.try(String,DB.Sql.read(db,
       "SELECT coalesce(parent,'') FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
-    parent : String = Tx.trim_nl(raw_parent)
+    +parent : String = Tx.trim_nl(raw_parent)
     Bool.pick(IO(String),String.is_empty(parent),
       IO.pure(String,"[" ++ Batch.send_refused("0",id,session,"","completion-request",2,
         "The current session has no recorded immediate parent.") ++ "]"),
       (do IO<String>:
         item : String <- send_item(db,session,0,A.Item{parent,id,"completion-request",body})
         IO.pure(String,"[" ++ item ++ "]")))
+
+def confirmation_refused(+session: String, +recipient: String, +id: String,
+                          +cause: String) -> IO(String):
+  IO.pure(String,"[" ++ Batch.send_refused("0",id,session,recipient,
+    "completion-confirmed",2,cause) ++ "]")
+
+def confirmation_target(+db: String, +session: String, +recipient: String,
+                        +request: String, +id: String, +target_hex: String) -> IO(String):
+  match target_hex:
+    case "": confirmation_refused(session,recipient,id,
+      "No retained completion-request has the supplied ID.")
+    case "wrong-kind": confirmation_refused(session,recipient,id,
+      "The supplied message is not a completion-request.")
+    case "wrong-coordinator": confirmation_refused(session,recipient,id,
+      "The completion-request is addressed to another coordinator.")
+    case encoded: do IO<String>:
+      +target : String = Tx.hex_decode(encoded)
+      matches : Bool = Bool.or(String.is_empty(recipient),String.eq(recipient,target))
+      Bool.pick(IO(String),Bool.not(matches),
+        confirmation_refused(session,recipient,id,
+          "--to does not match the author of the completion-request."),
+        (do IO<String>:
+          item : String <- send_item(db,session,0,
+            A.Item{target,id,"completion-confirmed",A.Text{request}})
+          IO.pure(String,"[" ++ item ++ "]")))
+
+def completion_confirmed(+db: String, +session: String, +recipient: String,
+                         +request: String, +id: String) -> IO(String):
+  do IO<String>:
+    row : String <- IO.try(String,DB.Sql.read(db,
+      "SELECT CASE WHEN kind<>'completion-request' THEN 'wrong-kind' WHEN recipient<>" ++
+      C.q(session) ++ " THEN 'wrong-coordinator' ELSE hex(CAST(sender AS TEXT)) END FROM messages WHERE id=" ++
+      C.q(request) ++ ";"))
+    confirmation_target(db,session,recipient,request,id,Tx.trim_nl(row))
 
 def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
   match action:
@@ -144,7 +178,10 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
     case A.CompletionRequest{id,body}: do IO<Unit>:
       saved : String <- completion_request(db,session,id,body)
       IO.write(saved)
-    case A.Session{id}: do IO<Unit>:
+    case A.CompletionConfirmed{+recipient,+request,+id}: do IO<Unit>:
+      saved : String <- completion_confirmed(db,session,recipient,request,id)
+      IO.write(saved)
+    case A.Session{+id}: do IO<Unit>:
       target : String = Bool.pick(String,String.is_empty(id),session,id)
       saved : String <- IO.try(String,Store.read(db,C.Session{target}))
       inspection_result(saved)
@@ -154,7 +191,7 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
     case A.Players{}: do IO<Unit>:
       saved : String <- IO.try(String,Store.read(db,C.Players{}))
       IO.write(saved)
-    case A.Assignment{id}: do IO<Unit>:
+    case A.Assignment{+id}: do IO<Unit>:
       target : String = Bool.pick(String,String.is_empty(id),session,id)
       saved : String <- IO.try(String,Store.read(db,C.Session{target}))
       inspection_result(saved)
