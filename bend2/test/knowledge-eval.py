@@ -154,6 +154,158 @@ class KnowledgeEval(unittest.TestCase):
     def evaluations(self, ident):
         return self.detail(ident)['evaluations']
 
+    def test_explicit_request_and_decision_preserve_complete_review(self):
+        ident = "explicit:review's λ"
+        self.record(node('grand', ident, 'question'))
+        answer = self.call('request-evaluation', ident, 'session', 'sibling', 'worker')
+        request_id = req(ident, 'sibling', 'explicit')
+        self.assertEqual(answer, {
+            'requestId': request_id, 'recordTable': 'knowledge_v1', 'recordId': ident,
+            'destinationKind': 'session', 'destination': 'sibling', 'trigger': 'explicit',
+            'requestedBy': 'worker', 'decision': None, 'rationale': None, 'decidedBy': None,
+        })
+        nid = request_id + ':eval-notice'
+        notice = self.call('delivery', nid)
+        self.assertEqual((notice['sender'], notice['recipient'], notice['kind']),
+                         ('worker', 'sibling', 'question'))
+        self.assertEqual(json.loads(notice['body']), {
+            'evaluationRequest': request_id, 'recordId': ident,
+            'destinationKind': 'session', 'destination': 'sibling',
+            'requestedBy': 'worker', 'trigger': 'explicit',
+        })
+        self.call('ack', nid, 'sibling', 'First explicit review receipt.')
+        before = self.call('delivery', nid)
+        rationale = "Reviewer’s λ\n" + "Complete evidence and alternatives.\n" * 1000
+        decision = 'retain alternatives pending further evidence'
+        decided = self.call('decide-evaluation', request_id, 'sibling', decision, rationale)
+        self.assertEqual(decided, {**answer, 'decision': decision,
+                                  'rationale': rationale, 'decidedBy': 'sibling'})
+        self.assertEqual(self.call('request-evaluation', ident, 'session', 'sibling', 'worker'),
+                         decided)
+        self.assertEqual(self.call('delivery', nid), before)
+        self.assertEqual(self.evaluations(ident)[-1], {
+            key: value for key, value in decided.items() if key not in ('recordTable', 'recordId')
+        })
+        revised = self.call('decide-evaluation', request_id, 'sibling', 'revised λ', '')
+        self.assertEqual(revised, {**decided, 'decision': 'revised λ', 'rationale': ''})
+        self.assertEqual(self.call('delivery', nid), before)
+        # An authored disposition keeps the ordinary promotion available.
+        promoted = self.call_rows('promote', 'explicit-review-share', 'sibling',
+                                  'grand', 'sibling', ident)
+        self.assertTrue(any(row.get('recordId') == ident for row in promoted))
+
+    def test_explicit_edge_group_request_uses_destination_owner(self):
+        self.record(node('grand', 'explicit-edge-source', 'evidence'))
+        self.record(node('grand', 'explicit-edge-target', 'claim'))
+        self.relate(edge('grand', 'explicit-edge', 'supports',
+                         ('explicit-edge-source', 'evidence'),
+                         ('explicit-edge-target', 'claim'),
+                         details={'bearing': 'test bearing'}))
+        self.call('ensemble', 'explicit-review-group', 'sibling', 'tight')
+        answer = self.call('request-evaluation', 'explicit-edge', 'group',
+                           'explicit-review-group', 'worker')
+        self.assertEqual(answer['recordTable'], 'knowledge_edges_v1')
+        self.assertEqual(answer['requestId'],
+                         req('explicit-edge', 'explicit-review-group', 'explicit', 'group'))
+        notice = self.call('delivery', answer['requestId'] + ':eval-notice')
+        self.assertEqual(notice['recipient'], 'sibling')
+        before = self.evaluations('explicit-edge')
+        refused = self.call('decide-evaluation', answer['requestId'], 'grand',
+                            'foreign disposition', 'Not the group owner.', success=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(self.evaluations('explicit-edge'), before)
+        decided = self.call('decide-evaluation', answer['requestId'], 'sibling',
+                            'reviewed', 'Group owner rationale.')
+        self.assertEqual(decided['decidedBy'], 'sibling')
+        self.assertEqual(decided['rationale'], 'Group owner rationale.')
+
+    def test_explicit_request_refusals_keep_record_and_notices(self):
+        self.record(node('grand', 'explicit-refusal', 'question'))
+        before = self.evaluations('explicit-refusal')
+        cases = (
+            ('missing-record', 'session', 'sibling', 'worker', 'eval-unknown-record'),
+            ('explicit-refusal', 'session', 'missing-destination', 'worker',
+             'eval-unknown-destination'),
+            ('explicit-refusal', 'unknown-kind', 'sibling', 'worker',
+             'eval-unknown-destination'),
+            ('explicit-refusal', 'session', 'sibling', 'missing-requester',
+             'eval-unknown-requester'),
+        )
+        for record_id, kind, destination, requester, cause in cases:
+            with self.subTest(cause=cause, kind=kind):
+                refused = self.call('request-evaluation', record_id, kind,
+                                    destination, requester, success=False)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn(cause, refused.stderr)
+                self.assertEqual(self.evaluations('explicit-refusal'), before)
+                self.assertIsNone(self.delivery_or_none(
+                    enotice(record_id, destination, 'explicit', kind)))
+
+    def test_explicit_occupied_notice_preserves_first_content_and_receipt(self):
+        for variant, change in (('missing', None), ('null', {'evaluationRequest': None}),
+                                ('plain', 'Retained plain notice.'),
+                                ('content', {'requestedBy': 'grand'})):
+            with self.subTest(variant=variant):
+                ident = 'explicit-occupied-' + variant
+                self.record(node('grand', ident, 'question'))
+                request_id = req(ident, 'sibling', 'explicit')
+                nid = request_id + ':eval-notice'
+                body = {'evaluationRequest': request_id, 'recordId': ident,
+                        'destinationKind': 'session', 'destination': 'sibling',
+                        'requestedBy': 'worker', 'trigger': 'explicit'}
+                if change is None:
+                    del body['evaluationRequest']
+                elif isinstance(change, str):
+                    body = change
+                else:
+                    body.update(change)
+                text = body if isinstance(body, str) else json.dumps(body, separators=(',', ':'))
+                self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body', 'receipt'],
+                          [(nid, 'worker', 'sibling', 'question', text, 'Original explicit receipt.')])
+                before = self.call('delivery', nid)
+                refused = self.call('request-evaluation', ident, 'session', 'sibling',
+                                    'worker', success=False)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn('eval-notice-occupied', refused.stderr)
+                self.assertNotIn('malformed JSON', refused.stderr)
+                self.assertEqual(self.call('delivery', nid), before)
+
+    def test_explicit_historical_request_keeps_original_identity_and_receipt(self):
+        ident = 'explicit-historical'
+        self.record(node('grand', ident, 'question'))
+        raw = raw_req(ident, 'sibling', 'explicit')
+        self.seed('knowledge_evaluations',
+                  ['id', 'record_table', 'record_id', 'destination_kind', 'destination',
+                   'trigger', 'requested_by', 'decision', 'rationale', 'decided_by'],
+                  [(raw, 'knowledge_v1', ident, 'session', 'sibling', 'explicit',
+                    'worker', 'reviewed', 'Retained historical rationale.', 'sibling')])
+        body = json.dumps({'evaluationRequest': raw, 'recordId': ident,
+                           'destinationKind': 'session', 'destination': 'sibling',
+                           'requestedBy': 'worker', 'trigger': 'explicit'})
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body', 'receipt'],
+                  [(raw + ':notice', 'worker', 'sibling', 'question', body,
+                    'Original historical receipt.')])
+        before = self.call('delivery', raw + ':notice')
+        for _ in range(2):
+            answer = self.call('request-evaluation', ident, 'session', 'sibling', 'worker')
+            self.assertEqual(answer['requestId'], raw)
+            self.assertEqual(answer['decision'], 'reviewed')
+            self.assertEqual(answer['rationale'], 'Retained historical rationale.')
+            self.assertEqual(self.call('delivery', raw + ':notice'), before)
+            self.assertIsNone(self.delivery_or_none(enotice(ident, 'sibling', 'explicit')))
+        self.assertEqual([row['requestId'] for row in self.evaluations(ident)
+                          if row['trigger'] == 'explicit'], [raw])
+
+    def test_evaluation_verbs_refuse_missing_arguments(self):
+        for verb, args in (('request-evaluation', ['record', 'session', 'worker']),
+                           ('decide-evaluation', ['request', 'worker', 'reviewed'])):
+            with self.subTest(verb=verb):
+                refused = self.call(verb, *args, success=False)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn('Legacy commands: baton2 DATABASE COMMAND ARGS', refused.stderr)
+                self.assertIn('request-evaluation RECORD_ID session|group DESTINATION REQUESTER', refused.stderr)
+                self.assertIn('decide-evaluation REQUEST_ID DECIDER DECISION RATIONALE', refused.stderr)
+
     def test_authored_request_opens_on_record_v1(self):
         answer = self.record(node('grand', 'ev-q1', 'question'))
         self.assertEqual(answer['evaluations'], [{

@@ -291,6 +291,24 @@ const TOOLS = [
     }, required: ['id', 'source', 'relation', 'target'], additionalProperties: false },
   },
   {
+    name: 'baton2_knowledge_request_evaluation',
+    description: 'Request evaluation of a stored knowledge-v1 node or edge by a session or Ensemble. The attached session is the requester. Returns the retained request and delivers its destination notice through ordinary coordination.',
+    inputSchema: { type: 'object', properties: {
+      recordId: { type: 'string', description: 'Knowledge-v1 node or edge ID' },
+      destinationKind: { type: 'string', enum: ['session', 'group'], description: 'Default: session' },
+      destination: { type: 'string', description: 'Destination session or Ensemble ID' },
+    }, required: ['recordId', 'destination'], additionalProperties: false },
+  },
+  {
+    name: 'baton2_knowledge_decide_evaluation',
+    description: 'Record an authored decision and complete rationale on an evaluation request as the attached session. The decider must be the destination session or destination Ensemble owner. The latest disposition is retained as review content.',
+    inputSchema: { type: 'object', properties: {
+      requestId: { type: 'string', description: 'Retained evaluation request ID' },
+      decision: { type: 'string', description: 'Authored disposition' },
+      rationale: { type: 'string', description: 'Complete authored rationale' },
+    }, required: ['requestId', 'decision', 'rationale'], additionalProperties: false },
+  },
+  {
     name: 'baton2_knowledge_promote',
     description: 'Promote a finding from its recorded source into a session or Ensemble as the attached destination owner.',
     inputSchema: { type: 'object', properties: {
@@ -853,6 +871,13 @@ function handleToolCall(msg) {
         break;
       case 'baton2_knowledge_relate_v1':
         result = coord('relate-v1', JSON.stringify(args.edge));
+        break;
+      case 'baton2_knowledge_request_evaluation':
+        result = coord('request-evaluation', args.recordId, args.destinationKind ?? 'session',
+          args.destination, sessionId);
+        break;
+      case 'baton2_knowledge_decide_evaluation':
+        result = coord('decide-evaluation', args.requestId, sessionId, args.decision, args.rationale);
         break;
       case 'baton2_knowledge_promote':
         result = args.sourceKind === undefined && args.destinationKind === undefined
