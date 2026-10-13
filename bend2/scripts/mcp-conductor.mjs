@@ -209,7 +209,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_knowledge',
-    description: 'Discover finding metadata or read an exact finding and its complete evidence as the attached session. Index rows carry literal detailRead argv, and retained-message metadata carries literal deliveryRead argv.',
+    description: 'Discover finding metadata or read an exact finding and its complete evidence as the attached session. Index rows carry literal detailRead argv, and retained-message metadata carries literal deliveryRead argv. Versioned knowledge-v1 nodes and edges read back with their complete payloads, authored provenance and schemaVersion 1; legacy rows keep their original labels with legacy provenance.',
     inputSchema: { type: 'object', properties: {
       scope: { type: 'string', description: 'universal, worker, group, or all (the default discovery view)' },
       subject: { type: 'string', description: 'Worker or Ensemble ID; universal can name its Principal Conductor' },
@@ -252,7 +252,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_knowledge_record',
-    description: 'Record typed evidence, findings, hypotheses, experiments, decisions or principles with cited sources and limits. Optional links commit authored causal relationships with the record in one transaction. A committed record notifies the immediate parent.',
+    description: 'Legacy compatibility: record typed evidence, findings, hypotheses, experiments, decisions or principles with cited sources and limits. Optional links commit authored causal relationships with the record in one transaction. A committed record notifies the immediate parent. New generation uses baton2_knowledge_record_v1 with the closed knowledge-v1 kinds.',
     inputSchema: { type: 'object', properties: {
       id: { type: 'string' }, claim: { type: 'string' },
       kind: { type: 'string', description: 'Authored item type; omitted means finding. Types are free-form.' },
@@ -267,8 +267,22 @@ const TOOLS = [
     }, required: ['id', 'claim', 'evidence', 'limits'], additionalProperties: false },
   },
   {
+    name: 'baton2_knowledge_record_v1',
+    description: 'Record one knowledge-v1 node from its JSON payload object with id, author, kind, statement, context, evidence, limits, uncertainty and typed details. Refuses unknown kinds, malformed shapes and conflicting IDs.',
+    inputSchema: { type: 'object', properties: {
+      node: { type: 'object', description: 'Knowledge-v1 node payload' },
+    }, required: ['node'], additionalProperties: false },
+  },
+  {
+    name: 'baton2_knowledge_relate_v1',
+    description: 'Record one knowledge-v1 edge from its JSON payload object with id, kind, source, target, basis and rationale. Refuses unknown kinds, malformed shapes, unresolvable references and conflicting IDs.',
+    inputSchema: { type: 'object', properties: {
+      edge: { type: 'object', description: 'Knowledge-v1 edge payload' },
+    }, required: ['edge'], additionalProperties: false },
+  },
+  {
     name: 'baton2_knowledge_relate',
-    description: 'Connect two knowledge or evidence references with an authored relationship. The direction is source relation target, such as a correction Supersedes an earlier finding.',
+    description: 'Legacy compatibility: connect two knowledge or evidence references with an authored relationship. The direction is source relation target, such as a correction Supersedes an earlier finding. New generation uses baton2_knowledge_relate_v1 with the closed knowledge-v1 kinds.',
     inputSchema: { type: 'object', properties: {
       id: { type: 'string' },
       source: { type: 'string', description: 'Reference such as finding:ID, message:ID or an external source' },
@@ -833,6 +847,12 @@ function handleToolCall(msg) {
         break;
       case 'baton2_knowledge_relate':
         result = coord('relate', args.id, sessionId, args.source, args.relation, args.target);
+        break;
+      case 'baton2_knowledge_record_v1':
+        result = coord('record-v1', JSON.stringify(args.node));
+        break;
+      case 'baton2_knowledge_relate_v1':
+        result = coord('relate-v1', JSON.stringify(args.edge));
         break;
       case 'baton2_knowledge_promote':
         result = args.sourceKind === undefined && args.destinationKind === undefined

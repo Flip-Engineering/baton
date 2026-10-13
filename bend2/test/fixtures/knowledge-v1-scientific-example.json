@@ -10,9 +10,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -43,9 +42,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -88,9 +86,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -133,9 +130,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -167,9 +163,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -231,9 +226,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -255,9 +249,8 @@
       "uncertainty": "One illustrative paired measurement; sampling spread is not specified.",
       "details": {
         "subject": {
-          "kind": "entity",
-          "uri": "urn:example:exposed-reach",
-          "label": "Illustrative exposed stream reach"
+          "kind": "artifact",
+          "uri": "urn:example:exposed-reach"
         },
         "property": "Paired midday water-temperature difference",
         "procedure": "Subtract the calibrated shaded-reach reading from the exposed-reach reading.",
@@ -278,9 +271,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -341,9 +333,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -391,9 +382,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -438,9 +428,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -485,9 +474,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -528,9 +516,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -571,9 +558,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -618,9 +604,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
@@ -661,9 +646,8 @@
         "scope": "Illustrative stream reaches during one summer field campaign. All records are fictional schema examples.",
         "subjects": [
           {
-            "kind": "entity",
-            "uri": "urn:example:stream-reaches",
-            "label": "Illustrative stream reaches"
+            "kind": "artifact",
+            "uri": "urn:example:stream-reaches"
           }
         ],
         "conditions": [
