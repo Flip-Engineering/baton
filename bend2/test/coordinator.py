@@ -1228,7 +1228,9 @@ class Coordinator(unittest.TestCase):
         stdout = ''.join(captured)
         stderr = serve.stderr.read()
         self.assertNotEqual(serve.returncode, 0, stdout + stderr)
-        self.assertIn('Refused session ' + second + ' lock acquisition', stderr,
+        self.assertIn('Refused session ' + second + ' (serve-refused ' + second +
+                      ' claude-code:', stderr, stdout + stderr)
+        self.assertIn(') lock acquisition failed (', stderr,
                       stdout + stderr)
         self.assertIn('Is a directory', stderr, stdout + stderr)
 
