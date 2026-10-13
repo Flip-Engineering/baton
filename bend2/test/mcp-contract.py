@@ -85,17 +85,17 @@ class McpContract(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
         return p
 
-    def mcp(self, *requests):
+    def mcp(self, *requests, session='root'):
         """Run one adapter session over stdio and return its replies."""
         result = subprocess.run(
-            ['node', str(MCP_SCRIPT), str(self.db), str(EXE), '--session', 'root'],
+            ['node', str(MCP_SCRIPT), str(self.db), str(EXE), '--session', session],
             input=''.join(json.dumps(row) + '\n' for row in requests),
             text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
 
-    def tool(self, name, arguments=None):
+    def tool(self, name, arguments=None, *, session='root'):
         """Call one tool over stdio and return its wire result."""
         replies = self.mcp(
             {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
@@ -103,6 +103,7 @@ class McpContract(unittest.TestCase):
                         'clientInfo': {'name': 'mcp-contract', 'version': '0'}}},
             {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
              'params': {'name': name, 'arguments': arguments or {}}},
+            session=session,
         )
         self.assertEqual([row['id'] for row in replies], [1, 2])
         self.assertNotIn('error', replies[1], replies[1])
@@ -128,6 +129,80 @@ class McpContract(unittest.TestCase):
         result = self.tool('baton2_player', {'player': 'w1'})
         self.assertFalse(result.get('isError', False))
         self.assertEqual(json.loads(result['content'][0]['text']), json.loads(native))
+
+    def evaluation_record(self, ident):
+        payload = {'id': ident, 'author': 'w1', 'kind': 'question',
+                   'statement': 'Review this scientific question.',
+                   'context': {'scope': 'MCP evaluation fixture', 'subjects': [],
+                               'conditions': [], 'assumptions': []},
+                   'evidence': [], 'limits': 'One fixture', 'uncertainty': '',
+                   'details': {'topic': 'review', 'openQuestions': []}}
+        self.coord('record-v1', json.dumps(payload))
+
+    def test_evaluation_request_decision_and_replay_match_cli(self):
+        ident = "MCP-review's: λ"
+        self.evaluation_record(ident)
+        args = {'recordId': ident, 'destination': 'w1'}
+        result = self.tool('baton2_knowledge_request_evaluation', args)
+        self.assertFalse(result.get('isError', False), result)
+        answer = json.loads(result['content'][0]['text'])
+        self.assertEqual(answer, json.loads(
+            self.coord('request-evaluation', ident, 'session', 'w1', 'root').stdout))
+        self.assertEqual((answer['recordId'], answer['destinationKind'],
+                          answer['destination'], answer['requestedBy'], answer['trigger']),
+                         (ident, 'session', 'w1', 'root', 'explicit'))
+        nid = answer['requestId'] + ':eval-notice'
+        notice = json.loads(self.coord('delivery', nid).stdout)
+        self.assertEqual((notice['sender'], notice['recipient']), ('root', 'w1'))
+        self.assertEqual(json.loads(notice['body'])['evaluationRequest'], answer['requestId'])
+        self.coord('ack', nid, 'w1', 'First MCP review receipt.')
+        before = json.loads(self.coord('delivery', nid).stdout)
+        decision = {'requestId': answer['requestId'], 'decision': 'retain alternatives',
+                    'rationale': "Complete reviewer’s λ\n" + 'Evidence and alternatives.\n' * 1000}
+        unauthorized = self.tool('baton2_knowledge_decide_evaluation', decision)
+        self.assertTrue(unauthorized['isError'])
+        self.assertIn('exit code: 1', unauthorized['content'][0]['text'])
+        result = self.tool('baton2_knowledge_decide_evaluation', decision, session='w1')
+        self.assertFalse(result.get('isError', False), result)
+        decided = json.loads(result['content'][0]['text'])
+        self.assertEqual(decided, {**answer, 'decision': decision['decision'],
+                                  'rationale': decision['rationale'], 'decidedBy': 'w1'})
+        self.assertEqual(decided, json.loads(self.coord('decide-evaluation',
+            answer['requestId'], 'w1', decision['decision'], decision['rationale']).stdout))
+        replay = self.tool('baton2_knowledge_request_evaluation', args)
+        self.assertEqual(json.loads(replay['content'][0]['text']), decided)
+        self.assertEqual(json.loads(self.coord('delivery', nid).stdout), before)
+        complete = self.tool('baton2_knowledge', {'id': ident})
+        row = json.loads(complete['content'][0]['text'])[0]
+        self.assertEqual(row['evaluations'][-1], {
+            key: value for key, value in decided.items() if key not in ('recordTable', 'recordId')
+        })
+
+    def test_group_evaluation_decision_requires_attached_owner(self):
+        self.evaluation_record('MCP-group-review')
+        self.coord('ensemble', 'MCP-review-group', 'root', 'tight')
+        result = self.tool('baton2_knowledge_request_evaluation',
+            {'recordId': 'MCP-group-review', 'destinationKind': 'group',
+             'destination': 'MCP-review-group'}, session='w1')
+        self.assertFalse(result.get('isError', False), result)
+        answer = json.loads(result['content'][0]['text'])
+        self.assertEqual(answer['requestedBy'], 'w1')
+        notice = json.loads(self.coord('delivery', answer['requestId'] + ':eval-notice').stdout)
+        self.assertEqual(notice['recipient'], 'root')
+        decision = {'requestId': answer['requestId'], 'decision': 'reviewed λ',
+                    'rationale': 'Owner rationale with original alternatives.'}
+        refused = self.tool('baton2_knowledge_decide_evaluation', decision, session='w1')
+        self.assertTrue(refused['isError'])
+        decided = self.tool('baton2_knowledge_decide_evaluation', decision)
+        self.assertFalse(decided.get('isError', False), decided)
+        self.assertEqual(json.loads(decided['content'][0]['text'])['decidedBy'], 'root')
+        native = self.coord('request-evaluation', 'missing-review-record',
+                            'session', 'root', 'root', ok=False)
+        refused = self.tool('baton2_knowledge_request_evaluation',
+                            {'recordId': 'missing-review-record', 'destination': 'root'})
+        self.assertTrue(refused['isError'])
+        self.assertIn('eval-unknown-record', refused['content'][0]['text'])
+        self.assertIn(native.stderr.strip(), refused['content'][0]['text'])
 
     def test_relationship_discovery_returns_message_and_external_links(self):
         external = json.loads(self.coord('relate', 'external-link', 'root',
