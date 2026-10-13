@@ -446,6 +446,11 @@ def refusal_route(+session: String, +harness: String, turn: Bool) -> String:
 def refusal_text(+session: String, +harness: String) -> String:
   refusal_route(session, harness, Bool.or(String.eq(harness, "muse"), String.eq(harness, "claude-code")))
 
+def append_all_failures(first: List<String>, second: List<String>) -> List<String>:
+  match first:
+    case Nil{}: second
+    case item <> rest: Con{item,append_all_failures(rest,second)}
+
 def refusal_blocks(pairs: List<(String & String)>, refused: List<Blocked>) -> List<Blocked>:
   match pairs:
     case Nil{}: refused
@@ -478,7 +483,7 @@ def refuse_loop(+canonical: String, pairs: List<(String & String)>) -> IO(List<S
               release_failures = append_write_failure(diagnostic_failures,"Refused session " ++ session ++ " (" ++ refusal_text(session,harness) ++ ") lock release",released)
               IO.pure(List<String>,release_failures)
 
-def refuse_each(+db: String, pairs: List<(String & String)>, refused: List<Blocked>) -> IO(List<Blocked> & List<String>):
+def refuse_each(+db: String, +pairs: List<(String & String)>, refused: List<Blocked>) -> IO(List<Blocked> & List<String>):
   do IO<List<Blocked> & List<String>>:
     canonical : String <- IO.try(String, Lock.SessionLock.canonical(db))
     failures : List<String> <- refuse_loop(canonical, pairs)
@@ -588,11 +593,6 @@ def notice_event_failed(+cause: String, failures: List<String>) -> IO(List<Strin
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Coordinator " ++ cause ++ "\n"))
       recorded = append_failure(failures,"Coordinator notice",1,cause)
       IO.pure(List<String>,append_write_failure(recorded,"Coordinator notice diagnostic write",logged))
-
-def append_all_failures(first: List<String>, second: List<String>) -> List<String>:
-  match first:
-    case Nil{}: second
-    case item <> rest: Con{item,append_all_failures(rest,second)}
 
 def joined_event_failed(inner: Result<&1,&1,U32 & String,Event>) -> IO(List<String>):
   match inner:
