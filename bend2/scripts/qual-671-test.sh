@@ -1,5 +1,6 @@
 #!/bin/sh
-# 671 qualification test wrapper (corrected per Root F3/F4; source-only, unexecuted).
+# 671 qualification test wrapper (corrected per Root F3/F4 and remaining
+# limits L1/L3; source-only, unexecuted).
 #
 # Additive scope: issue #671 headless-input qualification only. This file is
 # not product code and changes no coordinator behavior. It supersedes (without
@@ -52,11 +53,16 @@ actual_root=$(sha256sum bend2/test/muse-root.py) || fail "cannot hash muse-root.
 actual_msg=$(sha256sum bend2/test/messaging.py) || fail "cannot hash messaging.py" 6
 actual_accept=$(sha256sum bend2/test/accept-receive-recovery.py) || fail "cannot hash accept-receive-recovery.py" 6
 printf '%s\n%s\n%s\n%s\n%s\n' "$actual_bin" "$actual_cont" "$actual_root" "$actual_msg" "$actual_accept" > "$Q/$R-pins.sha" || fail "cannot write $R-pins.sha" 5
-check_pin() {
+require_sha64() {
   case "$1" in
-    "$2"*) ;;
-    *) fail "pin mismatch for $3: $1" 6 ;;
+    *[!0-9a-f]*|"") fail "expected value for $2 is not lowercase hex" 6 ;;
   esac
+  [ "${#1}" -eq 64 ] || fail "expected value for $2 is not 64 characters" 6
+}
+check_pin() {
+  require_sha64 "$2" "$3"
+  digest=${1%% *}
+  [ "$digest" = "$2" ] || fail "pin mismatch for $3: $1" 6
 }
 check_pin "$actual_bin" "$QUAL_EXPECTED_BIN_SHA" ".scratch/bend2/baton2"
 check_pin "$actual_cont" "$QUAL_EXPECTED_CONT_SHA" "muse-continuation.py"
@@ -67,7 +73,13 @@ run_suite() {
   name=$1
   shift
   printf '%s\n' "$*" > "$Q/$R-$name.argv" || fail "cannot write $R-$name.argv" 5
-  "$@" > "$Q/$R-$name.stdout" 2> "$Q/$R-$name.stderr"
+  # Control errors are explicit and never child results: if either stream
+  # cannot be opened the suite is not launched, no status is recorded for
+  # it, and later suites do not run. An actually launched nonzero suite
+  # still continues the later suites with aggregate failure below.
+  : > "$Q/$R-$name.stdout" || fail "cannot open $R-$name.stdout" 7
+  : > "$Q/$R-$name.stderr" || fail "cannot open $R-$name.stderr" 7
+  "$@" >> "$Q/$R-$name.stdout" 2>> "$Q/$R-$name.stderr"
   status=$?
   printf '%s\n' "$status" > "$Q/$R-$name.status" || fail "cannot write $R-$name.status" 5
   return "$status"

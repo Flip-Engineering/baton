@@ -1,5 +1,6 @@
 #!/bin/sh
-# 671 qualification build wrapper (corrected per Root F2/F4; source-only, unexecuted).
+# 671 qualification build wrapper (corrected per Root F2/F4 and remaining
+# limits L1/L3; source-only, unexecuted).
 #
 # Additive scope: issue #671 headless-input qualification only. This file is
 # not product code and changes no coordinator behavior. It supersedes (without
@@ -49,16 +50,27 @@ sha256sum "$BEND" > "$Q/$R-tool.sha" || fail "cannot write $R-tool.sha" 5
 actual_receive=$(sha256sum bend2/src/coordinator/receive.bend) || fail "cannot hash receive.bend" 5
 actual_fixture=$(sha256sum bend2/test/muse-continuation.py) || fail "cannot hash muse-continuation.py" 5
 printf '%s\n%s\n' "$actual_receive" "$actual_fixture" > "$Q/$R-source.sha" || fail "cannot write $R-source.sha" 5
-case "$actual_receive" in
-  "$QUAL_EXPECTED_RECEIVE_SHA"*) ;;
-  *) fail "receive.bend pin mismatch: $actual_receive" 6 ;;
-esac
-case "$actual_fixture" in
-  "$QUAL_EXPECTED_FIXTURE_SHA"*) ;;
-  *) fail "muse-continuation.py pin mismatch: $actual_fixture" 6 ;;
-esac
+require_sha64() {
+  case "$1" in
+    *[!0-9a-f]*|"") fail "expected value for $2 is not lowercase hex" 6 ;;
+  esac
+  [ "${#1}" -eq 64 ] || fail "expected value for $2 is not 64 characters" 6
+}
+check_pin() {
+  require_sha64 "$2" "$3"
+  digest=${1%% *}
+  [ "$digest" = "$2" ] || fail "pin mismatch for $3: $1" 6
+}
+check_pin "$actual_receive" "$QUAL_EXPECTED_RECEIVE_SHA" "bend2/src/coordinator/receive.bend"
+check_pin "$actual_fixture" "$QUAL_EXPECTED_FIXTURE_SHA" "bend2/test/muse-continuation.py"
 printf '%s\n' "sh bend2/scripts/build-native.sh" > "$Q/$R.argv" || fail "cannot write $R.argv" 5
-sh bend2/scripts/build-native.sh > "$Q/$R.stdout" 2> "$Q/$R.stderr"
+# Control errors are explicit and never child results: if either stream
+# cannot be opened the child is not launched, no child status is recorded,
+# and nothing later runs. An actually launched nonzero child keeps its own
+# status below.
+: > "$Q/$R.stdout" || fail "cannot open $R.stdout" 7
+: > "$Q/$R.stderr" || fail "cannot open $R.stderr" 7
+sh bend2/scripts/build-native.sh >> "$Q/$R.stdout" 2>> "$Q/$R.stderr"
 status=$?
 printf '%s\n' "$status" > "$Q/$R.status" || fail "cannot write $R.status" 5
 if [ "$status" -eq 0 ]; then
