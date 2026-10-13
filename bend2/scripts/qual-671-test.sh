@@ -77,14 +77,18 @@ run_suite() {
   name=$1
   shift
   printf '%s\n' "$*" > "$Q/$R-$name.argv" || fail "cannot write $R-$name.argv" 5
-  # Control errors are explicit and never child results: if either stream
-  # cannot be opened the suite is not launched, no status is recorded for
-  # it, and later suites do not run. An actually launched nonzero suite
-  # still continues the later suites with aggregate failure below.
-  : > "$Q/$R-$name.stdout" || fail "cannot open $R-$name.stdout" 7
-  : > "$Q/$R-$name.stderr" || fail "cannot open $R-$name.stderr" 7
-  "$@" >> "$Q/$R-$name.stdout" 2>> "$Q/$R-$name.stderr"
+  # Control errors are explicit and never child results: both output
+  # descriptors are opened once here and retained for the child. An open
+  # failure launches nothing, records no child status, and stops later
+  # suites. A close failure after launch likewise records no status. Only
+  # a launched child gets a recorded status, and its nonzero status still
+  # continues the later suites with aggregate failure below.
+  exec 3> "$Q/$R-$name.stdout" || fail "cannot open $R-$name.stdout" 7
+  exec 4> "$Q/$R-$name.stderr" || fail "cannot open $R-$name.stderr" 7
+  "$@" >&3 2>&4
   status=$?
+  exec 3>&- || fail "cannot close $R-$name.stdout" 7
+  exec 4>&- || fail "cannot close $R-$name.stderr" 7
   printf '%s\n' "$status" > "$Q/$R-$name.status" || fail "cannot write $R-$name.status" 5
   return "$status"
 }

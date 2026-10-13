@@ -64,14 +64,17 @@ check_pin() {
 check_pin "$actual_receive" "$QUAL_EXPECTED_RECEIVE_SHA" "bend2/src/coordinator/receive.bend"
 check_pin "$actual_fixture" "$QUAL_EXPECTED_FIXTURE_SHA" "bend2/test/muse-continuation.py"
 printf '%s\n' "sh bend2/scripts/build-native.sh" > "$Q/$R.argv" || fail "cannot write $R.argv" 5
-# Control errors are explicit and never child results: if either stream
-# cannot be opened the child is not launched, no child status is recorded,
-# and nothing later runs. An actually launched nonzero child keeps its own
-# status below.
-: > "$Q/$R.stdout" || fail "cannot open $R.stdout" 7
-: > "$Q/$R.stderr" || fail "cannot open $R.stderr" 7
-sh bend2/scripts/build-native.sh >> "$Q/$R.stdout" 2>> "$Q/$R.stderr"
+# Control errors are explicit and never child results: both output
+# descriptors are opened once here and retained for the child. An open
+# failure launches nothing, records no child status, and stops everything.
+# A close failure after launch likewise records no status. Only a launched
+# child gets a recorded status below.
+exec 3> "$Q/$R.stdout" || fail "cannot open $R.stdout" 7
+exec 4> "$Q/$R.stderr" || fail "cannot open $R.stderr" 7
+sh bend2/scripts/build-native.sh >&3 2>&4
 status=$?
+exec 3>&- || fail "cannot close $R.stdout" 7
+exec 4>&- || fail "cannot close $R.stderr" 7
 printf '%s\n' "$status" > "$Q/$R.status" || fail "cannot write $R.status" 5
 if [ "$status" -eq 0 ]; then
   sha256sum .scratch/bend2/baton2 .scratch/bend2/baton2.c > "$Q/$R-output.sha" || fail "cannot write $R-output.sha" 5
