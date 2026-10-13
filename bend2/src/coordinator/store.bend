@@ -26,6 +26,7 @@ def naming_refused(+saved: String) -> Bool:
 
 def refused(+saved: String) -> Bool:
   Bool.or(naming_refused(saved),
+    Bool.or(Tx.starts_with(saved,"{\"error\":\"turn-boundary-conflict\""),
     Bool.or(Tx.starts_with(saved,"{\"error\":\"task-continuation-retired\""),
     Bool.or(Tx.starts_with(saved,"{\"error\":\"player-assignment-conflict\""),
       Bool.or(Tx.starts_with(saved,"{\"error\":\"message-route-denied\""),
@@ -34,7 +35,7 @@ def refused(+saved: String) -> Bool:
             Bool.or(Tx.starts_with(saved,"{\"error\":\"finding-id-conflict\""),
               Bool.or(Tx.starts_with(saved,"{\"error\":\"knowledge-notice-conflict\""),
                 Bool.or(Tx.starts_with(saved,"{\"error\":\"promotion-id-conflict\""),
-                  Tx.starts_with(saved,"{\"error\":\"promotion-notice-conflict\""))))))))))
+                  Tx.starts_with(saved,"{\"error\":\"promotion-notice-conflict\"")))))))))))
 
 # Change-publication contract for the coordinator queue. The projection
 # installer runs before the writer's own transaction begins; the committed

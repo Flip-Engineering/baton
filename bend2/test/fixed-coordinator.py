@@ -96,7 +96,8 @@ class FixedCoordinator(unittest.TestCase):
             'row=subprocess.run([exe,db,"delivery",ident],capture_output=True,text=True,check=True)\n' +
             'with pathlib.Path(received).open("a") as out: out.write(row.stdout.strip()+"\\n")\n' +
             'if ident.startswith("codex-managed:"):\n' +
-            '    subprocess.run([exe,db,"ack",ident,"root","The coordinator reviewed the complete managed turn."],check=True,capture_output=True,text=True)\n')
+            '    recipient=json.loads(row.stdout)["recipient"]\n' +
+            '    subprocess.run([exe,db,"ack",ident,recipient,"The coordinator reviewed the complete managed turn."],check=True,capture_output=True,text=True)\n')
         parent_handler.chmod(0o755)
         self.coord('connect', 'root', '', json.dumps([str(parent_handler)]))
         self.coord('connect', 'operator', '', json.dumps([str(parent_handler)]))
@@ -1005,6 +1006,35 @@ finally:
         self.eventually(lambda: events('codexInboxReleased'), 'The confirmed App worker did not settle.')
         self.assertFalse(self.coord('session', 'w1')['taskCompletion']['open'])
         self.assertEqual(self.inbox('w1'), [])
+        self.shutdown()
+
+    def test_managed_attach_reconciles_a_completed_turn_without_a_new_event(self):
+        self.recruit('w1', 'codex')
+        self.managed_app_proxy()
+        terminal = {'id': 'app-before-attach', 'status': 'completed', 'error': None,
+                    'items': [{'type': 'agentMessage', 'text': 'The earlier turn is complete; the task remains open.'}]}
+        (self.directory / 'managed-app.json').write_text(json.dumps({
+            'status': 'idle', 'turn': terminal['id'], 'number': 0, 'terminal': terminal}))
+        self.queue('w1-app', {'controlReady': True})
+        self.coord('connect', 'w1', 'native-w1', json.dumps([
+            'node', str(ROOT / 'bend2/scripts/codex-inbox-wake.mjs'), '--session',
+            str(EXE), str(self.db), 'w1', 'native-w1']))
+        self.dispatch('managed-prior-task', 'w1', 'Continue the original assignment.')
+        self.start_owner()
+        self.start_serve()
+        self.stream_for('w1-app')
+        report_id = 'codex-managed:w1:app-before-attach'
+        self.eventually(lambda: (row := self.coord('turn-boundary', report_id)) and
+                        isinstance(row, dict) and row['notificationAttempts'],
+                        'the retained completed turn had no notification attempt')
+        boundary = self.coord('turn-boundary', report_id)
+        self.assertEqual(boundary['event']['codexTurn'], terminal)
+        self.assertEqual(boundary['snapshot']['native'], 'native-w1')
+        self.eventually(lambda: (row := self.coord('turn-boundary', report_id)) and
+                        isinstance(row, dict) and row['receipt'],
+                        'the parent did not handle the retained completed turn')
+        self.assertTrue(self.coord('session', 'w1')['taskCompletion']['open'])
+        self.coord('stop', 'w1', 'managed-recovery-stop', 'Retain the original assignment.')
         self.shutdown()
 
     def test_11_owner_drain_leaves_no_duplicate_serve_admission(self):

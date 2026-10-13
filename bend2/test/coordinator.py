@@ -128,7 +128,7 @@ class Coordinator(unittest.TestCase):
         progress = {'type': 'system', 'subtype': 'init', 'session_id': 'native-question'}
         self.assertIsNone(self.observe('askq-1', 'worker', json.dumps(progress))['reportId'])
         conflict = self.observe('askq-1', 'worker', json.dumps({'type': 'result', 'result': 'Different output.'}), success=False)
-        self.assertIn('message-id-conflict', conflict.stderr)
+        self.assertIn('turn-boundary-conflict', conflict.stderr)
         self.assertNotIn(text, conflict.stderr)
         self.assertEqual(self.call('turns', 'worker'), [])
         self.assertEqual(self.call('delivery', 'askq-1')['body'], text)
@@ -451,25 +451,37 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.call('delivery', ident)['body'], event['result'])
         self.assertEqual(self.call('inbox', 'operator'), [])
 
-    def test_parentless_player_keeps_identity_without_operator_report(self):
+    def test_parentless_player_retains_an_unrouted_boundary(self):
         self.operator()
         self.call('attach', 'bare', 'codex', '', '')
         event = {'type': 'result', 'session_id': 'bare-native', 'result': 'Bare result.', 'is_error': False}
-        self.assertIsNone(self.observe('bare-result', 'bare', json.dumps(event))['reportId'])
+        self.assertEqual(self.observe('bare-result', 'bare', json.dumps(event))['reportId'], 'bare-result')
         self.assertEqual(self.call('session', 'bare')['native'], 'bare-native')
-        self.assertEqual(self.call('turns', 'bare'), [])
+        boundary = self.call('turn-boundary', 'bare-result')
+        self.assertIsNone(boundary['snapshot']['recipient'])
+        self.assertEqual(boundary['snapshot']['routeStatus'], 'missing-recipient')
+        self.assertEqual(boundary['event'], event)
+        self.assertEqual(self.call('inbox', 'bare'), [])
+        self.assertFalse(any(row['id'] == 'bare-result' for row in self.call('pending')))
+        self.assertIn('turn-boundary-conflict', self.call('ack', 'bare-result', 'bare', 'not handled', success=False).stderr)
+        self.assertEqual(self.call('notify-turn', 'bare-result', success=False).returncode, 2)
+        self.assertEqual(self.call('turn-boundary', 'bare-result')['notificationAttempts'][-1]['stage'],
+                         'missing-recipient:refused')
         self.assertEqual(self.call('inbox', 'operator'), [])
         self.call('report', 'bare-manual', 'bare', 'No upstream recipient.', success=False)
         self.assertEqual(self.call('inbox', 'operator'), [])
 
-    def test_principal_reporting_requires_explicit_registered_operator_role(self):
+    def test_principal_unrouted_boundary_keeps_its_original_route_state(self):
         event = json.dumps({'type': 'result', 'result': 'Principal result.', 'is_error': False})
-        self.assertIsNone(self.observe('without-operator', 'root', event)['reportId'])
+        self.assertEqual(self.observe('without-operator', 'root', event)['reportId'], 'without-operator')
         self.operator(role=False)
-        self.assertIsNone(self.observe('without-operator-role', 'root', event)['reportId'])
-        self.assertEqual(self.call('turns', 'root'), [])
+        self.assertEqual(self.observe('without-operator-role', 'root', event)['reportId'], 'without-operator-role')
+        sealed = self.call('turn-boundary', 'without-operator')
+        self.assertEqual(sealed['snapshot']['routeStatus'], 'missing-recipient')
         self.assertEqual(self.call('inbox', 'operator'), [])
         self.call('role', 'operator', 'operator')
+        self.assertEqual(self.observe('without-operator', 'root', event)['reportId'], 'without-operator')
+        self.assertEqual(self.call('turn-boundary', 'without-operator')['snapshot'], sealed['snapshot'])
         self.assertEqual(self.observe('with-operator-role', 'root', event)['reportId'], 'with-operator-role')
         self.assertEqual(self.call('delivery', 'with-operator-role')['recipient'], 'operator')
 
@@ -533,7 +545,7 @@ class Coordinator(unittest.TestCase):
         sealed = self.call('turn-boundary', 'bound-report')
         self.assertEqual(sealed['snapshot']['native'], 'native-A')
         conflict = self.observe('bound-report', 'worker', second, success=False)
-        self.assertIn('message-id-conflict', conflict.stderr + conflict.stdout)
+        self.assertIn('turn-boundary-conflict', conflict.stderr + conflict.stdout)
         retained = self.call('turn-boundary', 'bound-report')
         self.assertEqual(retained['snapshot'], sealed['snapshot'])
         self.assertEqual(retained['event'], sealed['event'])
@@ -558,7 +570,7 @@ class Coordinator(unittest.TestCase):
         self.call('role', 'operator', 'player')
         notified = self.call('notify-turn', 'principal-bound-report')
         self.assertEqual(notified['snapshot']['recipient'], 'operator')
-        self.assertEqual(notified['notificationAttempts'][-1]['stage'], 'endpoint-admitted')
+        self.assertEqual(notified['notificationAttempts'][-1]['stage'], 'delivery-returned')
         self.assertIsNone(notified['receipt'])
 
     def test_authored_operation_evidence_is_captured_without_claiming_its_result(self):
@@ -586,7 +598,7 @@ class Coordinator(unittest.TestCase):
         first = self.call('notify-turn', 'retry-report', success=False)
         self.assertTrue(first.stderr.strip())
         sealed = self.call('turn-boundary', 'retry-report')
-        self.assertEqual(sealed['notificationAttempts'][-1]['stage'], 'refused')
+        self.assertEqual(sealed['notificationAttempts'][-1]['stage'], 'delivery-returned:refused')
         self.observe('other-report', 'worker', json.dumps({'type': 'result', 'result': 'Separate result.'}))
         self.call('notify-turn', 'other-report', success=False)
         calls = install_public_queue_codex(self, self.temp.name)
@@ -595,7 +607,7 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(replayed['snapshot'], sealed['snapshot'])
         self.assertEqual(replayed['event'], sealed['event'])
         self.assertIsNone(replayed['receipt'])
-        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'codex-queue-admitted')
+        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'delivery-returned')
         self.assertIn('retry-report', calls.read_text())
 
     def test_occupied_stopped_handoff_id_cannot_suppress_the_original_report(self):
@@ -614,6 +626,37 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'handoff-id-conflict')
         self.assertIsNone(boundary['receipt'])
         self.assertEqual(self.call('delivery', occupied_id)['body'], 'Unrelated retained message.')
+
+    def test_structured_wrong_upstream_handoff_cannot_suppress_the_report(self):
+        self.operator()
+        self.player('associate', parent='root')
+        self.call('role', 'associate', 'associate-conductor')
+        self.player('child', parent='associate')
+        report_id = 'structured-child-report'
+        occupied_id = 'stopped-input:' + report_id.encode().hex()
+        report_body = 'The original child result.'
+        document = {'type': 'stopped-recipient-input', 'recipient': 'associate',
+                    'upstream': 'child', 'stopId': 'associate-stop',
+                    'originalMessage': report_id, 'originalSender': 'child',
+                    'originalKind': 'report', 'originalBody': report_body,
+                    'retainedWorkSession': 'child'}
+        self.call('message', occupied_id, 'associate', 'child', 'report', json.dumps(document))
+        self.call('ack', occupied_id, 'child', 'The child handled the unrelated row.')
+        self.call('stop', 'associate', 'associate-stop', 'Retain the actual child report.')
+        self.observe(report_id, 'child', json.dumps({'type': 'result', 'result': report_body}))
+        refused = self.call('notify-turn', report_id, success=False)
+        self.assertIn('Stopped handoff ID conflicts', refused.stderr)
+        boundary = self.call('turn-boundary', report_id)
+        self.assertEqual(boundary['snapshot']['recipient'], 'associate')
+        self.assertIsNone(boundary['receipt'])
+        self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'handoff-id-conflict')
+
+    def test_invalid_public_observation_preserves_session_and_report_state(self):
+        before = self.call('session', 'worker')
+        refused = self.observe('invalid-frame', 'worker', '{"type":', success=False)
+        self.assertIn('turn-boundary-conflict', refused.stderr + refused.stdout)
+        self.assertEqual(self.call('session', 'worker'), before)
+        self.assertEqual(self.call('turns', 'worker'), [])
 
     def test_player_connection_retains_parentage_and_requested_route(self):
         self.call('message', 'guide-1', 'root', 'worker', 'guide', 'Continue.')

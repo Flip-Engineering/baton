@@ -278,7 +278,7 @@ async function openInbox(executable, database, session, threadId) {
         '\nRead all owed input with baton2 DATABASE inbox RECIPIENT. Read complete stored bodies with baton2 DATABASE delivery MESSAGE. ' +
         'Handle the work in this continuation. Acknowledge each handled own message with baton2 DATABASE ack MESSAGE RECIPIENT RECEIPT. ' +
         'Read your inbox again before ending the turn. Admission records the queued input. The recipient-owned receipt records handling and acknowledgement. ' +
-        'A native turn records its result for your coordinator. Report unfinished work and the next action in your turn result. Further task input or guidance starts another turn in this native conversation. ' +
+        'A native turn records its result for your coordinator. Report unfinished work and the next action in your turn result. For an external operation, include its actual owner, handle, result location and validation gate; report an unknown result as unknown. Further task input or guidance starts another turn in this native conversation. ' +
         (row.parent ? 'When the task is ready, send one completion-request message from ' + session + ' to ' + row.parent +
           ' with your result and remaining work. The coordinator sends guidance or completion-confirmed with the request ID as its body. ' :
           'This parentless session follows the operator task. ') +
@@ -418,7 +418,7 @@ async function coordinatorCommandInput(executable, database, args, body) {
   return JSON.parse(output);
 }
 
-async function completedTurn(proxy, threadId, turnId) {
+async function terminalTurn(proxy, threadId, turnId) {
   let cursor, turn;
   do {
     const params = { threadId, sortDirection: 'desc', itemsView: 'full' };
@@ -428,10 +428,10 @@ async function completedTurn(proxy, threadId, turnId) {
     if (turn) break;
     cursor = response.nextCursor;
   } while (cursor);
-  if (turn?.status !== 'completed' || !Array.isArray(turn.items))
-    throw new Error('Managed Codex completed turn has no exact full item record: ' + turnId);
+  if (!turn || !['completed', 'failed', 'interrupted'].includes(turn.status) || !Array.isArray(turn.items))
+    throw new Error('Managed Codex settled turn has no exact full item record: ' + turnId);
   const messages = turn.items.filter(item => item.type === 'agentMessage' && typeof item.text === 'string');
-  if (!messages.length)
+  if (turn.status === 'completed' && !messages.length)
     throw new Error('Managed Codex completed turn has no authored agent message: ' + turnId);
   return { turn, result: messages.map(item => item.text).join('\n') };
 }
@@ -462,15 +462,64 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     } else if (message.params?.threadId === threadId && message.method === 'thread/status/changed' &&
       message.params.status.type !== 'active') events.push({ method: message.method, params: message.params });
   };
+  const retainTurn = async turnId => {
+    const { turn, result } = await terminalTurn(proxy, threadId, turnId);
+    const reportId = 'codex-managed:' + session + ':' + turn.id;
+    const frame = { type: 'result', result, is_error: turn.status !== 'completed', codexTurn: turn, native: threadId };
+    const history = await coordinatorCommand(executable, database, ['turns', session]);
+    let observationFailure, sealed;
+    if (history.some(item => item.id === reportId)) {
+      sealed = await coordinatorCommand(executable, database, ['turn-boundary', reportId]);
+      if (JSON.stringify(sealed.event) !== JSON.stringify(frame) || sealed.snapshot.player !== session ||
+        sealed.snapshot.native !== threadId)
+        throw new Error('Managed Codex turn conflicts with its sealed boundary: ' + reportId);
+    } else {
+      try { await coordinatorCommandInput(executable, database, ['observe-file', reportId, session, '-'], frame); }
+      catch (error) { observationFailure = error; }
+      // observe-file commits the boundary before its ordinary wake. A wake
+      // refusal still requires the strict canonical notification below.
+      sealed = await coordinatorCommand(executable, database, ['turn-boundary', reportId]);
+      if (JSON.stringify(sealed.event) !== JSON.stringify(frame) || sealed.snapshot.player !== session ||
+        sealed.snapshot.native !== threadId)
+        throw observationFailure || new Error('Managed Codex observation did not retain its exact frame: ' + reportId);
+    }
+    // A successful earlier admission can still await the parent's receipt.
+    // Reconcile a failed or absent attempt using the same sealed report.
+    const notified = sealed.notificationAttempts?.some(attempt => attempt.code === 0);
+    const boundary = notified ? sealed : await coordinatorCommand(executable, database, ['notify-turn', reportId]);
+    record({ type: 'codexInboxTurnReported', session, threadId, reportId, status: turn.status,
+      recipient: boundary.snapshot.recipient, receipt: boundary.receipt, outcome: boundary.outcome });
+    if (observationFailure) await notifyFailure(observationFailure);
+    return boundary;
+  };
+  const reconcileHistory = async () => {
+    let cursor, failures = [];
+    do {
+      const params = { threadId, sortDirection: 'desc', itemsView: 'full' };
+      if (cursor) params.cursor = cursor;
+      const page = await proxy.rpc('thread/turns/list', params);
+      for (const turn of page.data || []) {
+        if (['completed', 'failed', 'interrupted'].includes(turn.status)) {
+          try { await retainTurn(turn.id); }
+          catch (error) { failures.push({ turnId: turn.id, error: String(error.stack || error) }); }
+        }
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    if (failures.length) throw new Error('Managed Codex turn history has unnotified outcomes: ' + JSON.stringify(failures));
+  };
   const subscription = committedChanges(executable, database, events);
   let failure;
   try {
     await subscription.readiness;
     await proxy.connect();
     let row = await readCommittedInbox(inbox, events, session, threadId);
-    if (row.stopped || (!row.pendingCount && !await unconfirmedTask(row))) return;
+    if (row.stopped) return;
     await proxy.rpc('thread/resume', { threadId });
     record({ type: 'codexInboxSubscribed', session, threadId });
+    await reconcileHistory();
+    row = await readCommittedInbox(inbox, events, session, threadId);
+    if (!row.pendingCount && !await unconfirmedTask(row)) return;
     let lastAdmission, lastInput = row.inputSeq;
     let event = { initial: true };
     for (;;) {
@@ -479,27 +528,12 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       if (event.method === 'turn/completed') {
         record({ type: 'codexInboxTurnSettled', session, threadId, turnId: event.params.turn.id,
           status: event.params.turn.status, ...(event.params.turn.error ? { error: event.params.turn.error } : {}) });
-        if (event.params.turn.status === 'completed') {
-          const { turn, result } = await completedTurn(proxy, threadId, event.params.turn.id);
-          const reportId = 'codex-managed:' + session + ':' + turn.id;
-          const frame = { type: 'result', result, codexTurn: turn, native: threadId };
-          const history = await coordinatorCommand(executable, database, ['turns', session]);
-          if (history.some(item => item.id === reportId)) {
-            const sealed = await coordinatorCommand(executable, database, ['turn-boundary', reportId]);
-            if (JSON.stringify(sealed.event) !== JSON.stringify(frame) || sealed.snapshot.player !== session ||
-              sealed.snapshot.native !== threadId)
-              throw new Error('Managed Codex turn conflicts with its sealed boundary: ' + reportId);
-          } else {
-            await coordinatorCommandInput(executable, database, ['observe-file', reportId, session, '-'], frame);
-          }
-          const boundary = await coordinatorCommand(executable, database, ['notify-turn', reportId]);
-          record({ type: 'codexInboxTurnReported', session, threadId, reportId,
-            recipient: boundary.snapshot.recipient, receipt: boundary.receipt });
-        } else {
-          await notifyFailure(new Error('Managed Codex turn settled with unfinished work: ' + JSON.stringify(event.params.turn)));
-          if (!recoverableTurn(event.params.turn)) {
+        if (['completed', 'failed', 'interrupted'].includes(event.params.turn.status)) {
+          const boundary = await retainTurn(event.params.turn.id);
+          if (event.params.turn.status !== 'completed' && !recoverableTurn(event.params.turn)) {
             lastAdmission = JSON.stringify([event.params.turn.id, row.inputSeq]);
-            record({ type: 'codexInboxTurnRetained', session, threadId, turn: event.params.turn });
+            record({ type: 'codexInboxTurnRetained', session, threadId, turn: event.params.turn,
+              reportId: boundary.reportId });
           }
         }
       }
@@ -508,11 +542,6 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         return;
       }
       if (!row.pendingCount) {
-        event = await events.next();
-        continue;
-      }
-      if (event.method === 'turn/completed' && event.params.turn.status !== 'completed' &&
-        !recoverableTurn(event.params.turn)) {
         event = await events.next();
         continue;
       }
@@ -554,6 +583,22 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     }
   } catch (error) {
     failure = error;
+    try {
+      const owed = await readCommittedInbox(inbox, events, session, threadId);
+      if (!owed.stopped && owed.pendingCount) {
+        const { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
+        if (thread.status.type === 'idle') {
+          await deliver(proxy, threadId, inbox.pointer(owed));
+          record({ type: 'codexInboxOwedInputContinuedAfterNoticeFailure',
+            session, threadId, message: owed.message });
+        }
+      }
+    } catch (continuationError) {
+      record({ type: 'codexInboxOwedInputContinuationRefused',
+        session, threadId, cause: String(continuationError.stack || continuationError) });
+      failure = new Error(String(error.stack || error) +
+        '\nOwed input continuation also failed: ' + String(continuationError.stack || continuationError));
+    }
     try { if (error !== notificationFailure) await notifyFailure(error); }
     catch (error) { failure = error; }
     throw failure;

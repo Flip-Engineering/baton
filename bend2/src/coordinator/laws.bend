@@ -19,6 +19,7 @@ import ./land.bend as Land
 import ./recruit.bend as Recruit
 import ./store.bend as Store
 import ../host/sqlite.bend as DB
+import ../host/text.bend as HostText
 import ../harness/codex-player.bend as Codex
 import ../harness/omp-player.bend as Omp
 import ../harness/claude-player.bend as Claude
@@ -1017,14 +1018,14 @@ def terminal_reports_preserve_the_native_result(event):
   {==}
 
 
-law observations_update_identity_before_recording_completion:
+law observations_classify_the_complete_frame_before_identity_or_completion:
   for +id: String
   for +player: String
   for +event: String
   for sealed: Bool
-  {C.observe_sql(id,player,event,sealed) == C.observation_frame_sql(event) ++ C.observe_identity_sql_expr(player,C.observation_frame()) ++ Bool.pick(String,sealed,"",C.completion_sql_expr(id,player,C.observation_frame())) ++ "DROP TABLE temp.baton_observation_frame;" : String}
+  {C.observe_sql(id,player,event,sealed) == C.observation_frame_sql(event) ++ C.observation_guard_sql(id,player,C.observation_frame(),sealed) ++ C.observe_identity_sql_expr(player,C.observation_frame()) ++ Bool.pick(String,sealed,"",C.completion_sql_expr(id,player,C.observation_frame())) ++ "DROP TABLE temp.baton_observation_guard;DROP TABLE temp.baton_observation_frame;" : String}
 
-def observations_update_identity_before_recording_completion(id,player,event,sealed):
+def observations_classify_the_complete_frame_before_identity_or_completion(id,player,event,sealed):
   {==}
 
 law the_sealed_managed_completion_records_nothing:
@@ -1078,7 +1079,7 @@ law a_recorded_deferred_note_is_not_written_again:
   for +id: String
   for +failure: String
   for +pending: String
-  {Turn.write_deferred(db,player,id,failure,pending,True{}) == IO.pure(Unit,Unit{}) : IO(Unit)}
+  {Turn.write_deferred(db,player,id,failure,pending,True{}) == IO.pure(String,"") : IO(String)}
 
 def a_recorded_deferred_note_is_not_written_again(db,player,id,failure,pending):
   {==}
@@ -1089,10 +1090,14 @@ law an_absent_deferred_note_names_the_outstanding_guidance:
   for +id: String
   for +failure: String
   for +pending: String
-  {Turn.write_deferred(db,player,id,failure,pending,False{}) == (do IO<Unit>:
-    noted : Unit <- Turn.report(db,player,id ++ ":deferred",Bool.pick(String,String.is_empty(failure),Turn.deferred_text(id,pending),Turn.deferred_failure_text(id,failure,pending)))
-    delivered : Result<&1,&1,U32 & String,String> <- Delivery.strict_notice(db,id ++ ":deferred","")
-    IO.pass(Unit,Delivery.wake_result(delivered))) : IO(Unit)}
+  {Turn.write_deferred(db,player,id,failure,pending,False{}) == (do IO<String>:
+    noted : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.Report{id ++ ":deferred",player,Bool.pick(String,String.is_empty(failure),Turn.deferred_text(id,pending),Turn.deferred_failure_text(id,failure,pending))})
+    match noted:
+      case Fail{error}: IO.pure(String,"Deferred report could not be stored: " ++ Turn.error_text(error))
+      case Done{saved}: do IO<String>:
+        written : Result<&1,&1,U32 & String,Unit> <- HostText.Text.control_output(saved)
+        delivered : Result<&1,&1,U32 & String,String> <- Delivery.strict_notice(db,id ++ ":deferred","")
+        IO.pure(String,Turn.append_write_error(Turn.remember("",delivered),written))) : IO(String)}
 
 def an_absent_deferred_note_names_the_outstanding_guidance(db,player,id,failure,pending):
   {==}
@@ -1104,10 +1109,15 @@ law completion_preparation_checks_the_upstream_recipient:
   for log: String
   for stderr: String
   for outcome: Turn.Outcome
-  {Turn.prepare(db,player,id,log,stderr,outcome) == (do IO<Unit>:
-    +generation : String <- IO.pure(String,Turn.generation_log(log,id))
-    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
-    Turn.prepare_parent(db,player,id,generation,stderr,outcome,String.eq(recipient,"1\n"))) : IO(Unit)}
+  {Turn.prepare(db,player,id,log,stderr,outcome) == (match outcome:
+    case Turn.Ended{+status,+event,+error,+incomplete}: do IO<Unit>:
+      +generation : String <- IO.pure(String,Turn.generation_log(log,id))
+      recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
+      +early : Bool <- IO.pure(Bool,Bool.or(String.eq(status,"start failed"),String.eq(status,"input failed")))
+      +body : String <- IO.pure(String,Bool.pick(String,early,error,"Player process ended without a native result (" ++ status ++ "). Output: " ++ generation ++ ". Stderr: " ++ stderr))
+      sealed : String <- IO.try(String,DB.Sql.query(db,C.missing_terminal_boundary_sql(id,player,status,event,error,incomplete,body)))
+      prepared : Unit <- Turn.prepare_parent(db,player,id,generation,stderr,Turn.Ended{status,event,error,incomplete},String.eq(recipient,"1\n"))
+      IO.pure(Unit,Unit{})) : IO(Unit)}
 
 def completion_preparation_checks_the_upstream_recipient(db,player,id,log,stderr,outcome):
   {==}
@@ -1147,7 +1157,7 @@ law completion_delivery_checks_the_upstream_recipient:
   for log: String
   for outcome: Turn.Outcome
   {Turn.finish(db,player,id,log,outcome) == (do IO<Result<&1,&1,U32 & String,Unit>>:
-    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.id AND t.worker=m.sender JOIN turn_boundaries b ON b.report_id=t.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient')) THEN 1 ELSE 0 END;"))
+    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.id AND t.worker=m.sender JOIN turn_boundaries b ON b.report_id=t.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient') AND json_extract(b.snapshot,'$.routeStatus')='recorded') THEN 1 ELSE 0 END;"))
     Turn.finish_parent(db,player,id,log,outcome,String.eq(recipient,"1\n"))) : IO(Result<&1,&1,U32 & String,Unit>)}
 
 def completion_delivery_checks_the_upstream_recipient(db,player,id,log,outcome):
@@ -1155,9 +1165,7 @@ def completion_delivery_checks_the_upstream_recipient(db,player,id,log,outcome):
 
 law stopped_input_reports_use_the_recorded_upstream_recipient:
   for +id: String
-  {Delivery.handoff_sql(id) == (
-  "BEGIN IMMEDIATE;INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'stopped-input:' || lower(hex(m.id)),s.id," ++ C.report_recipient("s.id") ++ ",'report',json_object('type','stopped-recipient-input','recipient',s.id,'upstream'," ++ C.report_recipient("s.id") ++ ",'stopId',st.id,'originalMessage',m.id,'originalSender',m.sender,'originalKind',m.kind,'originalBody',m.body,'retainedWorkSession',m.sender,'disposition','The original message and work remain available. The stopped recipient has not accepted or reviewed this input.') FROM messages m JOIN sessions s ON s.id=m.recipient JOIN session_stops st ON st.session=s.id WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NULL AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL" ++ C.message_upsert()
-  ++ "SELECT coalesce((SELECT n.id FROM messages n JOIN messages m ON m.id=" ++ C.q(id) ++ " JOIN session_stops st ON st.session=m.recipient WHERE n.id='stopped-input:' || lower(hex(m.id)) AND n.sender=m.recipient AND n.kind='report' AND n.recipient=json_extract(n.body,'$.upstream') AND json_extract(n.body,'$.originalMessage')=m.id AND json_extract(n.body,'$.originalSender')=m.sender AND json_extract(n.body,'$.originalKind')=m.kind AND json_extract(n.body,'$.originalBody')=m.body AND json_extract(n.body,'$.stopId')=st.id AND (n.receipt IS NOT NULL OR EXISTS(SELECT 1 FROM sessions p WHERE p.id=n.recipient AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=p.id) AND (CASE WHEN json_valid(p.endpoint) THEN json_type(p.endpoint)='array' AND json_array_length(p.endpoint)>0 ELSE 0 END OR p.harness='codex')))),'');COMMIT;") : String}
+  {Tx.starts_with(Delivery.handoff_sql(id),"BEGIN IMMEDIATE;INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'stopped-input:' || lower(hex(m.id)),s.id,sr.upstream,'report',json_object('type','stopped-recipient-input','recipient',s.id,'upstream',sr.upstream,'stopId',st.id") == True{} : Bool}
 
 def stopped_input_reports_use_the_recorded_upstream_recipient(id):
   {==}

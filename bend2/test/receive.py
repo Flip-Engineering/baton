@@ -1011,7 +1011,7 @@ class Receive(unittest.TestCase):
         self.assertEqual(boundary['snapshot']['recipient'], 'root')
         self.assertEqual(boundary['snapshot']['native'], started['native'])
         self.assertTrue(boundary['snapshot']['taskCompletion']['open'])
-        self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'refused')
+        self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'delivery-returned:refused')
         handler = self.directory / 'root-report-handler.py'
         handler.write_text('#!' + sys.executable + '\n' +
             'import json,subprocess,sys\n' +
@@ -1029,6 +1029,37 @@ class Receive(unittest.TestCase):
         self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'recipient-handled')
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
         self.shutdown_idle_database_owner('The unreachable parent fixture did not settle.')
+
+    def test_later_report_refusal_keeps_the_owned_native_drain(self):
+        self.player()
+        self.prepare_input('later-report-task', 'parent', 'Retain both native episodes.', kind='task')
+        self.connect('parent')
+        observer = self.spawn(*self.receive_args('parent'))
+        stream, _ = self.accept('parent')
+        self.action(stream, body='The first result is retained.', complete_task=False, hold_exit=True)
+        self.assertEqual(json.loads(stream.readline()), {'terminal_written': True})
+        first = self.eventually(lambda: next((row for row in self.coord('turns', 'parent')
+                             if row['reportBody'] == 'The first result is retained.'), None),
+                                'the first native terminal was not retained')
+        self.coord('connect', 'root', 'native-root', json.dumps(['/usr/bin/false']))
+        later = json.dumps({'type': 'result', 'result': 'The later result is retained.', 'is_error': False})
+        self.action(stream, stdout_line=later)
+        self.assertEqual(json.loads(stream.readline()), {'line_written': later})
+        later_id = first['id'] + ':episode:1'
+        self.eventually(lambda: (row := self.coord('turn-boundary', later_id)) and
+                        isinstance(row, dict) and row['notificationAttempts'],
+                        'the later report and its refused notification were not retained')
+        boundary = self.coord('turn-boundary', later_id)
+        self.assertEqual(boundary['body'], 'The later result is retained.')
+        self.assertNotEqual(boundary['notificationAttempts'][-1]['code'], 0)
+        self.assertIsNone(observer.poll(), 'the observer released the owned native after notification refusal')
+        self.action(stream, stdout_line=json.dumps({'type': 'fixture_progress', 'marker': 'after-refusal'}))
+        self.assertTrue(json.loads(stream.readline())['line_written'])
+        self.action(stream, exit_fixture=True)
+        stdout, stderr = self.finish(observer, ok=False)
+        self.assertIn('session delivery failed', stdout + stderr)
+        self.assertIn('after-refusal', self.output_log('parent').read_text())
+        self.assertEqual(self.coord('turn-boundary', first['id'])['outcome']['status'], 'exit 0')
 
     def test_ack_failure_still_joins_queued_continuation(self):
         self.player()
@@ -2831,6 +2862,15 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         self.assertEqual([m['id'] for m in self.coord('inbox', 'parent')], ['input'])
         startup_report = next(m for m in self.coord('inbox', 'root') if 'without a native result (exit 127)' in m['body'])
+        startup_boundary = self.coord('turn-boundary', startup_report['id'])
+        self.assertEqual(startup_boundary['snapshot']['recipient'], 'root')
+        self.assertEqual(startup_boundary['event']['type'], 'observer-outcome')
+        self.assertIsNone(startup_boundary['event']['nativeFrame'])
+        self.assertEqual(startup_boundary['outcome']['status'], 'exit 127')
+        self.assertTrue(startup_boundary['outcome']['incomplete'])
+        self.assertEqual(len(startup_boundary['outcomes']), 1)
+        self.assertEqual(startup_boundary['outcomes'][0]['status'], 'exit 127')
+        self.assertEqual(startup_boundary['body'], startup_report['body'])
         self.assertIn('Output: '+str(self.output_log('parent')), startup_report['body'])
         startup_stderr = pathlib.Path(startup_report['body'].split(' Stderr: ', 1)[1]).read_bytes()
         reference = self.reference_startup_stderr(self.directory / 'missing executable', 'parent')
@@ -2859,6 +2899,12 @@ class Receive(unittest.TestCase):
         parent, notified = self.accept_or_child_exit(failed, 'startup failure did not notify parent')
         self.assertEqual(notified['session'], 'root')
         startup_report = next(m for m in self.coord('inbox', 'root') if 'without a native result (exit 127)' in m['body'])
+        startup_boundary = self.coord('turn-boundary', startup_report['id'])
+        self.assertEqual(startup_boundary['event']['type'], 'observer-outcome')
+        self.assertIsNone(startup_boundary['event']['nativeFrame'])
+        self.assertEqual(startup_boundary['outcome']['status'], 'exit 127')
+        self.assertEqual(startup_boundary['outcomes'][-1]['status'], 'exit 127')
+        self.assertEqual(startup_boundary['snapshot']['recipient'], 'root')
         self.assertIn(startup_report['body'], notified['prompt'])
         self.assertIn('Output: '+str(self.output_log('parent')), startup_report['body'])
         startup_stderr = pathlib.Path(startup_report['body'].split(' Stderr: ', 1)[1]).read_bytes()

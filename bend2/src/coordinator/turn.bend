@@ -192,14 +192,23 @@ def generation_log(+log: String, +id: String) -> String:
 
 # Failure reports are committed while this invocation still owns the session.
 def prepare(+db: String, +player: String, +id: String, log: String, stderr: String, +outcome: Outcome) -> IO(Unit):
-  do IO<Unit>:
-    +generation : String <- IO.pure(String,generation_log(log,id))
-    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
-    prepare_parent(db,player,id,generation,stderr,outcome,String.eq(recipient,"1\n"))
+  match outcome:
+    case Ended{+status,+event,+error,+incomplete}: do IO<Unit>:
+      +generation : String <- IO.pure(String,generation_log(log,id))
+      recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
+      +early : Bool <- IO.pure(Bool,Bool.or(String.eq(status,"start failed"),String.eq(status,"input failed")))
+      +body : String <- IO.pure(String,Bool.pick(String,early,error,"Player process ended without a native result (" ++ status ++ "). Output: " ++ generation ++ ". Stderr: " ++ stderr))
+      sealed : String <- IO.try(String,DB.Sql.query(db,C.missing_terminal_boundary_sql(id,player,status,event,error,incomplete,body)))
+      prepared : Unit <- prepare_parent(db,player,id,generation,stderr,Ended{status,event,error,incomplete},String.eq(recipient,"1\n"))
+      IO.pure(Unit,Unit{})
 
 def record_exit(db: String, player: String, +id: String, log: String, outcome: Outcome) -> IO(Unit):
   match outcome:
-    case Ended{status,event,error,incomplete}: Stop.exited(db,player,id,status,event,error,generation_log(log,id))
+    case Ended{status,event,error,incomplete}: do IO<Unit>:
+      ensured : Unit <- Store.ensure_before_begin(db)
+      retained : String <- IO.try(String,DB.Sql.query(db,C.outcome_sql(id,player,status,error,incomplete,generation_log(log,id),log ++ ".stderr")))
+      stopped : Unit <- Stop.exited(db,player,id,status,event,error,generation_log(log,id))
+      IO.pure(Unit,Unit{})
 
 def player_finished(+db: String, player: String, +id: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
@@ -218,7 +227,10 @@ def notify_report(+db: String, +id: String) -> IO(Unit):
     saved : String <- IO.try(String,Store.read(db,C.TurnBoundary{id}))
     +report : String <- IO.pass(String,Bool.pick(Result<&1,&1,U32 & String,String>,String.is_empty(saved),Fail{(2,"Turn boundary " ++ id ++ " is absent.")},Done{saved}))
     delivered : String <- IO.try(String,Delivery.turn_report_replay(db,id,report))
-    IO.try(Unit,T.Text.control_output(delivered))
+    fresh : Result<&1,&1,U32 & String,String> <- Store.read(db,C.TurnBoundary{id})
+    match fresh:
+      case Fail{(code,cause)}: IO.die(Unit,code,"Report notification completed, but the current boundary could not be read: " ++ cause)
+      case Done{state}: IO.try(Unit,T.Text.control_output(state))
 
 def finish_parent(db: String, player: String, id: String, log: String, outcome: Outcome, parent: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match outcome:
@@ -226,13 +238,14 @@ def finish_parent(db: String, player: String, id: String, log: String, outcome: 
       match parent:
         case True{}: player_finished(db,player,id)
         case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-          output : String <- IO.try(String,DB.Sql.query(db,"WITH frame(value) AS (VALUES(" ++ C.q(event) ++ ")) SELECT json_object('session'," ++ C.q(player) ++ ",'status'," ++ C.q(status) ++ ",'event',CASE WHEN value='' THEN NULL ELSE json(value) END,'error'," ++ C.q(error) ++ ") FROM frame;"))
+          output : String <- IO.try(String,DB.Sql.query(db,"WITH frame(value) AS (VALUES(" ++ C.q(event) ++ ")) SELECT json_object('session'," ++ C.q(player) ++ ",'status'," ++ C.q(status) ++ ",'event',CASE WHEN json_valid(value) THEN json(value) ELSE NULL END,'error'," ++ C.q(error) ++ ") FROM frame;"))
           written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(output)
-          IO.pure(Result<&1,&1,U32 & String,Unit>,combine(written,Fail{(2,"Turn " ++ id ++ " has no recorded coordinator or operator recipient. The native outcome remains in its retained log.")}))
+          refused : Result<&1,&1,U32 & String,String> <- Delivery.turn_report(db,id,output)
+          IO.pure(Result<&1,&1,U32 & String,Unit>,combine(written,Delivery.wake_result(refused)))
 
 def finish(+db: String, +player: String, id: String, log: String, outcome: Outcome) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.id AND t.worker=m.sender JOIN turn_boundaries b ON b.report_id=t.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient')) THEN 1 ELSE 0 END;"))
+    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.id AND t.worker=m.sender JOIN turn_boundaries b ON b.report_id=t.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient') AND json_extract(b.snapshot,'$.routeStatus')='recorded') THEN 1 ELSE 0 END;"))
     finish_parent(db,player,id,log,outcome,String.eq(recipient,"1\n"))
 
 def status_text(result: Result<&1,&1,U32 & String,String>) -> String:
@@ -419,15 +432,17 @@ def terminal_admitted(db: String, event: String, primary: String, candidate: Boo
 # terminal. Compare the report body before committing so the upsert guard never
 # turns a changed observation into a NOT NULL failure.
 def completion_state_expr(+id: String, +player: String, +event: String) -> String:
-  "CASE WHEN EXISTS(SELECT 1 FROM turns t JOIN messages m ON m.id=t.id JOIN turn_boundaries b ON b.report_id=t.id WHERE t.id=" ++ C.q(id) ++ " AND t.worker=" ++ C.q(player) ++ " AND t.event=" ++ event ++ " AND m.sender=t.worker AND m.kind='report' AND m.body=" ++ C.terminal_body_expr(event) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient') AND (json_extract(b.snapshot,'$.directRequest.id') IS NULL OR (json_extract(b.snapshot,'$.directRequest.id')=m.id AND json_extract(b.snapshot,'$.directRequest.native')=(SELECT native FROM direct_turn_requests WHERE id=m.id)))) THEN 'same' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND sender=" ++ C.q(player) ++ " AND kind='report' AND body=" ++ C.terminal_body_expr(event) ++ ") AND NOT EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") THEN '' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ ") OR EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") THEN 'conflict' ELSE '' END"
+  "CASE WHEN EXISTS(SELECT 1 FROM turns t JOIN messages m ON m.id=t.id JOIN turn_boundaries b ON b.report_id=t.id WHERE t.id=" ++ C.q(id) ++ " AND t.worker=" ++ C.q(player) ++ " AND t.event=" ++ event ++ " AND m.sender=t.worker AND m.kind='report' AND m.body=" ++ C.terminal_body_expr(event) ++ " AND m.recipient=coalesce(json_extract(b.snapshot,'$.recipient'),t.worker) AND coalesce(json_extract(b.snapshot,'$.native'),'')=coalesce(" ++ C.observed_native_expr(event) ++ ",json_extract(b.snapshot,'$.native'),'') AND coalesce(json_extract(b.snapshot,'$.directRequest'),'')=coalesce(" ++ C.direct_request_expr(id) ++ ",'')) THEN 'same' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND sender=" ++ C.q(player) ++ " AND kind='report' AND body=" ++ C.terminal_body_expr(event) ++ ") AND NOT EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") THEN '' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ ") OR EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") THEN 'conflict' ELSE '' END"
 
 def completion_state_sql(+id: String, +player: String, +event: String) -> String:
   "WITH frame(value) AS (VALUES(" ++ C.q(event) ++ ")) SELECT " ++ completion_state_expr(id,player,"frame.value") ++ " FROM frame;"
 
 def completion_state(db: String, +id: String, +player: String, +event: String) -> IO(String):
   do IO<String>:
-    state : String <- IO.try(String,DB.Sql.query(db,completion_state_sql(id,player,event)))
-    IO.pure(String,Tx.trim_nl(state))
+    state : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,completion_state_sql(id,player,event))
+    match state:
+      case Fail{error}: IO.pure(String,"read-error: " ++ error_text(error))
+      case Done{value}: IO.pure(String,Tx.trim_nl(value))
 
 def completion_state_event(db: String, id: String, player: String, event: String, admitted: Bool) -> IO(String):
   match admitted:
@@ -437,13 +452,16 @@ def completion_state_event(db: String, id: String, player: String, event: String
 def completion_note_id_sql(+id: String, +event: String) -> String:
   "WITH frame(value) AS (VALUES(" ++ C.q(event) ++ ")) SELECT " ++ C.q(id ++ ":observation-conflict:") ++ " || coalesce(json_extract(value,'$.id'),json_extract(value,'$.payload.command_id'),json_extract(value,'$.command_id'),'unknown') FROM frame;"
 
-def completion_conflict_note(+db: String, player: String, +id: String, +event: String, conflict: Bool) -> IO(Unit):
+def completion_conflict_note(+db: String, player: String, +id: String, +event: String, conflict: Bool) -> IO(String):
   match conflict:
-    case False{}: IO.pure(Unit,Unit{})
-    case True{}: do IO<Unit>:
-      note_id : String <- IO.try(String,DB.Sql.query(db,completion_note_id_sql(id,event)))
-      saved : Unit <- report(db,player,Tx.trim_nl(note_id),"A native terminal produced output for report ID " ++ id ++ " after a different report already used that ID. The original report is preserved; this terminal event remains in the native log.")
-      IO.pure(Unit,Unit{})
+    case False{}: IO.pure(String,"")
+    case True{}: do IO<String>:
+      note_id : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,completion_note_id_sql(id,event))
+      match note_id:
+        case Fail{error}: IO.pure(String,"Terminal conflict identity could not be read: " ++ error_text(error))
+        case Done{value}: do IO<String>:
+          saved : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.Report{Tx.trim_nl(value),player,"A native terminal produced output for report ID " ++ id ++ " after a different report already used that ID. The original report is preserved; this terminal event remains in the native log."})
+          IO.pure(String,remember("",saved))
 
 def terminal_observation_sealed(sealed: Bool, terminal: Bool, admitted: Bool, +state: String) -> Bool:
   match sealed:
@@ -483,13 +501,17 @@ def deferred_text(id: String, pending: String) -> String:
 def deferred_failure_text(+id: String, +failure: String, +pending: String) -> String:
   "A later native terminal failed after the report " ++ id ++ " was sealed: " ++ failure ++ "; the episode is retained in the native log" ++ deferred_pending(pending) ++ "."
 
-def write_deferred(+db: String, +player: String, +id: String, +failure: String, +pending: String, recorded: Bool) -> IO(Unit):
+def write_deferred(+db: String, +player: String, +id: String, +failure: String, +pending: String, recorded: Bool) -> IO(String):
   match recorded:
-    case True{}: IO.pure(Unit,Unit{})
-    case False{}: do IO<Unit>:
-      noted : Unit <- report(db,player,id ++ ":deferred",Bool.pick(String,String.is_empty(failure),deferred_text(id,pending),deferred_failure_text(id,failure,pending)))
-      delivered : Result<&1,&1,U32 & String,String> <- Delivery.strict_notice(db,id ++ ":deferred","")
-      IO.pass(Unit,Delivery.wake_result(delivered))
+    case True{}: IO.pure(String,"")
+    case False{}: do IO<String>:
+      noted : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.Report{id ++ ":deferred",player,Bool.pick(String,String.is_empty(failure),deferred_text(id,pending),deferred_failure_text(id,failure,pending))})
+      match noted:
+        case Fail{error}: IO.pure(String,"Deferred report could not be stored: " ++ error_text(error))
+        case Done{saved}: do IO<String>:
+          written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
+          delivered : Result<&1,&1,U32 & String,String> <- Delivery.strict_notice(db,id ++ ":deferred","")
+          IO.pure(String,append_write_error(remember("",delivered),written))
 
 # The episode sequence names later terminal positions across raw-spool replay.
 def deferred_report_id_sql(+id: String, +event: String, +episode: String) -> String:
@@ -497,29 +519,46 @@ def deferred_report_id_sql(+id: String, +event: String, +episode: String) -> Str
   +failed = "coalesce(json_extract(frame.value,'$.is_error'),0)=1 OR (json_extract(frame.value,'$.payload.kind')='run_terminal' AND json_extract(frame.value,'$.payload.terminal')<>'completed') OR " ++ C.omp_terminal_error_sql_expr("frame.value")
   "WITH frame(value) AS (VALUES(" ++ C.q(event) ++ ")) SELECT CASE WHEN coalesce(" ++ text ++ ",'')<>'' OR " ++ failed ++ " THEN " ++ C.q(id ++ ":episode:" ++ episode) ++ " ELSE '' END FROM frame;"
 
-def publish_deferred(+db: String, +player: String, +id: String, +event: String, +report_id: String, substantive: Bool) -> IO(Unit):
+def publish_deferred(+db: String, +player: String, +id: String, +event: String, +report_id: String, substantive: Bool) -> IO(String):
   match substantive:
-    case False{}: do IO<Unit>:
-      presence : String <- IO.try(String,DB.Sql.query(db,deferred_recorded_sql(id)))
-      pending : String <- IO.try(String,DB.Sql.query(db,deferred_pending_sql(player)))
-      failure : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce(" ++ C.omp_terminal_error_text_sql(event) ++ ",'');"))
-      write_deferred(db,player,id,Tx.trim_nl(failure),Tx.trim_nl(pending),String.eq(presence,"1\n"))
-    case True{}: do IO<Unit>:
-      +saved : String <- IO.try(String,Store.apply(db,C.Observe{report_id,player,event,False{}}))
-      delivered : Result<&1,&1,U32 & String,String> <- Delivery.turn_report(db,report_id,saved)
-      written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
-      IO.pass(Unit,combine(Delivery.wake_result(delivered),written))
-
-def record_deferred(+db: String, +player: String, +id: String, +event: String, +episode: String, later: Bool) -> IO(String):
-  match later:
-    case False{}: IO.pure(String,episode)
+    case False{}: do IO<String>:
+      presence : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,deferred_recorded_sql(id))
+      match presence:
+        case Fail{error}: IO.pure(String,"Deferred note state could not be read: " ++ error_text(error))
+        case Done{present}: do IO<String>:
+          pending : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,deferred_pending_sql(player))
+          match pending:
+            case Fail{error}: IO.pure(String,"Deferred guidance could not be read: " ++ error_text(error))
+            case Done{owed}: do IO<String>:
+              failure : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT coalesce(" ++ C.omp_terminal_error_text_sql(event) ++ ",'');")
+              match failure:
+                case Fail{error}: IO.pure(String,"Deferred failure could not be read: " ++ error_text(error))
+                case Done{cause}: write_deferred(db,player,id,Tx.trim_nl(cause),Tx.trim_nl(owed),String.eq(present,"1\n"))
     case True{}: do IO<String>:
-      incremented : String <- IO.try(String,DB.Sql.query(db,"SELECT CAST(CAST(" ++ C.q(episode) ++ " AS INTEGER)+1 AS TEXT);"))
-      +next_episode : String <- IO.pure(String,Tx.trim_nl(incremented))
-      found : String <- IO.try(String,DB.Sql.query(db,deferred_report_id_sql(id,event,next_episode)))
-      +report_id : String <- IO.pure(String,Tx.trim_nl(found))
-      published : Unit <- publish_deferred(db,player,id,event,report_id,Bool.not(String.is_empty(report_id)))
-      IO.pure(String,next_episode)
+      observed : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.Observe{report_id,player,event,False{}})
+      match observed:
+        case Fail{error}: IO.pure(String,"Deferred terminal could not be stored: " ++ error_text(error))
+        case Done{saved}: do IO<String>:
+          delivered : Result<&1,&1,U32 & String,String> <- Delivery.turn_report(db,report_id,saved)
+          written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
+          IO.pure(String,append_write_error(remember("",delivered),written))
+
+def record_deferred(+db: String, +player: String, +id: String, +event: String, +episode: String, later: Bool) -> IO(String & String):
+  match later:
+    case False{}: IO.pure(String & String,(episode,""))
+    case True{}: do IO<String & String>:
+      incremented : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CAST(CAST(" ++ C.q(episode) ++ " AS INTEGER)+1 AS TEXT);")
+      match incremented:
+        case Fail{error}: IO.pure(String & String,(episode,"Deferred episode could not be numbered: " ++ error_text(error)))
+        case Done{increment}: do IO<String & String>:
+          +next_episode : String <- IO.pure(String,Tx.trim_nl(increment))
+          found : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,deferred_report_id_sql(id,event,next_episode))
+          match found:
+            case Fail{error}: IO.pure(String & String,(next_episode,"Deferred report identity could not be read: " ++ error_text(error)))
+            case Done{found_id}: do IO<String & String>:
+              +report_id : String <- IO.pure(String,Tx.trim_nl(found_id))
+              error : String <- publish_deferred(db,player,id,event,report_id,Bool.not(String.is_empty(report_id)))
+              IO.pure(String & String,(next_episode,error))
 
 def deferred_query(event: String, terminal: String, primary: String, current: String, muse: Bool) -> String:
   match muse:
@@ -528,13 +567,15 @@ def deferred_query(event: String, terminal: String, primary: String, current: St
 
 # Only a later terminal can produce this note. Progress frames keep draining
 # without constructing a query that embeds the saved terminal.
-def deferred_note(+db: String, player: String, id: String, +event: String, terminal: String, primary: String, current: String, episode: String, enabled: Bool, muse: Bool) -> IO(String):
+def deferred_note(+db: String, player: String, id: String, +event: String, terminal: String, primary: String, current: String, episode: String, enabled: Bool, muse: Bool) -> IO(String & String):
   match enabled:
-    case False{}: IO.pure(String,episode)
-    case True{}: do IO<String>:
+    case False{}: IO.pure(String & String,(episode,""))
+    case True{}: do IO<String & String>:
       query : String <- IO.pure(String,deferred_query(event,terminal,primary,current,muse))
-      later : String <- IO.try(String,DB.Sql.query(db,query))
-      record_deferred(db,player,id,event,episode,String.eq(later,"1\n"))
+      later : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,query)
+      match later:
+        case Fail{error}: IO.pure(String & String,(episode,"Deferred terminal state could not be read: " ++ error_text(error)))
+        case Done{row}: record_deferred(db,player,id,event,episode,String.eq(row,"1\n"))
 
 # Read the OMP frame type once for level filtering and event observation.
 def omp_frame_kind(db: String, line: String, omp: Bool) -> IO(String):
@@ -763,9 +804,11 @@ def consume(+db: String, +player: String, +id: String, +log: String, +policy: Lo
           +terminal_frame : Bool <- primary_terminal(db,event,"",False{})
           +admitted : Bool <- terminal_admitted(db,event,next_primary,terminal_frame,String.eq(harness,"muse\n"))
           +state : String <- completion_state_event(db,id,player,event,Bool.and(admitted,Bool.not(sealed)))
+          +state_error : String <- IO.pure(String,Bool.pick(String,String.eq(state,"conflict"),"Terminal observation conflicts with sealed report " ++ id ++ ".",Bool.pick(String,Tx.starts_with(state,"read-error: "),state,"")))
           +observation_sealed : Bool <- IO.pure(Bool,terminal_observation_sealed(sealed,terminal_frame,admitted,state))
-          conflict_note : Unit <- completion_conflict_note(db,player,id,event,String.eq(state,"conflict"))
-          +episode : String <- deferred_note(db,player,id,event,terminal,next_primary,next_current,Observer.episode(checkpoint_state),Bool.and(sealed,terminal_frame),String.eq(harness,"muse\n"))
+          conflict_note : String <- completion_conflict_note(db,player,id,event,String.eq(state,"conflict"))
+          deferred : String & String <- deferred_note(db,player,id,event,terminal,next_primary,next_current,Observer.episode(checkpoint_state),Bool.and(sealed,terminal_frame),String.eq(harness,"muse\n"))
+          (+episode,+deferred_error) = deferred
           +observed : Result<&2,&2,Sigma<&2,&2,U32,_ => String>,String> <- shared_result_io(String,observe_event(db,player,id,event,relevant,Bool.or(observation_sealed,failed)))
           +terminal_selected : Bool <- IO.pure(Bool,Bool.and(relevant,Bool.and(admitted,Bool.not(sealed))))
           +ended : String <- terminal_event(event,terminal,terminal_selected)
@@ -782,8 +825,12 @@ def consume(+db: String, +player: String, +id: String, +log: String, +policy: Lo
             +checkpoint_enabled : Bool <- IO.pure(Bool,Bool.and(Bool.not(incomplete_observation),Bool.and(Bool.not(failed),Bool.and(Bool.not(request_incomplete),Bool.and(Bool.not(String.is_empty(attempt)),Observer.checkpoint_due_fields(checkpoint_state,next_checkpoint,message_frame,terminal_selected,codex_frame))))))
             +checkpointed : Result<&2,&2,Sigma<&2,&2,U32,_ => String>,Unit> <- shared_result_io(Unit,Observer.after_observation(db,handle,next_checkpoint,checkpoint_enabled,unshared_result(String,observed)))
             checkpoint_notice : Unit <- checkpoint_failure_notice(db,player,id,attempt,checkpoint_enabled,unshared_result(Unit,checkpointed))
-            +next_error : String <- IO.pure(String,append_write_error(append_write_error(append_store_error(append_write_error(append_error(first_error,question_text),unshared_result(Unit,written)),unshared_result(String,observed)),unshared_result(Unit,closed_input)),unshared_result(Unit,checkpointed)))
-            +next_incomplete : Bool <- IO.pure(Bool,Bool.or(incomplete_observation,Bool.or(request_incomplete,Bool.or(observation_store_failed(unshared_result(String,observed)),Bool.or(checkpoint_write_failed(unshared_result(Unit,closed_input)),Bool.or(checkpoint_write_failed(unshared_result(Unit,checkpointed)),failed))))))
+            +notice_error : String <- IO.pure(String,append_error(append_error(state_error,conflict_note),deferred_error))
+            +observed_error : String <- IO.pure(String,append_store_error(append_write_error(append_error(append_error(first_error,notice_error),question_text),unshared_result(Unit,written)),unshared_result(String,observed)))
+            +next_error : String <- IO.pure(String,append_write_error(append_write_error(observed_error,unshared_result(Unit,closed_input)),unshared_result(Unit,checkpointed)))
+            +notice_incomplete : Bool <- IO.pure(Bool,Bool.not(String.is_empty(notice_error)))
+            +write_incomplete : Bool <- IO.pure(Bool,Bool.or(checkpoint_write_failed(unshared_result(Unit,closed_input)),Bool.or(checkpoint_write_failed(unshared_result(Unit,checkpointed)),failed)))
+            +next_incomplete : Bool <- IO.pure(Bool,Bool.or(incomplete_observation,Bool.or(notice_incomplete,Bool.or(request_incomplete,Bool.or(observation_store_failed(unshared_result(String,observed)),write_incomplete)))))
             next : Result<&1,&1,U32 & String,WakeRead> <- wake_line(handle,wake_sub,alive)
             consume(db,player,id,log,current_policy,next_held,failed,handle,harness,next_cursor,message,next_primary,next_current,ended,next_filter,requested,codex_state,next_error,sender,attempt,next_checkpoint,next_incomplete,wake_sub,alive,wakes,next)))
 

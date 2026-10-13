@@ -149,10 +149,12 @@ def schema() -> String:
   ++ "CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, sender TEXT NOT NULL REFERENCES sessions(id), recipient TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL, receipt TEXT);"
   ++ "CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id), worker TEXT NOT NULL REFERENCES sessions(id), event TEXT NOT NULL);"
   ++ "CREATE TABLE IF NOT EXISTS turn_boundaries (report_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id), snapshot TEXT NOT NULL);"
+  ++ "CREATE TABLE IF NOT EXISTS turn_outcomes (id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT NOT NULL, player TEXT NOT NULL, status TEXT NOT NULL, error TEXT NOT NULL, incomplete INTEGER NOT NULL, output TEXT NOT NULL, stderr TEXT NOT NULL, UNIQUE(report_id,status,error,incomplete,output,stderr));"
   ++ "CREATE TABLE IF NOT EXISTS turn_notification_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT NOT NULL REFERENCES messages(id), recipient TEXT NOT NULL, stage TEXT NOT NULL, code INTEGER NOT NULL, cause TEXT NOT NULL);"
   ++ "CREATE TABLE IF NOT EXISTS direct_turn_requests(id TEXT PRIMARY KEY NOT NULL,session TEXT NOT NULL,harness TEXT NOT NULL,command TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,workspace TEXT NOT NULL,task_path TEXT NOT NULL,task TEXT NOT NULL,output TEXT NOT NULL,native TEXT NOT NULL,directory TEXT NOT NULL);"
   ++ "CREATE TABLE IF NOT EXISTS executions (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, mode TEXT NOT NULL, directory TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL DEFAULT '');"
   ++ "CREATE TABLE IF NOT EXISTS session_stops (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), id TEXT UNIQUE NOT NULL, reason TEXT NOT NULL, attempt TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', signal INTEGER NOT NULL DEFAULT 15, applied_signal INTEGER NOT NULL DEFAULT 0, control_error TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL, native_status TEXT NOT NULL DEFAULT '', report_id TEXT NOT NULL DEFAULT '');"
+  ++ "CREATE TABLE IF NOT EXISTS session_stop_routes (session TEXT PRIMARY KEY NOT NULL REFERENCES session_stops(session),stop_id TEXT NOT NULL,upstream TEXT);"
   ++ messaging_schema()
   ++ log_schema()
 
@@ -162,8 +164,13 @@ def stopped_session_sql(session: String) -> String:
 def execution_input_sql(kind: String) -> String:
   kind ++ " IN ('task','guidance','recovery','task-assignment','task-continuation','completion-confirmed')"
 
+# An observer outcome without a recorded recipient stays in the turn ledger.
+# Its message row supplies the turn foreign key and carries no worker input.
+def owed_input_sql(row: String) -> String:
+  "NOT EXISTS(SELECT 1 FROM turn_boundaries boundary WHERE boundary.report_id=" ++ row ++ ".id AND json_extract(boundary.snapshot,'$.routeStatus')='missing-recipient')"
+
 def input_state_sql(+row: String) -> String:
-  "CASE WHEN " ++ stopped_session_sql(row ++ ".recipient") ++ " THEN json_object('stopId',(SELECT id FROM session_stops WHERE session=" ++ row ++ ".recipient),'executionDisposition',CASE WHEN " ++ row ++ ".receipt IS NOT NULL THEN 'accepted' WHEN " ++ execution_input_sql(row ++ ".kind") ++ " THEN 'stopped' ELSE 'retained-for-stopped-session' END) ELSE json('{}') END"
+  "CASE WHEN NOT " ++ owed_input_sql(row) ++ " THEN json_object('routeStatus','missing-recipient','executionDisposition','retained-boundary') WHEN " ++ stopped_session_sql(row ++ ".recipient") ++ " THEN json_object('stopId',(SELECT id FROM session_stops WHERE session=" ++ row ++ ".recipient),'executionDisposition',CASE WHEN " ++ row ++ ".receipt IS NOT NULL THEN 'accepted' WHEN " ++ execution_input_sql(row ++ ".kind") ++ " THEN 'stopped' ELSE 'retained-for-stopped-session' END) ELSE json('{}') END"
 
 # Session-state cause for a terminal stop, unsupported route, absent receiver,
 # or failed provider attempt.
@@ -200,7 +207,7 @@ def blocked_cause_sql(+session: String) -> String:
 # The claim reads the wake_claims table, which every commit creates through
 # schema() before any surface query runs in the same transaction.
 def wake_state_sql(+session: String) -> String:
-  "json_object('pending',(SELECT count(*) FROM messages WHERE recipient=" ++ session ++ " AND receipt IS NULL AND NOT " ++ stopped_session_sql(session) ++ "),'claim',coalesce((SELECT state FROM wake_claims WHERE session=" ++ session ++ "),'') )"
+  "json_object('pending',(SELECT count(*) FROM messages WHERE recipient=" ++ session ++ " AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " AND NOT " ++ stopped_session_sql(session) ++ "),'claim',coalesce((SELECT state FROM wake_claims WHERE session=" ++ session ++ "),'') )"
 
 # The accountable owner for blocked input: the recorded parent, else the
 # registered operator. This mirrors report_recipient without naming it, which
@@ -319,7 +326,7 @@ def delivery_row() -> String:
 def input_detail_row() -> String:
   "json_object('message',json_patch(" ++ delivery_row() ++ ",json_object('seq',m.seq))"
   ++ ",'admission',json_object('status','admitted','sequence',m.seq)"
-  ++ ",'handling',json_object('status',CASE WHEN m.receipt IS NULL THEN 'pending' ELSE 'acknowledged' END,'owner',m.recipient,'receipt',m.receipt)"
+  ++ ",'handling',json_object('status',CASE WHEN NOT " ++ owed_input_sql("m") ++ " THEN 'unrouted-boundary' WHEN m.receipt IS NULL THEN 'pending' ELSE 'acknowledged' END,'owner',m.recipient,'receipt',m.receipt)"
   ++ ",'wake',json_object('historicalStatus','unrecorded','condition','Historical per-input wake outcomes are not stored.','current'," ++ wake_state_sql("s.id") ++ ")"
   ++ ",'recipientCurrent',json_patch(json_object('scope','current','id',s.id,'parent',s.parent,'role'," ++ public_role("s.id") ++ ",'route',json_object('harness',s.harness,'native',s.native,'endpoint',s.endpoint,'endpointArgv'," ++ endpoint_argv("s.endpoint") ++ "),'execution',(SELECT json_object('attempt',id,'mode',mode,'directory',directory,'phase',phase,'status',status,'qualification','recorded') FROM executions WHERE session=s.id),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ")"
   ++ ",'attemptRelation',json_object('status','unrecorded','condition','No durable input-to-attempt relation is stored for ordinary retained input. The recipient current execution is a current-state reference.')"
@@ -360,49 +367,92 @@ def terminal_body_expr(+event: String) -> String:
   "coalesce(" ++ omp_terminal_error_text_sql_expr(event) ++ ",CASE WHEN json_extract(" ++ event ++ ",'$.is_error')=1 OR (json_extract(" ++ event ++ ",'$.payload.kind')='run_terminal' AND json_extract(" ++ event ++ ",'$.payload.terminal')<>'completed') THEN " ++ event ++ " ELSE coalesce(json_extract(" ++ event ++ ",'$.result'),CASE WHEN json_extract(" ++ event ++ ",'$.payload.kind')='run_terminal' THEN json_extract(" ++ event ++ ",'$.payload.text') END," ++ assistant_text_sql_expr(event) ++ "," ++ event ++ ") END)"
 
 def observe_identity_sql_expr(+player: String, +event: String) -> String:
-  "UPDATE sessions SET native=coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.sessionId') END,CASE WHEN json_extract(" ++ event ++ ",'$.type')='thread.started' THEN json_extract(" ++ event ++ ",'$.thread_id') END,json_extract(" ++ event ++ ",'$.session_id'),CASE WHEN json_extract(" ++ event ++ ",'$.type')='session' THEN json_extract(" ++ event ++ ",'$.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.stream.kind')='session' THEN json_extract(" ++ event ++ ",'$.stream.id') END,native),observed_model=coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.model.provider') || '/' || json_extract(" ++ event ++ ",'$.data.model.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.payload_type')='run.model.configured' THEN json_extract(" ++ event ++ ",'$.payload.model_id') END,CASE WHEN json_extract(" ++ event ++ ",'$.message.provider') IS NOT NULL AND json_extract(" ++ event ++ ",'$.message.model') IS NOT NULL THEN json_extract(" ++ event ++ ",'$.message.provider') || '/' || json_extract(" ++ event ++ ",'$.message.model') END,json_extract(" ++ event ++ ",'$.message.model'),json_extract(" ++ event ++ ",'$.model'),observed_model) WHERE id=" ++ q(player) ++ ";"
+  "UPDATE sessions SET native=coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.sessionId') END,CASE WHEN json_extract(" ++ event ++ ",'$.type')='thread.started' THEN json_extract(" ++ event ++ ",'$.thread_id') END,json_extract(" ++ event ++ ",'$.native'),json_extract(" ++ event ++ ",'$.session_id'),CASE WHEN json_extract(" ++ event ++ ",'$.type')='session' THEN json_extract(" ++ event ++ ",'$.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.stream.kind')='session' THEN json_extract(" ++ event ++ ",'$.stream.id') END,native),observed_model=coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.model.provider') || '/' || json_extract(" ++ event ++ ",'$.data.model.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.payload_type')='run.model.configured' THEN json_extract(" ++ event ++ ",'$.payload.model_id') END,CASE WHEN json_extract(" ++ event ++ ",'$.message.provider') IS NOT NULL AND json_extract(" ++ event ++ ",'$.message.model') IS NOT NULL THEN json_extract(" ++ event ++ ",'$.message.provider') || '/' || json_extract(" ++ event ++ ",'$.message.model') END,json_extract(" ++ event ++ ",'$.message.model'),json_extract(" ++ event ++ ",'$.model'),observed_model) WHERE id=" ++ q(player) ++ " AND (SELECT state FROM temp.baton_observation_guard) IN ('new','progress');"
 
 # Completion record for issue #685. Every terminal observation records its
 # completion report and turn row. The answer carries the pending-input
 # reconciliation state, counted over unacknowledged input on unstopped
 # sessions.
 def completion_pending_sql(+player: String) -> String:
-  "(SELECT count(*) FROM messages WHERE recipient=" ++ q(player) ++ " AND receipt IS NULL AND NOT " ++ stopped_session_sql(q(player)) ++ ")"
+  "(SELECT count(*) FROM messages WHERE recipient=" ++ q(player) ++ " AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " AND NOT " ++ stopped_session_sql(q(player)) ++ ")"
 
 def completion_oldest_sql(+player: String) -> String:
-  "(SELECT id FROM messages WHERE recipient=" ++ q(player) ++ " AND receipt IS NULL AND NOT " ++ stopped_session_sql(q(player)) ++ " ORDER BY seq LIMIT 1)"
+  "(SELECT id FROM messages WHERE recipient=" ++ q(player) ++ " AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " AND NOT " ++ stopped_session_sql(q(player)) ++ " ORDER BY seq LIMIT 1)"
 
 # A turn boundary captures the facts the coordinator needs at settlement.
 # The native frame and authored result remain in turns.event and messages.body.
 # The snapshot records references and mutable state once, when the turn is new.
 def completion_boundary_sql(+id: String, +player: String) -> String:
-  "INSERT INTO turn_boundaries(report_id,snapshot) SELECT " ++ q(id) ++ ",json_object('reportId',m.id,'player',s.id,'recipient',m.recipient,'native',s.native,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'taskCompletion',json(" ++ task_state_sql("s.id") ++ "),'stop',(SELECT json_object('id',st.id,'reason',st.reason,'attempt',st.attempt,'outcome',st.outcome,'nativeStatus',st.native_status) FROM session_stops st WHERE st.session=s.id),'inputCursor',(SELECT coalesce(max(seq),0) FROM messages WHERE recipient=s.id),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL),'oldestPendingId',(SELECT id FROM messages WHERE recipient=s.id AND receipt IS NULL ORDER BY seq LIMIT 1),'owedInput',json(coalesce((SELECT json_group_array(json_object('id',owed.id,'seq',owed.seq,'sender',owed.sender,'kind',owed.kind,'receipt',owed.receipt)) FROM (SELECT id,seq,sender,kind,receipt FROM messages WHERE recipient=s.id AND receipt IS NULL ORDER BY seq) owed),'[]')),'execution',(SELECT json_object('id',e.id,'mode',e.mode,'directory',e.directory,'phase',e.phase,'status',e.status) FROM executions e WHERE e.session=s.id),'directRequest',(SELECT json_object('id',r.id,'native',r.native,'command',r.command,'model',r.model,'effort',r.effort,'workspace',r.workspace,'taskPath',r.task_path,'task',r.task,'output',r.output,'directory',r.directory) FROM direct_turn_requests r WHERE r.id=m.id),'authoredOperation',json_extract(t.event,'$.ownedOperation')) FROM turns t JOIN messages m ON m.id=t.id JOIN sessions s ON s.id=t.worker WHERE t.id=" ++ q(id) ++ " AND changes()=1;"
+  "INSERT INTO turn_boundaries(report_id,snapshot) SELECT " ++ q(id) ++ ",json_object('reportId',m.id,'player',s.id,'recipient',CASE WHEN (SELECT state FROM temp.baton_observation_guard)='unrouted' THEN NULL ELSE m.recipient END,'routeStatus',CASE WHEN (SELECT state FROM temp.baton_observation_guard)='unrouted' THEN 'missing-recipient' ELSE 'recorded' END,'native',(SELECT native FROM temp.baton_observation_guard),'nativeEvidence',CASE WHEN " ++ observed_native_expr("t.event") ++ " IS NOT NULL THEN 'frame' ELSE 'current-at-seal' END,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'taskCompletion',json(" ++ task_state_sql("s.id") ++ "),'stop',(SELECT json_object('id',st.id,'reason',st.reason,'attempt',st.attempt,'outcome',st.outcome,'nativeStatus',st.native_status) FROM session_stops st WHERE st.session=s.id),'inputCursor',(SELECT coalesce(max(seq),0) FROM messages WHERE recipient=s.id AND messages.id<>m.id AND " ++ owed_input_sql("messages") ++ "),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND messages.id<>m.id AND " ++ owed_input_sql("messages") ++ "),'oldestPendingId',(SELECT id FROM messages WHERE recipient=s.id AND receipt IS NULL AND messages.id<>m.id AND " ++ owed_input_sql("messages") ++ " ORDER BY seq LIMIT 1),'owedInput',json(coalesce((SELECT json_group_array(json_object('id',owed.id,'seq',owed.seq,'sender',owed.sender,'kind',owed.kind,'receipt',owed.receipt)) FROM (SELECT id,seq,sender,kind,receipt FROM messages WHERE recipient=s.id AND receipt IS NULL AND messages.id<>m.id AND " ++ owed_input_sql("messages") ++ " ORDER BY seq) owed),'[]')),'execution',(SELECT json_object('id',e.id,'mode',e.mode,'directory',e.directory,'phase',e.phase,'status',e.status,'qualification','current-at-seal') FROM executions e WHERE e.session=s.id AND e.id=m.id),'directRequest',(SELECT json_object('id',r.id,'native',r.native,'command',r.command,'model',r.model,'effort',r.effort,'workspace',r.workspace,'taskPath',r.task_path,'task',r.task,'output',r.output,'directory',r.directory) FROM direct_turn_requests r WHERE r.id=m.id),'authoredOperation',json_extract(t.event,'$.ownedOperation')) FROM turns t JOIN messages m ON m.id=t.id JOIN sessions s ON s.id=t.worker WHERE t.id=" ++ q(id) ++ " AND changes()=1;"
+
+# The owner writes each distinct physical settlement after native collection.
+# A direct retry can produce several actual process outcomes for one report.
+def outcome_sql(+id: String, +player: String, +status: String, +error: String, incomplete: Bool, +output: String, +stderr: String) -> String:
+  "INSERT INTO turn_outcomes(report_id,player,status,error,incomplete,output,stderr) VALUES(" ++ q(id) ++ "," ++ q(player) ++ "," ++ q(status) ++ "," ++ q(error) ++ "," ++ Bool.pick(String,incomplete,"1","0") ++ "," ++ q(output) ++ "," ++ q(stderr) ++ ") ON CONFLICT(report_id,status,error,incomplete,output,stderr) DO NOTHING;"
+
+# A process that starts unsuccessfully or ends without a native terminal still
+# has an actual observer outcome. This adapted frame names that outcome and
+# leaves nativeFrame null when none was observed.
+def missing_terminal_boundary_sql(+id: String, +player: String, +status: String, +event: String, +error: String, incomplete: Bool, +body: String) -> String:
+  +route = report_recipient(q(player))
+  +recipient = "coalesce(" ++ route ++ "," ++ q(player) ++ ")"
+  +frame = "json_object('type','observer-outcome','nativeFrame',CASE WHEN json_valid(" ++ q(event) ++ ") THEN json(" ++ q(event) ++ ") ELSE NULL END,'status'," ++ q(status) ++ ",'error'," ++ q(error) ++ ",'incomplete'," ++ Bool.pick(String,incomplete,"1","0") ++ ")"
+  "BEGIN IMMEDIATE;CREATE TEMP TABLE baton_observation_guard(state TEXT NOT NULL,recipient TEXT,native TEXT);"
+  ++ "INSERT INTO temp.baton_observation_guard(state,recipient,native) SELECT CASE WHEN " ++ route ++ " IS NULL THEN 'unrouted' ELSE 'new' END," ++ route ++ ",native FROM sessions WHERE id=" ++ q(player) ++ ";"
+  ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ recipient ++ ",'report'," ++ q(body) ++ " WHERE NOT EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ ") AND NOT EXISTS(SELECT 1 FROM turns WHERE id=" ++ q(id) ++ ");"
+  ++ "INSERT INTO turns(id,worker,event) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ frame ++ " WHERE NOT EXISTS(SELECT 1 FROM turns WHERE id=" ++ q(id) ++ ") AND EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ " AND sender=" ++ q(player) ++ " AND recipient=" ++ recipient ++ " AND kind='report' AND body=" ++ q(body) ++ ");"
+  ++ completion_boundary_sql(id,player)
+  ++ "DROP TABLE temp.baton_observation_guard;COMMIT;"
+
+def observed_native_expr(+event: String) -> String:
+  "coalesce(json_extract(" ++ event ++ ",'$.native'),json_extract(" ++ event ++ ",'$.session_id'),json_extract(" ++ event ++ ",'$.thread_id'))"
+
+def direct_request_expr(+id: String) -> String:
+  "(SELECT json_object('id',r.id,'native',r.native,'command',r.command,'model',r.model,'effort',r.effort,'workspace',r.workspace,'taskPath',r.task_path,'task',r.task,'output',r.output,'directory',r.directory) FROM direct_turn_requests r WHERE r.id=" ++ q(id) ++ ")"
+
+# The frame and its replay classification are fixed before any session identity,
+# message or turn write. A replay reads the sealed route and leaves current
+# session fields alone. A conflicting full frame cannot modify the first turn.
+def observation_guard_sql(+id: String, +player: String, +event: String, sealed: Bool) -> String:
+  +native = observed_native_expr("f.value")
+  +route = report_recipient("s.id")
+  +request = direct_request_expr(id)
+  "CREATE TEMP TABLE baton_observation_guard(state TEXT NOT NULL,recipient TEXT,native TEXT);"
+  ++ "INSERT INTO temp.baton_observation_guard(state,recipient,native) SELECT CASE WHEN f.valid=0 THEN 'invalid-frame' WHEN s.id IS NULL THEN 'missing-player' WHEN " ++ Bool.pick(String,sealed,"1","0") ++ "=1 THEN 'sealed' WHEN NOT " ++ terminal_expr("f.value") ++ " THEN 'progress' WHEN EXISTS(SELECT 1 FROM turns WHERE id=" ++ q(id) ++ ") THEN CASE WHEN EXISTS(SELECT 1 FROM turns t JOIN messages m ON m.id=t.id JOIN turn_boundaries b ON b.report_id=t.id WHERE t.id=" ++ q(id) ++ " AND t.worker=" ++ q(player) ++ " AND t.event=f.value AND m.sender=t.worker AND m.kind='report' AND m.body=" ++ terminal_body_expr("f.value") ++ " AND m.recipient=coalesce(json_extract(b.snapshot,'$.recipient'),t.worker) AND coalesce(json_extract(b.snapshot,'$.native'),'')=coalesce(" ++ native ++ ",json_extract(b.snapshot,'$.native'),'') AND coalesce(json_extract(b.snapshot,'$.directRequest'),'')=coalesce(" ++ request ++ ",'') AND (json_extract(b.snapshot,'$.recipient') IS NOT NULL OR json_extract(b.snapshot,'$.routeStatus')='missing-recipient')) THEN 'same' ELSE 'conflict' END WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ ") THEN 'conflict' WHEN " ++ native ++ " IS NOT NULL AND (EXISTS(SELECT 1 FROM direct_turn_requests r WHERE r.id=" ++ q(id) ++ " AND r.session=s.id AND r.native<>'' AND r.native<>" ++ native ++ ") OR (s.harness='codex' AND s.native<>'' AND s.native<>" ++ native ++ ")) THEN 'native-conflict' WHEN " ++ route ++ " IS NULL THEN 'unrouted' ELSE 'new' END,CASE WHEN EXISTS(SELECT 1 FROM turn_boundaries WHERE report_id=" ++ q(id) ++ ") THEN (SELECT json_extract(snapshot,'$.recipient') FROM turn_boundaries WHERE report_id=" ++ q(id) ++ ") ELSE " ++ route ++ " END,CASE WHEN EXISTS(SELECT 1 FROM turn_boundaries WHERE report_id=" ++ q(id) ++ ") THEN (SELECT json_extract(snapshot,'$.native') FROM turn_boundaries WHERE report_id=" ++ q(id) ++ ") ELSE coalesce(" ++ native ++ ",s.native) END FROM temp.baton_observation_frame f LEFT JOIN sessions s ON s.id=" ++ q(player) ++ ";"
+
+def guard_state() -> String:
+  "(SELECT state FROM temp.baton_observation_guard)"
+
+def guard_recipient(+player: String) -> String:
+  "coalesce((SELECT recipient FROM temp.baton_observation_guard)," ++ q(player) ++ ")"
 
 def completion_sql_expr(+id: String, +player: String, +event: String) -> String:
-  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ ",id," ++ report_recipient("sessions.id") ++ ",'report'," ++ terminal_body_expr(event) ++ " FROM sessions WHERE id=" ++ q(player) ++ " AND " ++ report_recipient("sessions.id") ++ " IS NOT NULL AND " ++ terminal_expr(event) ++ message_upsert() ++ message_conflict_sql(q(id),q(player),report_recipient(q(player)),"'report'",terminal_body_expr(event),report_recipient(q(player)) ++ " IS NOT NULL AND " ++ terminal_expr(event))
-  ++ "INSERT INTO turns(id,worker,event) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ event ++ " WHERE " ++ report_recipient(q(player)) ++ " IS NOT NULL AND " ++ terminal_expr(event) ++ " AND EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ " AND sender=" ++ q(player) ++ " AND recipient=" ++ report_recipient(q(player)) ++ " AND kind='report' AND body=" ++ terminal_body_expr(event) ++ ") ON CONFLICT(id) DO NOTHING;"
+  +recipient = guard_recipient(player)
+  +new_turn = guard_state() ++ " IN ('new','unrouted')"
+  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ recipient ++ ",'report'," ++ terminal_body_expr(event) ++ " WHERE " ++ new_turn ++ ";"
+  ++ "INSERT INTO turns(id,worker,event) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ event ++ " WHERE " ++ new_turn ++ " AND EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ " AND sender=" ++ q(player) ++ " AND recipient=" ++ recipient ++ " AND kind='report' AND body=" ++ terminal_body_expr(event) ++ ");"
   ++ completion_boundary_sql(id,player)
-  ++ "SELECT json_object('player',id,'native',native,'eventType',coalesce(json_extract(" ++ event ++ ",'$.type'),json_extract(" ++ event ++ ",'$.payload_type')),'reportId',CASE WHEN " ++ report_recipient("sessions.id") ++ " IS NOT NULL AND " ++ terminal_expr(event) ++ " THEN " ++ q(id) ++ " ELSE NULL END,'reconciliation',CASE WHEN " ++ completion_pending_sql(player) ++ ">0 THEN json_object('pendingCount'," ++ completion_pending_sql(player) ++ ",'oldestPendingId'," ++ completion_oldest_sql(player) ++ ",'next','Reconcile the pending input before completion; wake the session or record the blocked cause.') ELSE NULL END) FROM sessions WHERE id=" ++ q(player) ++ ";"
+  ++ "SELECT CASE WHEN g.state IN ('conflict','native-conflict','missing-player','invalid-frame') THEN json_object('error','turn-boundary-conflict','reportId'," ++ q(id) ++ ",'player'," ++ q(player) ++ ",'condition',g.state) ELSE json_object('player'," ++ q(player) ++ ",'native',g.native,'eventType',coalesce(json_extract(" ++ event ++ ",'$.type'),json_extract(" ++ event ++ ",'$.payload_type')),'reportId',CASE WHEN g.state IN ('new','unrouted','same') THEN " ++ q(id) ++ " ELSE NULL END,'recipient',g.recipient,'routeStatus',CASE WHEN g.state='unrouted' THEN 'missing-recipient' ELSE 'recorded' END,'reconciliation',CASE WHEN " ++ completion_pending_sql(player) ++ ">0 THEN json_object('pendingCount'," ++ completion_pending_sql(player) ++ ",'oldestPendingId'," ++ completion_oldest_sql(player) ++ ",'next','Reconcile the pending input before completion; wake the session or record the blocked cause.') ELSE NULL END) END FROM temp.baton_observation_guard g;"
 
-# The SQL query owns this temporary frame relation for its complete transaction.
-# Identity, report and turn statements read the same complete valid JSON frame.
+# The SQL query owns these temporary relations for one complete transaction.
 def observation_frame_sql(+event: String) -> String:
-  "CREATE TEMP TABLE baton_observation_frame(value TEXT NOT NULL);INSERT INTO temp.baton_observation_frame(value) SELECT value FROM (SELECT " ++ q(event) ++ " AS value) WHERE json_valid(value);"
+  "CREATE TEMP TABLE baton_observation_frame(value TEXT NOT NULL,valid INTEGER NOT NULL);INSERT INTO temp.baton_observation_frame(value,valid) SELECT CASE WHEN json_valid(value) THEN value ELSE '{}' END,json_valid(value) FROM (SELECT " ++ q(event) ++ " AS value);"
 
 def observation_frame() -> String:
   "(SELECT value FROM temp.baton_observation_frame)"
 
 def completion_sql(+id: String, +player: String, +event: String) -> String:
-  observation_frame_sql(event) ++ completion_sql_expr(id,player,observation_frame()) ++ "DROP TABLE temp.baton_observation_frame;"
+  observation_frame_sql(event) ++ observation_guard_sql(id,player,observation_frame(),False{}) ++ completion_sql_expr(id,player,observation_frame()) ++ "DROP TABLE temp.baton_observation_guard;DROP TABLE temp.baton_observation_frame;"
 
 def observe_completion_sql(+id: String, +player: String, +event: String, sealed: Bool) -> String:
   Bool.pick(String,sealed,"",completion_sql(id,player,event))
 
 def observe_sql(+id: String, +player: String, +event: String, sealed: Bool) -> String:
   observation_frame_sql(event)
+  ++ observation_guard_sql(id,player,observation_frame(),sealed)
   ++ observe_identity_sql_expr(player,observation_frame())
   ++ Bool.pick(String,sealed,"",completion_sql_expr(id,player,observation_frame()))
-  ++ "DROP TABLE temp.baton_observation_frame;"
+  ++ "DROP TABLE temp.baton_observation_guard;DROP TABLE temp.baton_observation_frame;"
 
 # UNION makes ancestry finite even if a database has malformed cyclic parentage.
 def ancestors(+session: String) -> String:
@@ -507,7 +557,7 @@ def section_member_sql(+ensemble: String, +id: String, +owner: String, +player: 
   ++ "SELECT json_object('ensemble'," ++ q(ensemble) ++ ",'section'," ++ q(id) ++ ",'player'," ++ q(player) ++ ",'membership'," ++ q(action) ++ ") WHERE " ++ section_member_admitted(ensemble,id,owner,player,action) ++ ";"
 
 def players_json(condition: String) -> String:
-  "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',s.id,'kind'," ++ session_kind("s.id") ++ ",'role'," ++ public_role("s.id") ++ ",'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'observedHarness',s.observed_harness,'observedModel',s.observed_model,'observedEffort',s.observed_effort,'execution',(SELECT json_object('attempt',id,'mode',mode,'phase',phase,'status',status) FROM executions WHERE session=s.id),'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ") AS item FROM sessions s WHERE " ++ condition ++ " ORDER BY s.id))"
+  "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',s.id,'kind'," ++ session_kind("s.id") ++ ",'role'," ++ public_role("s.id") ++ ",'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'observedHarness',s.observed_harness,'observedModel',s.observed_model,'observedEffort',s.observed_effort,'execution',(SELECT json_object('attempt',id,'mode',mode,'phase',phase,'status',status) FROM executions WHERE session=s.id),'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ") AS item FROM sessions s WHERE " ++ condition ++ " ORDER BY s.id))"
 
 # The per-session orchestra surface, computed once per row. The item JSON is
 # the players surface item over sessions s; role carries the raw assigned
@@ -516,7 +566,7 @@ def players_json(condition: String) -> String:
 # clause in orchestra_sql, so the enlarged session state is assembled once
 # instead of once per role array.
 def surface_item() -> String:
-  "json_patch(json_object('id',s.id,'kind'," ++ session_kind("s.id") ++ ",'role'," ++ public_role("s.id") ++ ",'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'observedHarness',s.observed_harness,'observedModel',s.observed_model,'observedEffort',s.observed_effort,'execution',(SELECT json_object('attempt',id,'mode',mode,'phase',phase,'status',status) FROM executions WHERE session=s.id),'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ")"
+  "json_patch(json_object('id',s.id,'kind'," ++ session_kind("s.id") ++ ",'role'," ++ public_role("s.id") ++ ",'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'observedHarness',s.observed_harness,'observedModel',s.observed_model,'observedEffort',s.observed_effort,'execution',(SELECT json_object('attempt',id,'mode',mode,'phase',phase,'status',status) FROM executions WHERE session=s.id),'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ")"
 
 def orchestra_surface() -> String:
   String.concat(["(SELECT ", surface_item(), " AS item,", assigned_role("s.id"), " AS role,s.id AS id FROM sessions s)"])
@@ -532,7 +582,7 @@ def sql(command: Command) -> String:
     case TaskContinue{+session,+id}:
       "SELECT json_object('error','task-continuation-retired','session'," ++ q(session) ++ ",'turn'," ++ q(id) ++ ",'next','The coordinator reads the retained turn report and sends ordinary task or guidance input when more work is owed.');"
     case TurnBoundary{id}:
-      "SELECT json_object('reportId',b.report_id,'snapshot',json(b.snapshot),'event',json(t.event),'body',m.body,'recipient',m.recipient,'receipt',m.receipt,'notificationAttempts',json(coalesce((SELECT json_group_array(json_object('id',a.id,'recipient',a.recipient,'stage',a.stage,'code',a.code,'cause',a.cause)) FROM turn_notification_attempts a WHERE a.report_id=b.report_id),'[]'))) FROM turn_boundaries b JOIN turns t ON t.id=b.report_id JOIN messages m ON m.id=t.id WHERE b.report_id=" ++ q(id) ++ ";"
+      "SELECT json_object('reportId',b.report_id,'snapshot',json(b.snapshot),'event',json(t.event),'body',m.body,'recipient',m.recipient,'receipt',m.receipt,'outcome',(SELECT json_object('id',o.id,'status',o.status,'error',o.error,'incomplete',json(CASE WHEN o.incomplete=1 THEN 'true' ELSE 'false' END),'outputPath',o.output,'stderrPath',o.stderr,'qualification','latest-recorded-physical-outcome') FROM turn_outcomes o WHERE o.report_id=b.report_id ORDER BY o.id DESC LIMIT 1),'outcomes',json(coalesce((SELECT json_group_array(json_object('id',o.id,'status',o.status,'error',o.error,'incomplete',json(CASE WHEN o.incomplete=1 THEN 'true' ELSE 'false' END),'outputPath',o.output,'stderrPath',o.stderr)) FROM (SELECT id,status,error,incomplete,output,stderr FROM turn_outcomes WHERE report_id=b.report_id ORDER BY id) o),'[]')),'notificationAttempts',json(coalesce((SELECT json_group_array(json_object('id',a.id,'recipient',a.recipient,'stage',a.stage,'code',a.code,'cause',a.cause)) FROM (SELECT id,recipient,stage,code,cause FROM turn_notification_attempts WHERE report_id=b.report_id ORDER BY id) a),'[]'))) FROM turn_boundaries b JOIN turns t ON t.id=b.report_id JOIN messages m ON m.id=t.id WHERE b.report_id=" ++ q(id) ++ ";"
     case NotifyTurn{id}: ""
     case Observe{id,player,event,sealed}: observe_sql(id,player,event,sealed)
     case Attach{+id, harness, native, endpoint}:
@@ -559,27 +609,27 @@ def sql(command: Command) -> String:
     case Ask{+id, +player, +body}:
       parent_message_sql(id,player,"question",body)
     case Ack{+id, +recipient, receipt}:
-      "UPDATE messages SET receipt=coalesce(receipt," ++ q(receipt) ++ ") WHERE id=" ++ q(id) ++ " AND recipient=" ++ q(recipient) ++ ";DELETE FROM wake_claims WHERE session=" ++ q(recipient) ++ " AND NOT EXISTS(SELECT 1 FROM messages WHERE recipient=" ++ q(recipient) ++ " AND receipt IS NULL);SELECT json_object('id',id,'receipt',receipt) FROM messages WHERE id=" ++ q(id) ++ " AND recipient=" ++ q(recipient) ++ ";"
+      "UPDATE messages SET receipt=coalesce(receipt," ++ q(receipt) ++ ") WHERE id=" ++ q(id) ++ " AND recipient=" ++ q(recipient) ++ " AND " ++ owed_input_sql("messages") ++ ";DELETE FROM wake_claims WHERE session=" ++ q(recipient) ++ " AND NOT EXISTS(SELECT 1 FROM messages WHERE recipient=" ++ q(recipient) ++ " AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ ");SELECT CASE WHEN NOT " ++ owed_input_sql("messages") ++ " THEN json_object('error','turn-boundary-conflict','reportId',id,'condition','missing-recipient') ELSE json_object('id',id,'receipt',receipt) END FROM messages WHERE id=" ++ q(id) ++ " AND recipient=" ++ q(recipient) ++ ";"
     case Session{id}: session_result(id)
     case Delivery{id}:
       "SELECT " ++ delivery_row() ++ " FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ q(id) ++ ";"
     case InputDetail{id}:
       "SELECT " ++ input_detail_row() ++ " FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ q(id) ++ ";"
     case Pending{}:
-      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ delivery_row() ++ " AS item FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.receipt IS NULL ORDER BY m.seq);"
-    case PendingIndex{}: message_index_sql("messages m JOIN sessions s ON s.id=m.recipient","1","m.receipt IS NULL")
+      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ delivery_row() ++ " AS item FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.receipt IS NULL AND " ++ owed_input_sql("m") ++ " ORDER BY m.seq);"
+    case PendingIndex{}: message_index_sql("messages m JOIN sessions s ON s.id=m.recipient","1","m.receipt IS NULL AND " ++ owed_input_sql("m"))
     case Inbox{id}:
-      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',id,'sender',sender,'recipient',recipient,'kind',kind,'body',body)," ++ input_state_sql("messages") ++ ") AS item FROM messages WHERE recipient=" ++ q(id) ++ " AND receipt IS NULL ORDER BY seq);"
-    case InboxIndex{id}: message_index_sql("messages m","m.recipient=" ++ q(id),"m.receipt IS NULL")
+      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',id,'sender',sender,'recipient',recipient,'kind',kind,'body',body)," ++ input_state_sql("messages") ++ ") AS item FROM messages WHERE recipient=" ++ q(id) ++ " AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " ORDER BY seq);"
+    case InboxIndex{id}: message_index_sql("messages m","m.recipient=" ++ q(id),"m.receipt IS NULL AND " ++ owed_input_sql("m"))
     case Outbox{id}:
       "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(" ++ delivery_row() ++ ",json_object('detailRead',json_array('delivery',m.id))) AS item FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.sender=" ++ q(id) ++ " ORDER BY m.seq);"
     case MessageIndex{inbox,condition,state}:
       message_index_sql(Bool.pick(String,inbox,"messages m","messages m JOIN sessions s ON s.id=m.recipient"),condition,state)
     case Status{}:
-      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',id,'parent',parent,'harness',harness,'model',model,'effort',effort,'native',native,'observedHarness',observed_harness,'observedModel',observed_model,'observedEffort',observed_effort,'endpoint',endpoint,'endpointArgv'," ++ endpoint_argv("endpoint") ++ ",'workspace',workspace,'branch',branch,'base',base,'kind'," ++ session_kind("sessions.id") ++ ",'role'," ++ public_role("sessions.id") ++ ",'pending',(SELECT count(*) FROM messages WHERE recipient=sessions.id AND receipt IS NULL AND NOT (" ++ stopped_session_sql("sessions.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("sessions.id") ++ ")," ++ session_state_sql("sessions.id") ++ ") AS item FROM sessions ORDER BY id);"
+      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',id,'parent',parent,'harness',harness,'model',model,'effort',effort,'native',native,'observedHarness',observed_harness,'observedModel',observed_model,'observedEffort',observed_effort,'endpoint',endpoint,'endpointArgv'," ++ endpoint_argv("endpoint") ++ ",'workspace',workspace,'branch',branch,'base',base,'kind'," ++ session_kind("sessions.id") ++ ",'role'," ++ public_role("sessions.id") ++ ",'pending',(SELECT count(*) FROM messages WHERE recipient=sessions.id AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " AND NOT (" ++ stopped_session_sql("sessions.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("sessions.id") ++ ")," ++ session_state_sql("sessions.id") ++ ") AS item FROM sessions ORDER BY id);"
     case Players{}: "SELECT " ++ players_json(assigned_role("s.id") ++ "<>'operator'") ++ ";"
     case LegacySubordinates{}:
-      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',s.id,'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ") AS item FROM sessions s WHERE s.parent IS NOT NULL ORDER BY s.id);"
+      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',s.id,'parent',s.parent,'harness',s.harness,'model',s.model,'effort',s.effort,'workspace',s.workspace,'branch',s.branch,'base',s.base,'native',s.native,'lastTurnId',(SELECT t.id FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'lastTurnEvent',(SELECT coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type')) FROM turns t WHERE t.worker=s.id ORDER BY rowid DESC LIMIT 1),'latestReport',(SELECT m.body FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'latestReportId',(SELECT m.id FROM messages m WHERE m.sender=s.id AND m.kind='report' ORDER BY m.seq DESC LIMIT 1),'pendingCount',(SELECT count(*) FROM messages WHERE recipient=s.id AND receipt IS NULL AND " ++ owed_input_sql("messages") ++ " AND NOT (" ++ stopped_session_sql("s.id") ++ " AND " ++ execution_input_sql("messages.kind") ++ ")),'taskCompletion'," ++ task_state_sql("s.id") ++ ")," ++ session_state_sql("s.id") ++ ") AS item FROM sessions s WHERE s.parent IS NOT NULL ORDER BY s.id);"
     case PlayerRead{id}: session_result_where("id=" ++ q(id) ++ " AND " ++ assigned_role("sessions.id") ++ "<>'operator'")
     case Section{ensemble,id,owner,capability}: section_sql(ensemble,id,owner,capability)
     case SectionRead{ensemble,id}: "SELECT " ++ section_row("sections") ++ " FROM sections WHERE ensemble=" ++ q(ensemble) ++ " AND id=" ++ q(id) ++ ";"
@@ -953,7 +1003,7 @@ def index_options(args: List<String>, +base: Command, +inbox: Bool, +condition: 
       index_options(rest,base,inbox,condition ++ " AND m.kind=" ++ q(value),state,index,pretty,True{})
     case "--state" <> value <> rest:
       match value:
-        case "pending": index_options(rest,base,inbox,condition,"m.receipt IS NULL",index,pretty,True{})
+        case "pending": index_options(rest,base,inbox,condition,"m.receipt IS NULL AND " ++ owed_input_sql("m"),index,pretty,True{})
         case "acknowledged": index_options(rest,base,inbox,condition,"m.receipt IS NOT NULL",index,pretty,True{})
         case "all": index_options(rest,base,inbox,condition,"1",index,pretty,True{})
         case _: Invalid{}
@@ -968,9 +1018,9 @@ def index_options(args: List<String>, +base: Command, +inbox: Bool, +condition: 
 def parse(args: List<String>) -> Command:
   match args:
     case "pending" <> rest:
-      index_options(rest,Pending{},False{},"1","m.receipt IS NULL",False{},False{},False{})
+      index_options(rest,Pending{},False{},"1","m.receipt IS NULL AND " ++ owed_input_sql("m"),False{},False{},False{})
     case "inbox" <> +id <> rest:
-      index_options(rest,Inbox{id},True{},"m.recipient=" ++ q(id),"m.receipt IS NULL",False{},False{},False{})
+      index_options(rest,Inbox{id},True{},"m.recipient=" ++ q(id),"m.receipt IS NULL AND " ++ owed_input_sql("m"),False{},False{},False{})
     case other: parse_basic(other)
 
 law help_word_selects_the_help_command:
