@@ -3048,6 +3048,52 @@ class Receive(unittest.TestCase):
         self.assertEqual([m['id'] for m in self.coord('inbox', 'parent')], ['input'])
         self.assertEqual(self.coord('inbox', 'root'), [])
 
+    def test_receive_report_output_failure_retains_native_cause_and_parent_receipt(self):
+        self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
+        self.player()
+        self.prepare_input('input', 'parent', 'Input for a missing executable.', kind='task')
+        rejected_output = self.directory / 'read-only-control-output'
+        rejected_output.write_bytes(b'Original read-only output.\n')
+        with rejected_output.open('rb') as output:
+            failed = subprocess.Popen(
+                [str(EXE), str(self.db), *self.receive_args(
+                    'parent', self.directory / 'missing executable')],
+                stdout=output, stderr=subprocess.PIPE, text=True)
+        self.children.append(failed)
+        parent, notified = self.accept_or_child_exit(
+            failed, 'control-output failure bypassed the parent report',
+            failure_stream=failed.stderr)
+        self.assertEqual(notified['session'], 'root')
+        report = next(message for message in self.coord('inbox', 'root')
+                      if 'without a native result (exit 127)' in message['body'])
+        physical_read = self.coord('delivery', report['id'])
+        self.assertEqual(physical_read['recipient'], 'root')
+        self.assertEqual(physical_read['body'], report['body'])
+        self.assertIsNone(physical_read['receipt'])
+        self.assertIn(report['body'], notified['prompt'])
+        boundary = self.coord('turn-boundary', report['id'])
+        self.assertEqual(boundary['body'], report['body'])
+        self.assertEqual(boundary['outcome']['status'], 'exit 127')
+        self.assertEqual(boundary['snapshot']['recipient'], 'root')
+        native_stderr = pathlib.Path(report['body'].split(' Stderr: ', 1)[1]).read_bytes()
+        self.assertEqual(native_stderr, self.reference_startup_stderr(
+            self.directory / 'missing executable', 'parent'))
+        self.assertIsNone(self.coord('delivery', 'input')['receipt'])
+        self.action(parent)
+        _, remaining_stderr = failed.communicate()
+        captured = getattr(failed, 'fixture_output', [bytearray(), bytearray()])
+        complete_stderr = bytes(captured[1]).decode(errors='replace') + remaining_stderr
+        self.assertNotEqual(failed.returncode, 0, complete_stderr)
+        self.assertIn('Could not write coordinator control output.', complete_stderr)
+        self.assertEqual(rejected_output.read_bytes(), b'Original read-only output.\n')
+        self.assertIsNotNone(self.coord('delivery', report['id'])['receipt'])
+        self.assertIsNone(self.coord('delivery', 'input')['receipt'])
+        self.assertEqual(self.coord('turn-boundary', report['id'])['outcome']['status'],
+                         'exit 127')
+        with open(_session_lock_path(self.db, 'parent'), 'a+b') as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
     def test_root_failure_after_success_retains_failure_and_quoted_commands(self):
         self.message('first', 'root')
         first = self.spawn(*self.receive_args('root'))
