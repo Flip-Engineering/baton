@@ -82,7 +82,7 @@ def failure_context(error: U32 & String, context: String) -> Result<&1,&1,U32 & 
   (code,cause)=error
   Fail{(code,cause ++ " " ++ context)}
 
-def route_finished(+db: String, attempt: String, log: String, host: String, started: Bool, +result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+def route_finished(+db: String, +attempt: String, +log: String, +host: String, started: Bool, +result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match String.is_empty(attempt):
     case True{}: IO.pure(Result<&1,&1,U32 & String,String>,result)
     case False{}: do IO<Result<&1,&1,U32 & String,String>>:
@@ -99,7 +99,7 @@ def launch_host(+db: String, saved: String, selected: String, +attempt: String) 
     result : Result<&1,&1,U32 & String,String> <- completed_at(log,saved,run)
     route_finished(db,attempt,log,host,True{},result)
 
-def launch(db: String, id: String, saved: String, argv: String, canonical: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+def launch(+db: String, +id: String, +saved: String, argv: String, canonical: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     +selected : String <- IO.pure(String,argv ++ Tx.enc_argv(Con{id,Nil{}}))
     started : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,route_start_sql(id,selected,canonical))
