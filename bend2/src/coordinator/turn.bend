@@ -1,4 +1,5 @@
 import Base
+import ./agent-input.bend as AgentInput
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
 import ./stop.bend as Stop
@@ -186,7 +187,7 @@ def direct_wake(+db: String, +player: String, id: String, outcome: Outcome) -> I
     Delivery.wake_pending(db,player,Bool.pick(String,success,"0",Tx.trim_nl(cursor)))
 
 def task_instructions() -> String:
-  "A native turn ending does not finish your task. Continue your assignment and read your inbox until your immediate coordinator confirms completion. When your work is ready, use the ordinary message command to send kind completion-request from your session to its recorded parent, with your result and remaining work. Send one request and continue useful work while the coordinator reviews it. The coordinator replies with kind completion-confirmed and the request ID alone as its body when the task is complete, or sends guidance for further work. Acknowledge handled input separately. A new task or guidance begins further work. Explicit operator stops remain effective. A parentless Principal Conductor follows the operator's task.\n"
+  "A native turn ending does not finish your task. Continue your assignment and read your inbox until your immediate coordinator confirms completion. When your work is ready, use the ordinary message command to send kind completion-request from your session to its recorded parent, with your result and remaining work. Send one request and continue useful work while the coordinator reviews it. The coordinator replies with kind completion-confirmed and the request ID alone as its body when the task is complete, or sends guidance for further work. Complete owned inbox and read actions record read status after output succeeds. A successfully settled native turn records routine handling for those exact inputs. Send completion and decisions separately; explicit acknowledgements record a specific handling decision. A new task or guidance begins further work. Explicit operator stops remain effective. A parentless Principal Conductor follows the operator's task.\n"
 
 def knowledge_instructions() -> String:
   "Record authored evidence, finding, hypothesis, experiment, decision and principle items. Link Supports, Contradicts, Produced, Informed, DerivedFrom, TestedBy and Supersedes as appropriate to actual evidence. Keep uncertainty and complete retained evidence. record-linked ID AUTHOR KIND CLAIM EVIDENCE LIMITS LINKS_JSON records the item with an authored array of {id,source,relation,target} links. knowledge-search READER SCOPE SUBJECT QUERY matches all query terms across records and retained evidence messages and returns typed neighbors with detail reads. knowledge-traverse READER SCOPE SUBJECT REFERENCE in|out|both RELATION neighbors|recursive follows scoped holdings and cycles; an empty RELATION includes all links. MCP baton2_knowledge_record accepts links; baton2_knowledge_search and baton2_knowledge_traverse expose the same operations.\n"
@@ -196,7 +197,7 @@ def direct_task_prompt(+db: String, +player: String, +id: String, prompt: String
     executable : String <- IO.try(String,Lock.SessionLock.executable())
     parent : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce(parent,'') FROM sessions WHERE id=" ++ C.q(player) ++ ";"))
     header : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":task-input") ++ " AND recipient=" ++ C.q(player) ++ " AND kind='task-assignment') THEN 'Message (task-assignment) from ' || " ++ C.q(player) ++ " || ' [id: ' || " ++ C.q(id ++ ":task-input") ++ " || ']:' ELSE '' END;"))
-    IO.pure(String,task_instructions() ++ knowledge_instructions() ++ "Coordinator executable, database and session argv: " ++ P.argv([executable,db,player]) ++ ". Recorded parent: " ++ Tx.trim_nl(parent) ++ ".\nRead your inbox with baton inbox. Use baton read MESSAGE_ID... for complete stored messages and receipts. Use baton send PARENT --kind completion-request --id REQUEST_ID --text SUMMARY and acknowledge handled messages with baton acknowledge MESSAGE_ID... --receipt TEXT. Each item retains its own result and acknowledgement.\n" ++ Tx.trim_nl(header) ++ "\n" ++ prompt)
+    IO.pure(String,task_instructions() ++ knowledge_instructions() ++ "Coordinator executable, database and session argv: " ++ P.argv([executable,db,player]) ++ ". Recorded parent: " ++ Tx.trim_nl(parent) ++ ".\nRead your inbox with baton inbox. Use baton read MESSAGE_ID... for complete stored messages and receipts. Complete owned reads record native read status after output succeeds. A successfully settled native turn records routine handling for those exact messages. Send task completion and decisions separately; use baton send PARENT --kind completion-request --id REQUEST_ID --text SUMMARY for the complete report. Explicit acknowledgements remain available for a specific handling decision.\n" ++ Tx.trim_nl(header) ++ "\n" ++ prompt)
 
 def generation_log(+log: String, +id: String) -> String:
   Logs.attempt_log(log,id)
@@ -207,7 +208,9 @@ def prepare(+db: String, +player: String, +id: String, log: String, stderr: Stri
     +generation : String <- IO.pure(String,generation_log(log,id))
     recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
     reported : Unit <- prepare_parent(db,player,id,generation,stderr,outcome,String.eq(recipient,"1\n"))
-    continue_task(db,player,id,outcome)
+    +success : Bool <- settlement_success(db,outcome)
+    handled : Unit <- AgentInput.settle_if(db,player,id,success)
+    continue_task_if(db,player,id,success)
 
 def record_exit(db: String, player: String, +id: String, log: String, outcome: Outcome) -> IO(Unit):
   match outcome:
@@ -927,7 +930,7 @@ def retained_prepare(+db: String, +player: String, +directory: String, +cmd: Str
     +executable : String <- IO.try(String,Lock.SessionLock.executable())
     identity : String & String <- IO.try(String & String,HostControl.Control.identity(executable))
     absolute_db : String <- IO.try(String,Lock.SessionLock.canonical(db))
-    +prefix : String <- IO.pure(String,P.argv(["/usr/bin/env","BATON_DATABASE=" ++ absolute_db,"BATON_SESSION=" ++ player]) ++ retained_identity_prefix(model,identity))
+    +prefix : String <- IO.pure(String,P.argv(["/usr/bin/env","BATON_DATABASE=" ++ absolute_db,"BATON_SESSION=" ++ player,"BATON_ATTEMPT_DIRECTORY=" ++ directory]) ++ retained_identity_prefix(model,identity))
     muse_args : String <- IO.pure(String,prefix ++ P.argv(muse_retained_arguments(cmd,model,effort,prompt_file,session)))
     +omp : Bool <- IO.pure(Bool,String.eq(harness,"omp\n"))
     +claude : Bool <- IO.pure(Bool,String.eq(harness,"claude-code\n"))

@@ -11,9 +11,22 @@ baton acknowledge message-one message-two --receipt 'Read and handled.'
 ```
 
 `read` returns complete stored deliveries in argument order, including messages
-that already have receipts. Each ID has its own result. `acknowledge` updates each
-owned message separately and returns its retained receipt. The first receipt
-remains stored. Reading preserves pending receipts.
+that already have receipts. Each ID has its own result. During an admitted native
+turn, complete owned `inbox` and `read` output records the exact message IDs after
+the output write succeeds. A later read includes their `nativeInputStatus`.
+Its delivered and read fields describe that complete owned action output. Initial
+prompt selection alone leaves these fields unrecorded.
+
+A naturally successful native turn records routine handling for those messages
+when its semantic result, full output checkpoint, actor, native identity and
+execution match. Failed, stopped and incomplete turns preserve the read fact and
+pending handling. Administrative reads and reads for another actor preserve the
+observations. Task confirmation and coordinator decisions retain their separate
+message authority.
+
+`acknowledge` records an explicit handling decision for each owned message and
+returns its retained receipt. Automatic and explicit handling preserve the first
+receipt.
 
 Send several independent messages with `and` between complete clauses:
 

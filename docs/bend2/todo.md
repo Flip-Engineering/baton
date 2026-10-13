@@ -12,7 +12,9 @@ Baton2 follow-up work for contributors.
   operations. Remaining scope includes native attempts, managed commands,
   worktrees, knowledge, project settings and broader batches. Keep explicit
   context overrides, per-item results, existing command forms and domain
-  ownership.
+  ownership. The native input status source candidate records complete owned
+  action reads and routine handling after successful native settlement. Its
+  compiler, controlled fixture and integration acceptance remain open.
   - [ ] Record delivered and read status through the recipient harness.
   - [ ] Record routine handling from the recipient turn without a separate
     acknowledgement command for every message.
