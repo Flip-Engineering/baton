@@ -245,16 +245,14 @@ class MuseHeadlessContinuation(unittest.TestCase):
         # the stopped-before-admission case is staged live-report then stop.
         self.coord('report', 'g2', 'child', 'Stopped-session body.')
         stopped = json.loads(self.coord('stop', 'root', 's1', 'Halt the worker.'))
-        # The stop receipt names the outcome as of the command's final read:
-        # 'requested' while the live attempt is still settling, 'stopped'
-        # once its exit is finalized (observed both across runs against the
-        # same binary: the stop halts the attempt and the receipt reflects
-        # finalization timing). The admission barrier is the stop row itself
-        # (Stop.admit refuses when any session_stops row exists), not this
-        # string, so the test pins the row and the refusal below, not the
-        # transient outcome.
-        self.assertIn(stopped['status'], ('requested', 'stopped'))
+        # The immediate receipt pins the stop identity only. Its status
+        # string is transient: stop.bend request_sql records 'requested'
+        # while the attempt is live, the stop signal is delivered, and only
+        # observer settlement writes 'stopped' (exited_sql), so the command's
+        # final read can return either. The admission barrier is the stop row
+        # itself (Stop.admit refuses when any session_stops row exists).
         self.assertEqual(stopped['session'], 'root')
+        self.assertEqual(stopped['stopId'], 's1')
         self.assertEqual(len(self.calls_made()), 1)
         self.release.write_text('1\n')
         # The live turn settles first; settlement is event-observed, never
@@ -262,6 +260,16 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.eventually(lambda: self.query("SELECT phase FROM executions WHERE session='root'"
                                            ) == [('exited',)],
                         'The live turn never settled.')
+        # Exact final stopped semantics are asserted only after observed
+        # settlement, through a side-effect-free row read. Re-invoking the
+        # stop command would re-drive its claim-clear and reconcile writes;
+        # the printed receipt already pinned the stop identity above, so the
+        # settled outcome is read the same way the fixture reads other
+        # message-to-attempt linkage: fixture-internal SQLite. The executions
+        # phase and the stop outcome flip in one exited_sql transaction, so
+        # once phase reads exited the outcome is deterministically stopped.
+        settled = self.query("SELECT id, outcome FROM session_stops WHERE session='root'")
+        self.assertEqual(settled, [('s1', 'stopped')])
         # The deterministic refusal barrier is a synchronous wake driver
         # for the pending input on the stopped session. Every receive
         # entry (run, serve) checks the recorded stop before selected()
