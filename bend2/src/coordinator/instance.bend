@@ -134,7 +134,7 @@ def strip_flight_cons(stripped: List<(String & String)> & List<Flight>, session:
 def strip_flight_known(known: List<Flight>, pairs: List<(String & String)>) -> List<(String & String)> & List<Flight>:
   match known:
     case Nil{}: (pairs, Nil{})
-    case Flight{+session,kind,relay} <> rest:
+    case Flight{+session,+kind,relay} <> rest:
       match String.eq(kind,"report"):
         case True{}: strip_flight_cons(strip_flight_known(rest,pairs),session,kind,relay)
         case False{}: strip_flight_cons(strip_flight_known(rest,without_session(pairs,session)),session,kind,relay)
@@ -146,7 +146,7 @@ def take_flight_rest(found: Maybe<Chan(Result<&1,&1,U32 & String,Event>)> & List
 def take_flight(flights: List<Flight>, +id: String, +kind: String) -> Maybe<Chan(Result<&1,&1,U32 & String,Event>)> & List<Flight>:
   match flights:
     case Nil{}: (None{},Nil{})
-    case Flight{+session,flight_kind,relay} <> rest:
+    case Flight{+session,+flight_kind,relay} <> rest:
       match Bool.and(String.eq(session,id),String.eq(flight_kind,kind)):
         case True{}: (Some{relay},rest)
         case False{}: take_flight_rest(take_flight(rest,id,kind),session,flight_kind,relay)
@@ -420,7 +420,7 @@ def fork_each(+db: String, +chan: Chan(Event), pairs: List<(String & String)>, f
           next_blocked = without_blocked(blocked,session)
           report_id = failure_report_id(session,"cursor-unavailable",recorded)
           fork_each(db,chan,rest,flying_now,reported,Con{Blocked{session,"",report_id},next_blocked})
-        case Done{cursor}: do IO<ForkResult>:
+        case Done{+cursor}: do IO<ForkResult>:
           task_start : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Event>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Event>),IO.fork(Result<&1,&1,U32 & String,Event>,Store.capture(Event,serve_and_report(db, session, Tx.trim_nl(cursor), chan))))
           match task_start:
             case Fail{(code,cause)}: do IO<ForkResult>:
