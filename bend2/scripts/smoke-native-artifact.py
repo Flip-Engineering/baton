@@ -198,6 +198,12 @@ def extract(archive, manifest_path, destination):
     binary = manifest['binary']
     require(binary['path'] == 'bin/baton2', 'Manifest must name the installed bin/baton2 entry')
     require(os.access(prefix / binary['path'], os.X_OK), 'Staged coordinator is not executable')
+    require(binary.get('alias') == 'bin/baton', 'Manifest must name the installed bin/baton alias')
+    alias = prefix / binary['alias']
+    require(alias.is_file() and not alias.is_symlink() and os.access(alias, os.X_OK),
+            'Staged baton alias is not an executable regular file')
+    require(archive_digest(alias) == archive_digest(prefix / binary['path']),
+            'Staged baton alias differs from the coordinator binary')
     return prefix, manifest
 
 
@@ -265,6 +271,8 @@ def main():
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
         commands = Commands(output, working, environment, 'smoke')
         cli = lambda name, *args: json.loads(commands.call(name, ['baton2', str(db), *args]))
+        require('usage:' in commands.call('baton-alias-help', ['baton', 'help']),
+                'Installed baton alias did not answer help')
         commands.call('usage', ['baton2'], 2)
         commands.call('git-init', [git, 'init', '-q', '-b', 'main', str(repo)])
         for key, value in [('user.name', 'Native artifact fixture'), ('user.email', 'fixture@example.invalid')]:

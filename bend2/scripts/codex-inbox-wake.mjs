@@ -275,15 +275,15 @@ async function openInbox(executable, database, session, threadId) {
     close() { db.close(); },
     pointer(row) {
       return 'Baton input is pending.\n' + JSON.stringify({ database, recipient: session, message: row.message, pendingCount: row.pendingCount }) +
-        '\nRead all owed input with baton2 DATABASE inbox RECIPIENT. Read complete stored bodies with baton2 DATABASE delivery MESSAGE. ' +
-        'Handle the work in this continuation. Acknowledge each handled own message with baton2 DATABASE ack MESSAGE RECIPIENT RECEIPT. ' +
+        '\nUse baton inbox for all owed input. Baton resolves your database and session from the agent context. ' +
+        'Read complete bodies together with baton read MESSAGE_ID... . Send independent messages together with baton send TARGET --kind KIND --text TEXT and TARGET --kind KIND --file PATH; each clause may supply --id ID. Use baton help ACTION for usage. ' +
+        'Handle the work in this continuation. Record handled messages with baton acknowledge MESSAGE_ID... --receipt TEXT; each ID receives a separate acknowledgement. ' +
         'Read your inbox again before ending the turn. Admission records the queued input. The recipient-owned receipt records handling and acknowledgement. ' +
         'A native turn ending does not finish your task. Continue your assignment until its immediate coordinator confirms completion. ' +
         (row.parent ? 'When the task is ready, send one completion-request message from ' + session + ' to ' + row.parent +
           ' with your result and remaining work. Continue useful work while it is reviewed. The coordinator sends guidance or completion-confirmed with the request ID as its body. ' :
           'This parentless session follows the operator task. ') +
-        'Coordinator executable/database argv: ' + JSON.stringify([executable, database]) +
-        '. Use message REQUEST_ID SESSION PARENT completion-request SUMMARY and acknowledge each handled own input separately. Explicit operator stops remain effective.';
+        'Request completion with baton send PARENT --kind completion-request --id REQUEST_ID --text SUMMARY. Explicit operator stops remain effective.';
     },
   };
 }

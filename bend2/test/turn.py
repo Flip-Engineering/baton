@@ -26,10 +26,14 @@ class Turn(unittest.TestCase):
         self.task.write_text('Useful task with "quotes", unicode λ🙂,\nand multiple lines.')
         self.log=self.cwd/'turn.jsonl'
         self.player=self.cwd/'fixture-harness'
-        self.player.write_text('#!'+sys.executable+'\n'+'''import json,sys,pathlib
+        self.player.write_text('#!'+sys.executable+'\n'+'''import json,sys,pathlib,os
 line=sys.stdin.readline()
 prompt=json.loads(line)["message"]["content"]
 pathlib.Path("received.txt").write_text(prompt)
+pathlib.Path("launch-context.json").write_text(json.dumps({
+    "database": os.environ.get("BATON_DATABASE"),
+    "session": os.environ.get("BATON_SESSION"),
+}))
 print(json.dumps({"type":"system","subtype":"init","session_id":"native-fixture","model":"actual-model"}))
 print(json.dumps({"type":"assistant","message":{"content":"text containing \\\"type\\\":\\\"result\\\""}}))
 print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native-fixture","is_error":False}))
@@ -88,6 +92,9 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
 
     def test_native_process_output_becomes_parent_report(self):
         self.run_turn()
+        self.assertEqual(json.loads((self.cwd/'launch-context.json').read_text()), {
+            'database': str(self.db.resolve()), 'session': 'worker',
+        })
         inbox=json.loads(self.call('inbox','root'))
         self.assertEqual([m['body'] for m in inbox],['Task recorded.'])
         delivered=(self.cwd/'received.txt').read_text()

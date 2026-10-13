@@ -196,7 +196,7 @@ def direct_task_prompt(+db: String, +player: String, +id: String, prompt: String
     executable : String <- IO.try(String,Lock.SessionLock.executable())
     parent : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce(parent,'') FROM sessions WHERE id=" ++ C.q(player) ++ ";"))
     header : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":task-input") ++ " AND recipient=" ++ C.q(player) ++ " AND kind='task-assignment') THEN 'Message (task-assignment) from ' || " ++ C.q(player) ++ " || ' [id: ' || " ++ C.q(id ++ ":task-input") ++ " || ']:' ELSE '' END;"))
-    IO.pure(String,task_instructions() ++ knowledge_instructions() ++ "Coordinator executable, database and session argv: " ++ P.argv([executable,db,player]) ++ ". Recorded parent: " ++ Tx.trim_nl(parent) ++ ".\nRead your inbox with inbox SESSION. delivery MESSAGE_ID reads one complete stored message and its receipt. Use message REQUEST_ID SESSION PARENT completion-request SUMMARY and acknowledge each handled input with ack MESSAGE_ID SESSION RECEIPT.\n" ++ Tx.trim_nl(header) ++ "\n" ++ prompt)
+    IO.pure(String,task_instructions() ++ knowledge_instructions() ++ "Coordinator executable, database and session argv: " ++ P.argv([executable,db,player]) ++ ". Recorded parent: " ++ Tx.trim_nl(parent) ++ ".\nRead your inbox with baton inbox. Use baton read MESSAGE_ID... for complete stored messages and receipts. Use baton send PARENT --kind completion-request --id REQUEST_ID --text SUMMARY and acknowledge handled messages with baton acknowledge MESSAGE_ID... --receipt TEXT. Each item retains its own result and acknowledgement.\n" ++ Tx.trim_nl(header) ++ "\n" ++ prompt)
 
 def generation_log(+log: String, +id: String) -> String:
   Logs.attempt_log(log,id)
@@ -926,7 +926,8 @@ def retained_prepare(+db: String, +player: String, +directory: String, +cmd: Str
     +prompt_file : String <- IO.pure(String,directory ++ "/prompt.txt")
     +executable : String <- IO.try(String,Lock.SessionLock.executable())
     identity : String & String <- IO.try(String & String,HostControl.Control.identity(executable))
-    +prefix : String <- IO.pure(String,retained_identity_prefix(model,identity))
+    absolute_db : String <- IO.try(String,Lock.SessionLock.canonical(db))
+    +prefix : String <- IO.pure(String,P.argv(["/usr/bin/env","BATON_DATABASE=" ++ absolute_db,"BATON_SESSION=" ++ player]) ++ retained_identity_prefix(model,identity))
     muse_args : String <- IO.pure(String,prefix ++ P.argv(muse_retained_arguments(cmd,model,effort,prompt_file,session)))
     +omp : Bool <- IO.pure(Bool,String.eq(harness,"omp\n"))
     +claude : Bool <- IO.pure(Bool,String.eq(harness,"claude-code\n"))

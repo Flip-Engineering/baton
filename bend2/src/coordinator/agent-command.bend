@@ -1,0 +1,232 @@
+import Base
+import ./agent-actions.bend as A
+import ./agent-route.bend as Route
+import ../coordinator/commands.bend as C
+import ./store.bend as Store
+import ./message-batch.bend as Batch
+import ./project.bend as Project
+import ../host/sqlite.bend as DB
+import ../context/raw.bend as Raw
+import ../git/text.bend as Tx
+
+type ContextSource is Data:
+  Direct{db: String, session: String}
+  Registered{path: String, session: String}
+  Current{session: String}
+  Implicit{path: String, registered: Bool}
+  Database{db: String}
+
+type ParsedRequest is Type:
+  Parsed{source: ContextSource, action: A.Action}
+
+type PreparedRequest is Type:
+  Prepared{db: String, session: String, action: A.Action}
+
+def ack_result(+index: String, +id: String, result: Result<&1,&1,U32 & String,String>) -> String:
+  match result:
+    case Fail{(code,cause)}: Batch.read_failed(index,id,code,cause)
+    case Done{+saved}:
+      Bool.pick(String,String.is_empty(saved),
+        Batch.item_prefix(index,id) ++ ",\"status\":\"absent\",\"cause\":\"No matching message owned by SESSION.\"}",
+        Batch.item_prefix(index,id) ++ ",\"status\":\"acknowledged\",\"acknowledgement\":" ++ Tx.trim_nl(saved) ++ "}")
+
+def read_or_ack(+db: String, +session: String, +id: String, +index: U32,
+                receipt: String, ack: Bool) -> IO(String):
+  match ack:
+    case False{}: Batch.read_one(db,U32.show(index),id)
+    case True{}: do IO<String>:
+      result : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.Ack{id,session,receipt})
+      IO.pure(String,ack_result(U32.show(index),id,result))
+
+def ids_tail(+db: String, +session: String, ids: List<String>, +index: U32,
+             +receipt: String, +ack: Bool) -> IO(String):
+  match ids:
+    case Nil{}: IO.pure(String,"]")
+    case id <> rest: do IO<String>:
+      item : String <- read_or_ack(db,session,id,index,receipt,ack)
+      tail : String <- ids_tail(db,session,rest,U32.add(index,1),receipt,ack)
+      IO.pure(String,"," ++ item ++ tail)
+
+def ids_json(+db: String, +session: String, ids: List<String>,
+             +receipt: String, +ack: Bool) -> IO(String):
+  match ids:
+    case Nil{}: IO.pure(String,"[]")
+    case id <> rest: do IO<String>:
+      item : String <- read_or_ack(db,session,id,0,receipt,ack)
+      tail : String <- ids_tail(db,session,rest,1,receipt,ack)
+      IO.pure(String,"[" ++ item ++ tail)
+
+def generated_id(+session: String, result: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,String>:
+  match result:
+    case Fail{error}: Fail{error}
+    case Done{value}: Done{"message:" ++ session ++ ":" ++ Tx.trim_nl(value)}
+
+def message_id(+db: String, +session: String, +id: String) -> IO(Result<&1,&1,U32 & String,String>):
+  Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(id),
+    (do IO<Result<&1,&1,U32 & String,String>>:
+      random : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,"SELECT lower(hex(randomblob(16)));")
+      IO.pure(Result<&1,&1,U32 & String,String>,generated_id(session,random))),
+    IO.pure(Result<&1,&1,U32 & String,String>,Done{id}))
+
+def raw_body(read: Raw.RawRead) -> Result<&1,&1,U32 & String,String>:
+  match read:
+    case Raw.RawText{value}: Done{value}
+    case Raw.RawInvalidUtf8{offset}: Fail{(2,"invalidUtf8 byte " ++ offset)}
+    case Raw.RawNul{offset}: Fail{(2,"embeddedNul byte " ++ offset)}
+    case Raw.RawBom{}: Fail{(2,"leadingBom")}
+
+def raw_result(result: Result<&1,&1,U32 & String,Raw.RawRead>) -> Result<&1,&1,U32 & String,String>:
+  match result:
+    case Fail{error}: Fail{error}
+    case Done{value}: raw_body(value)
+
+def body_value(body: A.Body) -> IO(Result<&1,&1,U32 & String,String>):
+  match body:
+    case A.Text{value}: IO.pure(Result<&1,&1,U32 & String,String>,Done{value})
+    case A.File{path}: do IO<Result<&1,&1,U32 & String,String>>:
+      read : Result<&1,&1,U32 & String,Raw.RawRead> <- Raw.Raw.read_utf8(path)
+      IO.pure(Result<&1,&1,U32 & String,String>,raw_result(read))
+    case A.Missing{}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"send body is missing.")})
+    case A.Bad{cause}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,cause)})
+
+def send_body(+db: String, +session: String, +index: String, +id: String,
+              +recipient: String, +kind: String, result: Result<&1,&1,U32 & String,String>) -> IO(String):
+  match result:
+    case Fail{(code,cause)}: IO.pure(String,Batch.send_refused(index,id,session,recipient,kind,code,cause))
+    case Done{body}: Batch.send_one(db,index,id,session,recipient,kind,body)
+
+def send_id(+db: String, +session: String, +index: String, +recipient: String,
+            +kind: String, body: A.Body, result: Result<&1,&1,U32 & String,String>) -> IO(String):
+  match result:
+    case Fail{(code,cause)}: IO.pure(String,Batch.send_refused(index,"",session,recipient,kind,code,cause))
+    case Done{id}: do IO<String>:
+      value : Result<&1,&1,U32 & String,String> <- body_value(body)
+      send_body(db,session,index,id,recipient,kind,value)
+
+def send_item(+db: String, +session: String, index: U32, item: A.Message) -> IO(String):
+  match item:
+    case A.Item{recipient,id,kind,body}: do IO<String>:
+      actual : Result<&1,&1,U32 & String,String> <- message_id(db,session,id)
+      send_id(db,session,U32.show(index),recipient,kind,body,actual)
+
+def sends_tail(+db: String, +session: String, items: List<A.Message>, +index: U32) -> IO(String):
+  match items:
+    case Nil{}: IO.pure(String,"]")
+    case item <> rest: do IO<String>:
+      saved : String <- send_item(db,session,index,item)
+      tail : String <- sends_tail(db,session,rest,U32.add(index,1))
+      IO.pure(String,"," ++ saved ++ tail)
+
+def sends_json(+db: String, +session: String, items: List<A.Message>) -> IO(String):
+  match items:
+    case Nil{}: IO.pure(String,"[]")
+    case item <> rest: do IO<String>:
+      saved : String <- send_item(db,session,0,item)
+      tail : String <- sends_tail(db,session,rest,1)
+      IO.pure(String,"[" ++ saved ++ tail)
+
+def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
+  match action:
+    case A.Help{action}: IO.write(A.help(action))
+    case A.Invalid{cause}: IO.die(Unit,2,cause ++ "\n" ++ A.help(""))
+    case A.Inbox{}: do IO<Unit>:
+      saved : String <- IO.try(String,Store.read(db,C.Inbox{session}))
+      IO.write(saved)
+    case A.Read{ids}: do IO<Unit>:
+      saved : String <- ids_json(db,session,ids,"",False{})
+      IO.write(saved)
+    case A.Acknowledge{ids,receipt}: do IO<Unit>:
+      saved : String <- ids_json(db,session,ids,receipt,True{})
+      IO.write(saved)
+    case A.Send{items}: do IO<Unit>:
+      saved : String <- sends_json(db,session,items)
+      IO.write(saved)
+
+def help() -> String:
+  A.help("")
+
+def environment_result(result: Result<&1,&1,U32 & String,String>) -> IO(String):
+  match result:
+    case Done{value}: IO.pure(String,value)
+    case Fail{(+code,detail)}:
+      Bool.pick(IO(String),U32.is_eq(code,2),IO.pure(String,""),IO.die(String,code,detail))
+
+def environment(name: String) -> IO(String):
+  do IO<String>:
+    result : Result<&1,&1,U32 & String,String> <- IO.get_env(name)
+    environment_result(result)
+
+def native_rows(rows: List<String>) -> IO(String):
+  match rows:
+    case id <> Nil{}: Project.field(id)
+    case Nil{}: IO.die(String,2,"The current native conversation has no Baton session in this project. Launch the agent through Baton or use as SESSION.\n")
+    case other: IO.die(String,2,"The current native conversation matches multiple Baton sessions in this project. Use as SESSION to select one.\n")
+
+def native_session(+db: String, +native: String) -> IO(String):
+  Bool.pick(IO(String),String.is_empty(native),
+    IO.die(String,2,"No Baton agent context is available. Launch the agent through Baton or use as SESSION.\n"),
+    (do IO<String>:
+      rows : String <- IO.try(String,DB.Sql.read(db,"SELECT hex(id) FROM sessions WHERE harness='codex' AND native=" ++ C.q(native) ++ ";"))
+      native_rows(Tx.split_lines(rows))))
+
+def implicit_session(+db: String) -> IO(String):
+  do IO<String>:
+    +session : String <- environment("BATON_SESSION")
+    Bool.pick(IO(String),String.is_empty(session),
+      (do IO<String>:
+        native : String <- environment("CODEX_THREAD_ID")
+        native_session(db,native)),IO.pure(String,session))
+
+def implicit_database(+path: String, registered: Bool) -> IO(String):
+  match registered:
+    case True{}: Project.database(path)
+    case False{}: do IO<String>:
+      +db : String <- environment("BATON_DATABASE")
+      Bool.pick(IO(String),String.is_empty(db),Project.database(path),IO.pure(String,db))
+
+def parsed_session(source: ContextSource, session: String, args: List<String>, cause: String) -> ParsedRequest:
+  match String.is_empty(session):
+    case True{}: Parsed{Direct{"",""},A.Invalid{cause}}
+    case False{}: Parsed{source,A.parse(args)}
+
+def parsed_request(request: Route.Context) -> ParsedRequest:
+  match request:
+    case Route.Explicit{db,+session,args}: parsed_session(Direct{db,session},session,args,"as requires SESSION; use baton as SESSION help.")
+    case Route.Project{path,+session,args}: parsed_session(Registered{path,session},session,args,"as requires SESSION; use baton as SESSION help.")
+    case Route.Current{+session,args}: parsed_session(Current{session},session,args,"as requires SESSION; use baton help.")
+    case Route.Implicit{path,registered,action}: Parsed{Implicit{path,registered},action}
+    case Route.InDatabase{db,action}: Parsed{Database{db},action}
+
+def resolve_source(source: ContextSource) -> IO(String & String):
+  match source:
+    case Direct{db,session}: IO.pure(String & String,(db,session))
+    case Registered{path,session}: do IO<String & String>:
+      db : String <- Project.database(path)
+      IO.pure(String & String,(db,session))
+    case Current{session}: do IO<String & String>:
+      db : String <- implicit_database(".",False{})
+      IO.pure(String & String,(db,session))
+    case Implicit{path,registered}: do IO<String & String>:
+      +db : String <- implicit_database(path,registered)
+      session : String <- implicit_session(db)
+      IO.pure(String & String,(db,session))
+    case Database{+db}: do IO<String & String>:
+      session : String <- implicit_session(db)
+      IO.pure(String & String,(db,session))
+
+def prepare_request(request: Route.Context) -> IO(PreparedRequest):
+  match parsed_request(request):
+    case Parsed{source,action}:
+      match action:
+        case A.Help{action}: IO.pure(PreparedRequest,Prepared{"","",A.Help{action}})
+        case A.Invalid{cause}: IO.pure(PreparedRequest,Prepared{"","",A.Invalid{cause}})
+        case valid: do IO<PreparedRequest>:
+          context : String & String <- resolve_source(source)
+          (db,session)=context
+          IO.pure(PreparedRequest,Prepared{db,session,valid})
+
+def route(request: Route.Context) -> IO(Unit):
+  do IO<Unit>:
+    prepared : PreparedRequest <- prepare_request(request)
+    match prepared:
+      case Prepared{db,session,action}: execute(db,session,action)

@@ -96,8 +96,9 @@ commit and host platform. The [native artifact procedure](native-artifacts.md)
 describes packaging and extracted-artifact execution. Retain the downloaded
 package and its qualification results.
 
-Extract the archive into an unused version prefix, then select its executable
-through the existing command symlink:
+Extract the archive into an unused version prefix. The archive contains byte-equal
+`bin/baton` and `bin/baton2` executables. The `baton` command symlink follows the
+`baton2` command symlink, so selecting the new prefix updates both commands:
 
 ```sh
 set -eu
@@ -106,10 +107,18 @@ BATON2_SOURCE='<qualified-commit>'
 BATON2_ARCHIVE="$BATON2_PACKAGE/baton2-development-darwin-arm64-$BATON2_SOURCE.tar.gz"
 BATON2_PREFIX="$HOME/.local/share/baton2/releases/development-$BATON2_SOURCE"
 BATON2_COMMAND="$HOME/.local/bin/baton2"
+BATON_COMMAND="$HOME/.local/bin/baton"
 mkdir -p "$HOME/.local/share/baton2/releases" "$HOME/.local/bin"
 mkdir "$BATON2_PREFIX"
 tar -xzpf "$BATON2_ARCHIVE" -C "$BATON2_PREFIX" --strip-components=1
 chmod 755 "$BATON2_PREFIX"
+cmp "$BATON2_PREFIX/bin/baton" "$BATON2_PREFIX/bin/baton2"
+if test -L "$BATON_COMMAND"; then
+  test "$(readlink "$BATON_COMMAND")" = "$BATON2_COMMAND"
+else
+  test ! -e "$BATON_COMMAND"
+  ln -s "$BATON2_COMMAND" "$BATON_COMMAND"
+fi
 ln -s "$BATON2_PREFIX/bin/baton2" "$BATON2_COMMAND.next"
 mv -f "$BATON2_COMMAND.next" "$BATON2_COMMAND"
 export PATH="$HOME/.local/bin:$PATH"
@@ -120,7 +129,8 @@ Keep the complete extracted prefix, including `lib/context/modules` and
 adapters and selected context providers there. Keep the earlier prefix available
 for receivers and recovery commands that still reference it.
 
-The command symlink selects the executable for subsequent CLI invocations.
+The `baton2` command symlink selects the executable for subsequent CLI
+invocations. The `baton` symlink resolves through it to the same executable.
 The shared database owner and running observers retain their existing processes
 and custody. Recorded receiver endpoints retain their executable paths. After
 an actor's owned turn completes, register its receiver with the newly selected
