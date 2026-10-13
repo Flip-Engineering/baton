@@ -256,10 +256,13 @@ def implicit_database(+path: String, registered: Bool) -> IO(String):
       +db : String <- environment("BATON_DATABASE")
       Bool.pick(IO(String),String.is_empty(db),Project.database(path),IO.pure(String,db))
 
-def parsed_session(source: ContextSource, session: String, args: List<String>, cause: String) -> ParsedRequest:
-  match String.is_empty(session):
+def parsed_session_result(source: ContextSource, args: List<String>, cause: String, empty: Bool) -> ParsedRequest:
+  match empty:
     case True{}: Parsed{Direct{"",""},A.Invalid{cause}}
     case False{}: Parsed{source,A.parse(args)}
+
+def parsed_session(source: ContextSource, session: String, args: List<String>, cause: String) -> ParsedRequest:
+  parsed_session_result(source,args,cause,String.is_empty(session))
 
 def parsed_request(request: Route.Context) -> ParsedRequest:
   match request:
@@ -286,8 +289,8 @@ def resolve_source(source: ContextSource) -> IO(String & String):
       session : String <- implicit_session(db)
       IO.pure(String & String,(db,session))
 
-def prepare_request(request: Route.Context) -> IO(PreparedRequest):
-  match parsed_request(request):
+def prepare_parsed(parsed: ParsedRequest) -> IO(PreparedRequest):
+  match parsed:
     case Parsed{source,action}:
       match action:
         case A.Help{action}: IO.pure(PreparedRequest,Prepared{"","",A.Help{action}})
@@ -296,6 +299,9 @@ def prepare_request(request: Route.Context) -> IO(PreparedRequest):
           context : String & String <- resolve_source(source)
           (db,session)=context
           IO.pure(PreparedRequest,Prepared{db,session,valid})
+
+def prepare_request(request: Route.Context) -> IO(PreparedRequest):
+  prepare_parsed(parsed_request(request))
 
 def route(request: Route.Context) -> IO(Unit):
   do IO<Unit>:
