@@ -289,16 +289,22 @@ def resolve_source(source: ContextSource) -> IO(String & String):
       session : String <- implicit_session(db)
       IO.pure(String & String,(db,session))
 
+def prepared_context(context: String & String, action: A.Action) -> PreparedRequest:
+  (db,session)=context
+  Prepared{db,session,action}
+
+def prepare_valid(source: ContextSource, action: A.Action) -> IO(PreparedRequest):
+  do IO<PreparedRequest>:
+    context : String & String <- resolve_source(source)
+    IO.pure(PreparedRequest,prepared_context(context,action))
+
 def prepare_parsed(parsed: ParsedRequest) -> IO(PreparedRequest):
   match parsed:
     case Parsed{source,action}:
       match action:
         case A.Help{action}: IO.pure(PreparedRequest,Prepared{"","",A.Help{action}})
         case A.Invalid{cause}: IO.pure(PreparedRequest,Prepared{"","",A.Invalid{cause}})
-        case valid: do IO<PreparedRequest>:
-          context : String & String <- resolve_source(source)
-          (db,session)=context
-          IO.pure(PreparedRequest,Prepared{db,session,valid})
+        case valid: prepare_valid(source,valid)
 
 def prepare_request(request: Route.Context) -> IO(PreparedRequest):
   prepare_parsed(parsed_request(request))
