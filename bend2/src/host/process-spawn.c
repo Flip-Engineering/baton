@@ -3811,42 +3811,47 @@ static int br_instance_input_witness(BatonProcessCall *call) {
     birth_error=br_birth(birth.pid,&current);
     if(!birth_error && !lifetime_error && !ended)live=br_same_birth(birth,current);
   }
+  /* Optional completion evidence preserves the admitted exposure identity. */
   struct stat before={0},after={0};
-  if(!error && fstat(fd,&before))error=errno;
-  if(!error && before.st_size<0)error=EINVAL;
+  int before_error=error?error:fstat(fd,&before)?errno:before.st_size<0?EINVAL:0;
   int checkpoint_error=error?error:br_checkpoint_verified_offset(directory,fd,&offset);
   int checkpoint=!checkpoint_error;
-  if(!error && fstat(fd,&after))error=errno;
-  if(!error && (before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
-      before.st_size!=after.st_size))checkpoint=0;
-  if(fd>=0 && close(fd) && !error)error=errno;
+  int after_error=error?error:fstat(fd,&after)?errno:after.st_size<0?EINVAL:0;
+  int stable=!before_error && !after_error && before.st_dev==after.st_dev &&
+    before.st_ino==after.st_ino && before.st_size==after.st_size;
+  int close_error=fd>=0 && close(fd)?errno:0;
   char *status_path=error?NULL:br_path(directory,"status");
-  if(!error && !status_path)error=ENOMEM;
   FILE *status_file=status_path?fopen(status_path,"r"):NULL;
   int status=0,known=0,status_error=status_file?0:status_path?errno:ENOMEM;
   if(status_file) {
     char trailing;
+    errno=0;
     known=fscanf(status_file,"%d %c",&status,&trailing)==1;
-    if(!known)status_error=EINVAL;
     if(ferror(status_file)) {status_error=errno?errno:EIO;known=0;}
-    if(fclose(status_file)) {status_error=errno?errno:EIO;known=0;}
-  } else if(!error && status_path && errno!=ENOENT)error=errno;
+    else if(!known)status_error=EINVAL;
+    if(fclose(status_file)) {if(!status_error)status_error=errno?errno:EIO;known=0;}
+  }
   free(status_path);
-  int complete=!error && known && WIFEXITED(status) && WEXITSTATUS(status)==0 &&
-    checkpoint && offset==(uint64_t)after.st_size;
+  int complete=!error && !status_error && !close_error && stable && known &&
+    WIFEXITED(status) && WEXITSTATUS(status)==0 && checkpoint && offset==(uint64_t)after.st_size;
+  char spool_bytes[32];
+  if(after_error)strcpy(spool_bytes,"null");
+  else snprintf(spool_bytes,sizeof(spool_bytes),"\"%llu\"",(unsigned long long)after.st_size);
   char *escaped=!error?br_json_escape(directory):NULL;
   if(!error && !escaped)error=ENOMEM;
   const char *format="{\"directory\":\"%s\",\"identity\":\"%016llx:%d:%llu:%llu:%llu:%llu\","
     "\"nativePid\":%d,\"nativeBirth\":\"%llu:%llu\",\"live\":%s,\"complete\":%s,"
     "\"birthLookupCause\":%d,\"lifetimeCause\":%d,\"statusReadCause\":%d,\"checkpointCause\":%d,"
+    "\"spoolStatBeforeCause\":%d,\"spoolStatAfterCause\":%d,\"spoolCloseCause\":%d,\"spoolStable\":%s,"
     "\"statusKnown\":%s,\"status\":%d,\"checkpointVerified\":%s,"
-    "\"consumed\":\"%llu\",\"spoolBytes\":\"%llu\"}";
+    "\"consumed\":\"%llu\",\"spoolBytes\":%s}";
   int length=error?-1:snprintf(NULL,0,format,escaped,(unsigned long long)manifest,birth.pid,
     (unsigned long long)birth.first,(unsigned long long)birth.second,
     (unsigned long long)device,(unsigned long long)inode,birth.pid,
     (unsigned long long)birth.first,(unsigned long long)birth.second,
-    live?"true":"false",complete?"true":"false",birth_error,lifetime_error,status_error,checkpoint_error,known?"true":"false",status,
-    checkpoint?"true":"false",(unsigned long long)offset,(unsigned long long)after.st_size);
+    live?"true":"false",complete?"true":"false",birth_error,lifetime_error,status_error,checkpoint_error,
+    before_error,after_error,close_error,stable?"true":"false",known?"true":"false",status,
+    checkpoint?"true":"false",(unsigned long long)offset,spool_bytes);
   if(!error && length<0)error=EIO;
   char *text=!error?malloc((size_t)length+1):NULL;
   if(!error && !text)error=ENOMEM;
@@ -3855,8 +3860,9 @@ static int br_instance_input_witness(BatonProcessCall *call) {
       (unsigned long long)birth.first,(unsigned long long)birth.second,
       (unsigned long long)device,(unsigned long long)inode,birth.pid,
       (unsigned long long)birth.first,(unsigned long long)birth.second,
-      live?"true":"false",complete?"true":"false",birth_error,lifetime_error,status_error,checkpoint_error,known?"true":"false",status,
-      checkpoint?"true":"false",(unsigned long long)offset,(unsigned long long)after.st_size);
+      live?"true":"false",complete?"true":"false",birth_error,lifetime_error,status_error,checkpoint_error,
+      before_error,after_error,close_error,stable?"true":"false",known?"true":"false",status,
+      checkpoint?"true":"false",(unsigned long long)offset,spool_bytes);
     if(written!=length)error=EIO;
     else {call->text=text;text=NULL;call->length=(size_t)written;}
   }

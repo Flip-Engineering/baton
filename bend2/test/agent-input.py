@@ -139,6 +139,31 @@ class AgentInput(unittest.TestCase):
         self.assertIsNone(self.reads()[0]['handled'])
         self.assertIsNone(self.fx.coord('delivery', 'owned-input')['receipt'])
 
+    def test_unavailable_status_preserves_successful_exposure_without_handling(self):
+        child, stream, _ = self.start()
+        with sqlite3.connect(f'{self.fx.db.as_uri()}?mode=ro', uri=True) as database:
+            directory = pathlib.Path(database.execute(
+                "SELECT directory FROM executions WHERE session='parent'"
+            ).fetchone()[0])
+        self.assertTrue(directory.is_relative_to(self.fx.directory))
+        status = directory / 'status'
+        status.symlink_to('status')
+        self.addCleanup(status.unlink, missing_ok=True)
+        result = self.action(stream, 'read', 'owned-input')
+        self.assertEqual(result['code'], 0, result)
+        self.assertEqual(json.loads(result['stdout'])[0]['delivery']['body'],
+                         'Complete owned input.\nλ🙂\n')
+        self.assertEqual(len(self.reads()), 1)
+        self.assertIsNone(self.reads()[0]['handled'])
+        # The controlled status path also prevents the keeper's exclusive
+        # terminal write. Its natural observer failure cannot handle the read.
+        self.fx.action(stream, body='Controlled native result.', ack=False,
+                       complete_task=False)
+        self.fx.finish(child, ok=False)
+        self.assertEqual(len(self.reads()), 1)
+        self.assertIsNone(self.reads()[0]['handled'])
+        self.assertIsNone(self.fx.coord('delivery', 'owned-input')['receipt'])
+
     def test_operator_stop_preserves_read_with_incomplete_handling(self):
         child, stream, _ = self.start()
         self.assertEqual(self.action(stream, 'read', 'owned-input')['code'], 0)
