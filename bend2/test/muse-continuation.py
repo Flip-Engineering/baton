@@ -6,15 +6,18 @@ excludes headless surfaces. Committed guidance waits for the
 same-conversation continuation after native settlement. This suite proves,
 against the real coordinator binary, four distinct facts with truthful
 unknowns: admission stores the row; selection records the carried set per
-attempt before Stop.admit and before launch; the executions phase for the
-attempt directory records the actual launch outcome (running means the
-native process spawned; anything else means no transport happened); and
-only the recipient-owned ack records handling. Admission, handling, the
-public execution phase, and the public attempt-relation status are
-asserted through the public input and delivery commands. The
-message-to-attempt linkage is asserted through fixture-internal SQLite
-only: the public input detail honestly reports that relation unrecorded,
-and wiring that read surface belongs to its current owner.
+attempt before Stop.admit and before launch; the observed launch outcome
+is the executions phase for the attempt directory together with the
+observed native calls (running with the complete bodies in the spawned
+native prompt means that native process spawned with this prompt; the
+pinned failure case is the specific start failed status with no native
+call at all; any other phase or status is uninterpreted); and only the
+recipient-owned ack records handling. Admission, handling, the public
+execution snapshot, and the public attempt-relation status are asserted
+through the public input and delivery commands. The message-to-attempt
+linkage is asserted through fixture-internal SQLite only: the public
+input detail honestly reports that relation unrecorded, and wiring that
+read surface belongs to its current owner.
 """
 import importlib.util
 import json
@@ -131,9 +134,12 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.close_children()
         self.temp.cleanup()
 
+    def invoke(self, *args):
+        return subprocess.run([str(EXE), str(self.db), *map(str, args)], env=self.environment,
+                              text=True, capture_output=True)
+
     def coord(self, *args, ok=True):
-        child = subprocess.run([str(EXE), str(self.db), *map(str, args)], env=self.environment,
-                               text=True, capture_output=True)
+        child = self.invoke(*args)
         if ok:
             self.assertEqual(child.returncode, 0, child.stderr)
         return child.stdout.strip()
@@ -193,10 +199,11 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertIn('Live correction body.', second[0]['prompt'])
         self.assertIn('Second live body.', second[0]['prompt'])
 
-        # Selection names this attempt while handling is still owed, and the
-        # executions phase records the actual launch: running means the
-        # native process spawned with this prompt, which is the transport
-        # fact. The receipt is still null.
+        # Selection names this attempt while handling is still owed. The
+        # session's current execution snapshot reads running, and the
+        # observed native call above carries the complete bodies: that
+        # spawned process is the transport fact. The snapshot alone is
+        # not per-message proof. The receipt is still null.
         attempts = self.query("SELECT directory, phase FROM executions WHERE session='root'")
         self.assertEqual(len(attempts), 1)
         self.assertEqual(attempts[0][1], 'running')
@@ -225,7 +232,7 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertEqual(self.carried_inputs('g1'), rows)
         self.assertEqual(self.carried_inputs('g3'), [(attempts[0][0], 'g3')])
 
-    def test_stopped_session_holds_input_without_selection_or_launch(self):
+    def test_stopped_session_refuses_at_the_admission_boundary(self):
         launched = json.loads(self.coord('start', 'root', 'muse', str(self.native), 'muse-model',
                                          'low', str(self.repo), str(self.log), 'task-1',
                                          str(self.task)))
@@ -238,13 +245,24 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.coord('report', 'g2', 'child', 'Stopped-session body.')
         self.assertEqual(len(self.calls_made()), 1)
         self.release.write_text('1\n')
-        # The live turn settles, but the stopped session starts no
-        # continuation: no selection rows, no new executions row, no new
-        # native call, and the receipt stays null.
+        # The live turn settles first; settlement is event-observed, never
+        # slept for.
         self.eventually(lambda: self.query("SELECT phase FROM executions WHERE session='root'"
                                            ) == [('exited',)],
                         'The live turn never settled.')
-        time.sleep(3)
+        # The deterministic refusal barrier is a synchronous wake driver
+        # for the pending input on the stopped session. Every receive
+        # entry (run, serve) checks the recorded stop before selected()
+        # writes any selection row, so the boundary refuses here with the
+        # exact terminally-stopped text: no selection rows, no launch, and
+        # the body stays retained unhandled. Selection rows plus a refusal
+        # co-occur only for a stop landing mid-run between those two
+        # synchronous checks, which has no CLI synchronization point and
+        # gets no new mechanism.
+        refused = self.invoke('receive', 'root', str(self.native), 'muse-model', 'low',
+                              str(self.repo), str(self.log), 'g2')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('terminally stopped', refused.stdout + refused.stderr)
         self.assertEqual(len(self.calls_made()), 1)
         self.assertEqual(self.carried_inputs('g2'), [])
         self.assertEqual(len(self.query("SELECT directory FROM executions WHERE session='root'")), 1)
