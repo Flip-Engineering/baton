@@ -1092,9 +1092,9 @@ finally:
         state.write_text(json.dumps({'status': 'idle', 'turn': terminal['id'], 'number': 0,
                                      'terminal': terminal, 'history': [terminal]}))
         self.queue('w1-app', {'controlReady': True})
+        self.failure_notice_hold.touch()
         self.dispatch('managed-fresh-guidance', 'w1',
                       'Service the new coordinator guidance after the earlier interruption.', kind='guidance')
-        self.failure_notice_hold.touch()
         self.stream_for('w1-app')
         self.eventually(lambda: self.failure_notice_entered.exists(),
                         'the historical failure notice did not reach the held parent')
