@@ -282,11 +282,19 @@ def report_send(sent: Bool, +event: Event) -> IO(Event):
   match sent:
     case True{}: IO.pure(Event,event)
     case False{}: do IO<Event>:
-      detail = event_detail(event)
+      +detail = event_detail(event)
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The event channel refused " ++ detail ++ "\n"))
       match logged:
         case Done{unit}: IO.die(Event,1,"The event channel refused " ++ detail)
         case Fail{(code,cause)}: IO.die(Event,1,"The event channel refused " ++ detail ++ "; event-send diagnostic write failed (" ++ U32.show(code) ++ "): " ++ cause)
+
+def event_send_failed(+event: Event, code: U32, +cause: String) -> IO(Event):
+  do IO<Event>:
+    +detail = event_detail(event)
+    logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Sending " ++ detail ++ " failed (" ++ U32.show(code) ++ "): " ++ cause ++ "\n"))
+    match logged:
+      case Done{unit}: IO.die(Event,code,"Sending " ++ detail ++ " failed: " ++ cause)
+      case Fail{(log_code,log_cause)}: IO.die(Event,code,"Sending " ++ detail ++ " failed: " ++ cause ++ "; event-send diagnostic write failed (" ++ U32.show(log_code) ++ "): " ++ log_cause)
 
 def report_delivery_result(read: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>>) -> Result<&1,&1,U32 & String,Unit>:
   match read:
@@ -304,8 +312,10 @@ def deliver_report_and_report(+db: String, +report_id: String, +chan: Chan(Event
 # Unsatisfied work stays in the database for the next serve to replay.
 def send_or_die(chan: Chan(Event), +event: Event) -> IO(Event):
   do IO<Event>:
-    sent : Bool <- Chan.send(Event, chan, event)
-    report_send(sent,event)
+    sent : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Chan.send(Event, chan, event))
+    match sent:
+      case Fail{(code,cause)}: event_send_failed(event,code,cause)
+      case Done{value}: report_send(value,event)
 
 # Each child captures its task and sends its actual result before completing.
 # The owner retains the child join handle until it consumes TaskDone.
@@ -580,7 +590,7 @@ def joined_event_failed(inner: Result<&1,&1,U32 & String,Event>) -> IO(List<Stri
 def joined_flight_failed(joined: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Event>>) -> IO(List<String>):
   match joined:
     case Fail{error}: settled_relay_failed(Fail{error})
-    case Done{inner}: do IO<List<String>>:
+    case Done{+inner}: do IO<List<String>>:
       relay_failures : List<String> <- relay_result_failed(inner)
       event_failures : List<String> <- joined_event_failed(inner)
       IO.pure(List<String>,append_all_failures(relay_failures,event_failures))
