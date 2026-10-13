@@ -909,7 +909,15 @@ class Receive(unittest.TestCase):
             f'exe={str(EXE)!r}; db={str(self.db)!r}; records={str(parent_records)!r}\n' +
             'ident=sys.argv[1]\n' +
             'row=subprocess.run([exe,db,"delivery",ident],check=True,capture_output=True,text=True)\n' +
-            'with pathlib.Path(records).open("a") as out: out.write(row.stdout.strip()+"\\n")\n' +
+            'document=json.loads(row.stdout)\n' +
+            'if document["kind"]=="report":\n' +
+            '    sealed=subprocess.run([exe,db,"turn-boundary",ident],check=True,capture_output=True,text=True)\n' +
+            '    if sealed.stdout.strip():\n' +
+            '        boundary=json.loads(sealed.stdout)\n' +
+            '        assert boundary["reportId"]==ident and boundary["body"]==document["body"]\n' +
+            '        assert "taskCompletion" in boundary["snapshot"] and "owedInput" in boundary["snapshot"]\n' +
+            '        document["sealedBoundary"]=boundary\n' +
+            'with pathlib.Path(records).open("a") as out: out.write(json.dumps(document)+"\\n")\n' +
             'subprocess.run([exe,db,"ack",ident,"root","The coordinator handled the complete input."],check=True,capture_output=True,text=True)\n')
         parent_handler.chmod(0o700)
         self.coord('connect', 'root', 'native-root', json.dumps([str(parent_handler)]))
@@ -945,6 +953,8 @@ class Receive(unittest.TestCase):
                     self.assertEqual(sealed_boundary['native'], started['native'])
                     self.eventually(lambda: first_report['id'] in [json.loads(line)['id'] for line in parent_records.read_text().splitlines()],
                                     'The coordinator did not read the complete first report.')
+                    handled = next(json.loads(line) for line in parent_records.read_text().splitlines() if json.loads(line)['id'] == first_report['id'])
+                    self.assertEqual(handled['sealedBoundary']['snapshot'], sealed_boundary)
                     self.eventually(lambda: self.coord('turn-boundary', first_report['id'])['receipt'],
                                     'The coordinator did not acknowledge the first report.')
                     if entry == 'direct':
@@ -1026,7 +1036,7 @@ class Receive(unittest.TestCase):
         self.assertEqual(replayed['body'], boundary['body'])
         self.assertEqual(replayed['snapshot'], boundary['snapshot'])
         self.assertIsNotNone(replayed['receipt'])
-        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'recipient-handled')
+        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'delivery-returned')
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
         self.shutdown_idle_database_owner('The unreachable parent fixture did not settle.')
 
@@ -1047,10 +1057,12 @@ class Receive(unittest.TestCase):
         self.assertEqual(json.loads(stream.readline()), {'line_written': later})
         later_id = first['id'] + ':episode:1'
         self.eventually(lambda: (row := self.coord('turn-boundary', later_id)) and
-                        isinstance(row, dict) and row['notificationAttempts'],
+                        isinstance(row, dict) and row['notificationAttempts'] and
+                        row['notificationAttempts'][-1]['stage'] == 'delivery-returned:refused',
                         'the later report and its refused notification were not retained')
         boundary = self.coord('turn-boundary', later_id)
         self.assertEqual(boundary['body'], 'The later result is retained.')
+        self.assertEqual(boundary['snapshot']['enclosingInvocation']['reportId'], first['id'])
         self.assertNotEqual(boundary['notificationAttempts'][-1]['code'], 0)
         self.assertIsNone(observer.poll(), 'the observer released the owned native after notification refusal')
         self.action(stream, stdout_line=json.dumps({'type': 'fixture_progress', 'marker': 'after-refusal'}))
@@ -1059,7 +1071,11 @@ class Receive(unittest.TestCase):
         stdout, stderr = self.finish(observer, ok=False)
         self.assertIn('session delivery failed', stdout + stderr)
         self.assertIn('after-refusal', self.output_log('parent').read_text())
-        self.assertEqual(self.coord('turn-boundary', first['id'])['outcome']['status'], 'exit 0')
+        physical = self.coord('turn-boundary', first['id'])['outcome']
+        self.assertEqual(physical['status'], 'exit 0')
+        self.assertTrue(physical['stderrPath'].endswith('/native.stderr'))
+        self.assertIn('#handle:', physical['invocation'])
+        self.assertEqual(boundary['snapshot']['enclosingInvocation']['invocation'], physical['invocation'])
 
     def test_ack_failure_still_joins_queued_continuation(self):
         self.player()

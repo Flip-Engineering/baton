@@ -583,14 +583,41 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     }
   } catch (error) {
     failure = error;
+    try { if (error !== notificationFailure) await notifyFailure(error); }
+    catch (reportError) {
+      record({ type: 'codexInboxNoticeFailureReportRefused', session, threadId,
+        cause: String(reportError.stack || reportError) });
+    }
     try {
-      const owed = await readCommittedInbox(inbox, events, session, threadId);
-      if (!owed.stopped && owed.pendingCount) {
+      let deliveredAfterFailure = false;
+      for (;;) {
+        const owed = await readCommittedInbox(inbox, events, session, threadId);
+        if (owed.stopped) break;
         const { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
-        if (thread.status.type === 'idle') {
+        if (thread.status.type === 'idle' && owed.pendingCount && !deliveredAfterFailure) {
           await deliver(proxy, threadId, inbox.pointer(owed));
+          deliveredAfterFailure = true;
           record({ type: 'codexInboxOwedInputContinuedAfterNoticeFailure',
             session, threadId, message: owed.message });
+          continue;
+        }
+        if (thread.status.type === 'idle' && !owed.pendingCount) {
+          await reconcileHistory();
+          break;
+        }
+        if (thread.status.type !== 'idle' && thread.status.type !== 'active')
+          throw new Error('Managed Codex continuation lost its terminal observer: ' + JSON.stringify(thread.status));
+        const next = await events.next();
+        if (next.error) throw next.error;
+        if (next.method === 'turn/completed') {
+          const turnId = next.params?.turn?.id;
+          if (turnId) {
+            try { await retainTurn(turnId); }
+            catch (terminalError) {
+              record({ type: 'codexInboxTerminalNotificationRefusedAfterNoticeFailure',
+                session, threadId, turnId, cause: String(terminalError.stack || terminalError) });
+            }
+          }
         }
       }
     } catch (continuationError) {
@@ -599,8 +626,6 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       failure = new Error(String(error.stack || error) +
         '\nOwed input continuation also failed: ' + String(continuationError.stack || continuationError));
     }
-    try { if (error !== notificationFailure) await notifyFailure(error); }
-    catch (error) { failure = error; }
     throw failure;
   } finally {
     await subscription.close(failure);

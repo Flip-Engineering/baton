@@ -1059,6 +1059,13 @@ else:
                                             (session,))
                     self.assertTrue(any('Direct turn setup failed:' in row['body'] and
                                         ident in row['body'] for row in diagnostics))
+                    setup = self.call('turn-boundary', ident + ':setup')
+                    self.assertEqual(setup['reportId'], ident + ':setup')
+                    self.assertEqual(setup['snapshot']['player'], session)
+                    self.assertIn('Direct turn setup failed:', setup['body'])
+                    self.assertEqual(setup['outcome']['status'], 'setup failed')
+                    self.assertTrue(setup['outcome']['incomplete'])
+                    self.assertTrue(setup['outcome']['stderrPath'].endswith('/native.stderr'))
                     if interrupted:
                         # Restore the durable admission left when the caller exits
                         # before retry setup has returned. The recorded conversation

@@ -94,9 +94,16 @@ class FixedCoordinator(unittest.TestCase):
             f'exe={str(EXE)!r}; db={str(self.db)!r}; received={str(self.parent_received)!r}\n' +
             'ident=sys.argv[1]\n' +
             'row=subprocess.run([exe,db,"delivery",ident],capture_output=True,text=True,check=True)\n' +
-            'with pathlib.Path(received).open("a") as out: out.write(row.stdout.strip()+"\\n")\n' +
+            'document=json.loads(row.stdout)\n' +
             'if ident.startswith("codex-managed:"):\n' +
-            '    recipient=json.loads(row.stdout)["recipient"]\n' +
+            '    sealed=subprocess.run([exe,db,"turn-boundary",ident],capture_output=True,text=True,check=True)\n' +
+            '    boundary=json.loads(sealed.stdout)\n' +
+            '    assert boundary["reportId"]==ident and boundary["body"]==document["body"]\n' +
+            '    assert "taskCompletion" in boundary["snapshot"] and "owedInput" in boundary["snapshot"]\n' +
+            '    document["sealedBoundary"]=boundary\n' +
+            'with pathlib.Path(received).open("a") as out: out.write(json.dumps(document)+"\\n")\n' +
+            'if ident.startswith("codex-managed:"):\n' +
+            '    recipient=document["recipient"]\n' +
             '    subprocess.run([exe,db,"ack",ident,recipient,"The coordinator reviewed the complete managed turn."],check=True,capture_output=True,text=True)\n')
         parent_handler.chmod(0o755)
         self.coord('connect', 'root', '', json.dumps([str(parent_handler)]))
@@ -389,7 +396,11 @@ def completion_events(stream):
             current=read_state()
             terminal={'id':current['turn'],'status':action.get('status','completed'),'error':action.get('error'),
                       'items':[{'type':'agentMessage','text':action.get('result','Managed fixture result with unfinished work.')} ]}
-            save_state({**current,'status':'idle','terminal':terminal})
+            history=current.get('history',[])
+            if current.get('terminal') and all(row['id']!=current['terminal']['id'] for row in history):
+                history=[*history,current['terminal']]
+            history=[*history,terminal]
+            save_state({**current,'status':'idle','terminal':terminal,'history':history})
             reply({'method':'turn/completed','params':{'threadId':'native-w1','turn':terminal}})
             reply({'method':'thread/status/changed','params':{'threadId':'native-w1','status':{'type':'idle'}}})
             stream.write((json.dumps({'settled':current['turn']})+'\n').encode())
@@ -428,7 +439,10 @@ try:
         elif method=='thread/turns/list':
             turn=({'id':current['turn'],'status':'inProgress'} if current['status']=='active'
                   else current.get('terminal',{'id':current['turn'],'status':'completed'}))
-            result={'data':[turn],'nextCursor':None}
+            history=current.get('history',[])
+            if current.get('terminal') and all(row['id']!=current['terminal']['id'] for row in history):
+                history=[*history,current['terminal']]
+            result={'data':[turn,*[row for row in reversed(history) if row['id']!=turn['id']]],'nextCursor':None}
         elif method=='turn/steer':
             assert current['status']=='active' and request['params']['expectedTurnId']==current['turn'], request
             result={'turnId':current['turn']}
@@ -1030,6 +1044,10 @@ finally:
         boundary = self.coord('turn-boundary', report_id)
         self.assertEqual(boundary['event']['codexTurn'], terminal)
         self.assertEqual(boundary['snapshot']['native'], 'native-w1')
+        selected = [attempt for attempt in boundary['notificationAttempts']
+                    if attempt['route'] and attempt['route'].startswith('codex-inbox:')]
+        self.assertTrue(selected)
+        self.assertIn('native-w1', selected[0]['route'])
         self.eventually(lambda: (row := self.coord('turn-boundary', report_id)) and
                         isinstance(row, dict) and row['receipt'],
                         'the parent did not handle the retained completed turn')

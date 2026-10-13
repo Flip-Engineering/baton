@@ -151,7 +151,7 @@ def prepare_finished(+db: String, +player: String, +id: String, log: String, std
 def prepare_player(db: String, player: String, id: String, log: String, stderr: String, error: String, status: String, event: String, early: Bool) -> IO(Unit):
   match early:
     case False{}: prepare_finished(db,player,id,log,stderr,error,status,event)
-    case True{}: report(db,player,id,error)
+    case True{}: IO.pure(Unit,Unit{})
 
 def prepare_parent(db: String, player: String, id: String, log: String, stderr: String, outcome: Outcome, parent: Bool) -> IO(Unit):
   match outcome:
@@ -196,17 +196,19 @@ def prepare(+db: String, +player: String, +id: String, log: String, stderr: Stri
     case Ended{+status,+event,+error,+incomplete}: do IO<Unit>:
       +generation : String <- IO.pure(String,generation_log(log,id))
       recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
-      +early : Bool <- IO.pure(Bool,Bool.or(String.eq(status,"start failed"),String.eq(status,"input failed")))
+      +early : Bool <- IO.pure(Bool,Bool.or(String.eq(status,"setup failed"),Bool.or(String.eq(status,"start failed"),String.eq(status,"input failed"))))
       +body : String <- IO.pure(String,Bool.pick(String,early,error,"Player process ended without a native result (" ++ status ++ "). Output: " ++ generation ++ ". Stderr: " ++ stderr))
-      sealed : String <- IO.try(String,DB.Sql.query(db,C.missing_terminal_boundary_sql(id,player,status,event,error,incomplete,body)))
+      existing : String <- IO.try(String,DB.Sql.query(db,"SELECT count(*) FROM turns t JOIN messages m ON m.id=t.id JOIN turn_boundaries b ON b.report_id=t.id WHERE t.id=" ++ C.q(id) ++ " AND t.worker=" ++ C.q(player) ++ " AND m.sender=t.worker AND m.kind='report' AND json_extract(b.snapshot,'$.player')=t.worker AND (" ++ C.q(event) ++ "='' OR t.event=" ++ C.q(event) ++ ");"))
+      sealed : String <- Bool.pick(IO(String),String.eq(existing,"1\n"),IO.pure(String,"1\n"),IO.try(String,DB.Sql.query(db,C.missing_terminal_boundary_sql(id,player,status,event,error,incomplete,body))))
+      exact : Unit <- Stop.error_result("Observer outcome " ++ id ++ " could not be bound to its exact message, turn and boundary.",String.eq(sealed,"1\n"))
       prepared : Unit <- prepare_parent(db,player,id,generation,stderr,Ended{status,event,error,incomplete},String.eq(recipient,"1\n"))
       IO.pure(Unit,Unit{})
 
-def record_exit(db: String, player: String, +id: String, log: String, outcome: Outcome) -> IO(Unit):
+def record_exit(db: String, player: String, +id: String, log: String, invocation: String, stderr: String, outcome: Outcome) -> IO(Unit):
   match outcome:
     case Ended{status,event,error,incomplete}: do IO<Unit>:
       ensured : Unit <- Store.ensure_before_begin(db)
-      retained : String <- IO.try(String,DB.Sql.query(db,C.outcome_sql(id,player,status,error,incomplete,generation_log(log,id),log ++ ".stderr")))
+      retained : String <- IO.try(String,DB.Sql.query(db,C.outcome_sql(id,player,invocation,status,error,incomplete,generation_log(log,id),stderr)))
       stopped : Unit <- Stop.exited(db,player,id,status,event,error,generation_log(log,id))
       IO.pure(Unit,Unit{})
 
@@ -222,15 +224,27 @@ def player_finished(+db: String, player: String, +id: String) -> IO(Result<&1,&1
 
 # The managed Codex watcher calls this after committing an actual completed
 # turn frame. The stored boundary supplies the original report recipient.
+def notify_historical(+db: String, +id: String) -> IO(Unit):
+  do IO<Unit>:
+    historical : String <- IO.try(String,DB.Sql.query(db,"SELECT count(*) FROM historical_turns h JOIN turns t ON t.id=h.report_id JOIN messages m ON m.id=t.id WHERE h.report_id=" ++ C.q(id) ++ " AND h.worker=t.worker AND h.event=t.event AND h.body=m.body AND h.recipient=m.recipient AND m.sender=t.worker AND m.kind='report';"))
+    exact : Unit <- Stop.error_result("Turn boundary " ++ id ++ " is absent and no exact historical report is retained.",String.eq(historical,"1\n"))
+    old : String <- IO.try(String,Store.read(db,C.Delivery{id}))
+    delivered : String <- IO.try(String,Delivery.turn_report_replay(db,id,old))
+    fresh : String <- IO.try(String,Store.read(db,C.Delivery{id}))
+    IO.try(Unit,T.Text.control_output(fresh))
+
 def notify_report(+db: String, +id: String) -> IO(Unit):
   do IO<Unit>:
+    upgraded : Unit <- Store.ensure_before_begin(db)
     saved : String <- IO.try(String,Store.read(db,C.TurnBoundary{id}))
-    +report : String <- IO.pass(String,Bool.pick(Result<&1,&1,U32 & String,String>,String.is_empty(saved),Fail{(2,"Turn boundary " ++ id ++ " is absent.")},Done{saved}))
-    delivered : String <- IO.try(String,Delivery.turn_report_replay(db,id,report))
-    fresh : Result<&1,&1,U32 & String,String> <- Store.read(db,C.TurnBoundary{id})
-    match fresh:
-      case Fail{(code,cause)}: IO.die(Unit,code,"Report notification completed, but the current boundary could not be read: " ++ cause)
-      case Done{state}: IO.try(Unit,T.Text.control_output(state))
+    match String.is_empty(saved):
+      case True{}: notify_historical(db,id)
+      case False{}: do IO<Unit>:
+        delivered : String <- IO.try(String,Delivery.turn_report_replay(db,id,saved))
+        fresh : Result<&1,&1,U32 & String,String> <- Store.read(db,C.TurnBoundary{id})
+        match fresh:
+          case Fail{(code,cause)}: IO.die(Unit,code,"Report notification completed, but the current boundary could not be read: " ++ cause)
+          case Done{state}: IO.try(Unit,T.Text.control_output(state))
 
 def finish_parent(db: String, player: String, id: String, log: String, outcome: Outcome, parent: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match outcome:
@@ -543,22 +557,43 @@ def publish_deferred(+db: String, +player: String, +id: String, +event: String, 
           written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
           IO.pure(String,append_write_error(remember("",delivered),written))
 
-def record_deferred(+db: String, +player: String, +id: String, +event: String, +episode: String, later: Bool) -> IO(String & String):
+def deferred_result(+db: String, +player: String, +id: String, +event: String, +report_id: String, substantive: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    failure : String <- publish_deferred(db,player,id,event,report_id,substantive)
+    IO.pure(Result<&1,&1,U32 & String,String>,Bool.pick(Result<&1,&1,U32 & String,String>,String.is_empty(failure),Done{""},Fail{(1,failure)}))
+
+def deferred_link_sql(+id: String, +report_id: String, +invocation: String) -> String:
+  "INSERT INTO turn_episode_links(report_id,root_report_id,invocation) VALUES(" ++ C.q(report_id) ++ "," ++ C.q(id) ++ "," ++ C.q(invocation) ++ ") ON CONFLICT(report_id) DO NOTHING;SELECT CASE WHEN EXISTS(SELECT 1 FROM turn_episode_links WHERE report_id=" ++ C.q(report_id) ++ " AND root_report_id=" ++ C.q(id) ++ " AND invocation=" ++ C.q(invocation) ++ ") THEN 1 ELSE 0 END;"
+
+# The native reader continues while a parent endpoint is held. Its owner joins
+# delivery after collecting native output and the owned process result.
+def record_deferred(+db: String, +player: String, +id: String, +event: String, +episode: String, +invocation: String, tasks: List<Chan(Result<&1,&1,U32 & String,String>)>, later: Bool) -> IO(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>):
   match later:
-    case False{}: IO.pure(String & String,(episode,""))
-    case True{}: do IO<String & String>:
+    case False{}: IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(episode,("",tasks)))
+    case True{}: do IO<String & String & List<Chan(Result<&1,&1,U32 & String,String>)>>:
       incremented : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CAST(CAST(" ++ C.q(episode) ++ " AS INTEGER)+1 AS TEXT);")
       match incremented:
-        case Fail{error}: IO.pure(String & String,(episode,"Deferred episode could not be numbered: " ++ error_text(error)))
-        case Done{increment}: do IO<String & String>:
+        case Fail{error}: IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(episode,("Deferred episode could not be numbered: " ++ error_text(error),tasks)))
+        case Done{increment}: do IO<String & String & List<Chan(Result<&1,&1,U32 & String,String>)>>:
           +next_episode : String <- IO.pure(String,Tx.trim_nl(increment))
           found : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,deferred_report_id_sql(id,event,next_episode))
           match found:
-            case Fail{error}: IO.pure(String & String,(next_episode,"Deferred report identity could not be read: " ++ error_text(error)))
-            case Done{found_id}: do IO<String & String>:
+            case Fail{error}: IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(next_episode,("Deferred report identity could not be read: " ++ error_text(error),tasks)))
+            case Done{found_id}: do IO<String & String & List<Chan(Result<&1,&1,U32 & String,String>)>>:
               +report_id : String <- IO.pure(String,Tx.trim_nl(found_id))
-              error : String <- publish_deferred(db,player,id,event,report_id,Bool.not(String.is_empty(report_id)))
-              IO.pure(String & String,(next_episode,error))
+              match String.is_empty(report_id):
+                case True{}: do IO<String & String & List<Chan(Result<&1,&1,U32 & String,String>)>>:
+                  task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,deferred_result(db,player,id,event,report_id,False{}))
+                  IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(next_episode,("",task <> tasks)))
+                case False{}: do IO<String & String & List<Chan(Result<&1,&1,U32 & String,String>)>>:
+                  linked : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,deferred_link_sql(id,report_id,invocation))
+                  match linked:
+                    case Fail{error}: IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(next_episode,("Deferred invocation link could not be stored: " ++ error_text(error),tasks)))
+                    case Done{row}: Bool.pick(IO(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>),String.eq(row,"1\n"),
+                      do IO<String & String & List<Chan(Result<&1,&1,U32 & String,String>)>>:
+                        task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,deferred_result(db,player,id,event,report_id,True{}))
+                        IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(next_episode,("",task <> tasks))),
+                      IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(next_episode,("Deferred invocation link conflicts with its retained report.",tasks))))
 
 def deferred_query(event: String, terminal: String, primary: String, current: String, muse: Bool) -> String:
   match muse:
@@ -567,15 +602,15 @@ def deferred_query(event: String, terminal: String, primary: String, current: St
 
 # Only a later terminal can produce this note. Progress frames keep draining
 # without constructing a query that embeds the saved terminal.
-def deferred_note(+db: String, player: String, id: String, +event: String, terminal: String, primary: String, current: String, episode: String, enabled: Bool, muse: Bool) -> IO(String & String):
+def deferred_note(+db: String, player: String, id: String, +event: String, terminal: String, primary: String, current: String, episode: String, invocation: String, tasks: List<Chan(Result<&1,&1,U32 & String,String>)>, enabled: Bool, muse: Bool) -> IO(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>):
   match enabled:
-    case False{}: IO.pure(String & String,(episode,""))
-    case True{}: do IO<String & String>:
+    case False{}: IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(episode,("",tasks)))
+    case True{}: do IO<String & String & List<Chan(Result<&1,&1,U32 & String,String>)>>:
       query : String <- IO.pure(String,deferred_query(event,terminal,primary,current,muse))
       later : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,query)
       match later:
-        case Fail{error}: IO.pure(String & String,(episode,"Deferred terminal state could not be read: " ++ error_text(error)))
-        case Done{row}: record_deferred(db,player,id,event,episode,String.eq(row,"1\n"))
+        case Fail{error}: IO.pure(String & String & List<Chan(Result<&1,&1,U32 & String,String>)>,(episode,("Deferred terminal state could not be read: " ++ error_text(error),tasks)))
+        case Done{row}: record_deferred(db,player,id,event,episode,invocation,tasks,String.eq(row,"1\n"))
 
 # Read the OMP frame type once for level filtering and event observation.
 def omp_frame_kind(db: String, line: String, omp: Bool) -> IO(String):
@@ -807,15 +842,15 @@ def consume(+db: String, +player: String, +id: String, +log: String, +policy: Lo
           +state_error : String <- IO.pure(String,Bool.pick(String,String.eq(state,"conflict"),"Terminal observation conflicts with sealed report " ++ id ++ ".",Bool.pick(String,Tx.starts_with(state,"read-error: "),state,"")))
           +observation_sealed : Bool <- IO.pure(Bool,terminal_observation_sealed(sealed,terminal_frame,admitted,state))
           conflict_note : String <- completion_conflict_note(db,player,id,event,String.eq(state,"conflict"))
-          deferred : String & String <- deferred_note(db,player,id,event,terminal,next_primary,next_current,Observer.episode(checkpoint_state),Bool.and(sealed,terminal_frame),String.eq(harness,"muse\n"))
-          (+episode,+deferred_error) = deferred
+          deferred : String & String & List<Chan(Result<&1,&1,U32 & String,String>)> <- deferred_note(db,player,id,event,terminal,next_primary,next_current,Observer.episode(checkpoint_state),Bool.pick(String,String.is_empty(attempt),log,attempt ++ "#handle:" ++ U32.show(handle)),deliveries,Bool.and(sealed,terminal_frame),String.eq(harness,"muse\n"))
+          (+episode,(+deferred_error,+deferred_tasks)) = deferred
           +observed : Result<&2,&2,Sigma<&2,&2,U32,_ => String>,String> <- shared_result_io(String,observe_event(db,player,id,event,relevant,Bool.or(observation_sealed,failed)))
           +terminal_selected : Bool <- IO.pure(Bool,Bool.and(relevant,Bool.and(admitted,Bool.not(sealed))))
           +ended : String <- terminal_event(event,terminal,terminal_selected)
           +closed_input : Result<&2,&2,Sigma<&2,&2,U32,_ => String>,Unit> <- shared_result_io(Unit,close_input(handle,Bool.not(Bool.and(String.eq(harness,"omp\n"),Bool.and(String.is_empty(terminal),Bool.not(String.is_empty(ended)))))))
           +codex_frame : Bool <- IO.pure(Bool,String.eq(harness,"codex\n"))
           +codex_state : String <- codex_frames(db,codex_log,line,codex_frame)
-          questions : List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool <- NativeRequests.observe(db,player,id,attempt,line,deliveries,Bool.and(Bool.not(String.is_empty(attempt)),String.eq(kind,"extension_ui_request\n")))
+          questions : List<Chan(Result<&1,&1,U32 & String,String>)> & String & Bool <- NativeRequests.observe(db,player,id,attempt,line,deferred_tasks,Bool.and(Bool.not(String.is_empty(attempt)),String.eq(kind,"extension_ui_request\n")))
           +mode : String <- filter_mode(db,line,Bool.and(String.eq(harness,"omp\n"),String.eq(Tx.trim_nl(kind),"response")),requested)
           +next_filter : String <- IO.pure(String,Omp.filter_next(filter,Tx.trim_nl(mode)))
           +next_checkpoint : Observer.State <- IO.pure(Observer.State,Observer.with_episode(Observer.with_output(Observer.with_omp_activity(Observer.make(next_cursor,message,next_primary,next_current,ended,next_filter,codex_state,next_held),activity),Logs.position(Observer.output(checkpoint_state),unshared_result(String,positioned))),episode))
@@ -997,18 +1032,20 @@ def retained(+db: String, +player: String, +directory: String, +cmd: String, +mo
 
 def direct_setup_note(+db: String, +player: String, +id: String, log: String, +cause: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    exited : Unit <- record_exit(db,player,id,log,Ended{"setup failed","",cause,True{}})
-    sequence : String <- IO.try(String,DB.Sql.query(db,"SELECT CAST(coalesce(max(seq),0)+1 AS TEXT) FROM messages;"))
-    +notice : String <- IO.pure(String,id ++ ":setup:" ++ Tx.trim_nl(sequence))
-    noted : Unit <- report(db,player,notice,"Direct turn setup failed: " ++ cause ++ ". The retained request " ++ id ++ " remains unfinished; correct the setup and resume the session.")
-    delivered : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,notice,"1","")
+    +setup_id : String <- IO.pure(String,id ++ ":setup")
+    +outcome : Outcome <- IO.pure(Outcome,Ended{"setup failed","","Direct turn setup failed: " ++ id ++ ": " ++ cause,True{}})
+    +directory : String <- direct_directory(db,id)
+    exited : Unit <- record_exit(db,player,setup_id,log,directory ++ "#unstarted",directory ++ "/native.stderr",outcome)
+    settled : Unit <- Stop.exited(db,player,id,"setup failed","","Direct turn setup failed: " ++ id ++ ": " ++ cause,generation_log(log,id))
+    prepared : Unit <- prepare(db,player,setup_id,log,directory ++ "/native.stderr",outcome)
+    delivered : Result<&1,&1,U32 & String,String> <- Delivery.turn_report(db,setup_id,"")
     IO.pure(Result<&1,&1,U32 & String,Unit>,Delivery.wake_result(delivered))
 
 def direct_setup_failure(-A: Type, +db: String, +player: String, +id: String, log: String, lock: U32, error: U32 & String) -> IO(A):
   (+code,+cause)=error
   do IO<A>:
-    noted : Result<&1,&1,U32 & String,Unit> <- direct_setup_note(db,player,id,log,U32.show(code) ++ ": " ++ cause)
     released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+    noted : Result<&1,&1,U32 & String,Unit> <- direct_setup_note(db,player,id,log,U32.show(code) ++ ": " ++ cause)
     IO.die(A,code,append_write_error(append_write_error(cause,noted),released))
 
 def direct_retained_prepared(+db: String, +player: String, +directory: String, +cwd: String, +prompt: String, +lock: U32, +recovery: String, prepared: Result<&1,&1,U32 & String,RetainedLaunch>) -> IO(Result<&1,&1,U32 & String,P.RetainedStart>):
@@ -1285,7 +1322,7 @@ def direct_settled_wake(+db: String, +player: String, +id: String, +log: String,
 def direct_completed(+db: String, +player: String, +id: String, +log: String, +directory: String, +handle: U32, lock: Maybe<U32>, observation: Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>) -> IO(Unit):
   (+outcome,deliveries)=observation
   do IO<Unit>:
-    exited : Unit <- record_exit(db,player,id,log,outcome)
+    exited : Unit <- record_exit(db,player,id,log,directory ++ "#handle:" ++ U32.show(handle),directory ++ "/native.stderr",outcome)
     prepared : Unit <- prepare(db,player,id,log,directory ++ "/native.stderr",outcome)
     observer_released : Unit <- direct_release_lock(lock)
     native_released : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.release(handle)
@@ -1299,7 +1336,7 @@ def direct_completed(+db: String, +player: String, +id: String, +log: String, +d
 def direct_unstarted(+db: String, +player: String, +id: String, +log: String, +directory: String, lock: Maybe<U32>, error: String) -> IO(Unit):
   do IO<Unit>:
     +outcome : Outcome <- IO.pure(Outcome,Ended{"start failed","","Player process could not start: " ++ error,True{}})
-    exited : Unit <- record_exit(db,player,id,log,outcome)
+    exited : Unit <- record_exit(db,player,id,log,directory ++ "#unstarted",directory ++ "/native.stderr",outcome)
     prepared : Unit <- prepare(db,player,id,log,directory ++ "/native.stderr",outcome)
     released : Unit <- direct_release_lock(lock)
     finished : Result<&1,&1,U32 & String,Unit> <- finish(db,player,id,log,outcome)
@@ -1345,6 +1382,7 @@ def direct_second_started(+db: String, +player: String, +id: String, +log: Strin
               direct_handoff_decided(Bool.and(transient,Bool.and(Bool.not(incomplete),String.is_empty(error))), moved_deliveries, moved_lock,
                 inner_deliveries => inner_lock => direct_completed(db,player,id,log,directory,handle,inner_lock,(Ended{status,event,error,incomplete},inner_deliveries)),
                 inner_deliveries => inner_lock => do IO<Unit>:
+                  exited : Unit <- record_exit(db,player,id,log,directory ++ "#handle:" ++ U32.show(handle),directory ++ "/native.stderr",Ended{status,event,error,incomplete})
                   cleaned : Unit <- direct_cleanup(handle,inner_deliveries)
                   +retry : String <- IO.pure(String,directory ++ ".retry")
                   allowed : Bool <- Stop.admit(db,player,id,"direct",retry)
@@ -1356,6 +1394,7 @@ def direct_second_started(+db: String, +player: String, +id: String, +log: Strin
                   next : P.RetainedStart <- IO.try(P.RetainedStart,direct_retained(db,player,retry,cmd,model,effort,cwd,conversation,harness,db ++ ".sessions",prompt,held,recovery,level))
                   direct_second_started(db,player,id,log,retry,harness,Omp.filter_events(level),cmd,model,effort,cwd,task,prompt,conversation,inner_lock,next)),
             moved_deliveries => moved_lock => do IO<Unit>:
+              exited : Unit <- record_exit(db,player,id,log,directory ++ "#handle:" ++ U32.show(handle),directory ++ "/native.stderr",Ended{status,event,error,incomplete})
               cleaned : Unit <- direct_cleanup(handle,moved_deliveries)
               +continued : String <- direct_continued_directory(db,player,directory)
               allowed : Bool <- Stop.admit(db,player,id,"direct",continued)
@@ -1372,7 +1411,6 @@ def direct_restart_with_lock(+db: String, +player: String, +id: String, +cmd: St
   do IO<Unit>:
     +fresh : String <- IO.pure(String,directory ++ ".fresh")
     +note : String <- refused_note(cwd,prompt)
-    exited : Unit <- record_exit(db,player,id,log,outcome)
     noted : Unit <- report(db,player,id ++ ":recovery","The recorded conversation could not be resumed; the turn restarted in a fresh conversation that names the workspace's current state.")
     allowed : Bool <- Stop.admit(db,player,id,"direct",fresh)
     admitted : Unit <- Stop.admitted(allowed)
@@ -1458,15 +1496,18 @@ def direct_handoff_checked(+db: String, +player: String, +id: String, +cmd: Stri
           direct_handoff_decided(Bool.and(transient,Bool.and(Bool.not(incomplete),String.is_empty(error))), moved_deliveries, moved_lock,
             inner_deliveries => inner_lock => direct_completed(db,player,id,log,directory,handle,inner_lock,(Ended{status,event,error,incomplete},inner_deliveries)),
             inner_deliveries => inner_lock => do IO<Unit>:
+              exited : Unit <- record_exit(db,player,id,log,directory ++ "#handle:" ++ U32.show(handle),directory ++ "/native.stderr",Ended{status,event,error,incomplete})
               cleaned : Unit <- direct_cleanup(handle,inner_deliveries)
               +retry : String <- IO.pure(String,directory ++ ".retry")
               direct_transient_settled(db,player,id,cmd,model,effort,cwd,task,log,harness,retry,prompt,conversation,inner_lock)),
         moved_deliveries => moved_lock => do IO<Unit>:
+          exited : Unit <- record_exit(db,player,id,log,directory ++ "#handle:" ++ U32.show(handle),directory ++ "/native.stderr",Ended{status,event,error,incomplete})
           cleaned : Unit <- direct_cleanup(handle,moved_deliveries)
           direct_handoff_settled(db,player,id,cmd,model,effort,cwd,task,log,harness,directory,prompt,conversation,moved_lock))
 
-def direct_restart(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, +handle: U32, lock: Maybe<U32>, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, outcome: Outcome) -> IO(Unit):
+def direct_restart(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +directory: String, +prompt: String, +handle: U32, lock: Maybe<U32>, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, +outcome: Outcome) -> IO(Unit):
   do IO<Unit>:
+    exited : Unit <- record_exit(db,player,id,log,directory ++ "#handle:" ++ U32.show(handle),directory ++ "/native.stderr",outcome)
     cleaned : Unit <- direct_cleanup(handle,deliveries)
     direct_restart_cleaned(db,player,id,cmd,model,effort,cwd,task,log,harness,directory,prompt,outcome,lock)
 
@@ -1567,7 +1608,7 @@ def complete_outcome_locked(+db: String, +player: String, +id: String, +log: Str
   match result:
     case None{}: replay_finished(db,player,lock,Done{Unit{}})
     case Some{+outcome}: do IO<Unit>:
-      exited : Unit <- record_exit(db,player,id,log,outcome)
+      exited : Unit <- record_exit(db,player,id,log,log,log ++ ".stderr",outcome)
       prepared : Unit <- prepare(db,player,id,log,log ++ ".stderr",outcome)
       released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
       delivery_task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,finish(db,player,id,log,outcome))

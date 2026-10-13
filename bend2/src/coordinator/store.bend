@@ -115,7 +115,13 @@ def commit(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, St
   transact_sql(db,commit_sql(command))
 
 def read(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
-  DB.Sql.read(db,C.sql(command))
+  match command:
+    case C.TurnBoundary{id}: do IO<Result<&1, &1, U32 & String, String>>:
+      installed : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_boundaries';")
+      match installed:
+        case Fail{error}: IO.pure(Result<&1, &1, U32 & String, String>,Fail{error})
+        case Done{row}: Bool.pick(IO(Result<&1, &1, U32 & String, String>),String.eq(row,"1\n"),DB.Sql.read(db,C.sql(C.TurnBoundary{id})),IO.pure(Result<&1, &1, U32 & String, String>,Done{""}))
+    case other: DB.Sql.read(db,C.sql(other))
 
 def apply(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
   do IO<Result<&1,&1,U32 & String,String>>:

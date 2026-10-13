@@ -238,7 +238,7 @@ def m17_refused_conversation_restarts_the_attempt(db,session,id,log,stderr,curso
 # passing the undecorated attempt, breaks this proof.
 def observed_dispatch(+db: String, +session: String, +id: String, +log: String, cursor: String, +native: String, cwd: String, +attempt: String, handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    exited : Unit <- Turn.record_exit(db,session,id,log,outcome)
+    exited : Unit <- Turn.record_exit(db,session,id,log,attempt ++ "#handle:" ++ U32.show(handle),attempt ++ "/native.stderr",outcome)
     closed : Bool <- Stop.stopped(db,session)
     gone : Bool <- Turn.refusal(attempt ++ "/native.stderr", Bool.not(String.is_empty(native)), outcome)
     Receive.complete_or_restart(db,session,id,log,attempt ++ "/native.stderr",cursor,native,cwd,handle,lock,outcome,deliveries,again,Bool.and(gone,Bool.not(closed)),superseded)

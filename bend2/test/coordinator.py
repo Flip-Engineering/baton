@@ -350,8 +350,9 @@ class Coordinator(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute('SELECT event FROM turns WHERE id=?', ('turn-1',)).fetchone()[0], raw)
         changed = dict(result, session_id='different-session')
-        self.observe('turn-1', 'worker', json.dumps(changed))
-        self.assertEqual(self.call('player', 'worker')['native'], 'different-session')
+        rejected = self.observe('turn-1', 'worker', json.dumps(changed), success=False)
+        self.assertIn('turn-boundary-conflict', rejected.stderr)
+        self.assertEqual(self.call('player', 'worker')['native'], 'native-1')
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute('SELECT event FROM turns WHERE id=?', ('turn-1',)).fetchone()[0], raw)
 
@@ -361,6 +362,44 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(self.call('inbox', 'root')[0]['body'], raw)
         self.observe('bad-input', 'worker', '{"type":"result"', success=False)
         self.assertEqual(len(self.call('inbox', 'root')), 1)
+
+    def test_historical_reads_keep_complete_reports_before_upgrade(self):
+        event = json.dumps({'type': 'result', 'result': 'Retained old report.'})
+        self.observe('historical-open', 'worker', event)
+        self.observe('historical-handled', 'worker', event)
+        self.call('ack', 'historical-handled', 'root', 'Original coordinator receipt.')
+        with sqlite3.connect(self.db) as db:
+            for table in ('turn_boundaries', 'turn_outcomes', 'turn_notification_attempts',
+                          'historical_turns', 'coordinator_upgrade'):
+                db.execute('DROP TABLE ' + table)
+        self.assertEqual(self.call('delivery', 'historical-open')['body'], 'Retained old report.')
+        self.assertEqual(self.call('inbox', 'root')[0]['id'], 'historical-open')
+        self.assertEqual({row['id'] for row in self.call('turns', 'worker')},
+                         {'historical-open', 'historical-handled'})
+        with sqlite3.connect(self.db) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='turn_boundaries'").fetchone())
+        handled = self.call('notify-turn', 'historical-handled')
+        self.assertEqual(handled['receipt'], 'Original coordinator receipt.')
+        self.assertEqual(handled['body'], 'Retained old report.')
+        self.assertEqual(self.call('delivery', 'historical-open')['receipt'], None)
+        with sqlite3.connect(self.db) as db:
+            history = db.execute('SELECT report_id,worker,event,body,recipient FROM historical_turns ORDER BY report_id').fetchall()
+        self.assertEqual([row[0] for row in history], ['historical-handled', 'historical-open'])
+
+    def test_public_terminal_refuses_another_players_retained_direct_request(self):
+        self.player('other')
+        with sqlite3.connect(self.db) as db:
+            db.execute('INSERT INTO direct_turn_requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       ('shared-direct', 'worker', 'codex', 'codex', 'model', 'high',
+                        str(self.repo), 'task.txt', 'The original request.', 'output.jsonl',
+                        'native-worker', 'attempt-worker'))
+        event = json.dumps({'type': 'result', 'result': 'Different player result.',
+                            'session_id': 'native-other'})
+        refused = self.observe('shared-direct', 'other', event, success=False)
+        self.assertIn('request-conflict', refused.stderr)
+        with sqlite3.connect(self.db) as db:
+            self.assertIsNone(db.execute('SELECT id FROM turns WHERE id=?', ('shared-direct',)).fetchone())
+        self.assertEqual(self.call('inbox', 'root'), [])
 
     def test_worker_completion_requires_its_immediate_coordinator_and_current_assignment(self):
         self.player('leaf', parent='worker', harness='omp')
@@ -523,7 +562,7 @@ class Coordinator(unittest.TestCase):
         self.call('stop', 'principal', 'stop-associate', 'Preserve its owed work.')
         self.call('stop', 'root', 'stop-root', 'Preserve the root decision.')
         event = json.dumps({'type': 'result', 'result': 'The child result is retained.', 'is_error': False})
-        self.observe('child-boundary', 'child', event)
+        self.observe('child-boundary', 'child', event, success=False)
         refused = self.call('notify-turn', 'child-boundary', success=False)
         self.assertIn('Stopped-parent notification is blocked', refused.stderr)
         boundary = self.call('turn-boundary', 'child-boundary')
@@ -571,6 +610,12 @@ class Coordinator(unittest.TestCase):
         notified = self.call('notify-turn', 'principal-bound-report')
         self.assertEqual(notified['snapshot']['recipient'], 'operator')
         self.assertEqual(notified['notificationAttempts'][-1]['stage'], 'delivery-returned')
+        launched = [attempt for attempt in notified['notificationAttempts']
+                    if attempt['stage'] == 'endpoint-returned']
+        self.assertEqual(len(launched), 1)
+        self.assertTrue(launched[0]['route'])
+        self.assertTrue(launched[0]['logPath'].endswith('.log'))
+        self.assertEqual(launched[0]['hostResult'], 'returned')
         self.assertIsNone(notified['receipt'])
 
     def test_authored_operation_evidence_is_captured_without_claiming_its_result(self):
@@ -594,12 +639,17 @@ class Coordinator(unittest.TestCase):
         proxy.chmod(0o700)
         self.call('attach', 'root', 'codex', 'root-native', '')
         event = json.dumps({'type': 'result', 'result': 'One retained result.', 'is_error': False})
-        self.observe('retry-report', 'worker', event)
+        self.observe('retry-report', 'worker', event, success=False)
         first = self.call('notify-turn', 'retry-report', success=False)
         self.assertTrue(first.stderr.strip())
         sealed = self.call('turn-boundary', 'retry-report')
         self.assertEqual(sealed['notificationAttempts'][-1]['stage'], 'delivery-returned:refused')
-        self.observe('other-report', 'worker', json.dumps({'type': 'result', 'result': 'Separate result.'}))
+        selected = [attempt for attempt in sealed['notificationAttempts']
+                    if attempt['stage'] == 'endpoint-refused']
+        self.assertTrue(selected)
+        self.assertIn('codex-inbox:root:root-native:', selected[-1]['route'])
+        self.assertEqual(selected[-1]['hostResult'], 'codex-inbox-admission')
+        self.observe('other-report', 'worker', json.dumps({'type': 'result', 'result': 'Separate result.'}), success=False)
         self.call('notify-turn', 'other-report', success=False)
         calls = install_public_queue_codex(self, self.temp.name)
         self.call('notify-turn', 'retry-report')
@@ -619,7 +669,7 @@ class Coordinator(unittest.TestCase):
         report_id = 'occupied-child-report'
         occupied_id = 'stopped-input:' + report_id.encode().hex()
         self.call('message', occupied_id, 'associate', 'root', 'report', 'Unrelated retained message.')
-        self.observe(report_id, 'child', json.dumps({'type': 'result', 'result': 'Actual child result.'}))
+        self.observe(report_id, 'child', json.dumps({'type': 'result', 'result': 'Actual child result.'}), success=False)
         refused = self.call('notify-turn', report_id, success=False)
         self.assertIn('Stopped handoff ID conflicts', refused.stderr)
         boundary = self.call('turn-boundary', report_id)
@@ -643,7 +693,7 @@ class Coordinator(unittest.TestCase):
         self.call('message', occupied_id, 'associate', 'child', 'report', json.dumps(document))
         self.call('ack', occupied_id, 'child', 'The child handled the unrelated row.')
         self.call('stop', 'associate', 'associate-stop', 'Retain the actual child report.')
-        self.observe(report_id, 'child', json.dumps({'type': 'result', 'result': report_body}))
+        self.observe(report_id, 'child', json.dumps({'type': 'result', 'result': report_body}), success=False)
         refused = self.call('notify-turn', report_id, success=False)
         self.assertIn('Stopped handoff ID conflicts', refused.stderr)
         boundary = self.call('turn-boundary', report_id)

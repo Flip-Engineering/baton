@@ -1163,9 +1163,21 @@ law completion_delivery_checks_the_upstream_recipient:
 def completion_delivery_checks_the_upstream_recipient(db,player,id,log,outcome):
   {==}
 
-law stopped_input_reports_use_the_recorded_upstream_recipient:
-  for +id: String
-  {Tx.starts_with(Delivery.handoff_sql(id),"BEGIN IMMEDIATE;INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'stopped-input:' || lower(hex(m.id)),s.id,sr.upstream,'report',json_object('type','stopped-recipient-input','recipient',s.id,'upstream',sr.upstream,'stopId',st.id") == True{} : Bool}
+law stopped_input_without_an_admitted_handoff_keeps_its_original_input:
+  for db: String
+  for id: String
+  for next: String -> IO(Result<&1,&1,U32 & String,String>)
+  {Delivery.stopped_delivery(db,id,next,False{}) == IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Session is terminally stopped; the retained input will not execute. Inspect its session and inbox.")}) : IO(Result<&1,&1,U32 & String,String>)}
 
-def stopped_input_reports_use_the_recorded_upstream_recipient(id):
+def stopped_input_without_an_admitted_handoff_keeps_its_original_input(db,id,next):
+  {==}
+
+law stopped_handoff_uses_its_selected_notification_identity:
+  for db: String
+  for id: String
+  for notification: String
+  for next: String -> IO(Result<&1,&1,U32 & String,String>)
+  {Delivery.handoff_selected(db,id,notification,next,False{}) == next(notification) : IO(Result<&1,&1,U32 & String,String>)}
+
+def stopped_handoff_uses_its_selected_notification_identity(db,id,notification,next):
   {==}
