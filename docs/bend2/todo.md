@@ -5,10 +5,14 @@ retain findings, ownership and acceptance requirements. This page links current
 Baton2 follow-up work for contributors.
 
 - [#715: Simplify agent commands with a contextual action grammar](https://github.com/Flip-Engineering/baton/issues/715).
-  Extend the implicit project and session context introduced in
-  [#714](https://github.com/Flip-Engineering/baton/issues/714) to inspection,
-  assignments, decisions, managed work and project operations. Support batches
-  with an individual outcome for each item.
+  Extend the context resolver and named actions in
+  [#714](https://github.com/Flip-Engineering/baton/issues/714). The source
+  candidate adds session and Player inspection, assignment state, completion
+  requests, completion confirmation and guidance through existing message
+  operations. Remaining scope includes native attempts, managed commands,
+  worktrees, knowledge, project settings and broader batches. Keep explicit
+  context overrides, per-item results, existing command forms and domain
+  ownership.
   - [ ] Record delivered and read status through the recipient harness.
   - [ ] Record routine handling from the recipient turn without a separate
     acknowledgement command for every message.
