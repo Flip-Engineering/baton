@@ -15,6 +15,11 @@ typedef struct BrObservation {
   BrOwnerRecord owner;
   BrOwnerState job;
   int owner_error,owner_answered,job_registered,owner_final;
+  /* The birth triple the answering keeper recorded for its native, when the
+     owner speaks the birth-witness reply. Cross-checked against the retained
+     birth file before any accepted generation. */
+  BrBirth owner_birth;
+  int owner_birth_set;
   BrAdmission admission;
   int admission_error,admission_match,admission_tuple;
   struct stat guard_stat;
@@ -36,13 +41,23 @@ typedef struct BrObservation {
   sqlite3_str *errors;
   int error_count,errors_broken,projected;
 } BrObservation;
+/* One captured admitted session identity: the rowid is the incarnation witness,
+   so a deleted and recreated session never compares equal. Task, message and
+   other activity facts stay live-rendered; only identity is fenced. */
+typedef struct BoSession {
+  char *id,*parent,*harness,*model,*effort,*native;
+  int size[6];
+  long long rowid;
+  struct BoSession *next;
+} BoSession;
 typedef struct {
-  char *database,*selection,*projection,*output,*detail;
+  char *database,*selection,*sessions_sql,*projection,*output,*detail;
   size_t length;
-  int error,error_is_sqlite,database_fd,database_match,final_error;
+  int error,error_is_sqlite,error_set,database_fd,database_match,final_error;
   struct stat database_stat;
   sqlite3 *db;
   BrObservation *rows;
+  BoSession *sessions;
 } BrObservationCall;
 
 /* Returns nonzero when the value cannot be encoded. Every builder refuses its
@@ -54,12 +69,20 @@ static int bo_string(sqlite3_str *out,const char *value) {
   sqlite3_str_appendf(out,"\"%s\"",escaped);free(escaped);
   return 0;
 }
-/* The first failure cause wins: later stages keep the original exact text
-   instead of replacing it with a follow-on error. */
-static void bo_note(BrObservationCall *call,const char *text) {
-  if(call->detail || !text)return;
-  call->detail=strdup(text);
+/* The first failure cause wins: later stages keep the original exact code,
+   domain and text instead of pairing a follow-on code with a stale cause. A
+   cause whose text cannot be recorded degrades to ENOMEM rather than to a
+   mismatched pairing. */
+static void bo_fail(BrObservationCall *call,int code,int is_sqlite,const char *text) {
+  if(call->error_set)return;
+  call->error_set=1;call->error=code;call->error_is_sqlite=is_sqlite;
+  call->detail=NULL;
+  if(text) {
+    call->detail=strdup(text);
+    if(!call->detail){call->error=ENOMEM;call->error_is_sqlite=0;}
+  }
 }
+static int bo_prepare(sqlite3 *db,const char *sql,sqlite3_stmt **stmt);
 static void bo_u64(sqlite3_str *out,uint64_t value) {
   sqlite3_str_appendf(out,"\"%llu\"",(unsigned long long)value);
 }
@@ -87,49 +110,38 @@ static int bo_utf8(const char *value,size_t length) {
   }
   return 1;
 }
-/* Transient OS error text is sanitized with U+FFFD so the envelope stays valid
-   JSON; stored facts are validated strictly instead. ASCII bytes always pass
-   through: only bytes that open no valid sequence are replaced. Every input
-   byte yields at most three output bytes, so one pass over a 3x buffer
-   suffices. A NULL return means allocation failure, never cleaned text. */
-static char *bo_clean_copy(const char *text) {
+/* Transient error text passes through when it is valid UTF-8. Bytes that are
+   not valid UTF-8 are hex-encoded as a whole: no cause byte is dropped or
+   silently replaced, and the entry names the hex-bytes transport so the exact
+   bytes stay recoverable. A NULL return means allocation failure, never
+   cleaned text. */
+static char *bo_hex_copy(const char *text) {
+  static const char digits[]="0123456789abcdef";
   size_t length=strlen(text);
-  char *clean=malloc(length*3+1);if(!clean)return NULL;
-  size_t i=0,n=0;
-  while(i<length) {
+  char *hex=malloc(length*2+1);if(!hex)return NULL;
+  for(size_t i=0;i<length;i++) {
     unsigned char c=(unsigned char)text[i];
-    if(c<0x80){clean[n++]=(char)c;i++;continue;}
-    size_t need;
-    if(c>=0xC2 && c<=0xDF)need=1;
-    else if(c>=0xE0 && c<=0xEF)need=2;
-    else if(c>=0xF0 && c<=0xF4)need=3;
-    else need=(size_t)-1;
-    size_t advance=1;
-    if(need!=(size_t)-1 && i+need<length) {
-      char probe[4];probe[0]=(char)c;
-      for(size_t k=1;k<=need;k++)probe[k]=text[i+k];
-      if(bo_utf8(probe,need+1))advance=need+1;
-    }
-    if(advance==1){clean[n++]=(char)0xEF;clean[n++]=(char)0xBF;clean[n++]=(char)0xBD;i++;}
-    else {memcpy(clean+n,text+i,advance);n+=advance;i+=advance;}
+    hex[2*i]=digits[c>>4];hex[2*i+1]=digits[c&0xF];
   }
-  clean[n]=0;return clean;
+  hex[length*2]=0;return hex;
 }
-/* Returns NULL both when there is no text and when cleaning fails to
+/* Returns NULL both when there is no text and when encoding fails to
    allocate; callers refuse output on allocation failure rather than
-   substituting a misleading string. */
-static const char *bo_detail_text(const char *text,char **owned) {
-  *owned=NULL;
+   substituting a misleading string. Sets *hex when the returned text is
+   hex-encoded bytes rather than the original string. */
+static const char *bo_detail_text(const char *text,char **owned,int *hex) {
+  *owned=NULL;*hex=0;
   if(!text)return NULL;
   if(bo_utf8(text,strlen(text)))return text;
-  *owned=bo_clean_copy(text);
+  *owned=bo_hex_copy(text);
+  if(*owned)*hex=1;
   return *owned;
 }
 static void bo_error_domain(BrObservation *row,const char *stage,const char *domain,int code,const char *text) {
   if(!code)return;
   if(!row->errors)row->errors=sqlite3_str_new(NULL);
   if(!row->errors){row->errors_broken=1;return;}
-  char *owned=NULL;const char *shown=bo_detail_text(text?text:strerror(code),&owned);
+  char *owned=NULL;int hex=0;const char *shown=bo_detail_text(text?text:strerror(code),&owned,&hex);
   /* A failed allocation leaves no text to record; the broken flag refuses the
      envelope instead of emitting an entry with missing fields. */
   if(!shown){free(owned);row->errors_broken=1;return;}
@@ -140,6 +152,7 @@ static void bo_error_domain(BrObservation *row,const char *stage,const char *dom
   if(bo_string(row->errors,domain)){free(owned);row->errors_broken=1;return;}
   sqlite3_str_appendf(row->errors,",\"code\":%d,\"text\":",code);
   if(bo_string(row->errors,shown)){free(owned);row->errors_broken=1;return;}
+  if(hex)sqlite3_str_appendall(row->errors,",\"textEncoding\":\"hex-bytes\"");
   sqlite3_str_appendall(row->errors,",\"source\":\"host\",\"qualification\":\"unavailable\"}");
   free(owned);
   if(sqlite3_str_errcode(row->errors))row->errors_broken=1;
@@ -153,9 +166,11 @@ static void bo_error_sqlite(BrObservation *row,const char *stage,int code,const 
 static int bo_same_stat(struct stat a,struct stat b) {
   return a.st_dev==b.st_dev && a.st_ino==b.st_ino;
 }
+/* Record opens never block on a substituted FIFO: O_NONBLOCK makes the open
+   succeed and the typed readers below fail shut instead of hanging. */
 static int bo_open(BrObservation *row,const char *name) {
   if(row->directory_fd<0){errno=row->directory_error;return -1;}
-  return openat(row->directory_fd,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  return openat(row->directory_fd,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
 }
 static int bo_fixed(BrObservation *row,const char *name,void *value,size_t size) {
   int fd=bo_open(row,name);if(fd<0)return errno;
@@ -292,33 +307,65 @@ static int bo_guard_stat(const struct stat *dbstat,const char *session,struct st
   free(paths[0]);sqlite3_free(paths[1]);free(paths[2]);free(suffix);free(key);
   return result;
 }
-static int bo_owner_query(const struct stat *held,const char *directory,BrOwnerRecord *record,BrOwnerState *state,int *answered,int *registered) {
-  *answered=0;*registered=0;
+/* The extended birth-witness reply shape. Only the length distinguishes it
+   from the base keeper state on the wire. */
+typedef struct {
+  BrOwnerState base;
+  int32_t birth_pid;
+  uint32_t birth_set;
+  uint64_t birth_first,birth_second;
+} BoOwnerBirthState;
+static int bo_owner_parse(int socket,BrOwnerRecord *record,BrInstanceFrame *reply,BrOwnerState *state,BrBirth *birth,int *birth_set,int *answered,int *registered) {
+  *birth_set=0;
+  if(reply->owner!=record->token || reply->epoch!=record->epoch)return ESTALE;
+  *answered=1;
+  if(reply->op==BI_HELLO) {
+    if(reply->length==sizeof(BoOwnerBirthState)) {
+      BoOwnerBirthState wide;
+      int error=br_read_all(socket,&wide,sizeof(wide));
+      if(error)return error;
+      *state=wide.base;
+      if(state->owner!=record->token || state->epoch!=record->epoch ||
+         state->attempt!=reply->attempt || state->generation!=reply->generation ||
+         !state->attempt || state->observing>1 || state->status_known>1 ||
+         wide.birth_set>1)return EPROTO;
+      if(wide.birth_set) {
+        birth->pid=wide.birth_pid;birth->first=wide.birth_first;birth->second=wide.birth_second;
+        *birth_set=1;
+      }
+      *registered=1;return 0;
+    }
+    if(reply->length!=sizeof(*state))return EPROTO;
+    int error=br_read_all(socket,state,sizeof(*state));
+    if(error)return error;
+    if(state->owner!=record->token || state->epoch!=record->epoch ||
+       state->attempt!=reply->attempt || state->generation!=reply->generation ||
+       !state->attempt || state->observing>1 || state->status_known>1)return EPROTO;
+    *registered=1;return 0;
+  }
+  if(reply->op==BI_REPLY) {
+    if(reply->error==ENOENT) {if(reply->length)return EPROTO;return 0;}
+    if(reply->error)return reply->error;
+    return EPROTO;
+  }
+  return EPROTO;
+}
+static int bo_owner_query(const struct stat *held,const char *directory,BrOwnerRecord *record,BrOwnerState *state,BrBirth *birth,int *birth_set,int *answered,int *registered) {
+  *answered=0;*registered=0;*birth_set=0;
   int socket=-1;int error=br_observation_connect_stat(held,record,&socket);
   if(error)return error;
+  /* Ask for the birth-witness reply first. An old owner answers EINVAL for
+     the unknown op, and only then does the observer fall back to the base
+     attach. ENOENT and every other answer is the real verdict. */
   BrInstanceFrame reply={0};
-  error=br_instance_exchange(socket,(BrInstanceFrame){.op=BI_ATTACH,.owner=record->token,
+  error=br_instance_exchange(socket,(BrInstanceFrame){.op=BI_ATTACH2,.owner=record->token,
     .epoch=record->epoch,.length=strlen(directory)+1},directory,-1,&reply);
-  if(!error && (reply.owner!=record->token || reply.epoch!=record->epoch))error=ESTALE;
-  if(!error) {
-    /* A registered attempt answers BI_HELLO with the full keeper state; only
-       a missing job or a request error answers BI_REPLY. The frame attempt
-       and generation repeat the payload keeper identity, so both replies are
-       checked against the answering incarnation and each other. */
-    *answered=1;
-    if(reply.op==BI_HELLO) {
-      if(reply.length!=sizeof(*state))error=EPROTO;
-      else if(!(error=br_read_all(socket,state,sizeof(*state)))) {
-        if(state->owner!=record->token || state->epoch!=record->epoch ||
-           state->attempt!=reply.attempt || state->generation!=reply.generation ||
-           !state->attempt || state->observing>1 || state->status_known>1)error=EPROTO;
-        else *registered=1;
-      }
-    } else if(reply.op==BI_REPLY) {
-      if(reply.error==ENOENT) {if(reply.length)error=EPROTO;}
-      else if(reply.error)error=reply.error;
-      else error=EPROTO;
-    } else error=EPROTO;
+  if(!error)error=bo_owner_parse(socket,record,&reply,state,birth,birth_set,answered,registered);
+  if(error==EINVAL) {
+    memset(&reply,0,sizeof(reply));*answered=0;*registered=0;*birth_set=0;
+    error=br_instance_exchange(socket,(BrInstanceFrame){.op=BI_ATTACH,.owner=record->token,
+      .epoch=record->epoch,.length=strlen(directory)+1},directory,-1,&reply);
+    if(!error)error=bo_owner_parse(socket,record,&reply,state,birth,birth_set,answered,registered);
   }
   close(socket);return error;
 }
@@ -466,7 +513,13 @@ static int bo_manifest_schema(BrObservation *row,uint64_t *digest) {
 static int bo_pid_check(BrObservation *row) {
   row->pid_match=0;row->pid_length=0;
   int fd=bo_open(row,"native.pid");
-  if(fd<0)return errno;
+  /* A missing pid record is neutral toward legacy attempts, but a present
+     record that cannot be opened withholds acceptance. The record must be a
+     regular file before any byte is read from it. */
+  if(fd<0){if(errno!=ENOENT)row->pid_match=-1;return errno;}
+  struct stat st;
+  if(fstat(fd,&st)){row->pid_match=-1;close(fd);return errno;}
+  if(!S_ISREG(st.st_mode)){row->pid_match=-1;close(fd);return EINVAL;}
   char text[64];size_t length=0;int error=0;
   for(;;) {
     ssize_t n=read(fd,text+length,sizeof(text)-length);
@@ -608,8 +661,16 @@ static void bo_probe(BrObservationCall *call,BrObservation *row) {
   fd=bo_open(row,"control");row->control_error=fd<0?errno:0;
   if(fd>=0){row->control_present=1;close(fd);}
   if(row->control_error && row->control_error!=ENOENT)bo_error(row,"control",row->control_error,NULL);
-  row->owner_error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&row->owner,&row->job,&row->owner_answered,&row->job_registered);
+  row->owner_error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&row->owner,&row->job,&row->owner_birth,&row->owner_birth_set,&row->owner_answered,&row->job_registered);
   bo_error(row,"owner",row->owner_error,NULL);
+  /* The keeper-recorded birth joins the retained birth file to this
+     session's invocation: a substituted file (or a birth deleted after the
+     spawn) contradicts the answering job's own record and withholds
+     acceptance, while sampled facts stay reported. */
+  if(row->owner_birth_set && row->job_registered &&
+     (row->birth_error || row->birth.pid!=row->owner_birth.pid ||
+      row->birth.first!=row->owner_birth.first || row->birth.second!=row->owner_birth.second))
+    bo_error(row,"binding",ESTALE,"owner-held birth differs from retained birth");
   row->status_conflict=(!row->status_error && !strcmp(row->native_state,"alive")) ||
     (!row->status_error && row->job_registered && row->job.status_known && row->job.status!=row->status_value);
 }
@@ -618,29 +679,29 @@ static void bo_probe(BrObservationCall *call,BrObservation *row) {
    opened name, a move check, realpath and stat, a second move check, then
    the held-descriptor comparison. URI names are refused outright. */
 static int bo_database_admit(BrObservationCall *call) {
-  if(!strncmp(call->database,"file:",5)){bo_note(call,"database URI paths are not admitted");return EINVAL;}
+  if(!strncmp(call->database,"file:",5)){bo_fail(call,EINVAL,0,"database URI paths are not admitted");return EINVAL;}
   sqlite3_vfs *vfs=sqlite3_vfs_find(NULL);
   const char *filename=sqlite3_db_filename(call->db,"main");
-  if(!filename || !*filename || !strcmp(filename,":memory:")){bo_note(call,"database has no opened main file");return EINVAL;}
+  if(!filename || !*filename || !strcmp(filename,":memory:")){bo_fail(call,EINVAL,0,"database has no opened main file");return EINVAL;}
   char *vfs_name=NULL;
   int code=sqlite3_file_control(call->db,"main",SQLITE_FCNTL_VFSNAME,&vfs_name);
   if(code!=SQLITE_OK || !vfs_name || !vfs || strcmp(vfs->zName,vfs_name)) {
-    sqlite3_free(vfs_name);bo_note(call,"database VFS is not the default VFS");return EIO;
+    sqlite3_free(vfs_name);bo_fail(call,EIO,0,"database VFS is not the default VFS");return EIO;
   }
   sqlite3_free(vfs_name);
   int moved=-1;
   code=sqlite3_file_control(call->db,"main",SQLITE_FCNTL_HAS_MOVED,&moved);
-  if(code!=SQLITE_OK || moved!=0){bo_note(call,"database move detection unavailable or the file moved during open");return ESTALE;}
+  if(code!=SQLITE_OK || moved!=0){bo_fail(call,ESTALE,0,"database move detection unavailable or the file moved during open");return ESTALE;}
   char *resolved=realpath(filename,NULL);
-  if(!resolved){int error=errno;bo_note(call,strerror(error));return error;}
+  if(!resolved){int error=errno;bo_fail(call,error,0,strerror(error));return error;}
   struct stat info;
-  if(stat(resolved,&info)){int error=errno;bo_note(call,strerror(error));free(resolved);return error;}
-  if(!S_ISREG(info.st_mode)){bo_note(call,"opened database file is not a regular file");free(resolved);return EINVAL;}
-  if(!info.st_dev || !info.st_ino){bo_note(call,"opened database file has no device identity");free(resolved);return EINVAL;}
+  if(stat(resolved,&info)){int error=errno;bo_fail(call,error,0,strerror(error));free(resolved);return error;}
+  if(!S_ISREG(info.st_mode)){bo_fail(call,EINVAL,0,"opened database file is not a regular file");free(resolved);return EINVAL;}
+  if(!info.st_dev || !info.st_ino){bo_fail(call,EINVAL,0,"opened database file has no device identity");free(resolved);return EINVAL;}
   moved=-1;
   code=sqlite3_file_control(call->db,"main",SQLITE_FCNTL_HAS_MOVED,&moved);
-  if(code!=SQLITE_OK || moved!=0){bo_note(call,"database file moved during admission");free(resolved);return ESTALE;}
-  if(!bo_same_stat(info,call->database_stat)){bo_note(call,"opened database file differs from the held descriptor");free(resolved);return ESTALE;}
+  if(code!=SQLITE_OK || moved!=0){bo_fail(call,ESTALE,0,"database file moved during admission");free(resolved);return ESTALE;}
+  if(!bo_same_stat(info,call->database_stat)){bo_fail(call,ESTALE,0,"opened database file differs from the held descriptor");free(resolved);return ESTALE;}
   free(resolved);return SQLITE_OK;
 }
 static int bo_database_current(BrObservationCall *call) {
@@ -702,10 +763,13 @@ static void bo_finalize(BrObservationCall *call,BrObservation *row,int final_err
     row->admission_tuple==old_tuple && (old_error || !memcmp(&admission,&row->admission,sizeof(admission)));
   if(!same && !row->directory_error)bo_error(row,"directory-final",ESTALE,"directory path changed during observation");
   if(same && !row->files_final)bo_error(row,"binding-final",ESTALE,"retained identity changed during observation");
-  BrOwnerRecord owner={0};BrOwnerState job={0};int answered=0,registered=0;
-  int error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&owner,&job,&answered,&registered);
+  BrOwnerRecord owner={0};BrOwnerState job={0};BrBirth final_birth={0};int final_birth_set=0;
+  int answered=0,registered=0;
+  int error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&owner,&job,&final_birth,&final_birth_set,&answered,&registered);
   row->owner_final=error==row->owner_error && answered==row->owner_answered && registered==row->job_registered;
   if(answered)row->owner_final=row->owner_final && owner.token==row->owner.token && owner.epoch==row->owner.epoch;
+  if(registered)row->owner_final=row->owner_final && final_birth_set==row->owner_birth_set &&
+    (!final_birth_set || (final_birth.pid==row->owner_birth.pid && final_birth.first==row->owner_birth.first && final_birth.second==row->owner_birth.second));
   /* The final comparison covers the full answering state, not just identity:
      a changed terminal wait value, readiness, observer presence or release
      flag during observation fails shut. Counters that legitimately advance
@@ -725,8 +789,13 @@ static void bo_birth_json(sqlite3_str *out,BrBirth birth,int error) {
   sqlite3_str_appendf(out,"{\"pid\":\"%d\",\"first\":",birth.pid);bo_u64(out,birth.first);
   sqlite3_str_appendall(out,",\"second\":");bo_u64(out,birth.second);sqlite3_str_appendall(out,"}");
 }
+/* Refuses the envelope on allocation failure: releases the partial builder
+   so a failed escape neither leaks nor emits truncated JSON. */
+static char *bo_refuse(sqlite3_str *out) {
+  if(out)sqlite3_free(sqlite3_str_finish(out));return NULL;
+}
 static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
-  if(row->errors_broken || (row->errors && sqlite3_str_errcode(row->errors)))return NULL;
+  if(row->errors_broken || (row->errors && sqlite3_str_errcode(row->errors)))return bo_refuse(out);
   sqlite3_str *out=sqlite3_str_new(NULL);
   /* Full identity acceptance additionally requires the manifest schema, the
      lifecycle authority, and the keeper pid record: without them the
@@ -737,8 +806,14 @@ static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
      file is ordinary and stays neutral. Any final-stage failure clears every
      acceptance flag even when a partial final snapshot compared equal. */
   int authority_ok=!row->lifecycle.cancelled && (row->lifecycle.latched || row->birth_error==ENOENT);
+  /* The owner-held birth must agree with the retained file whenever the
+     answering job carries the witness. Without the witness the older
+     structural rules apply and the link stays unavailable. */
+  int birth_owner_ok=!row->owner_birth_set || !row->job_registered ||
+    (!row->birth_error && row->birth.pid==row->owner_birth.pid &&
+     row->birth.first==row->owner_birth.first && row->birth.second==row->owner_birth.second);
   int bound=!call->final_error && call->database_match && row->final_row && row->files_final && row->admission_match && !row->admission_error &&
-    !row->manifest_error && !row->lifecycle_error && authority_ok && row->pid_match>=0;
+    !row->manifest_error && !row->lifecycle_error && authority_ok && row->pid_match>=0 && birth_owner_ok;
   int owner_bound=bound && row->owner_final && !row->owner_error && row->job_registered;
   /* A status file the keeper wrote is exclusive-created read-only. Parsed
      bytes in any other mode stay raw facts. Mode alone never proves who
@@ -755,19 +830,19 @@ static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
   int value=row->job.status;
   sqlite3_str_appendall(out,"{\"schema\":\"baton.attempt-observation.v1\",\"recordedExecution\":");
   sqlite3_str_appendall(out,row->column[BO_RECORDED]);
-  sqlite3_str_appendall(out,",\"binding\":{\"database\":{\"comparison\":");if(bo_string(out,call->database_match?"matched":"mismatched")return NULL;
+  sqlite3_str_appendall(out,",\"binding\":{\"database\":{\"comparison\":");if(bo_string(out,call->database_match?"matched":"mismatched"))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"device\":");bo_u64(out,(uint64_t)call->database_stat.st_dev);
   sqlite3_str_appendall(out,",\"inode\":");bo_u64(out,(uint64_t)call->database_stat.st_ino);
-  sqlite3_str_appendall(out,"},\"directory\":{\"comparison\":");if(bo_string(out,row->directory_error?"unavailable":row->files_final?"matched":"mismatched")return NULL;
+  sqlite3_str_appendall(out,"},\"directory\":{\"comparison\":");if(bo_string(out,row->directory_error?"unavailable":row->files_final?"matched":"mismatched"))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"device\":");if(row->directory_error)sqlite3_str_appendall(out,"null");else bo_u64(out,(uint64_t)row->directory_stat.st_dev);
   sqlite3_str_appendall(out,",\"inode\":");if(row->directory_error)sqlite3_str_appendall(out,"null");else bo_u64(out,(uint64_t)row->directory_stat.st_ino);
-  sqlite3_str_appendall(out,"},\"admission\":{\"comparison\":");if(bo_string(out,row->admission_error?"unavailable":row->admission_match?"matched":"mismatched")return NULL;
+  sqlite3_str_appendall(out,"},\"admission\":{\"comparison\":");if(bo_string(out,row->admission_error?"unavailable":row->admission_match?"matched":"mismatched"))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"schema\":");if(row->admission_error)sqlite3_str_appendall(out,"null");else sqlite3_str_appendf(out,"%u",row->admission.schema);
   sqlite3_str_appendall(out,",\"checksum\":");if(row->admission_error)sqlite3_str_appendall(out,"null");else bo_u64(out,row->admission.check);
   const char *guard_cmp="unavailable";
   if(!row->admission_error && row->admission.guard_inode && !row->guard_error && row->guard_found)
     guard_cmp=row->guard_match?"matched":"mismatched";
-  sqlite3_str_appendall(out,",\"sessionGuard\":{\"comparison\":");if(bo_string(out,guard_cmp)return NULL;
+  sqlite3_str_appendall(out,",\"sessionGuard\":{\"comparison\":");if(bo_string(out,guard_cmp))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"device\":");if(!row->guard_found)sqlite3_str_appendall(out,"null");else bo_u64(out,(uint64_t)row->guard_stat.st_dev);
   sqlite3_str_appendall(out,",\"inode\":");if(!row->guard_found)sqlite3_str_appendall(out,"null");else bo_u64(out,(uint64_t)row->guard_stat.st_ino);
   sqlite3_str_appendall(out,",\"recordedInode\":");if(row->admission_error || !row->admission.guard_inode)sqlite3_str_appendall(out,"null");else bo_u64(out,row->admission.guard_inode);
@@ -784,79 +859,88 @@ static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
   sqlite3_str_appendall(out,",\"links\":{\"manifestArgvToNative\":\"unavailable\",\"lifecycleExpectedToAdmission\":\"unavailable\",\"birthToSession\":\"unavailable\",\"keeperToBirth\":\"unavailable\",\"statusFileToNative\":\"unavailable\"}");
   sqlite3_str_appendall(out,"},\"manifestDigest\":");if(row->manifest_error)sqlite3_str_appendall(out,"null");else bo_u64(out,row->manifest_digest);
   sqlite3_str_appendall(out,",\"bootstrapDigest\":");if(row->bootstrap_error)sqlite3_str_appendall(out,"null");else bo_u64(out,row->bootstrap_digest);
-  sqlite3_str_appendall(out,",\"digestEncoding\":\"fnv1a64-decimal\",\"finalRow\":");if(bo_string(out,row->final_row?"matched":"mismatched")return NULL;
-  sqlite3_str_appendall(out,",\"retainedFiles\":");if(bo_string(out,row->directory_error?"unavailable":row->files_final?"matched":"mismatched")return NULL;
-  sqlite3_str_appendall(out,",\"ownerIncarnation\":");if(bo_string(out,row->owner_answered?(row->owner_final?"matched":"mismatched"):"unavailable")return NULL;
-  sqlite3_str_appendall(out,"},\"nativeGeneration\":{\"state\":");if(bo_string(out,bound?row->native_state:"unknown")return NULL;
-  sqlite3_str_appendall(out,",\"sampledState\":");if(bo_string(out,row->native_state)return NULL;
+  sqlite3_str_appendall(out,",\"digestEncoding\":\"fnv1a64-decimal\",\"finalRow\":");if(bo_string(out,row->final_row?"matched":"mismatched"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"retainedFiles\":");if(bo_string(out,row->directory_error?"unavailable":row->files_final?"matched":"mismatched"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"ownerIncarnation\":");if(bo_string(out,row->owner_answered?(row->owner_final?"matched":"mismatched"):"unavailable"))return bo_refuse(out);
+  sqlite3_str_appendall(out,"},\"nativeGeneration\":{\"state\":");if(bo_string(out,bound?row->native_state:"unknown"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"sampledState\":");if(bo_string(out,row->native_state))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"savedBirth\":");bo_birth_json(out,row->saved,row->birth_error);
   sqlite3_str_appendall(out,",\"sampledBirth\":");bo_birth_json(out,row->current,row->birth_error?row->birth_error:row->current_error);
-  sqlite3_str_appendall(out,",\"comparison\":");if(bo_string(out,row->birth_match==1?"matched":row->birth_match==-1?"mismatched":"unavailable")return NULL;
-  sqlite3_str_appendall(out,",\"lifetimeRegistration\":");if(bo_string(out,row->registration)return NULL;
-  sqlite3_str_appendall(out,",\"readiness\":");if(bo_string(out,row->readiness)return NULL;
+  sqlite3_str_appendall(out,",\"comparison\":");if(bo_string(out,row->birth_match==1?"matched":row->birth_match==-1?"mismatched":"unavailable"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"lifetimeRegistration\":");if(bo_string(out,row->registration))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"readiness\":");if(bo_string(out,row->readiness))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"source\":\"retained-birth-and-kernel-lifetime\"},\"custody\":{\"ownerQuery\":");
-  if(bo_string(out,row->owner_answered?(row->owner_error?"failed":"answered"):row->owner_error==EINVAL?"malformed":row->owner_error==ENOENT || row->owner_error==ECONNREFUSED?"absent":"failed"))return NULL;
-  sqlite3_str_appendall(out,",\"job\":");if(bo_string(out,row->owner_answered && !row->owner_error?(row->job_registered?"registered":"missing"):"unknown")return NULL;
+  if(bo_string(out,row->owner_answered?(row->owner_error?"failed":"answered"):row->owner_error==EINVAL?"malformed":row->owner_error==ENOENT || row->owner_error==ECONNREFUSED?"absent":"failed"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"job\":");if(bo_string(out,row->owner_answered && !row->owner_error?(row->job_registered?"registered":"missing"):"unknown"))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"ownerToken\":");if(row->owner_answered)bo_u64(out,row->owner.token);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"ownerEpoch\":");if(row->owner_answered)bo_u64(out,row->owner.epoch);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"jobAttempt\":");if(row->job_registered)bo_u64(out,row->job.attempt);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"jobGeneration\":");if(row->job_registered)bo_u64(out,row->job.generation);else sqlite3_str_appendall(out,"null");
-  sqlite3_str_appendall(out,",\"keeperLiveness\":");if(bo_string(out,owner_bound?"answered":"unknown")return NULL;
-  sqlite3_str_appendall(out,",\"controlFile\":");if(bo_string(out,row->control_present?"present":row->control_error==ENOENT?"absent":"unavailable")return NULL;
-  sqlite3_str_appendall(out,",\"observer\":");if(bo_string(out,owner_bound?(row->job.observing?"present":"absent"):"unknown")return NULL;
+  sqlite3_str_appendall(out,",\"keeperLiveness\":");if(bo_string(out,owner_bound?"answered":"unknown"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"controlFile\":");if(bo_string(out,row->control_present?"present":row->control_error==ENOENT?"absent":"unavailable"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"observer\":");if(bo_string(out,owner_bound?(row->job.observing?"present":"absent"):"unknown"))return bo_refuse(out);
   int version=owner_bound && (row->job.reserved&0x80000000u);
   /* The owner declares its terminal receipt unobtainable (for example its
      retained recorder never persisted one). That explicit signal is a fact,
      not an observation failure, so it rides beside the file outcome rather
      than replacing it. */
   int unavailable=owner_bound && (row->job.reserved&8u);
-  sqlite3_str_appendall(out,",\"observerReadiness\":");if(bo_string(out,version?(row->job.reserved&4u?"ready":"not-ready"):"unknown")return NULL;
+  sqlite3_str_appendall(out,",\"observerReadiness\":");if(bo_string(out,version?(row->job.reserved&4u?"ready":"not-ready"):"unknown"))return bo_refuse(out);
   /* Release is the witnessed owner-release fact. Drain needs actual stream
-     evidence, which no retained witness currently supplies: an alive bound
-     generation necessarily holds its streams open, while every other shape
-     leaves drain unknown beside the release fact. The owner release path
-     only proves the guard closed, never stdout/stderr EOF, and a descendant
-     can still inherit a stream the leader drops. */
-  int alive=!strcmp(row->native_state,"alive");
+     evidence, which no retained witness currently supplies: a living program
+     can close its streams, and a descendant can retain streams the leader
+     drops. The owner release path only proves the guard closed, never
+     stdout/stderr EOF, so drain stays unknown beside the release fact until
+     a real stream/EOF witness exists. */
   int released=version && (row->job.reserved&2u);
-  sqlite3_str_appendall(out,",\"release\":");if(bo_string(out,version?(released?"complete":"pending"):"unknown")return NULL;
-  sqlite3_str_appendall(out,",\"releaseSource\":");if(bo_string(out,version?"owner-release-protocol":NULL)return NULL;
-  sqlite3_str_appendall(out,",\"drain\":");if(bo_string(out,alive&&bound?"pending":"unknown")return NULL;
-  sqlite3_str_appendall(out,",\"drainSource\":");if(bo_string(out,alive&&bound?"native-generation":NULL)return NULL;
+  sqlite3_str_appendall(out,",\"release\":");if(bo_string(out,version?(released?"complete":"pending"):"unknown"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"releaseSource\":");if(bo_string(out,version?"owner-release-protocol":NULL))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"drain\":\"unknown\",\"drainSource\":null");
   sqlite3_str_appendall(out,",\"ownerStatusUnavailable\":");if(!owner_bound)sqlite3_str_appendall(out,"null");else sqlite3_str_appendall(out,unavailable?"true":"false");
   sqlite3_str_appendall(out,",\"spoolBytes\":");if(row->spool_error)sqlite3_str_appendall(out,"null");else bo_u64(out,row->spool_bytes);
   sqlite3_str_appendall(out,",\"ownerSpoolBytes\":");if(row->job_registered)bo_u64(out,row->job.spool_bytes);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"checkpointOffset\":null,\"checkpointQualification\":\"unavailable\"},\"retainedStatus\":{\"known\":");
   sqlite3_str_appendall(out,known?"true":"false");
-  sqlite3_str_appendall(out,",\"outcome\":");if(bo_string(out,row->status_conflict?"conflicting":known?"known":!row->status_error&&ended&&bound?"unqualified":row->status_error==EINVAL?"malformed":row->status_error==ENOENT?"absent":row->status_error?"unreadable":"unqualified")return NULL;
-  sqlite3_str_appendall(out,",\"source\":");if(bo_string(out,known?(file_ok?"file-and-owner":"owner"):NULL)return NULL;
+  sqlite3_str_appendall(out,",\"outcome\":");if(bo_string(out,row->status_conflict?"conflicting":known?"known":!row->status_error&&ended&&bound?"unqualified":row->status_error==EINVAL?"malformed":row->status_error==ENOENT?"absent":row->status_error?"unreadable":"unqualified"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"source\":");if(bo_string(out,known?(file_ok?"file-and-owner":"owner"):NULL))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"rawWait\":");if(known)sqlite3_str_appendf(out,"%d",value);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"exitCode\":");if(known && WIFEXITED(value))sqlite3_str_appendf(out,"%d",WEXITSTATUS(value));else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"signal\":");if(known && WIFSIGNALED(value))sqlite3_str_appendf(out,"%d",WTERMSIG(value));else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"coreDumped\":");if(known && WIFSIGNALED(value))sqlite3_str_appendall(out,(value&128)?"true":"false");else sqlite3_str_appendall(out,"null");
-  sqlite3_str_appendall(out,",\"fileBytesHex\":");if(bo_string(out,row->status_hex)return NULL;
+  sqlite3_str_appendall(out,",\"fileBytesHex\":");if(bo_string(out,row->status_hex))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"fileRawWait\":");if(!row->status_error)sqlite3_str_appendf(out,"%d",row->status_value);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"ownerRawWait\":");if(row->job_registered && row->job.status_known)sqlite3_str_appendf(out,"%d",row->job.status);else sqlite3_str_appendall(out,"null");
-  sqlite3_str_appendall(out,",\"generationBinding\":");if(bo_string(out,bound?"matched":"unavailable")return NULL;
+  sqlite3_str_appendall(out,",\"generationBinding\":");if(bo_string(out,bound?"matched":"unavailable"))return bo_refuse(out);
   sqlite3_str_appendall(out,"},\"errors\":[");sqlite3_str_appendall(out,sqlite3_str_value(row->errors)?sqlite3_str_value(row->errors):"");
   sqlite3_str_appendall(out,"]}");
   /* An allocation failure anywhere above refuses the envelope rather than
      emitting nulls that would read as unavailable evidence. */
-  if(!out || sqlite3_str_errcode(out)!=SQLITE_OK){sqlite3_free(sqlite3_str_finish(out));return NULL;}
+  if(!out || sqlite3_str_errcode(out)!=SQLITE_OK)return bo_refuse(out);
   return sqlite3_str_finish(out);
 }
 /* A tuple the projection sees but the snapshot never captured arrived after
-   the snapshot and has no probed observation. It is represented separately
-   with a null record and an explicit snapshot error, never with a guess. */
-static char *bo_fresh_envelope(void) {
+   the snapshot and has no probed observation. It keeps every observation
+   group with unavailable bindings and an explicit snapshot error, never with
+   a guess and never with pruned groups. The owner was never queried for
+   this tuple, so ownerQuery stays unknown beside the error. */
+static char *bo_fresh_envelope(BrObservationCall *call) {
   sqlite3_str *out=sqlite3_str_new(NULL);
-  sqlite3_str_appendf(out,"{\"schema\":\"baton.attempt-observation.v1\",\"recordedExecution\":null,\"binding\":null,\"nativeGeneration\":null,\"custody\":null,\"retainedStatus\":null,\"errors\":[{\"stage\":\"snapshot\",\"domain\":\"errno\",\"code\":%d,\"text\":\"tuple arrived after the snapshot; no probed observation\",\"source\":\"database\",\"qualification\":\"unavailable\"}]}",ESTALE);
-  if(!out || sqlite3_str_errcode(out)!=SQLITE_OK){sqlite3_free(sqlite3_str_finish(out));return NULL;}
+  sqlite3_str_appendall(out,"{\"schema\":\"baton.attempt-observation.v1\",\"recordedExecution\":null,\"binding\":{\"database\":{\"comparison\":");
+  if(bo_string(out,call->database_match?"matched":"mismatched"))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"device\":");bo_u64(out,(uint64_t)call->database_stat.st_dev);
+  sqlite3_str_appendall(out,",\"inode\":");bo_u64(out,(uint64_t)call->database_stat.st_ino);
+  sqlite3_str_appendall(out,"},\"directory\":{\"comparison\":\"unavailable\",\"device\":null,\"inode\":null},\"admission\":{\"comparison\":\"unavailable\",\"schema\":null,\"checksum\":null,\"sessionGuard\":{\"comparison\":\"unavailable\",\"device\":null,\"inode\":null,\"recordedInode\":null},\"links\":{\"manifestArgvToNative\":\"unavailable\",\"lifecycleExpectedToAdmission\":\"unavailable\",\"birthToSession\":\"unavailable\",\"keeperToBirth\":\"unavailable\",\"statusFileToNative\":\"unavailable\"}},\"manifestDigest\":null,\"bootstrapDigest\":null,\"digestEncoding\":\"fnv1a64-decimal\",\"finalRow\":\"mismatched\",\"retainedFiles\":\"unavailable\",\"ownerIncarnation\":\"unavailable\"},\"nativeGeneration\":{\"state\":\"unknown\",\"sampledState\":\"unknown\",\"savedBirth\":null,\"sampledBirth\":null,\"comparison\":\"unavailable\",\"lifetimeRegistration\":\"unavailable\",\"readiness\":\"unavailable\",\"source\":\"retained-birth-and-kernel-lifetime\"},\"custody\":{\"ownerQuery\":\"unknown\",\"job\":\"unknown\",\"ownerToken\":null,\"ownerEpoch\":null,\"jobAttempt\":null,\"jobGeneration\":null,\"keeperLiveness\":\"unknown\",\"controlFile\":\"unavailable\",\"observer\":\"unknown\",\"observerReadiness\":\"unknown\",\"release\":\"unknown\",\"releaseSource\":null,\"drain\":\"unknown\",\"drainSource\":null,\"ownerStatusUnavailable\":null,\"spoolBytes\":null,\"ownerSpoolBytes\":null,\"checkpointOffset\":null,\"checkpointQualification\":\"unavailable\"},\"retainedStatus\":{\"known\":false,\"outcome\":\"unqualified\",\"source\":null,\"rawWait\":null,\"exitCode\":null,\"signal\":null,\"coreDumped\":null,\"fileBytesHex\":null,\"fileRawWait\":null,\"ownerRawWait\":null,\"generationBinding\":\"unavailable\"},\"errors\":[{\"stage\":\"snapshot\",\"domain\":\"errno\",\"code\":");
+  sqlite3_str_appendf(out,"%d",ESTALE);
+  sqlite3_str_appendall(out,",\"text\":\"tuple arrived after the snapshot; no probed observation\",\"source\":\"database\",\"qualification\":\"unavailable\"}]}");
+  if(!out || sqlite3_str_errcode(out)!=SQLITE_OK)return bo_refuse(out);
   return sqlite3_str_finish(out);
 }
 static void bo_function(sqlite3_context *context,int count,sqlite3_value **values) {
   BrObservationCall *call=sqlite3_user_data(context);
   call->database_match=call->database_match && bo_database_current(call);
+  /* Rows already emitted accumulate in the builder, so a binding lost
+     mid-projection fails the statement before any partial output escapes. */
+  if(!call->database_match){sqlite3_result_error(context,"physical database binding changed during observation",-1);return;}
   if(count!=2){sqlite3_result_error(context,"observation needs session and attempt",-1);return;}
   const char *session=(const char *)sqlite3_value_text(values[0]);
   const char *attempt=(const char *)sqlite3_value_text(values[1]);
@@ -867,7 +951,7 @@ static void bo_function(sqlite3_context *context,int count,sqlite3_value **value
       found=row;
     }
   }
-  char *json=found?(found->projected=1,bo_envelope(call,found)):bo_fresh_envelope();
+  char *json=found?(found->projected=1,bo_envelope(call,found)):bo_fresh_envelope(call);
   if(!json)sqlite3_result_error_nomem(context);
   else sqlite3_result_text(context,json,-1,sqlite3_free);
 }
@@ -887,14 +971,21 @@ static int bo_encoding_admit(BrObservationCall *call) {
   if(code==SQLITE_OK)code=sqlite3_step(stmt);
   const char *encoding=(code==SQLITE_ROW)?(const char *)sqlite3_column_text(stmt,0):NULL;
   if(code==SQLITE_ROW && encoding && !sqlite3_stricmp(encoding,"UTF-8"))code=SQLITE_DONE;
-  else if(code==SQLITE_ROW){code=SQLITE_MISMATCH;bo_note(call,"Database encoding is not UTF-8.");}
+  else if(code==SQLITE_ROW){code=SQLITE_MISMATCH;bo_fail(call,SQLITE_MISMATCH,1,"Database encoding is not UTF-8.");}
   if(code==SQLITE_DONE)code=SQLITE_OK;
   int ended=sqlite3_finalize(stmt);return code==SQLITE_OK?ended:code;
 }
+/* The projection and selection builders terminate their single statement with
+   a semicolon; exactly one trailing semicolon is admitted, never a second
+   statement. */
 static int bo_prepare(sqlite3 *db,const char *sql,sqlite3_stmt **stmt) {
   const char *tail=NULL;int code=sqlite3_prepare_v2(db,sql,-1,stmt,&tail);
   if(code!=SQLITE_OK)return code;
   while(tail && (*tail==' ' || *tail=='\n' || *tail=='\r' || *tail=='\t'))tail++;
+  if(tail && *tail==';') {
+    tail++;
+    while(tail && (*tail==' ' || *tail=='\n' || *tail=='\r' || *tail=='\t'))tail++;
+  }
   if(!*stmt || !sqlite3_stmt_readonly(*stmt) || (tail && *tail)) {
     sqlite3_finalize(*stmt);*stmt=NULL;return SQLITE_MISUSE;
   }
@@ -903,7 +994,7 @@ static int bo_prepare(sqlite3 *db,const char *sql,sqlite3_stmt **stmt) {
 static int bo_snapshot(BrObservationCall *call,int final) {
   sqlite3_stmt *stmt=NULL;int code=bo_prepare(call->db,call->selection,&stmt);
   if(code!=SQLITE_OK)return code;
-  if(sqlite3_column_count(stmt)!=BO_COLUMNS){sqlite3_finalize(stmt);bo_note(call,"selection did not return sixteen observation columns");return SQLITE_MISMATCH;}
+  if(sqlite3_column_count(stmt)!=BO_COLUMNS){sqlite3_finalize(stmt);bo_fail(call,SQLITE_MISMATCH,1,"selection did not return sixteen observation columns");return SQLITE_MISMATCH;}
   while((code=sqlite3_step(stmt))==SQLITE_ROW) {
     if(final) {
       const char *session=(const char *)sqlite3_column_text(stmt,BO_SESSION);
@@ -927,24 +1018,123 @@ static int bo_snapshot(BrObservationCall *call,int final) {
       for(int i=0;i<BO_COLUMNS;i++) {
         const char *value=(const char *)sqlite3_column_text(stmt,i);row->null_column[i]=value==NULL;
         int size=sqlite3_column_bytes(stmt,i);
-        if(value && memchr(value,0,(size_t)size)){code=SQLITE_MISMATCH;bo_note(call,"recorded text contains NUL");break;}
-        if(value && !bo_utf8(value,(size_t)size)){code=SQLITE_MISMATCH;bo_note(call,"recorded text is not valid UTF-8");break;}
+        if(value && memchr(value,0,(size_t)size)){code=SQLITE_MISMATCH;bo_fail(call,SQLITE_MISMATCH,1,"recorded text contains NUL");break;}
+        if(value && !bo_utf8(value,(size_t)size)){code=SQLITE_MISMATCH;bo_fail(call,SQLITE_MISMATCH,1,"recorded text is not valid UTF-8");break;}
         row->column[i]=strdup(value?value:"");
         if(!row->column[i]){code=SQLITE_NOMEM;break;}
       }
       if(code!=SQLITE_ROW)break;
       for(BrObservation *old=row->next;old;old=old->next)
         if(!strcmp(old->column[BO_SESSION],row->column[BO_SESSION]) &&
-           !strcmp(old->column[BO_ATTEMPT],row->column[BO_ATTEMPT])){code=SQLITE_CONSTRAINT;bo_note(call,"duplicate session/attempt tuple in selection snapshot");}
+           !strcmp(old->column[BO_ATTEMPT],row->column[BO_ATTEMPT])){code=SQLITE_CONSTRAINT;bo_fail(call,SQLITE_CONSTRAINT,1,"duplicate session/attempt tuple in selection snapshot");}
       if(code!=SQLITE_ROW)break;
     }
   }
   if(code==SQLITE_DONE)code=SQLITE_OK;
   int ended=sqlite3_finalize(stmt);return code==SQLITE_OK?ended:code;
 }
-static int bo_output(BrObservationCall *call) {
+/* Captures the admitted session identities (disclosed sessions plus the
+   reader) in the same snapshot transaction as the execution rows, before
+   any physical probe. Seven columns: the rowid incarnation witness plus
+   route identity. */
+static char *bo_copy_text(const char *value,int length) {
+  if(!value)return NULL;
+  char *made=malloc((size_t)length+1);if(!made)return NULL;
+  memcpy(made,value,(size_t)length);made[length]=0;return made;
+}
+static void bo_session_free(BoSession *made) {
+  if(!made)return;
+  free(made->id);free(made->parent);free(made->harness);free(made->model);
+  free(made->effort);free(made->native);free(made);
+}
+static int bo_session_snapshot(BrObservationCall *call) {
+  sqlite3_stmt *stmt=NULL;int code=bo_prepare(call->db,call->sessions_sql,&stmt);
+  if(code!=SQLITE_OK){bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"cannot prepare session capture");return code;}
+  if(sqlite3_column_count(stmt)!=7){sqlite3_finalize(stmt);bo_fail(call,SQLITE_MISMATCH,1,"session capture did not return seven identity columns");return SQLITE_MISMATCH;}
+  while((code=sqlite3_step(stmt))==SQLITE_ROW) {
+    BoSession *made=calloc(1,sizeof(*made));
+    if(!made){code=SQLITE_NOMEM;break;}
+    made->rowid=sqlite3_column_int64(stmt,0);
+    const char *field[6];int size[6];int bad=0;
+    for(int i=0;i<6;i++) {
+      field[i]=(const char *)sqlite3_column_text(stmt,i+1);size[i]=sqlite3_column_bytes(stmt,i+1);
+      if(field[i] && (memchr(field[i],0,(size_t)size[i]) || !bo_utf8(field[i],(size_t)size[i])))bad=1;
+    }
+    if(!field[0] || !field[2] || !field[3] || !field[4] || !field[5])bad=1;
+    if(bad){bo_fail(call,SQLITE_MISMATCH,1,"session capture identity is not valid UTF-8 text");bo_session_free(made);code=SQLITE_MISMATCH;break;}
+    made->id=bo_copy_text(field[0],size[0]);
+    made->parent=bo_copy_text(field[1],size[1]);
+    made->harness=bo_copy_text(field[2],size[2]);
+    made->model=bo_copy_text(field[3],size[3]);
+    made->effort=bo_copy_text(field[4],size[4]);
+    made->native=bo_copy_text(field[5],size[5]);
+    if(!made->id || (field[1] && !made->parent) || !made->harness || !made->model || !made->effort || !made->native) {
+      bo_session_free(made);code=SQLITE_NOMEM;break;
+    }
+    for(int i=0;i<6;i++)made->size[i]=size[i];
+    for(BoSession *old=call->sessions;old;old=old->next)
+      if(!strcmp(old->id,made->id)){bo_fail(call,SQLITE_CONSTRAINT,1,"duplicate session in admitted session capture");bo_session_free(made);code=SQLITE_CONSTRAINT;break;}
+    if(code!=SQLITE_ROW)break;
+    made->next=call->sessions;call->sessions=made;
+  }
+  if(code==SQLITE_DONE)code=SQLITE_OK;
+  int ended=sqlite3_finalize(stmt);return code==SQLITE_OK?ended:code;
+}
+/* memcmp over the full byte count: strcmp alone would stop at an embedded
+   NUL and could equate a mutated row. */
+static int bo_same_text(const char *a,int alen,const char *b,int blen) {
+  if(!a || !b)return a==b;
+  return alen==blen && !memcmp(a,b,(size_t)alen);
+}
+/* Validates one projected session against its snapshot capture: the row must
+   still exist with the same incarnation and route identity. A deletion,
+   recreation, reparenting or route change fails the whole statement, so no
+   view is disclosed under a stale or replaced scope. The database binding is
+   rechecked here too, so a mid-projection replacement fails fast. */
+static void bo_session_check(sqlite3_context *context,int count,sqlite3_value **values) {
+  BrObservationCall *call=sqlite3_user_data(context);
+  if(count!=1){sqlite3_result_error(context,"session check needs a session id",-1);return;}
+  const char *id=(const char *)sqlite3_value_text(values[0]);
+  if(!id){sqlite3_result_error(context,"session check needs a session id",-1);return;}
+  BoSession *found=NULL;
+  for(BoSession *s=call->sessions;s;s=s->next) {
+    if(!strcmp(id,s->id)){if(found){sqlite3_result_error(context,"duplicate captured session",-1);return;}found=s;}
+  }
+  if(!found){sqlite3_result_error(context,"session left the admitted scope during observation",-1);return;}
+  if(!bo_database_current(call)){sqlite3_result_error(context,"physical database binding changed during observation",-1);return;}
+  sqlite3_stmt *stmt=NULL;
+  int code=bo_prepare(call->db,"SELECT rowid,id,parent,harness,model,effort,native FROM sessions WHERE id=?1;",&stmt);
+  if(code==SQLITE_OK)code=sqlite3_bind_text(stmt,1,id,-1,SQLITE_STATIC);
+  if(code==SQLITE_OK)code=sqlite3_step(stmt);
+  int match=0;
+  if(code==SQLITE_ROW) {
+    const char *field[6];int size[6];
+    for(int i=0;i<6;i++){field[i]=(const char *)sqlite3_column_text(stmt,i+1);size[i]=sqlite3_column_bytes(stmt,i+1);}
+    match=sqlite3_column_int64(stmt,0)==found->rowid &&
+      bo_same_text(field[0],size[0],found->id,found->size[0]) &&
+      bo_same_text(field[1],size[1],found->parent,found->size[1]) &&
+      bo_same_text(field[2],size[2],found->harness,found->size[2]) &&
+      bo_same_text(field[3],size[3],found->model,found->size[3]) &&
+      bo_same_text(field[4],size[4],found->effort,found->size[4]) &&
+      bo_same_text(field[5],size[5],found->native,found->size[5]);
+  } else if(code!=SQLITE_DONE) {
+    const char *cause=(call->db && code!=SQLITE_NOMEM)?sqlite3_errmsg(call->db):"cannot recheck session identity";
+    sqlite3_finalize(stmt);sqlite3_result_error(context,cause,-1);return;
+  }
+  sqlite3_finalize(stmt);
+  if(!match){sqlite3_result_error(context,"session identity changed during observation",-1);return;}
+  sqlite3_result_int(context,1);
+}
+/* The domain travels with the code: errno failures (stale captures, whole
+   scope loss) must never be labeled SQLite, and SQLite failures must never
+   borrow strerror text. A failed whole final snapshot or a lost database
+   binding fails the command even when the projection still renders. */
+static int bo_output(BrObservationCall *call,int *is_sqlite) {
+  *is_sqlite=call->error_is_sqlite;
+  if(call->error_set)return call->error;
+  if(!call->database_match){bo_fail(call,ESTALE,0,"physical database binding changed during observation");*is_sqlite=0;return ESTALE;}
   sqlite3_stmt *stmt=NULL;int code=bo_prepare(call->db,call->projection,&stmt);
-  if(code!=SQLITE_OK)return code;
+  if(code!=SQLITE_OK){bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"cannot prepare projection");*is_sqlite=1;return code;}
   sqlite3_str *output=sqlite3_str_new(NULL);
   int rows=0;
   while((code=sqlite3_step(stmt))==SQLITE_ROW) {
@@ -953,9 +1143,9 @@ static int bo_output(BrObservationCall *call) {
       const char *value=(const char *)sqlite3_column_text(stmt,i);int length=sqlite3_column_bytes(stmt,i);
       /* The observation function is total, so a null column is a failure,
          not a skippable absence. */
-      if(!value){code=SQLITE_MISMATCH;break;}
-      if(memchr(value,0,(size_t)length)){code=SQLITE_MISMATCH;break;}
-      if(!bo_utf8(value,(size_t)length)){code=SQLITE_MISMATCH;break;}
+      if(!value){code=SQLITE_MISMATCH;bo_fail(call,SQLITE_MISMATCH,1,"projection returned a null column");break;}
+      if(memchr(value,0,(size_t)length)){code=SQLITE_MISMATCH;bo_fail(call,SQLITE_MISMATCH,1,"projection returned NUL bytes");break;}
+      if(!bo_utf8(value,(size_t)length)){code=SQLITE_MISMATCH;bo_fail(call,SQLITE_MISMATCH,1,"projection returned invalid UTF-8");break;}
       sqlite3_str_append(output,value,length);
       sqlite3_str_appendall(output,i+1==columns?"\n":"\t");
       line=1;
@@ -965,72 +1155,67 @@ static int bo_output(BrObservationCall *call) {
   }
   if(code==SQLITE_DONE)code=SQLITE_OK;
   int ended=sqlite3_finalize(stmt);if(code==SQLITE_OK)code=ended;
-  /* Captured rows the projection no longer returns keep their recorded
-     execution beside an unavailable binding. */
-  if(code==SQLITE_OK) for(BrObservation *row=call->rows;row && code==SQLITE_OK;row=row->next) {
-    if(row->projected)continue;
-    char *captured=bo_captured_envelope(call,row);
-    if(!captured){code=SQLITE_NOMEM;break;}
-    sqlite3_str_append(output,captured,strlen(captured));
-    sqlite3_str_appendall(output,"\n");
-    free(captured);rows++;
-  }
   int broken=!output || sqlite3_str_errcode(output)!=SQLITE_OK;
   char *text=output?sqlite3_str_finish(output):NULL;
-  if(broken){sqlite3_free(text);bo_note(call,"out of memory projecting observations");return SQLITE_NOMEM;}
-  if(code!=SQLITE_OK){sqlite3_free(text);return code;}
+  if(broken){sqlite3_free(text);bo_fail(call,SQLITE_NOMEM,1,"out of memory projecting observations");*is_sqlite=1;return SQLITE_NOMEM;}
+  if(code!=SQLITE_OK){sqlite3_free(text);bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"projection failed");*is_sqlite=1;return code;}
   /* A captured row the projection no longer covers means the snapshot went
-     stale mid-flight: appending it outside the single projected object would
-     break the one-object contract, and silently dropping it would hide the
-     scope change. Fail shut instead. */
+     stale mid-flight. The obsolete captured-output fallback is gone: rows
+     cannot be appended outside the single projected object, and silently
+     dropping them would hide the scope change. Fail shut instead. */
   for(BrObservation *row=call->rows;row;row=row->next)
-    if(!row->projected){sqlite3_free(text);bo_note(call,"captured row was not covered by the projection");return ESTALE;}
+    if(!row->projected){sqlite3_free(text);bo_fail(call,ESTALE,0,"captured row was not covered by the projection");*is_sqlite=0;return ESTALE;}
   /* A projection that returns no rows matches the base read behavior: empty
      output, which the CLI reports as no match. Missing rows are not a typed
      success envelope. */
   if(!rows){sqlite3_free(text);sqlite3_free(call->output);call->output=NULL;call->length=0;return SQLITE_OK;}
   sqlite3_free(call->output);call->output=text;
   call->length=text?strlen(text):0;
-  return text?SQLITE_OK:SQLITE_NOMEM;
+  if(!text){bo_fail(call,SQLITE_NOMEM,1,"out of memory projecting observations");*is_sqlite=1;return SQLITE_NOMEM;}
+  return SQLITE_OK;
 }
 static void bo_call(IoWork *work) {
   BrObservationCall *call=(BrObservationCall *)work->data;
   call->database_fd=open(call->database,O_RDONLY|O_CLOEXEC);
-  if(call->database_fd<0){call->error=errno;call->error_is_sqlite=0;bo_note(call,strerror(errno));return;}
-  if(fstat(call->database_fd,&call->database_stat)){call->error=errno;call->error_is_sqlite=0;bo_note(call,strerror(errno));return;}
-  if(!S_ISREG(call->database_stat.st_mode)){call->error=EINVAL;call->error_is_sqlite=0;bo_note(call,"database path is not a regular file");return;}
+  if(call->database_fd<0){bo_fail(call,errno,0,strerror(errno));return;}
+  if(fstat(call->database_fd,&call->database_stat)){bo_fail(call,errno,0,strerror(errno));return;}
+  if(!S_ISREG(call->database_stat.st_mode)){bo_fail(call,EINVAL,0,"database path is not a regular file");return;}
   int code=sqlite3_open_v2(call->database,&call->db,SQLITE_OPEN_READONLY,NULL);
-  if(code!=SQLITE_OK){call->error=code;call->error_is_sqlite=1;bo_note(call,call->db?sqlite3_errmsg(call->db):"cannot open database read-only");return;}
+  if(code!=SQLITE_OK){bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"cannot open database read-only");return;}
   /* Keep the established read semantics: wait on briefly locked pages like the
      ordinary read path, and refuse a database whose text encoding is not
      UTF-8 before any observation bytes are emitted. */
   code=sqlite3_busy_handler(call->db,bo_busy_wait,NULL);
   if(code==SQLITE_OK)code=bo_encoding_admit(call);
-  if(code!=SQLITE_OK){call->error=code;call->error_is_sqlite=1;bo_note(call,call->detail?call->detail:call->db?sqlite3_errmsg(call->db):strerror(code));return;}
+  if(code!=SQLITE_OK){bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"cannot prepare observation connection");return;}
   code=bo_database_admit(call);
   call->database_match=code==SQLITE_OK;
-  if(code!=SQLITE_OK){call->error=code;call->error_is_sqlite=0;return;}
+  if(code!=SQLITE_OK){bo_fail(call,code,0,NULL);return;}
   code=sqlite3_create_function_v2(call->db,"baton_observation",2,SQLITE_UTF8,call,bo_function,NULL,NULL,NULL);
   if(code==SQLITE_OK)code=sqlite3_create_function_v2(call->db,"scope_admission_denied",0,SQLITE_UTF8,NULL,bo_denied,NULL,NULL,NULL);
+  if(code==SQLITE_OK)code=sqlite3_create_function_v2(call->db,"baton_session_check",1,SQLITE_UTF8,call,bo_session_check,NULL,NULL,NULL);
   if(code==SQLITE_OK)code=sqlite3_exec(call->db,"BEGIN",NULL,NULL,NULL);
   if(code==SQLITE_OK)code=bo_snapshot(call,0);
+  /* The admitted session capture shares the snapshot transaction, so no
+     probe or capture effect runs under a scope the capture did not admit. */
+  if(code==SQLITE_OK)code=bo_session_snapshot(call);
   int commit=sqlite3_exec(call->db,"ROLLBACK",NULL,NULL,NULL);if(code==SQLITE_OK)code=commit;
-  if(code!=SQLITE_OK){call->error=code;call->error_is_sqlite=1;bo_note(call,call->detail?call->detail:call->db?sqlite3_errmsg(call->db):strerror(code));return;}
+  if(code!=SQLITE_OK){bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"cannot start observation snapshot");return;}
   for(BrObservation *row=call->rows;row;row=row->next)bo_probe(call,row);
   code=sqlite3_exec(call->db,"BEGIN",NULL,NULL,NULL);
   int final_error=SQLITE_OK;const char *final_text=NULL;
   if(code==SQLITE_OK)code=bo_snapshot(call,1);
-  /* A failed final snapshot keeps the recorded rows: every envelope reports
-     the final-stage failure beside its snapshot instead of losing it, and no
-     acceptance flag survives it. The message handle stays valid through
-     finalization below. */
-  if(code!=SQLITE_OK){final_error=code;final_text=call->detail?call->detail:call->db?sqlite3_errmsg(call->db):strerror(code);bo_note(call,final_text);}
+  /* A failed whole final snapshot fails the command: per-row envelopes
+     report row-level staleness beside their snapshots, but a whole-query
+     failure must never masquerade as successful per-row uncertainty. */
+  if(code!=SQLITE_OK){final_error=code;final_text=call->detail?call->detail:(call->db?sqlite3_errmsg(call->db):strerror(code));bo_fail(call,code,1,final_text);}
   call->final_error=final_error;
   call->database_match=bo_database_current(call);
   for(BrObservation *row=call->rows;row;row=row->next)bo_finalize(call,row,final_error,final_text);
-  code=bo_output(call);
+  int output_sqlite=1;
+  code=bo_output(call,&output_sqlite);
   sqlite3_exec(call->db,"ROLLBACK",NULL,NULL,NULL);
-  if(code!=SQLITE_OK){call->error=code;call->error_is_sqlite=1;bo_note(call,call->db?sqlite3_errmsg(call->db):strerror(code));}
+  if(code!=SQLITE_OK)bo_fail(call,code,output_sqlite,NULL);
 }
 static void bo_free(BrObservationCall *call) {
   while(call->rows) {
@@ -1040,9 +1225,13 @@ static void bo_free(BrObservationCall *call) {
     if(row->errors)sqlite3_free(sqlite3_str_finish(row->errors));
     sqlite3_free(row->status_hex);free(row);
   }
+  while(call->sessions) {
+    BoSession *made=call->sessions;call->sessions=made->next;
+    bo_session_free(made);
+  }
   if(call->db)sqlite3_close(call->db);
   if(call->database_fd>=0)close(call->database_fd);
-  free(call->database);free(call->selection);free(call->projection);
+  free(call->database);free(call->selection);free(call->sessions_sql);free(call->projection);
   sqlite3_free(call->output);free(call->detail);free(call);
 }
 #ifdef CID_INSTANCE_OBSERVE
@@ -1053,14 +1242,19 @@ static Term baton_instance_observe_pack(Env env,IoWork *work) {
     /* A snapshot, projection, output or allocation failure fails the whole
        command: partial envelopes must not masquerade as observations. The
        failure text carries the exact stage, errno/SQLite domain, numeric
-       code and cause. */
+       code and cause. The builder is finished exactly once so the pack
+       cannot leak it on the error path. */
     sqlite3_str *out=sqlite3_str_new(NULL);
-    char *owned=NULL;
-    const char *raw=call->detail?call->detail:(call->db?sqlite3_errmsg(call->db):strerror(call->error));
-    const char *shown=bo_detail_text(raw,&owned);
-    if(out && shown)sqlite3_str_appendf(out,"observation %s error %d: %s",call->error_is_sqlite?"sqlite":"errno",call->error,shown);
+    char *owned=NULL;int hex=0;
+    const char *raw=call->detail?call->detail:(call->error_is_sqlite&&call->db?sqlite3_errmsg(call->db):strerror(call->error));
+    const char *shown=bo_detail_text(raw,&owned,&hex);
+    if(out && shown) {
+      sqlite3_str_appendf(out,"observation %s error %d: %s",call->error_is_sqlite?"sqlite":"errno",call->error,shown);
+      if(hex)sqlite3_str_appendall(out," (hex-bytes)");
+    }
     free(owned);
-    char *body=(out && shown && sqlite3_str_errcode(out)==SQLITE_OK)?sqlite3_str_finish(out):NULL;
+    char *body=NULL;
+    if(out){body=sqlite3_str_finish(out);if(!shown){sqlite3_free(body);body=NULL;}}
     if(!body)result=io_fail(env,ENOMEM,NULL);
     else{result=io_fail(env,(u32)call->error,body);sqlite3_free(body);}
   } else result=io_done(env,io_str(env,call->output?call->output:"",call->length));
@@ -1069,12 +1263,16 @@ static Term baton_instance_observe_pack(Env env,IoWork *work) {
 static Term baton_instance_observe_run(Env env,Term *fields,IoWork *work) {
   BrObservationCall *call=calloc(1,sizeof(*call));if(!call)return io_fail(env,ENOMEM,NULL);
   call->database_fd=-1;
-  u64 sizes[3]={0};
+  u64 sizes[4]={0};
   call->database=io_cstr(env,fields[0],&sizes[0]);
   call->selection=io_cstr(env,fields[1],&sizes[1]);
-  call->projection=io_cstr(env,fields[2],&sizes[2]);
-  if(!call->database || !call->selection || !call->projection) {bo_free(call);return io_fail(env,ENOMEM,NULL);}
-  if(strlen(call->database)!=sizes[0] || strlen(call->selection)!=sizes[1] || strlen(call->projection)!=sizes[2]) {bo_free(call);return io_fail(env,EINVAL,"observation argument contains NUL");}
+  call->sessions_sql=io_cstr(env,fields[2],&sizes[2]);
+  call->projection=io_cstr(env,fields[3],&sizes[3]);
+  if(!call->database || !call->selection || !call->sessions_sql || !call->projection) {bo_free(call);return io_fail(env,ENOMEM,NULL);}
+  if(strlen(call->database)!=sizes[0] || strlen(call->selection)!=sizes[1] || strlen(call->sessions_sql)!=sizes[2] || strlen(call->projection)!=sizes[3]) {bo_free(call);return io_fail(env,EINVAL,"observation argument contains NUL");}
+  /* Mirrors canonical Sql.read argument admission: NUL-free is not enough,
+     every argument must be valid UTF-8 before it reaches the engine. */
+  if(!bo_utf8(call->database,sizes[0]) || !bo_utf8(call->selection,sizes[1]) || !bo_utf8(call->sessions_sql,sizes[2]) || !bo_utf8(call->projection,sizes[3])) {bo_free(call);return io_fail(env,EINVAL,"observation argument is not valid UTF-8");}
   work->data=(char *)call;return io_work(work,bo_call,baton_instance_observe_pack);
 }
 static void __attribute__((constructor)) baton_instance_observe_use(void) {

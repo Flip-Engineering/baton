@@ -874,6 +874,42 @@ def recover_observer(+db: String, +session: String, observer: String) -> IO(Resu
     canonical : String <- IO.try(String,Lock.SessionLock.canonical(db))
     recover_observer_pid(canonical,session,U32.read(observer))
 
+def recover_stuck_arguments(+db: String, +session: String, +directory: String, observer: U32, args: List<&2,String>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match args:
+    case executable <> flag <> saved_db <> saved_session <> id <> cursor <> +cmd <> model <> effort <> cwd <> +log <> harness <> saved_directory <> native <> Nil{}:
+      do IO<Result<&1,&1,U32 & String,Unit>>:
+        valid : Unit <- Stop.error_result("Recorded native recovery arguments differ from the current session; retain the attempt and inspect its manifest.",Bool.and(String.eq(flag,"--recover-receive"),Bool.and(String.eq(session,saved_session),String.eq(directory,saved_directory))))
+        acquired : U32 & U32 <- IO.try(U32 & U32,Lock.SessionLock.recover_stuck(db,session,directory,observer))
+        recover_observer_acquired(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,acquired)
+    case other: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(2,"Recorded native recovery arguments are invalid; retain the attempt and inspect its manifest.")})
+
+# The selected observer adopts a stuck native attempt: the keeper is gone,
+# the native observably ended with a verified birth, and no terminal status
+# was ever recorded. Pending inputs stay owed, the numeric ending stays
+# unavailable, and the adoption records the unknown ending.
+def recover_stuck(+db: String, +session: String, observer: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  do IO<Result<&1,&1,U32 & String,Unit>>:
+    recorded : String <- IO.try(String,Store.read(db,C.Session{session}))
+    exists : Unit <- registered(Bool.not(String.is_empty(recorded)))
+    canonical : String <- IO.try(String,Lock.SessionLock.canonical(db))
+    recover_stuck_pid(canonical,session,U32.read(observer))
+
+def recover_stuck_recorded(+db: String, +session: String, +directory: String, observer: U32, recovery: Maybe<String>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match recovery:
+    case Some{args}: recover_stuck_arguments(db,session,directory,observer,String.split(args,Char.from_u32(0)))
+    case None{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(2,"The session has no unfinished retained receive attempt.")})
+
+def recover_stuck_pid(+db: String, +session: String, observer: Maybe<&2,U32>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match observer:
+    case None{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(2,"Observer PID must be a positive process ID.")})
+    case Some{pid}: do IO<Result<&1,&1,U32 & String,Unit>>:
+      found : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='retained'),'');"))
+      +directory : String <- IO.pure(String,Tx.trim_nl(found))
+      recovery : Maybe<String> <- IO.try(Maybe<String>,P.ProcessChild.recovery_argv(directory))
+      result : Result<&1,&1,U32 & String,Unit> <- recover_stuck_recorded(db,session,directory,pid,recovery)
+      settled : Unit <- claim_left(db,session)
+      IO.pure(Result<&1,&1,U32 & String,Unit>,result)
+
 def attach_recorded(+db: String, directory: String, next: @+handle: U32 -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     handle : U32 <- IO.try(U32,Custody.Instance.attach(db,directory))

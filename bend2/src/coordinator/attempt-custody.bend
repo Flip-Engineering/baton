@@ -36,15 +36,20 @@ def scope(command: C.Command) -> String:
     case C.AttemptCustody{session}: "s.id=" ++ C.q(session)
     case other: "0"
 
+# Ordinary reads carry no reader/subject admission: the session capture is
+# empty and the projection never invokes the session check.
+def no_session_capture() -> String:
+  "SELECT 0 AS rowid,'' AS id,NULL AS parent,'' AS harness,'' AS model,'' AS effort,'' AS native WHERE 0;"
+
 def read_command(+db: String, +command: C.Command) -> IO(String):
   match command:
     case C.AttemptCustody{session}: IO.try(String,read(db,session))
-    case C.Session{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.Session{id})),C.sql_observed(command,"")))
-    case C.PlayerRead{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.PlayerRead{id})),C.sql_observed(command,"")))
-    case other: IO.try(String,Host.Instance.observe(db,selection_meta(scope(other)),C.sql_observed(other,"")))
+    case C.Session{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.Session{id})),no_session_capture(),C.sql_observed(command,"")))
+    case C.PlayerRead{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.PlayerRead{id})),no_session_capture(),C.sql_observed(command,"")))
+    case other: IO.try(String,Host.Instance.observe(db,selection_meta(scope(other)),no_session_capture(),C.sql_observed(other,"")))
 
 def read(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,String>):
-  Host.Instance.observe(db,selection("s.id=" ++ C.q(session)),"SELECT baton_observation(s.id,e.id) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ";")
+  Host.Instance.observe(db,selection("s.id=" ++ C.q(session)),no_session_capture(),"SELECT baton_observation(s.id,e.id) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ";")
 
 # The selected scoped view admits the reader for the subject on the same
 # read-only connection the physical producer uses. The reader is a
@@ -82,6 +87,15 @@ def scope_ids_sql(+reader: String, +subject: String) -> String:
 def view_selection(+reader: String, +subject: String, +actor: String, detail: Bool) -> String:
   scope_disclosed_cte(subject,actor) ++ " " ++ selection_where(scope_admission(reader,subject) ++ " AND s.id IN (SELECT id FROM disclosed) AND " ++ scope_membership(actor),detail)
 
+# The admitted session capture runs in the snapshot transaction: every
+# disclosed session plus the reader, with the rowid incarnation witness and
+# route identity. Task, message and other activity facts stay
+# live-rendered; only identity is fenced, so normal concurrent activity
+# never fails the read while deletion, recreation, reparenting or route
+# changes refuse the whole command.
+def session_capture(+reader: String, +subject: String, +actor: String) -> String:
+  scope_disclosed_cte(subject,actor) ++ " SELECT s.rowid,s.id,s.parent,s.harness,s.model,s.effort,s.native FROM sessions s WHERE (" ++ scope_admission(reader,subject) ++ " AND s.id IN (SELECT id FROM disclosed)) OR s.id=" ++ C.q(reader) ++ ";"
+
 def view_message_item(detail: Bool) -> String:
   "json_object('id',m.id,'sender',m.sender,'recipient',m.recipient,'kind',m.kind,'receipt',m.receipt,'pending',json(CASE WHEN m.receipt IS NULL AND NOT (" ++ C.stopped_session_sql("s.id") ++ " AND " ++ C.execution_input_sql("m.kind") ++ ") THEN 'true' ELSE 'false' END)" ++ Bool.pick(String,detail,",'body',m.body","") ++ ")"
 
@@ -94,12 +108,15 @@ def view_player_item(detail: Bool) -> String:
 def view_object(+reader: String, +subject: String, detail: Bool) -> String:
   "json_object('schema','baton.attempt-observation-view.v1','reader'," ++ C.q(reader) ++ ",'subject'," ++ C.q(subject) ++ ",'mode'," ++ C.q(Bool.pick(String,detail,"detail","collection")) ++ ",'players',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ view_player_item(detail) ++ " AS item FROM sessions s WHERE s.id IN (SELECT id FROM disclosed) ORDER BY s.id)))"
 
+def sessions_stable(+reader: String) -> String:
+  "(SELECT count(*) FROM (SELECT id FROM disclosed WHERE baton_session_check(id)!=1))=0 AND baton_session_check(" ++ C.q(reader) ++ ")=1"
+
 def view_projection(+reader: String, +subject: String, +actor: String, detail: Bool, ids_json: String) -> String:
-  scope_disclosed_cte(subject,actor) ++ " SELECT CASE WHEN NOT(" ++ scope_admission(reader,subject) ++ " AND " ++ scope_membership(actor) ++ " AND " ++ scope_set_equal(ids_json) ++ ") THEN scope_admission_denied() ELSE " ++ view_object(reader,subject,detail) ++ " END;"
+  scope_disclosed_cte(subject,actor) ++ " SELECT CASE WHEN NOT(" ++ scope_admission(reader,subject) ++ " AND " ++ scope_membership(actor) ++ " AND " ++ scope_set_equal(ids_json) ++ " AND " ++ sessions_stable(reader) ++ ") THEN scope_admission_denied() ELSE " ++ view_object(reader,subject,detail) ++ " END;"
 
 def read_view(+db: String, +reader: String, +subject: String, +actor: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     detail : Bool <- IO.pure(Bool,Bool.not(String.is_empty(actor)))
     ids : String <- IO.try(String,DB.Sql.read(db,Bool.pick(String,detail,"SELECT json_array(" ++ C.q(actor) ++ ");",scope_ids_sql(reader,subject))))
     +kept = Tx.trim_nl(ids)
-    Host.Instance.observe(db,view_selection(reader,subject,actor,detail),view_projection(reader,subject,actor,detail,kept))
+    Host.Instance.observe(db,view_selection(reader,subject,actor,detail),session_capture(reader,subject,actor),view_projection(reader,subject,actor,detail,kept))

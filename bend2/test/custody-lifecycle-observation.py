@@ -49,7 +49,7 @@ class LiveNative(CustodyFixture):
         self.assertEqual(custody['ownerQuery'], 'answered')
         self.assertEqual(custody['job'], 'registered')
         self.assertEqual(custody['keeperLiveness'], 'answered')
-        self.assertEqual(custody['drain'], 'pending')
+        self.assertEqual(custody['drain'], 'unknown')
         self.assertIs(custody['ownerStatusUnavailable'], False)
         self.assertGreater(int(custody['spoolBytes']), 0)
 

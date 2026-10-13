@@ -8,6 +8,7 @@ touches production state. The candidate baton2 and instance-test binaries
 come from BATON2_EXE and BATON2_INSTANCE_EXE; the suites skip when they are
 absent so a missing build never reads as green.
 """
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -47,6 +49,66 @@ EXIT_ZERO_NATIVE = ('import sys\n'
                     'print("native stdout \\u03a9",flush=True)\n'
                     'print("native stderr \\u6f22",file=sys.stderr,flush=True)\n'
                     'sys.exit(0)\n')
+
+# A native that settles on its own after a delay, so the fixture can freeze
+# the owner first and observe a genuinely unreaped ending with no terminal
+# receipt. The delay is fixed and short; settlement still needs no holder
+# input beyond the initial payload.
+EXIT_SLOW_NATIVE = ('import sys,time\n'
+                    'line=sys.stdin.readline()\n'
+                    'print("first:"+line.strip(),flush=True)\n'
+                    'print("native stdout \\u03a9",flush=True)\n'
+                    'time.sleep(3)\n'
+                    'sys.exit(13)\n')
+
+# A native for the stuck-keeper gate: it runs long enough for the test to
+# remove its keeper mid-turn, then exits with a genuine status nobody
+# persists. It never touches stdin: the pending body stays buffered.
+STUCK_NATIVE = ('import sys,time\n'
+                'time.sleep(12)\n'
+                'print("stuck native done",flush=True)\n'
+                'sys.exit(13)\n')
+
+# A native that never settles on its own, for refusal gates.
+RUNAWAY_NATIVE = ('import time\n'
+                  'time.sleep(120)\n')
+
+# A provider-free scratch receiver: the coordinator spawns this script as the
+# session native through the recorded receiver endpoint (delivery runs the
+# endpoint argv, which re-enters `receive`, which adopts or launches the
+# native with the owed body on stdin). The script consumes owed
+# task/guidance/recovery messages through the public inbox/delivery/ack
+# surface, sends one completion request to its recorded parent, and exits
+# cleanly. No provider, network, or fake wake path is involved: input
+# consumption, receipts, streams and settlement are all real. The script
+# reads its sidecar JSON through its own path, so it needs no inherited
+# environment beyond the coordinator on PATH-adjacent execution.
+RECEIVER_NATIVE = ('import json,os,subprocess,sys\n'
+                   'side=os.path.splitext(os.path.abspath(sys.argv[0]))[0]+".json"\n'
+                   'config=json.load(open(side))\n'
+                   'db=config["db"]\n'
+                   'exe=config["exe"]\n'
+                   'me=config["session"]\n'
+                   'parent=config["parent"]\n'
+                   'def run(*args):\n'
+                   ' completed=subprocess.run([exe,db]+list(args),capture_output=True,text=True,timeout=60)\n'
+                   ' completed.check_returncode()\n'
+                   ' return completed.stdout\n'
+                   'delay=config.get("settle_delay",0)\n'
+                   ' if delay:__import__("time").sleep(delay)\n'
+                   'inbox=json.loads(run("inbox",me))\n'
+                   'consumed=0\n'
+                   'for item in inbox:\n'
+                   ' if item["receipt"] is not None:continue\n'
+                   ' if item["kind"] not in ("task","guidance","recovery"):continue\n'
+                   ' body=json.loads(run("delivery",item["id"]))["body"]\n'
+                   ' run("ack",item["id"],me,"handled-by-"+me)\n'
+                   ' print("consumed:"+item["id"]+":"+body,flush=True)\n'
+                   ' consumed+=1\n'
+                   'run("message","req-"+me,me,parent,"completion-request","work done")\n'
+                   'print("receiver done:"+str(consumed),flush=True)\n')
+
+RECEIVER_TIMEOUT = 120
 
 
 def fnv1a64(data):
@@ -84,9 +146,10 @@ class CustodyFixture(unittest.TestCase):
         self.cli('bind', 'worker', 'original-native-uuid', 'omp', 'fixture-model', 'high')
         self.directory = self.root / 'retained'
 
-    def cli(self, *args):
+    def cli(self, *args, timeout=None):
         done = subprocess.run([str(EXE), str(self.db), *map(str, args)],
-                              capture_output=True, text=True, env=self.env)
+                              capture_output=True, text=True, env=self.env,
+                              timeout=timeout)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout) if done.stdout.strip() else None
 
@@ -118,7 +181,11 @@ class CustodyFixture(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        record.unlink()
+            # Wait for the socket to refuse before unlinking, so a later
+            # probe cannot observe a half-dead owner through this record.
+            self.wait_socket_closed()
+        if record.exists():
+            record.unlink()
         return pid
 
     def wait_socket_closed(self, timeout=20):
@@ -140,9 +207,10 @@ class CustodyFixture(unittest.TestCase):
             time.sleep(0.05)
         self.fail('owner socket still answers')
 
-    def cli_raw(self, *args):
+    def cli_raw(self, *args, timeout=None):
         return subprocess.run([str(EXE), str(self.db), *map(str, args)],
-                              capture_output=True, text=True, env=self.env)
+                              capture_output=True, text=True, env=self.env,
+                              timeout=timeout)
 
     def connect(self):
         return sqlite3.connect(self.db)
@@ -224,10 +292,96 @@ class CustodyFixture(unittest.TestCase):
         self.directory = directory
         return child
 
+    def install_receiver(self, session='worker', parent='parent',
+                         settle_delay=0):
+        # Register a provider-free scratch receiver: the coordinator spawns
+        # the script as the session native through the recorded endpoint,
+        # so resume/receive exercise real input consumption, receipts,
+        # streams and settlement with no provider or network call. The
+        # script reads its sidecar through its own path, so delivery needs
+        # no inherited environment. HOME points at the scratch root so the
+        # receiver endpoint resolves with no series registry: delivery
+        # spawns the script directly instead of entering a provider helper.
+        script = self.root / ('receiver-%s.py' % session)
+        script.write_text('#!/usr/bin/env python3\n' + RECEIVER_NATIVE)
+        script.chmod(0o755)
+        (self.root / ('receiver-%s.json' % session)).write_text(
+            json.dumps({'db': str(self.db), 'exe': str(EXE),
+                        'session': session, 'parent': parent,
+                        'settle_delay': settle_delay}))
+        self.env['HOME'] = str(self.root)
+        log = self.root / ('receiver-%s.log' % session)
+        self.cli('receiver', session, str(script), str(log))
+        return script, log
+
+    def run_cli_async(self, *args, timeout=180):
+        # Run a CLI command in a background thread and return its box plus
+        # the thread. SQLite connections stay in the main thread: only
+        # subprocess boundaries cross threads, so no handle ever migrates.
+        box = {}
+
+        def target():
+            try:
+                box['done'] = subprocess.run(
+                    [str(EXE), str(self.db), *map(str, args)],
+                    capture_output=True, text=True, env=self.env,
+                    timeout=timeout)
+            except Exception as error:  # noqa: BLE001 - record, do not raise
+                box['error'] = error
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return box, thread
+
     def birth_pid(self, directory=None):
         raw = (directory or self.directory) / 'native.birth'
         pid, _, _ = struct.unpack('=i4xQQ', raw.read_bytes())
         return pid
+
+    def assert_zombie(self, pid, timeout=20):
+        # A zombie is dead but unreaped: kill(pid, 0) succeeds while ps
+        # reports the Z state. Reaped absence must not pass as zombie.
+        for _ in range(int(timeout / 0.1)):
+            try:
+                done = subprocess.run(['ps', '-p', str(pid), '-o', 'state='],
+                                      capture_output=True, text=True,
+                                      timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                done = None
+            if done is not None and done.returncode == 0:
+                if 'Z' in done.stdout:
+                    return
+                time.sleep(0.1)
+                continue
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                self.fail('pid %d reaped before zombie state observed' % pid)
+            except PermissionError:
+                pass
+            time.sleep(0.1)
+        self.fail('pid %d never reached zombie state' % pid)
+
+    def wait_receipt(self, message, recipient, timeout=30):
+        for _ in range(int(timeout / 0.1)):
+            with self.connect() as db:
+                row = db.execute('SELECT receipt FROM messages WHERE id=? AND '
+                                 'recipient=?', (message, recipient)).fetchone()
+            if row is not None and row[0]:
+                return row[0]
+            time.sleep(0.1)
+        self.fail('message %s to %s never acknowledged' % (message, recipient))
+
+    def wait_no_process(self, pid, timeout=20):
+        for _ in range(int(timeout / 0.1)):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            time.sleep(0.1)
+        self.fail('pid %d still present' % pid)
 
     def wait_file(self, name, directory=None):
         where = directory or self.directory
@@ -351,6 +505,58 @@ class CustodyFixture(unittest.TestCase):
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    def subreaper(self):
+        # Adopt orphaned grandchildren: with the test process marked as a
+        # subreaper, a keeper killed mid-turn leaves its native as our
+        # unreaped zombie instead of init's. Linux-only; the flag is unset
+        # again by cleanup so later tests keep default reparenting.
+        if sys.platform != 'linux':
+            self.skipTest('subreaper adoption needs Linux prctl')
+        try:
+            libc = ctypes.CDLL(None)
+            if libc.prctl(36, 1, 0, 0, 0) != 0:
+                raise OSError('prctl refused')
+        except (OSError, AttributeError):
+            self.skipTest('subreaper adoption needs Linux prctl')
+        self.addCleanup(self.unsubreaper)
+
+    def unsubreaper(self):
+        try:
+            ctypes.CDLL(None).prctl(36, 0, 0, 0, 0)
+        except (OSError, AttributeError):
+            pass
+
+    def reap_pid(self, pid, timeout=20):
+        # Reap one known zombie child of this process. The child must
+        # already be dead: waitpid on a live pid would block, so callers
+        # prove death first (assert_zombie or wait_native_dead).
+        for _ in range(int(timeout / 0.05)):
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if done == pid:
+                return
+            time.sleep(0.05)
+        self.fail('pid %d never reaped' % pid)
+
+    def wait_pid_dead(self, pid, timeout=30):
+        # A zombie still answers kill(pid, 0): poll ps until the Z state
+        # proves the process ended without reaping it.
+        for _ in range(int(timeout / 0.1)):
+            done = subprocess.run(['ps', '-p', str(pid), '-o', 'state='],
+                                  capture_output=True, text=True, timeout=10)
+            if done.returncode == 0 and 'Z' in done.stdout:
+                return
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                self.fail('pid %d reaped before zombie state observed' % pid)
+            except PermissionError:
+                pass
+            time.sleep(0.1)
+        self.fail('pid %d never reached zombie state' % pid)
+
     def craft_retained_dir(self, session, pid, first, second, name='crafted',
                            latched=1, cancelled=0, manifest_kind='rp1',
                            artifact=None):
@@ -375,8 +581,11 @@ class CustodyFixture(unittest.TestCase):
                              dir_stat.st_dev, dir_stat.st_ino, len(canonical))
         record += struct.pack('=Q', fnv1a64(record + canonical))
         (directory / 'admission').write_bytes(record + canonical)
-        fields = [b'/bin/crafted\x00', b'inputs\x00', b'outputs\x00',
-                  b'\x00binary-ok\x00', b'argv0\x00', b'env0\x00']
+        # Canonical packed grammar: fields 0 and 4 are NUL-separated
+        # blocks that start nonzero and end with NUL; text fields 1,
+        # 2 and 5 carry no trailing NUL (strlen equals declared length).
+        fields = [b'/bin/crafted\x00crafted-arg\x00', b'inputs', b'outputs',
+                  b'\x00binary-ok\x00', b'argv0\x00argv1\x00', b'env0']
         if manifest_kind == 'rp2':
             self.assertIsNotNone(artifact)
             name_bytes, digest = artifact
@@ -418,16 +627,67 @@ class CustodyFixture(unittest.TestCase):
         self.assertEqual(len(raw), 144)
         return struct.unpack_from('=i', raw, 32)[0]
 
+    def proc_start(self, pid):
+        # Linux /proc start time plus boot time: the (first, second) birth
+        # components the observer samples. None where /proc is unavailable.
+        try:
+            with open('/proc/%d/stat' % pid, 'rb') as handle:
+                data = handle.read()
+            after = data[data.rindex(b')') + 2:].split()
+            start = int(after[19])
+            with open('/proc/stat', 'rb') as handle:
+                for line in handle:
+                    if line.startswith(b'btime '):
+                        return start, int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    def proc_comm(self, pid):
+        try:
+            done = subprocess.run(['ps', '-p', str(pid), '-o', 'comm='],
+                                  capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return ''
+        return done.stdout.strip().split('/')[-1]
+
+    def kill_group_qualified(self, directory):
+        # Kill a native process group only when its pid still names the
+        # recorded birth. A reused pid must never be signalled. Without
+        # /proc (macOS) the command name gates instead of the birth stamp.
+        pidfile = directory / 'native.pid'
+        birthfile = directory / 'native.birth'
+        if not pidfile.exists():
+            return
+        try:
+            pgid = int(pidfile.read_text().strip().split()[0])
+        except (ValueError, OSError):
+            return
+        if birthfile.exists():
+            try:
+                pid, first, second = struct.unpack('=i4xQQ',
+                                                   birthfile.read_bytes())
+            except (struct.error, OSError):
+                return
+            if pid == pgid:
+                stamp = self.proc_start(pid)
+                if stamp is not None:
+                    if (first, second) != (stamp[0], stamp[1]):
+                        return
+                elif self.proc_comm(pid) not in (
+                        'sleep', 'python', 'python3',
+                        os.path.basename(sys.executable)):
+                    return
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, ValueError, OSError):
+            pass
+
     def cleanup_owned_processes(self):
         # Every held directory binds its own native group; the default
         # retained directory joins the bound set even when no hold ran.
         for directory in [self.directory] + self.directories:
-            pidfile = directory / 'native.pid'
-            if pidfile.exists():
-                try:
-                    os.killpg(int(pidfile.read_text()), signal.SIGKILL)
-                except (ProcessLookupError, ValueError, OSError):
-                    pass
+            self.kill_group_qualified(directory)
         for child in self.children:
             try:
                 if child.poll() is None:
@@ -444,7 +704,16 @@ class CustodyFixture(unittest.TestCase):
             return
         if len(raw) == 144:
             pid = struct.unpack_from('=i', raw, 32)[0]
+            # The record is mutable scratch state: on Linux only signal a
+            # live pid whose command line still names a coordinator
+            # binary; without /proc the pid is signalled directly.
             try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                with open('/proc/%d/cmdline' % pid, 'rb') as handle:
+                    cmdline = handle.read().decode('utf-8', 'replace')
+            except OSError:
+                cmdline = ''
+            if not cmdline or 'baton2' in cmdline or 'instance-test' in cmdline:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

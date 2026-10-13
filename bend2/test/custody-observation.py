@@ -16,7 +16,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -361,24 +360,28 @@ class EncodingAndLock(CustodyFixture):
     def test_transient_exclusive_lock_waits_then_reads(self):
         # Lock contention waits like the ordinary read path instead of
         # failing: the busy handler retries while another connection holds
-        # an exclusive lock, then reads the current state wholesale.
+        # an exclusive lock, then reads the current state wholesale. The
+        # lock holder lives in the test thread and the CLI in a background
+        # thread, so no SQLite handle ever migrates threads.
         self.ensure_no_owner()
         self.row()
         holder = sqlite3.connect(str(self.db), timeout=30,
                                  isolation_level=None)
         holder.execute('BEGIN EXCLUSIVE')
         holder.execute("UPDATE sessions SET harness=harness WHERE id='parent'")
-        timer = threading.Timer(2.0, holder.commit)
-        timer.start()
+        box, thread = self.run_cli_async('attempt-custody', 'worker')
         try:
             start = time.time()
-            done = subprocess.run(
-                [str(EXE), str(self.db), 'attempt-custody', 'worker'],
-                capture_output=True, text=True, env=self.env, timeout=120)
+            time.sleep(2.0)
+            holder.commit()
+            holder.close()
+            thread.join(timeout=150)
             elapsed = time.time() - start
         finally:
-            timer.cancel()
-            holder.close()
+            if thread.is_alive():
+                self.fail('blocked read never returned after lock release')
+        self.assertNotIn('error', box, str(box.get('error')))
+        done = box['done']
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertGreaterEqual(elapsed, 1.5)
         payload = json.loads(done.stdout)
@@ -408,26 +411,25 @@ class ReplacementAndReuse(CustodyFixture):
                                  isolation_level=None)
         holder.execute('BEGIN EXCLUSIVE')
         holder.execute("UPDATE sessions SET harness=harness WHERE id='parent'")
-        proc = subprocess.Popen(
-            [str(EXE), str(self.db), 'attempt-custody', 'worker'],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self.env)
+        box, thread = self.run_cli_async('attempt-custody', 'worker')
         try:
             time.sleep(1.0)
             os.replace(str(copy), str(self.db))
             holder.commit()
             holder.close()
-            out, _ = proc.communicate(timeout=120)
+            thread.join(timeout=150)
         finally:
-            if proc.poll() is None:
-                proc.kill()
-        if proc.returncode == 0:
-            payload = json.loads(out)
+            if thread.is_alive():
+                self.fail('blocked read never returned after lock release')
+        self.assertNotIn('error', box, str(box.get('error')))
+        done = box['done']
+        if done.returncode == 0:
+            payload = json.loads(done.stdout)
             self.assertEqual(payload['schema'], 'baton.attempt-observation.v1')
             self.assertIn(payload['recordedExecution']['phase'],
                           ('running', 'exited'))
         else:
-            self.assertEqual(out, '')
+            self.assertEqual(done.stdout, '')
         follow = self.envelope()
         self.assertEqual(follow['recordedExecution']['phase'], 'exited')
 
@@ -444,11 +446,8 @@ class ReplacementAndReuse(CustodyFixture):
                                  isolation_level=None)
         holder.execute('BEGIN EXCLUSIVE')
         holder.execute("UPDATE sessions SET harness=harness WHERE id='parent'")
-        proc = subprocess.Popen(
-            [str(EXE), str(self.db), 'attempt-custody-scope', 'parent',
-             'parent'],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=self.env)
+        box, thread = self.run_cli_async('attempt-custody-scope', 'parent',
+                                         'parent')
         try:
             time.sleep(1.0)
             holder.commit()
@@ -456,11 +455,14 @@ class ReplacementAndReuse(CustodyFixture):
             with self.connect() as db:
                 db.execute("UPDATE sessions SET parent='stray' "
                            "WHERE id='grandchild'")
-            out, err = proc.communicate(timeout=120)
+            thread.join(timeout=150)
         finally:
-            if proc.poll() is None:
-                proc.kill()
-        if proc.returncode == 0:
+            if thread.is_alive():
+                self.fail('blocked read never returned after lock release')
+        done = box.get('done')
+        self.assertIsNotNone(done, str(box.get('error')))
+        out, err = done.stdout, done.stderr
+        if done.returncode == 0:
             payload = json.loads(out)
             self.assertEqual(payload['schema'],
                              'baton.attempt-observation-view.v1')

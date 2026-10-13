@@ -2,20 +2,26 @@
 
 A stub provider adapter cannot pass receiver admission: the endpoint must
 resolve through the configured model series registry, so no fixture script
-can stand in for a provider and resume through a fake native identity
-would invoke the real Codex wake path. These tests instead exercise the
-real provider-free recovery surface: a retained native that consumes its
-initial payload, coordinator input and receipt preservation, same-identity
-configure, parent wake claims, completion request and confirmation,
-explicit stops with lift, stream attribution through settlement, the
-provider-failure recovery message gate, and the honest endpoint refusal
-when no receiver endpoint is recorded. No provider is invoked anywhere in
-this file.
+can stand in for a provider. These tests instead register a real
+provider-free scratch receiver (a plain script recorded through the
+`receiver` command with a scratch HOME, so no series registry is
+involved) and exercise the genuine recovery surface: resume inserts the
+provider-failure recovery message, delivers it through the recorded
+endpoint, the coordinator spawns the script as the session native in the
+same conversation, the script consumes the owed input through the public
+inbox/delivery/ack surface, sends a completion request to the recorded
+parent, and settles with full streams. Coordinator input and receipt
+preservation, same-identity configure, parent wake, completion request
+and confirmation, explicit stops with lift, stream attribution through
+settlement, and the honest endpoint refusal when no receiver endpoint is
+recorded are all covered. No provider is invoked anywhere in this file.
 """
 
 import unittest
+from pathlib import Path
 
-from custody_fixture import CustodyFixture, EXIT_NATIVE, EXIT_ZERO_NATIVE
+from custody_fixture import (CustodyFixture, EXIT_NATIVE, EXIT_ZERO_NATIVE,
+                             RECEIVER_TIMEOUT)
 
 
 class InputConsumptionAndPreservation(CustodyFixture):
@@ -99,7 +105,7 @@ class CompletionAndStop(CustodyFixture):
 
     def test_stop_blocks_resume_until_lift_then_attempts_delivery(self):
         self.cli('stop', 'worker', 'stop-1', 'fixture halt')
-        stopped = self.cli('session', 'worker')['execution']
+        stopped = self.cli('session', 'worker')['execution']['observation']
         self.assertEqual(stopped['recordedExecution']['sessionState']['stop']
                          ['id'], 'stop-1')
         refused = self.cli_raw('resume', 'worker')
@@ -148,31 +154,138 @@ class EndpointRefusal(CustodyFixture):
                          ['task-1'])
 
 
-class RecoveryMessageGate(CustodyFixture):
-    def test_provider_failure_queues_a_recovery_message(self):
-        # A settled record with a failed provider attempt and no owed input
-        # engages the real recovery gate: the next resume inserts the
-        # recovery message first, then refuses delivery for the endpointless
-        # session instead of launching anything.
+class ScratchReceiverRecovery(CustodyFixture):
+    """Real same-conversation recovery through a recorded scratch receiver.
+
+    The worker owns a provider-free script receiver. After the first
+    native settles with a failed provider signature, resume inserts the
+    recovery message and delivers it through the recorded endpoint: the
+    coordinator spawns the script as the session native, the script
+    consumes every owed message through the public inbox/delivery/ack
+    surface, sends a completion request to the recorded parent, and
+    settles with full streams. Every assertion below names a real row,
+    receipt, stream or wake fact; no fake native identity is involved.
+    """
+
+    def setUp(self):
+        super().setUp()
         self.ensure_no_owner()
         self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
-        self.cli('ack', 'task-1', 'worker', 'handled')
+        self.cli('ack', 'task-1', 'worker', 'handled-by-worker')
+        self.install_receiver('worker', 'parent')
+        _child, self.first = self.hold(source=EXIT_NATIVE)
+        self.wait_settled_status(self.first)
+        with self.connect() as db:
+            db.execute("UPDATE executions SET phase='exited' "
+                       'WHERE session=?', ('worker',))
+
+    def test_resume_recovers_through_the_recorded_receiver(self):
+        before = self.cli('attempt-custody', 'worker')['recordedExecution'][
+            'id']
+        done = self.cli('resume', 'worker', timeout=RECEIVER_TIMEOUT)
+        self.assertEqual(done['session'], 'worker')
+        # The recovery message reached the same conversation and was
+        # consumed there: the inbox is empty and the receipt is recorded.
+        self.assertEqual(self.cli('inbox', 'worker'), [])
+        with self.connect() as db:
+            recovery = db.execute(
+                "SELECT id, body, receipt FROM messages WHERE recipient=? "
+                "AND kind=? ORDER BY seq DESC LIMIT 1",
+                ('worker', 'recovery')).fetchone()
+        self.assertIsNotNone(recovery)
+        self.assertTrue(recovery[0].startswith('resume:'))
+        self.assertIn('task-1', recovery[1])
+        self.assertEqual(recovery[2], 'handled-by-worker')
+        # The receiver asked the recorded parent for completion, exactly
+        # once, with the complete body preserved.
+        self.assertEqual(
+            self.cli('input', 'req-worker')['message']['body'], 'work done')
+        self.assertEqual([item['id'] for item in self.cli('inbox', 'parent')],
+                         ['req-worker'])
+        # The original accepted input is unchanged by the recovery turn.
+        self.assertEqual(self.cli('input', 'task-1')['message']['body'],
+                         'do the work')
+        self.assertEqual(self.cli('input', 'task-1')['message']['receipt'],
+                         'handled-by-worker')
+        # The recovery turn settled as a real native: its streams carry the
+        # consumed recovery id and the receiver's own completion line, and
+        # the retained status is a known clean exit while the original task
+        # stays open and unconfirmed.
+        payload = self.cli('attempt-custody', 'worker')
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        retained = payload['retainedStatus']
+        self.assertTrue(retained['known'])
+        self.assertEqual(retained['exitCode'], 0)
+        spool = (self.attempt_directory(payload) / 'stdout').read_bytes()
+        self.assertIn(('consumed:' + recovery[0]).encode(), spool)
+        self.assertIn(b'receiver done:1', spool)
+        task = payload['recordedExecution']['taskCompletion']
+        self.assertEqual(task['assignmentId'], 'task-1')
+        self.assertEqual(task['requestId'], 'req-worker')
+        self.assertFalse(task['confirmed'])
+        self.assertTrue(task['open'])
+        self.assertNotEqual(payload['recordedExecution']['id'], before)
+        # The recovered attempt is a different retained directory from the
+        # failed first native: same conversation, new invocation.
+        self.assertNotEqual(str(self.attempt_directory(payload)),
+                            str(self.first))
+
+    def test_completion_confirmation_closes_the_recovered_task(self):
+        self.cli('resume', 'worker', timeout=RECEIVER_TIMEOUT)
+        self.cli('message', 'conf-1', 'parent', 'worker',
+                 'completion-confirmed', 'req-worker')
+        task = self.cli('attempt-custody', 'worker')['recordedExecution'][
+            'taskCompletion']
+        self.assertEqual(task['requestId'], 'req-worker')
+        self.assertTrue(task['confirmed'])
+        self.assertFalse(task['open'])
+        self.assertEqual(task['assignmentId'], 'task-1')
+
+    def test_stop_after_recovery_blocks_until_lift(self):
+        self.cli('resume', 'worker', timeout=RECEIVER_TIMEOUT)
+        self.cli('stop', 'worker', 'stop-1', 'fixture halt')
+        refused = self.cli_raw('resume', 'worker')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('terminally stopped', refused.stderr)
+        lifted = self.cli_raw('resume', 'worker', '--lift-stop')
+        self.assertEqual(lifted.returncode, 2)
+        self.assertNotIn('terminally stopped', lifted.stderr)
+        self.assertEqual(self.cli('inbox', 'worker'), [])
+
+    def attempt_directory(self, payload):
+        return Path(payload['recordedExecution']['directory'])
+
+
+class RecoveryMessageGate(CustodyFixture):
+    def test_provider_failure_inserts_a_consumable_recovery_message(self):
+        # A settled record with a failed provider attempt and no owed input
+        # engages the real recovery gate: resume inserts the recovery
+        # message naming the latest accepted task, then delivers it through
+        # the recorded receiver instead of refusing for a missing endpoint.
+        # The original accepted receipt is preserved untouched.
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.cli('ack', 'task-1', 'worker', 'handled-by-worker')
+        self.install_receiver('worker', 'parent')
         child, directory = self.hold(source=EXIT_NATIVE)
         self.wait_settled_status(directory)
         with self.connect() as db:
             db.execute("UPDATE executions SET phase='exited', status='exit 13' "
                        'WHERE session=?', ('worker',))
-        refused = self.cli_raw('resume', 'worker')
-        self.assertEqual(refused.returncode, 2)
+        done = self.cli('resume', 'worker', timeout=RECEIVER_TIMEOUT)
+        self.assertEqual(done['session'], 'worker')
         with self.connect() as db:
             recovery = db.execute(
-                "SELECT id, body FROM messages WHERE recipient=? AND kind=? "
-                'ORDER BY seq DESC LIMIT 1', ('worker', 'recovery')).fetchone()
+                "SELECT id, body, receipt FROM messages WHERE recipient=? "
+                "AND kind=? ORDER BY seq DESC LIMIT 1",
+                ('worker', 'recovery')).fetchone()
         self.assertIsNotNone(recovery)
+        self.assertTrue(recovery[0].startswith('resume:'))
         self.assertIn('task-1', recovery[1])
-        self.assertIn('handled', recovery[1])
+        self.assertEqual(recovery[2], 'handled-by-worker')
         self.assertEqual(self.cli('input', 'task-1')['message']['receipt'],
-                         'handled')
+                         'handled-by-worker')
+        self.assertEqual(self.cli('inbox', 'worker'), [])
 
 
 class LiveStreamAttribution(CustodyFixture):
@@ -219,10 +332,12 @@ class LiveStreamAttribution(CustodyFixture):
 
     def test_explicit_stop_survives_beside_a_living_native(self):
         self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
         child, directory = self.hold()
         self.wait_spool_text('native stdout \u03a9', directory)
         # A plain stop records the stop with its attempt and directory but
-        # submits no signal, so the held native keeps running untouched.
+        # submits no signal (Stop.send_control skips signal 0), so the held
+        # native keeps running untouched while the owed input is retained.
         stopped = self.cli('stop', 'worker', 'stop-1', 'fixture halt')
         self.assertEqual(stopped['stopId'], 'stop-1')
         self.assertEqual(stopped['attempt'], 'same-attempt')
@@ -232,6 +347,8 @@ class LiveStreamAttribution(CustodyFixture):
                          ['id'], 'stop-1')
         self.assertIsNone(child.poll())
         self.assertEqual(payload['nativeGeneration']['state'], 'alive')
+        self.assertEqual([item['id'] for item in self.cli('inbox', 'worker')],
+                         ['task-1'])
 
 
 class RecorderShapes(CustodyFixture):

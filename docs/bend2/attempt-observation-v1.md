@@ -72,6 +72,20 @@ player updates all consume the view contract: change notices carry
 cursors only, and the reader re-reads through the observed path above.
 The UI performs no independent PID or status-file sampling.
 
+`baton2 DATABASE recover-stuck SESSION OBSERVER_PID` adopts a retained
+attempt whose keeper cannot finish it. The observer pid must be a live
+process distinct from the native and the caller; adoption retires it.
+When the keeper is gone and the native is an observably ended,
+birth-verified zombie with no terminal record, adoption records the
+`unknown-ending` marker and keeps every owed input. When the keeper
+still serves, the owner reaps only the keeper's own recorded child
+under the retained birth triple (`BI_REAP`, new owner-protocol op served
+by new owners; old owners answer `EINVAL`) and persists the genuine
+waitpid status, and adoption continues through normal observer
+recovery with no marker. A running native, a settled attempt, a foreign
+birth, a missing job, or no retained attempt all refuse nonzero with the
+attempt retained. Nothing is invented and no lock is unlinked.
+
 ## Entrypoints
 
 - `bend2/src/coordinator/main.bend`: `read_command` routes all public reads;
@@ -113,15 +127,15 @@ or `unavailable`; unavailable values are null.
   after the snapshot is captured is reported separately with a null
   record and a snapshot error, never with a guess.
 - `binding`: `database` and `directory` physical identity; `admission`
-  schema, checksum and `sessionGuard` (current guard device/inode against
-  the recorded admitting guard inode); `manifestDigest` and
-  `bootstrapDigest` (null when absent; absence of `bootstrap` is ordinary);
-  `finalRow` (full sixteen-column current-row equality),
-  `retainedFiles` (probe-to-projection file stability),
-  `ownerIncarnation`, and `links`: each cross-domain link the retained
-  schema cannot prove (`manifestArgvToNative`,
+  schema, checksum, `sessionGuard` (current guard device/inode against
+  the recorded admitting guard inode) and `links`: each cross-domain link
+  the retained schema cannot prove (`manifestArgvToNative`,
   `lifecycleExpectedToAdmission`, `birthToSession`, `keeperToBirth`,
-  `statusFileToNative`) is explicitly `unavailable`.
+  `statusFileToNative`) is explicitly `unavailable`;
+  `manifestDigest` and `bootstrapDigest` (null when absent; absence of
+  `bootstrap` is ordinary); `finalRow` (full sixteen-column current-row
+  equality), `retainedFiles` (probe-to-projection file stability) and
+  `ownerIncarnation`.
 - `nativeGeneration`: `state` (`alive`, `ended`, `not-started`, `unknown`;
   unknown whenever the binding is not fully accepted), `sampledState`,
   `savedBirth` and `sampledBirth` (`pid`, `first`, `second` or null),
@@ -132,9 +146,9 @@ or `unavailable`; unavailable values are null.
   identities, `keeperLiveness` (answering registered custody, else unknown),
   `controlFile`, `observer`, `observerReadiness`, `release` (the witnessed
   owner-release fact: `complete`, `pending`, `unknown`), `drain` with
-  `drainSource` (`pending` with `native-generation` while the bound
-  native generation lives, else `unknown`; release alone never proves
-  stream drain), `ownerStatusUnavailable` (boolean when the job is bound,
+  `drainSource` (always `unknown` with a null source: no retained witness
+  supplies stream EOF, so neither a living native nor owner release proves
+  drain), `ownerStatusUnavailable` (boolean when the job is bound,
   null otherwise; the owner's explicit unobtainable-receipt signal),
   `spoolBytes`, `ownerSpoolBytes`, and `checkpointOffset` null with
   `checkpointQualification` `unavailable`.
@@ -151,9 +165,12 @@ or `unavailable`; unavailable values are null.
 - `errors`: one object per failed stage (`snapshot`, `binding`, `birth`,
   `lifetime`, `owner`, `keeper`, `status`, `final-row`, `database-final`,
   `directory-final`, `binding-final`, `owner-final`, plus per-file stages)
-  with `domain` (`errno` or `sqlite`), numeric `code`, exact `text`,
-  `source` and `qualification`. A final-stage failure clears every
-  acceptance flag, so a partial snapshot never qualifies.
+  with `domain` (`errno` or `sqlite`), numeric `code`, `text`, `source`
+  and `qualification`. Valid UTF-8 text passes through unchanged; text
+  that is not valid UTF-8 is hex-encoded as a whole with
+  `textEncoding: hex-bytes`, so no cause byte is dropped or silently
+  replaced. A final-stage failure clears every acceptance flag, so a
+  partial snapshot never qualifies.
 
 No argv exists for the legacy `Instance.job` text body; it remains a host
 route only. Native conversation UUIDs have no recorded argv to link
@@ -165,23 +182,40 @@ The final projection re-reads all sixteen snapshot columns (session,
 attempt, mode, directory, phase, status, native conversation, route
 fields and the complete recorded-execution blob) and compares them byte
 for byte with the probed snapshot; any difference fails the row with a
-typed `final-row` error instead of composing cross-row evidence.
-Duplicate session/attempt tuples refuse the whole call. The full-tuple
-predicate, not the attempt id alone, keys every per-row envelope.
+typed `final-row` error and clears every acceptance flag instead of
+composing cross-row evidence. Duplicate session/attempt tuples refuse
+the whole call. The observation envelope itself (`recordedExecution`
+and every observation group) always comes from the one captured
+snapshot: a changed row keeps its captured record with the typed error
+beside unavailable groups. The outer player fields (current
+execution id, mode, directory, phase and status beside the envelope)
+are the live selection and can differ from a stale captured envelope;
+only the envelope is tuple-keyed.
 
 ## Residual gaps
 
-- A keeper that stays alive without reaping its native has no safe
-  deterministic scratch reproduction: the owner exchange blocks without a
-  timeout, so freezing the keeper would hang the observer. That shape is
-  covered by code path only, not by an authored test.
+- A keeper that stays alive without reaping its native has no
+  deterministic scratch trigger: a live keeper reaps on its own waiter
+  events, and freezing it would hang the owner exchange, which has no
+  timeout. The keeper-present reap path (`BI_REAP`: the owner reaps only
+  the keeper's own recorded child under the retained birth triple and
+  persists the genuine waitpid status) is covered by refusal tests
+  (running native, settled attempt, missing job); its success path needs
+  a genuinely wedged keeper and stays a remote gate. The keeper-gone
+  path is covered by a deterministic subreaper test (Linux-only):
+  killing the keeper mid-turn leaves the native as the test's unreaped
+  zombie, and recover-stuck adopts it with the unknown-ending marker.
 - The owner's explicit status-unavailable bit is pinned by contract tests
   in its default state; setting the bit needs a monitor-only recovery
   observer, which has no lightweight scratch reproduction.
-- Recorder persistence failure is covered by authored scratch cases
+- Recorder failure with no terminal receipt is covered by authored
+  scratch cases that kill the keeper before it can persist anything
   (genuinely ended native, full spools, missing or empty terminal record:
   status stays unknown, the task stays open, the recording is unchanged).
-  The envelope does not distinguish a file lost to ENOSPC from a file
+  That shape is keeper death, not a genuine recorder ENOSPC write
+  failure: no hermetic trigger for ENOSPC exists in the scratch
+  fixture, so the genuine-ENOSPC case stays an open remote gate. The
+  envelope does not distinguish a file lost to ENOSPC from a file
   never written beyond the owner's explicit unavailable bit.
 - Physical replacement between the held database open and the read-only
   SQLite open is refused through held-descriptor, path and `HAS_MOVED`

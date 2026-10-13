@@ -142,8 +142,10 @@ class AttemptCustodyEnvelope(CustodyFixture):
         self.assertTrue(custody['jobAttempt'].isdigit())
         self.assertTrue(custody['jobGeneration'].isdigit())
         self.assertEqual(custody['release'], 'pending')
-        self.assertEqual(custody['drain'], 'pending')
-        self.assertEqual(custody['drainSource'], 'native-generation')
+        # Drain needs a stream witness no retained record supplies: a live
+        # native no longer implies pending drain.
+        self.assertEqual(custody['drain'], 'unknown')
+        self.assertIsNone(custody['drainSource'])
 
 
 class SameConversationPreservation(CustodyFixture):
