@@ -97,19 +97,43 @@ def read_ids(args: List<String>, ids: List<String>) -> Action:
         Invalid{"read expects message IDs; use read --help for usage."},
         read_ids(rest,Con{id,ids}))
 
+def parse_action(read: Bool, send: Bool, acknowledge: Bool, args: List<String>) -> Action:
+  match read:
+    case True{}: read_ids(args,Nil{})
+    case False{}:
+      match send:
+        case True{}:
+          match args:
+            case recipient <> rest: send_options(rest,recipient,"","",Missing{},Nil{})
+            case Nil{}: Invalid{"Choose inbox, read, send or acknowledge; use help ACTION for usage."}
+        case False{}:
+          match acknowledge:
+            case True{}: acknowledge_ids(args,Nil{})
+            case False{}: Invalid{"Choose inbox, read, send or acknowledge; use help ACTION for usage."}
+
+def parse_verb(+verb: String, args: List<String>) -> Action:
+  parse_action(String.eq(verb,"read"),String.eq(verb,"send"),String.eq(verb,"acknowledge"),args)
+
+def parse_one(+verb: String) -> Action:
+  Bool.pick(Action,Bool.or(String.eq(verb,"help"),Bool.or(String.eq(verb,"--help"),String.eq(verb,"-h"))),
+    Help{""},Bool.pick(Action,String.eq(verb,"inbox"),Inbox{},parse_verb(verb,Nil{})))
+
+def parse_two(+verb: String, arg: String, help: Bool) -> Action:
+  match help:
+    case True{}: Bool.pick(Action,String.eq(verb,"help"),Help{arg},Help{verb})
+    case False{}: parse_verb(verb,Con{arg,Nil{}})
+
+def parse_args(+verb: String, args: List<String>) -> Action:
+  match args:
+    case Nil{}: parse_one(verb)
+    case +arg <> Nil{}:
+      parse_two(verb,arg,Bool.or(String.eq(verb,"help"),Bool.or(String.eq(arg,"--help"),String.eq(arg,"-h"))))
+    case arg <> rest: parse_verb(verb,Con{arg,rest})
+
 def parse(args: List<String>) -> Action:
   match args:
-    case "help" <> Nil{}: Help{""}
-    case "help" <> action <> Nil{}: Help{action}
-    case "--help" <> Nil{}: Help{""}
-    case "-h" <> Nil{}: Help{""}
-    case action <> "--help" <> Nil{}: Help{action}
-    case action <> "-h" <> Nil{}: Help{action}
-    case "inbox" <> Nil{}: Inbox{}
-    case "read" <> rest: read_ids(rest,Nil{})
-    case "send" <> recipient <> rest: send_options(rest,recipient,"","",Missing{},Nil{})
-    case "acknowledge" <> rest: acknowledge_ids(rest,Nil{})
-    case other: Invalid{"Choose inbox, read, send or acknowledge; use help ACTION for usage."}
+    case Nil{}: Invalid{"Choose inbox, read, send or acknowledge; use help ACTION for usage."}
+    case +verb <> rest: parse_args(verb,rest)
 
 def help(action: String) -> String:
   match action:
