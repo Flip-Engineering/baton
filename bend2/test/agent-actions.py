@@ -136,7 +136,15 @@ class AgentActions(unittest.TestCase):
 
     def test_bare_and_project_contextual_inspection_and_task_messages(self):
         self.legacy('project', self.repo)
-        for label, prefix in (('bare', ()), ('project', ('--project', self.repo))):
+        routes = [('bare', ()), ('project', ('--project', self.repo))]
+        for name in ('read', 'inbox', 'send'):
+            project = self.directory / name
+            project.mkdir()
+            subprocess.run(['git', '-C', str(project), 'init', '-q'], check=True,
+                           capture_output=True, text=True)
+            self.legacy('project', project)
+            routes.append(('project-' + name, ('--project', name)))
+        for label, prefix in routes:
             with self.subTest(route=label):
                 selected_db = self.db if label == 'bare' else self.directory / 'absent.db'
                 worker_env = {'BATON_DATABASE': str(selected_db),
@@ -236,7 +244,9 @@ class AgentActions(unittest.TestCase):
             'guide': 'guide expects --to SESSION and its documented named arguments; '
                      'use help guide.',
         }
-        for prefix in ((), ('--project', absent_project), ('as', 'root')):
+        for prefix in ((), ('--project', absent_project), ('as', 'root'),
+                       ('--project', 'read'), ('--project', 'inbox'),
+                       ('--project', 'send')):
             for action, cause in causes.items():
                 for old_verb in ('read', 'inbox', 'send'):
                     with self.subTest(prefix=prefix, action=action, old_verb=old_verb):

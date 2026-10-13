@@ -64,10 +64,23 @@ def legacy_route(args: List<String>) -> Route:
     case db <> "acknowledge" <> rest: Action{InDatabase{db,A.parse(Con{"acknowledge",rest})}}
     case other: contextual(other)
 
-def leading_contextual(known: Bool, verb: String, args: List<String>) -> Route:
+def leading_project(known: Bool, path: String, verb: String, args: List<String>) -> Route:
+  match known:
+    case True{}: contextual_project(True{},path,verb,args)
+    case False{}: legacy_route(Con{"--project",Con{path,Con{verb,args}}})
+
+def project_before_legacy(project: Bool, verb: String, args: List<String>) -> Route:
+  match project:
+    case True{}:
+      match args:
+        case path <> +action <> rest: leading_project(contextual_verb(action),path,action,rest)
+        case other: legacy_route(Con{verb,other})
+    case False{}: legacy_route(Con{verb,args})
+
+def leading_contextual(known: Bool, +verb: String, args: List<String>) -> Route:
   match known:
     case True{}: contextual_current(True{},verb,args)
-    case False{}: legacy_route(Con{verb,args})
+    case False{}: project_before_legacy(String.eq(verb,"--project"),verb,args)
 
 def parse(args: List<String>) -> Route:
   match args:
