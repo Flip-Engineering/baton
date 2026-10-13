@@ -18,7 +18,9 @@ import ./guidance.bend as Guidance
 import ./land.bend as Land
 import ./recruit.bend as Recruit
 import ./store.bend as Store
+import ./stop.bend as Stop
 import ../host/sqlite.bend as DB
+import ../host/text.bend as HostText
 import ../harness/codex-player.bend as Codex
 import ../harness/omp-player.bend as Omp
 import ../harness/claude-player.bend as Claude
@@ -54,7 +56,7 @@ law m1_failed_delivery_is_not_an_acceptance:
   for +saved: String
   for +log: String
   for +out: String
-  {Delivery.result(saved, log, T.RRun{T.SExit{1}, out}) == Fail{(1,"Message committed; session delivery failed. Read " ++ log ++ " and retry delivery from the pending inbox.")} : Result<&1,&1,U32 & String,String>}
+  {Delivery.result(saved, log, T.RRun{T.SExit{1}, out}) == Fail{(1,"Message committed; session delivery failed (exit 1): " ++ out ++ "\nRead " ++ log ++ " and retry delivery from the pending inbox.")} : Result<&1,&1,U32 & String,String>}
 
 def m1_failed_delivery_is_not_an_acceptance(saved, log, out):
   {==}
@@ -63,7 +65,7 @@ law m1_unstarted_delivery_is_not_an_acceptance:
   for +saved: String
   for +log: String
   for +detail: String
-  {Delivery.result(saved, log, T.RSpawn{detail}) == Fail{(1,"Message committed; session delivery failed. Read " ++ log ++ " and retry delivery from the pending inbox.")} : Result<&1,&1,U32 & String,String>}
+  {Delivery.result(saved, log, T.RSpawn{detail}) == Fail{(1,"Message committed; session delivery failed: " ++ detail ++ ". Read " ++ log ++ " and retry delivery from the pending inbox.")} : Result<&1,&1,U32 & String,String>}
 
 def m1_unstarted_delivery_is_not_an_acceptance(saved, log, detail):
   {==}
@@ -229,14 +231,14 @@ law m5_the_first_error_is_the_retained_one:
 def m5_the_first_error_is_the_retained_one(code, text):
   {==}
 
-law m5_a_recorded_error_is_not_overwritten:
+law m5_a_recorded_error_keeps_both_causes:
   for +h: Char
   for +t: String
   for +code: U32
   for +text: String
-  {Turn.remember(SCon{h, t}, Fail{(code, text)}) == SCon{h, t} : String}
+  {Turn.remember(SCon{h, t}, Fail{(code, text)}) == SCon{h, t} ++ "\n" ++ Turn.error_text((code,text)) : String}
 
-def m5_a_recorded_error_is_not_overwritten(h, t, code, text):
+def m5_a_recorded_error_keeps_both_causes(h, t, code, text):
   {==}
 
 law m17_a_failed_step_is_the_answer:
@@ -258,10 +260,9 @@ def m17_a_successful_step_yields_the_closing_answer(closed):
 law m17_a_failed_step_is_never_masked_in_a_combination:
   for +code: U32
   for +text: String
-  for second: Result<&1,&1,U32 & String,Unit>
-  {Turn.combine(Fail{(code, text)}, second) == Fail{(code, text)} : Result<&1,&1,U32 & String,Unit>}
+  {Turn.combine(Fail{(code, text)}, Done{Unit{}}) == Fail{(code, text)} : Result<&1,&1,U32 & String,Unit>}
 
-def m17_a_failed_step_is_never_masked_in_a_combination(code, text, second):
+def m17_a_failed_step_is_never_masked_in_a_combination(code, text):
   {==}
 
 law m17_a_combination_reports_the_only_failure_it_has:
@@ -488,7 +489,7 @@ def m5_owed_input_is_counted_after_the_cursor(session, cursor):
 # session. The store's own schema declares that reference, so the database
 # refuses a message from an unknown sender.
 law m7_the_store_validates_the_sender_it_records:
-  {C.schema() == C.wake_claim_schema() ++ "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY NOT NULL, parent TEXT REFERENCES sessions(id), harness TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', native TEXT NOT NULL DEFAULT '', observed_harness TEXT NOT NULL DEFAULT '', observed_model TEXT NOT NULL DEFAULT '', observed_effort TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '');" ++ "CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, sender TEXT NOT NULL REFERENCES sessions(id), recipient TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL, receipt TEXT);" ++ "CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id), worker TEXT NOT NULL REFERENCES sessions(id), event TEXT NOT NULL);" ++ "CREATE TABLE IF NOT EXISTS executions (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, mode TEXT NOT NULL, directory TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL DEFAULT '');"
+  {C.schema() == C.wake_claim_schema() ++ "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY NOT NULL, parent TEXT REFERENCES sessions(id), harness TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', native TEXT NOT NULL DEFAULT '', observed_harness TEXT NOT NULL DEFAULT '', observed_model TEXT NOT NULL DEFAULT '', observed_effort TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '');" ++ "CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, sender TEXT NOT NULL REFERENCES sessions(id), recipient TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL, receipt TEXT);" ++ "CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id), worker TEXT NOT NULL REFERENCES sessions(id), event TEXT NOT NULL);" ++ "CREATE TABLE IF NOT EXISTS turn_boundaries (report_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(id), snapshot TEXT NOT NULL);" ++ "CREATE TABLE IF NOT EXISTS turn_notification_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT NOT NULL REFERENCES messages(id), recipient TEXT NOT NULL, stage TEXT NOT NULL, code INTEGER NOT NULL, cause TEXT NOT NULL);" ++ "CREATE TABLE IF NOT EXISTS direct_turn_requests(id TEXT PRIMARY KEY NOT NULL,session TEXT NOT NULL,harness TEXT NOT NULL,command TEXT NOT NULL,model TEXT NOT NULL,effort TEXT NOT NULL,workspace TEXT NOT NULL,task_path TEXT NOT NULL,task TEXT NOT NULL,output TEXT NOT NULL,native TEXT NOT NULL,directory TEXT NOT NULL);" ++ "CREATE TABLE IF NOT EXISTS executions (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, mode TEXT NOT NULL, directory TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL DEFAULT '');"
   ++ "CREATE TABLE IF NOT EXISTS session_stops (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), id TEXT UNIQUE NOT NULL, reason TEXT NOT NULL, attempt TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', signal INTEGER NOT NULL DEFAULT 15, applied_signal INTEGER NOT NULL DEFAULT 0, control_error TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL, native_status TEXT NOT NULL DEFAULT '', report_id TEXT NOT NULL DEFAULT '');" ++ C.messaging_schema() ++ C.log_schema() : String}
 
 def m7_the_store_validates_the_sender_it_records():
@@ -1018,14 +1019,14 @@ def terminal_reports_preserve_the_native_result(event):
   {==}
 
 
-law observations_update_identity_before_recording_completion:
+law observations_classify_the_complete_frame_before_identity_or_completion:
   for +id: String
   for +player: String
   for +event: String
   for sealed: Bool
-  {C.observe_sql(id,player,event,sealed) == C.observation_frame_sql(event) ++ C.observe_identity_sql_expr(player,C.observation_frame()) ++ Bool.pick(String,sealed,"",C.completion_sql_expr(id,player,C.observation_frame())) ++ "DROP TABLE temp.baton_observation_frame;" : String}
+  {C.observe_sql(id,player,event,sealed) == C.observation_frame_sql(event) ++ C.observation_guard_sql(id,player,C.observation_frame(),sealed) ++ C.observe_identity_sql_expr(player,C.observation_frame()) ++ Bool.pick(String,sealed,"",C.completion_sql_expr(id,player,C.observation_frame())) ++ "DROP TABLE temp.baton_observation_guard;DROP TABLE temp.baton_observation_frame;" : String}
 
-def observations_update_identity_before_recording_completion(id,player,event,sealed):
+def observations_classify_the_complete_frame_before_identity_or_completion(id,player,event,sealed):
   {==}
 
 law the_sealed_managed_completion_records_nothing:
@@ -1077,21 +1078,29 @@ law a_recorded_deferred_note_is_not_written_again:
   for +db: String
   for +player: String
   for +id: String
-  {Turn.write_deferred(db,player,id,True{}) == IO.pure(Unit,Unit{}) : IO(Unit)}
+  for +failure: String
+  for +pending: String
+  {Turn.write_deferred(db,player,id,failure,pending,True{}) == IO.pure(String,"") : IO(String)}
 
-def a_recorded_deferred_note_is_not_written_again(db,player,id):
+def a_recorded_deferred_note_is_not_written_again(db,player,id,failure,pending):
   {==}
 
 law an_absent_deferred_note_names_the_outstanding_guidance:
   for +db: String
   for +player: String
   for +id: String
-  {Turn.write_deferred(db,player,id,False{}) == (do IO<Unit>:
-    +pending : String <- IO.try(String,DB.Sql.query(db,Turn.deferred_pending_sql(player)))
-    noted : Unit <- Turn.report(db,player,id ++ ":deferred",Turn.deferred_text(id,Tx.trim_nl(pending)))
-    IO.pure(Unit,Unit{})) : IO(Unit)}
+  for +failure: String
+  for +pending: String
+  {Turn.write_deferred(db,player,id,failure,pending,False{}) == (do IO<String>:
+    noted : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.Report{id ++ ":deferred",player,Bool.pick(String,String.is_empty(failure),Turn.deferred_text(id,pending),Turn.deferred_failure_text(id,failure,pending))})
+    match noted:
+      case Fail{error}: IO.pure(String,"Deferred report could not be stored: " ++ Turn.error_text(error))
+      case Done{saved}: do IO<String>:
+        written : Result<&1,&1,U32 & String,Unit> <- HostText.Text.control_output(saved)
+        delivered : Result<&1,&1,U32 & String,String> <- Delivery.strict_notice(db,id ++ ":deferred","")
+        IO.pure(String,Turn.append_write_error(Turn.remember("",delivered),written))) : IO(String)}
 
-def an_absent_deferred_note_names_the_outstanding_guidance(db,player,id):
+def an_absent_deferred_note_names_the_outstanding_guidance(db,player,id,failure,pending):
   {==}
 
 law completion_preparation_checks_the_upstream_recipient:
@@ -1101,12 +1110,46 @@ law completion_preparation_checks_the_upstream_recipient:
   for log: String
   for stderr: String
   for outcome: Turn.Outcome
-  {Turn.prepare(db,player,id,log,stderr,outcome) == (do IO<Unit>:
-    +generation : String <- IO.pure(String,Turn.generation_log(log,id))
-    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
-    Turn.prepare_parent(db,player,id,generation,stderr,outcome,String.eq(recipient,"1\n"))) : IO(Unit)}
+  {Turn.prepare(db,player,id,log,stderr,outcome) == (match outcome:
+    case Turn.Ended{+status,+event,+error,+incomplete}: do IO<Unit>:
+      +generation : String <- IO.pure(String,Turn.generation_log(log,id))
+      recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
+      +early : Bool <- IO.pure(Bool,Bool.or(String.eq(status,"setup failed"),Bool.or(String.eq(status,"start failed"),String.eq(status,"input failed"))))
+      +body : String <- IO.pure(String,Bool.pick(String,early,error,"Player process ended without a native result (" ++ status ++ "). Output: " ++ generation ++ ". Stderr: " ++ stderr))
+      sealed : String <- IO.try(String,DB.Sql.query(db,C.missing_terminal_boundary_sql(id,player,status,event,error,incomplete,body,generation,stderr)))
+      exact : Unit <- Stop.error_result("Observer outcome " ++ id ++ " could not be bound to its exact message, turn and boundary.",String.eq(sealed,"1\n"))
+      prepared : Unit <- Turn.prepare_parent(db,player,id,generation,stderr,Turn.Ended{status,event,error,incomplete},String.eq(recipient,"1\n"))
+      IO.pure(Unit,Unit{})) : IO(Unit)}
 
 def completion_preparation_checks_the_upstream_recipient(db,player,id,log,stderr,outcome):
+  {==}
+
+law public_task_continuation_names_the_coordinator_decision:
+  for session: String
+  for id: String
+  {C.sql(C.TaskContinue{session,id}) ==
+    "SELECT json_object('error','task-continuation-retired','session'," ++ C.q(session) ++ ",'turn'," ++ C.q(id) ++ ",'next','The coordinator reads the retained turn report and sends ordinary task or guidance input when more work is owed.');" : String}
+
+def public_task_continuation_names_the_coordinator_decision(session,id):
+  {==}
+
+law an_explicit_turn_report_replay_uses_the_retry_admission:
+  for +db: String
+  for +id: String
+  for saved: String
+  {Delivery.turn_report_replay(db,id,saved) == Delivery.turn_report_mode(db,id,saved,True{}) : IO(Result<&1,&1,U32 & String,String>)}
+
+def an_explicit_turn_report_replay_uses_the_retry_admission(db,id,saved):
+  {==}
+
+law two_delivery_failures_retain_both_causes:
+  for first_code: U32
+  for +first_cause: String
+  for second_code: U32
+  for second_cause: String
+  {Turn.combine(Fail{(first_code,first_cause)},Fail{(second_code,second_cause)}) == Fail{(first_code,first_cause ++ "\n" ++ U32.show(second_code) ++ ": " ++ second_cause)} : Result<&1,&1,U32 & String,Unit>}
+
+def two_delivery_failures_retain_both_causes(first_code,first_cause,second_code,second_cause):
   {==}
 
 law completion_delivery_checks_the_upstream_recipient:
@@ -1116,17 +1159,50 @@ law completion_delivery_checks_the_upstream_recipient:
   for log: String
   for outcome: Turn.Outcome
   {Turn.finish(db,player,id,log,outcome) == (do IO<Result<&1,&1,U32 & String,Unit>>:
-    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.report_recipient(C.q(player)) ++ " IS NOT NULL;"))
+    recipient : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.id AND t.worker=m.sender JOIN turn_boundaries b ON b.report_id=t.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=json_extract(b.snapshot,'$.recipient') AND json_extract(b.snapshot,'$.routeStatus')='recorded') THEN 1 ELSE 0 END;"))
     Turn.finish_parent(db,player,id,log,outcome,String.eq(recipient,"1\n"))) : IO(Result<&1,&1,U32 & String,Unit>)}
 
 def completion_delivery_checks_the_upstream_recipient(db,player,id,log,outcome):
   {==}
 
-law stopped_input_reports_use_the_recorded_upstream_recipient:
-  for +id: String
-  {Delivery.handoff_sql(id) == (
-  "BEGIN IMMEDIATE;INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'stopped-input:' || lower(hex(m.id)),s.id," ++ C.report_recipient("s.id") ++ ",'report',json_object('type','stopped-recipient-input','recipient',s.id,'stopId',st.id,'originalMessage',m.id,'originalSender',m.sender,'originalKind',m.kind,'originalBody',m.body,'retainedWorkSession',m.sender,'disposition','The original message and work remain available. The stopped recipient has not accepted or reviewed this input.') FROM messages m JOIN sessions s ON s.id=m.recipient JOIN session_stops st ON st.session=s.id WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NULL AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL" ++ C.message_upsert()
-  ++ "SELECT coalesce((SELECT n.id FROM messages n WHERE n.id='stopped-input:' || lower(hex(" ++ C.q(id) ++ ")) AND (n.receipt IS NOT NULL OR EXISTS(SELECT 1 FROM sessions p WHERE p.id=n.recipient AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=p.id) AND (CASE WHEN json_valid(p.endpoint) THEN json_type(p.endpoint)='array' AND json_array_length(p.endpoint)>0 ELSE 0 END OR p.harness='codex')))),'');COMMIT;") : String}
+law stopped_input_without_an_admitted_handoff_keeps_its_original_input:
+  for db: String
+  for id: String
+  for next: String -> IO(Result<&1,&1,U32 & String,String>)
+  {Delivery.stopped_delivery(db,id,next,False{}) == IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Session is terminally stopped; the retained input will not execute. Inspect its session and inbox.")}) : IO(Result<&1,&1,U32 & String,String>)}
 
-def stopped_input_reports_use_the_recorded_upstream_recipient(id):
+def stopped_input_without_an_admitted_handoff_keeps_its_original_input(db,id,next):
+  {==}
+
+law stopped_handoff_uses_its_selected_notification_identity:
+  for db: String
+  for id: String
+  for notification: String
+  for next: String -> IO(Result<&1,&1,U32 & String,String>)
+  {Delivery.handoff_selected(db,id,notification,next,False{}) == next(notification) : IO(Result<&1,&1,U32 & String,String>)}
+
+def stopped_handoff_uses_its_selected_notification_identity(db,id,notification,next):
+  {==}
+
+law malformed_observation_retains_raw_bytes_for_typed_classification:
+  for +event: String
+  {C.observation_frame_sql(event) == ("CREATE TEMP TABLE baton_observation_frame(raw TEXT NOT NULL,value TEXT NOT NULL,valid INTEGER NOT NULL);INSERT INTO temp.baton_observation_frame(raw,value,valid) SELECT raw,CASE WHEN json_valid(raw) THEN raw ELSE '{}' END,json_valid(raw) FROM (SELECT " ++ C.q(event) ++ " AS raw);") : String}
+
+def malformed_observation_retains_raw_bytes_for_typed_classification(event):
+  {==}
+
+law codex_claim_retry_requires_positive_prestart_evidence:
+  for recipient: String
+  for id: String
+  {Delivery.queue_retry_sql(recipient,id,True{}) == ("DELETE FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND substr(token,1,instr(token,':')-1)=lower(hex(" ++ C.q(id) ++ ")) AND EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=" ++ C.q(id) ++ " AND a.route='codex-inbox:' || codex_inbox_wakes.session || ':' || codex_inbox_wakes.native || ':' || codex_inbox_wakes.token AND a.stage='endpoint-refused' AND coalesce(a.host_result,'')='codex-inbox-prestart') AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=" ++ C.q(id) ++ " AND a.route='codex-inbox:' || codex_inbox_wakes.session || ':' || codex_inbox_wakes.native || ':' || codex_inbox_wakes.token AND NOT (a.stage='endpoint-refused' AND coalesce(a.host_result,'')='codex-inbox-prestart'));") : String}
+
+def codex_claim_retry_requires_positive_prestart_evidence(recipient,id):
+  {==}
+
+law generic_host_attempt_identity_blocks_replay:
+  for +id: String
+  for +argv: String
+  {Delivery.route_start_sql(id,argv,True{}) == ("INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report' AND m.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'');SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;") : String}
+
+def generic_host_attempt_identity_blocks_replay(id,argv):
   {==}

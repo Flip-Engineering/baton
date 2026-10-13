@@ -74,8 +74,64 @@ static int baton_sql_install_projection(sqlite3 *db, const char *schema, char **
     code = sqlite3_exec(db, "ALTER TABLE knowledge_promotions ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'session';", NULL, NULL, error);
   if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "knowledge_promotions", "destination_kind", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
     code = sqlite3_exec(db, "ALTER TABLE knowledge_promotions ADD COLUMN destination_kind TEXT NOT NULL DEFAULT 'session';", NULL, NULL, error);
+  /* Candidate databases created before invocation custody had a uniqueness
+     constraint on outcome text. Preserve their rows and identifiers with an
+     unknown invocation; each new physical attempt uses its own durable key. */
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_outcomes", "id", NULL, NULL, NULL, NULL, NULL) == SQLITE_OK &&
+      sqlite3_table_column_metadata(db, NULL, "turn_outcomes", "invocation", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+    code = sqlite3_exec(db,
+      "ALTER TABLE turn_outcomes RENAME TO turn_outcomes_before_invocation;"
+      "CREATE TABLE turn_outcomes(id INTEGER PRIMARY KEY AUTOINCREMENT,report_id TEXT NOT NULL,player TEXT NOT NULL,invocation TEXT,invocation_cause TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,error TEXT NOT NULL,incomplete INTEGER NOT NULL,output TEXT NOT NULL,stderr TEXT NOT NULL,UNIQUE(report_id,invocation));"
+      "INSERT INTO turn_outcomes(id,report_id,player,invocation,status,error,incomplete,output,stderr) SELECT id,report_id,player,NULL,status,error,incomplete,output,stderr FROM turn_outcomes_before_invocation;"
+      "DROP TABLE turn_outcomes_before_invocation;", NULL, NULL, error);
+  int invocation_not_null=0;
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_outcomes", "invocation", NULL, NULL, &invocation_not_null, NULL, NULL) == SQLITE_OK && invocation_not_null)
+    code = sqlite3_exec(db,
+      "ALTER TABLE turn_outcomes RENAME TO turn_outcomes_before_nullable_invocation;"
+      "CREATE TABLE turn_outcomes(id INTEGER PRIMARY KEY AUTOINCREMENT,report_id TEXT NOT NULL,player TEXT NOT NULL,invocation TEXT,invocation_cause TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,error TEXT NOT NULL,incomplete INTEGER NOT NULL,output TEXT NOT NULL,stderr TEXT NOT NULL,UNIQUE(report_id,invocation));"
+      "INSERT INTO turn_outcomes(id,report_id,player,invocation,status,error,incomplete,output,stderr) SELECT id,report_id,player,invocation,status,error,incomplete,output,stderr FROM turn_outcomes_before_nullable_invocation;"
+      "DROP TABLE turn_outcomes_before_nullable_invocation;", NULL, NULL, error);
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_outcomes", "invocation_cause", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+    code = sqlite3_exec(db, "ALTER TABLE turn_outcomes ADD COLUMN invocation_cause TEXT NOT NULL DEFAULT '';", NULL, NULL, error);
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_episode_links", "invocation_cause", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+    code = sqlite3_exec(db, "ALTER TABLE turn_episode_links ADD COLUMN invocation_cause TEXT NOT NULL DEFAULT '';", NULL, NULL, error);
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_episode_links", "later_invocation", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+    code = sqlite3_exec(db, "ALTER TABLE turn_episode_links ADD COLUMN later_invocation TEXT;", NULL, NULL, error);
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_episode_links", "later_cause", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+    code = sqlite3_exec(db, "ALTER TABLE turn_episode_links ADD COLUMN later_cause TEXT NOT NULL DEFAULT '';", NULL, NULL, error);
+  /* A later physical read can record a different result for the same native
+     invocation. Keep the original row ID and append each distinct observation. */
+  if (code == SQLITE_OK) {
+    sqlite3_stmt *version = NULL;
+    code = sqlite3_prepare_v2(db, "SELECT 1 FROM coordinator_upgrade WHERE version=3", -1, &version, NULL);
+    if (code == SQLITE_OK) {
+      int found = sqlite3_step(version);
+      code = found == SQLITE_ROW || found == SQLITE_DONE ? SQLITE_OK : found;
+      int finalized = sqlite3_finalize(version);
+      version = NULL;
+      if (code == SQLITE_OK) code = finalized;
+      if (code == SQLITE_OK && found == SQLITE_DONE)
+        code = sqlite3_exec(db,
+          "ALTER TABLE turn_outcomes RENAME TO turn_outcomes_before_multiple_observations;"
+          "CREATE TABLE turn_outcomes(id INTEGER PRIMARY KEY AUTOINCREMENT,report_id TEXT NOT NULL,player TEXT NOT NULL,invocation TEXT,invocation_cause TEXT NOT NULL DEFAULT '',status TEXT NOT NULL,error TEXT NOT NULL,incomplete INTEGER NOT NULL,output TEXT NOT NULL,stderr TEXT NOT NULL);"
+          "INSERT INTO turn_outcomes(id,report_id,player,invocation,invocation_cause,status,error,incomplete,output,stderr) SELECT id,report_id,player,invocation,invocation_cause,status,error,incomplete,output,stderr FROM turn_outcomes_before_multiple_observations ORDER BY id;"
+          "DROP TABLE turn_outcomes_before_multiple_observations;"
+          "INSERT OR IGNORE INTO coordinator_upgrade(version) VALUES(3);", NULL, NULL, error);
+    }
+    if (version) sqlite3_finalize(version);
+  }
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_notification_attempts", "id", NULL, NULL, NULL, NULL, NULL) == SQLITE_OK) {
+    if (sqlite3_table_column_metadata(db, NULL, "turn_notification_attempts", "route", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+      code = sqlite3_exec(db, "ALTER TABLE turn_notification_attempts ADD COLUMN route TEXT NOT NULL DEFAULT '';", NULL, NULL, error);
+    if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_notification_attempts", "log", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+      code = sqlite3_exec(db, "ALTER TABLE turn_notification_attempts ADD COLUMN log TEXT NOT NULL DEFAULT '';", NULL, NULL, error);
+    if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "turn_notification_attempts", "host_result", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+      code = sqlite3_exec(db, "ALTER TABLE turn_notification_attempts ADD COLUMN host_result TEXT NOT NULL DEFAULT '';", NULL, NULL, error);
+  }
   for (size_t i = 0; code == SQLITE_OK && baton_change_schema[i]; i++)
     code = sqlite3_exec(db, baton_change_schema[i], NULL, NULL, error);
+  if (code == SQLITE_OK)
+    code = sqlite3_exec(db, "INSERT OR IGNORE INTO coordinator_upgrade(version) VALUES(2);", NULL, NULL, error);
   if (code == SQLITE_OK)
     code = sqlite3_exec(db, "COMMIT", NULL, NULL, error);
   if (code != SQLITE_OK)

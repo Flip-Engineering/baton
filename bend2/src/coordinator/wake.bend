@@ -12,6 +12,7 @@ def admitted_message_id(command: C.Command) -> String:
   match command:
     case C.Message{id,sender,recipient,kind,body}: id
     case C.Report{id,sender,body}: id
+    case C.QueueTransfer{id,token}: C.queue_transfer_id(token)
     case C.Ask{id,player,body}: id
     case C.Observe{id,player,event,sealed}: id
     case other: ""
@@ -19,7 +20,7 @@ def admitted_message_id(command: C.Command) -> String:
 # The recipient owed by one admitted message. Empty when the message is
 # unknown, already acknowledged, or never committed.
 def wake_recipient_sql(+id: String) -> String:
-  "SELECT coalesce((SELECT recipient FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NULL),'');"
+  "SELECT coalesce((SELECT recipient FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NULL AND NOT EXISTS(SELECT 1 FROM turn_boundaries b WHERE b.report_id=messages.id AND json_extract(b.snapshot,'$.routeStatus')='missing-recipient')),'');"
 
 # Short endpoints return their public input admission result.
 def deliver_wake_target(db: String, target: String) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -51,7 +52,7 @@ def drive_session(+db: String, +session: String, id: String) -> IO(Result<&1,&1,
   drive_session_empty(db,session,id,String.is_empty(session))
 
 def stopped_recipient_sql(id: String) -> String:
-  "SELECT EXISTS(SELECT 1 FROM messages m JOIN session_stops st ON st.session=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NULL);"
+  "SELECT EXISTS(SELECT 1 FROM messages m JOIN session_stops st ON st.session=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND m.receipt IS NULL AND " ++ C.owed_input_sql("m") ++ ");"
 
 # Reports addressed to a stopped session go through its parent handoff.
 def drive_recipient(db: String, id: String, session: String, stopped: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):

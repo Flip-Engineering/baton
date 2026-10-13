@@ -4,6 +4,15 @@ import ../host/instance.bend as Custody
 import ../coordinator/commands.bend as C
 import ../git/text.bend as Tx
 
+# Convert a coordinator IO refusal to a value before an owner forks or releases
+# its native operation. The caller retains the original error and still joins
+# its other owned channels.
+def capture(-A: Type, action: IO(A)) -> IO(Result<&1,&1,U32 & String,A>):
+  R => k =>
+    match action(Result<&1,&1,U32 & String,A>, value => Emit{Done{value}}):
+      case Emit{value}: k(value)
+      case Halt{code,message}: k(Fail{(code,message)})
+
 def accepted(saved: String, stopped: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   match stopped:
     case True{}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Session is terminally stopped; input was not committed. Read its session and retained inbox, or recruit a new session.")})
@@ -26,6 +35,9 @@ def naming_refused(+saved: String) -> Bool:
 
 def refused(+saved: String) -> Bool:
   Bool.or(naming_refused(saved),
+    Bool.or(Tx.starts_with(saved,"{\"error\":\"queue-transfer-refused\""),
+    Bool.or(Tx.starts_with(saved,"{\"error\":\"turn-boundary-conflict\""),
+    Bool.or(Tx.starts_with(saved,"{\"error\":\"task-continuation-retired\""),
     Bool.or(Tx.starts_with(saved,"{\"error\":\"player-assignment-conflict\""),
       Bool.or(Tx.starts_with(saved,"{\"error\":\"message-route-denied\""),
         Bool.or(Tx.starts_with(saved,"{\"error\":\"invalid-endpoint\""),
@@ -33,7 +45,7 @@ def refused(+saved: String) -> Bool:
             Bool.or(Tx.starts_with(saved,"{\"error\":\"finding-id-conflict\""),
               Bool.or(Tx.starts_with(saved,"{\"error\":\"knowledge-notice-conflict\""),
                 Bool.or(Tx.starts_with(saved,"{\"error\":\"promotion-id-conflict\""),
-                  Tx.starts_with(saved,"{\"error\":\"promotion-notice-conflict\"")))))))))
+                  Tx.starts_with(saved,"{\"error\":\"promotion-notice-conflict\""))))))))))))
 
 # Change-publication contract for the coordinator queue. The projection
 # installer runs before the writer's own transaction begins; the committed
@@ -113,7 +125,18 @@ def commit(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, St
   transact_sql(db,commit_sql(command))
 
 def read(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
-  DB.Sql.read(db,C.sql(command))
+  match command:
+    case C.QueueAttempt{id}: do IO<Result<&1, &1, U32 & String, String>>:
+      installed : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='codex_inbox_wakes';")
+      match installed:
+        case Fail{error}: IO.pure(Result<&1, &1, U32 & String, String>,Fail{error})
+        case Done{row}: Bool.pick(IO(Result<&1, &1, U32 & String, String>),String.eq(row,"1\n"),DB.Sql.read(db,C.sql(C.QueueAttempt{id})),DB.Sql.read(db,C.sql(C.QueueAttemptAbsent{id})))
+    case C.TurnBoundary{id}: do IO<Result<&1, &1, U32 & String, String>>:
+      installed : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_boundaries';")
+      match installed:
+        case Fail{error}: IO.pure(Result<&1, &1, U32 & String, String>,Fail{error})
+        case Done{row}: Bool.pick(IO(Result<&1, &1, U32 & String, String>),String.eq(row,"1\n"),DB.Sql.read(db,C.sql(C.TurnBoundary{id})),IO.pure(Result<&1, &1, U32 & String, String>,Done{""}))
+    case other: DB.Sql.read(db,C.sql(other))
 
 def apply(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
   do IO<Result<&1,&1,U32 & String,String>>:

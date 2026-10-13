@@ -21,10 +21,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
 
-def write_public_queue_codex(directory, calls):
+def write_public_queue_codex(directory, calls, fail_after_steer=False, lock_path=None):
     executable = pathlib.Path(directory) / 'codex'
     executable.write_text('#!' + sys.executable + '\n' + r'''
-import base64,hashlib,json,pathlib,struct,sys
+import base64,fcntl,hashlib,json,pathlib,struct,sys
 assert sys.argv[1:]==['app-server','proxy'], sys.argv
 def exact(n):
     data=b''
@@ -61,19 +61,26 @@ while True:
     elif method=='thread/read':result={'thread':{'id':request['params']['threadId'],'status':{'type':'active'}}}
     elif method=='thread/turns/list':result={'data':[{'id':'fixture-turn','status':'inProgress'}],'nextCursor':None}
     elif method=='turn/steer':
+        if __LOCK_PATH__ is not None:
+            with pathlib.Path(__LOCK_PATH__).open('rb') as lock:
+                try:fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:sys.exit(17)
+                fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+            request['fixtureLockFree']=True
         with pathlib.Path(__CALLS__).open('a') as output:
             output.write(json.dumps(request)+chr(10))
+        if __FAIL_AFTER_STEER__: sys.exit(9)
         result={'turnId':'fixture-turn'}
     else:raise AssertionError(request)
     reply({'id':request['id'],'result':result})
-'''.replace('__CALLS__', repr(str(calls))))
+'''.replace('__CALLS__', repr(str(calls))).replace('__FAIL_AFTER_STEER__', repr(fail_after_steer)).replace('__LOCK_PATH__', repr(str(lock_path) if lock_path is not None else None)))
     executable.chmod(0o700)
 
 
-def install_public_queue_codex(testcase, directory):
+def install_public_queue_codex(testcase, directory, fail_after_steer=False, lock_path=None):
     directory = pathlib.Path(directory)
     calls = directory / 'public-queue-calls.jsonl'
-    write_public_queue_codex(directory, calls)
+    write_public_queue_codex(directory, calls, fail_after_steer, lock_path)
     previous = os.environ.get('PATH')
     if previous is None:
         testcase.addCleanup(os.environ.pop, 'PATH', None)
@@ -900,7 +907,29 @@ class Receive(unittest.TestCase):
         self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
                          ['Original result complete.', 'Queued result complete.'])
 
-    def test_workers_continue_successful_native_turns_until_their_coordinator_confirms(self):
+    def test_parent_guidance_continues_open_work_in_the_same_native_conversation(self):
+        parent_records = self.directory / 'parent-report-records.jsonl'
+        parent_records.touch()
+        parent_handler = self.directory / 'parent-report-handler.py'
+        parent_handler.write_text('#!' + sys.executable + '\n' +
+            'import json,pathlib,subprocess,sys\n' +
+            f'exe={str(EXE)!r}; db={str(self.db)!r}; records={str(parent_records)!r}\n' +
+            'ident=sys.argv[1]\n' +
+            'row=subprocess.run([exe,db,"delivery",ident],check=True,capture_output=True,text=True)\n' +
+            'document=json.loads(row.stdout)\n' +
+            'if document["kind"]=="report":\n' +
+            '    sealed=subprocess.run([exe,db,"turn-boundary",ident],capture_output=True,text=True)\n' +
+            '    if sealed.returncode==0:\n' +
+            '        boundary=json.loads(sealed.stdout)\n' +
+            '        assert boundary["reportId"]==ident and boundary["body"]==document["body"]\n' +
+            '        assert "taskCompletion" in boundary["snapshot"] and "owedInput" in boundary["snapshot"]\n' +
+            '        document["sealedBoundary"]=boundary\n' +
+            '    else:\n' +
+            '        assert sealed.returncode==1 and not sealed.stdout and "No matching session or message" in sealed.stderr\n' +
+            'with pathlib.Path(records).open("a") as out: out.write(json.dumps(document)+"\\n")\n' +
+            'subprocess.run([exe,db,"ack",ident,"root","The coordinator handled the complete input."],check=True,capture_output=True,text=True)\n')
+        parent_handler.chmod(0o700)
+        self.coord('connect', 'root', 'native-root', json.dumps([str(parent_handler)]))
         for harness in ('codex', 'omp', 'muse', 'claude-code'):
             for entry in ('receive', 'direct'):
                 with self.subTest(harness=harness, entry=entry):
@@ -922,28 +951,53 @@ class Receive(unittest.TestCase):
                     self.assertIn('completion-request', started['prompt'])
                     self.action(first, body='Intermediate work is retained.', complete_task=False)
                     self.assertEqual(first.readline(), b'')
+                    self.eventually(lambda: self.coord('turns', name), 'The first report was not retained.')
+                    self.assertEqual(self.coord('inbox', name), [])
+                    self.assertTrue(self.coord('session', name)['taskCompletion']['open'])
+                    self.assertIsNotNone(self.coord('delivery', assignment)['receipt'])
+                    first_report = self.coord('turns', name)[0]
+                    first_boundary = self.coord('turn-boundary', first_report['id'])
+                    sealed_boundary = first_boundary['snapshot']
+                    self.assertEqual(first_boundary['body'], 'Intermediate work is retained.')
+                    self.assertNotEqual(first_boundary['event'].get('type'), 'observer-outcome')
+                    self.assertEqual(sealed_boundary['taskCompletion']['assignmentId'], assignment)
+                    self.assertEqual(sealed_boundary['recipient'], 'root')
+                    self.assertEqual(sealed_boundary['native'], started['native'])
+                    self.eventually(lambda: first_report['id'] in [json.loads(line)['id'] for line in parent_records.read_text().splitlines()],
+                                    'The coordinator did not read the complete first report.')
+                    handled = next(json.loads(line) for line in parent_records.read_text().splitlines() if json.loads(line)['id'] == first_report['id'])
+                    self.assertEqual(handled['sealedBoundary']['snapshot'], sealed_boundary)
+                    self.eventually(lambda: self.coord('turn-boundary', first_report['id'])['receipt'],
+                                    'The coordinator did not acknowledge the first report.')
+                    if entry == 'direct':
+                        self.finish(observer)
+
+                    guidance = name + '-guidance'
+                    self.coord('message', guidance, 'root', name, 'guidance',
+                               'Continue the assigned work and report the result.')
                     second, continued = self.accept(name)
                     self.assertEqual(continued['native'], started['native'])
-                    self.assertIn('task-continuation', continued['prompt'])
-                    self.assertIsNotNone(self.coord('delivery', assignment)['receipt'])
+                    self.assertIn('Continue the assigned work', continued['prompt'])
+                    self.assertIn(guidance, continued['prompt'])
+                    self.assertFalse(any(message['sender'] == name and message['kind'] == 'task-continuation'
+                                         for message in self.coord('inbox', name)))
                     state = self.coord('session', name)['taskCompletion']
+                    self.assertEqual(state['assignmentId'], guidance)
                     self.assertTrue(state['open'])
-                    self.assertEqual(state['assignmentId'], assignment)
-                    self.assertFalse(any(message['sender'] == name and message['kind'] == 'completion-request'
-                                         for message in self.coord('inbox', 'root')))
+                    self.assertEqual(self.coord('turn-boundary', first_report['id'])['snapshot'], sealed_boundary)
 
                     request = name + '-ready'
                     self.action(second, completion_request=[request, 'The task result is ready.'])
                     requested = json.loads(second.readline())
                     self.assertEqual((requested['sender'], requested['recipient'], requested['kind']),
                                      (name, 'root', 'completion-request'))
-                    self.assertTrue(self.coord('session', name)['taskCompletion']['open'])
                     self.coord('ack', request, 'root', 'Reviewed the completed assignment.')
                     self.coord('message', name + '-confirmed', 'root', name, 'completion-confirmed', request)
                     self.action(second, body='The coordinator confirmed this task.',
                                 ack_inbox=True, complete_task=False)
                     self.assertEqual(second.readline(), b'')
-                    self.finish(observer)
+                    if entry == 'receive':
+                        self.finish(observer)
                     self.shutdown_idle_database_owner('The confirmed worker did not settle naturally.')
                     self.assertEqual(self.coord('inbox', name), [])
                     state = self.coord('session', name)['taskCompletion']
@@ -952,7 +1006,193 @@ class Receive(unittest.TestCase):
                     reports = self.coord('turns', name)
                     self.assertEqual([report['reportBody'] for report in reports],
                                      ['Intermediate work is retained.', 'The coordinator confirmed this task.'])
+                    self.assertIn(reports[0]['id'], [json.loads(line)['id'] for line in parent_records.read_text().splitlines()])
                     self.assertEqual(self.coord('delivery', name + '-confirmed')['receipt'], 'native-reviewed')
+
+    def test_direct_queued_guidance_starts_while_parent_report_endpoint_is_held(self):
+        self.direct_guidance_with_held_report(False)
+
+    def test_direct_queued_guidance_starts_while_deferred_report_endpoint_is_held(self):
+        self.direct_guidance_with_held_report(True)
+
+    def direct_guidance_with_held_report(self, deferred):
+        entered = self.directory / 'held-parent-entered'
+        release = self.directory / 'release-held-parent'
+        records = self.directory / 'held-parent-boundaries'
+        records.mkdir()
+        handler = self.directory / 'held-parent-handler.py'
+        handler.write_text('#!' + sys.executable + '\n' +
+            'import json,pathlib,subprocess,sys,time\n' +
+            f'exe={str(EXE)!r}; db={str(self.db)!r}; entered=pathlib.Path({str(entered)!r}); '
+            f'release=pathlib.Path({str(release)!r}); records=pathlib.Path({str(records)!r})\n' +
+            'message=json.loads(subprocess.check_output([exe,db,"delivery",sys.argv[1]],text=True))\n' +
+            'boundary=json.loads(subprocess.check_output([exe,db,"turn-boundary",sys.argv[1]],text=True))\n' +
+            'assert message["kind"]=="report" and message["body"] in '
+            '("First direct result.","Initial direct result.","Guidance was handled.")\n' +
+            'assert boundary["reportId"]==message["id"] and boundary["body"]==message["body"]\n' +
+            'assert "taskCompletion" in boundary["snapshot"] and "owedInput" in boundary["snapshot"]\n' +
+            '(records/(message["id"].encode().hex()+".json")).write_text(json.dumps(boundary))\n' +
+            'if message["body"]=="First direct result.":\n' +
+            '    entered.write_text(message["id"])\n' +
+            '    while not release.exists(): time.sleep(0.02)\n' +
+            'subprocess.run([exe,db,"ack",message["id"],"root","Parent accepted report."],'
+            'check=True,capture_output=True,text=True)\n')
+        handler.chmod(0o700)
+        self.coord('connect', 'root', 'native-root', json.dumps([str(handler)]))
+        self.player()
+        self.connect('parent')
+        task = self.directory / 'direct-held-parent-task.txt'
+        task.write_text('Continue the direct task.')
+        direct = self.spawn('turn', 'parent', 'direct-held-parent', self.fixture, 'parent', 'low',
+                            self.directory, task, self.directory / 'direct-held-parent.jsonl', '')
+        first, started = self.accept('parent')
+        self.coord('message', 'direct-held-guidance', 'root', 'parent', 'guidance',
+                   'Continue while the parent reviews the first report.')
+        try:
+            if deferred:
+                self.action(first, body='Initial direct result.', complete_task=False, hold_exit=True)
+                self.assertEqual(json.loads(first.readline()), {'terminal_written': True})
+                later = json.dumps({'type': 'result', 'result': 'First direct result.', 'is_error': False})
+                self.action(first, stdout_line=later)
+                self.assertEqual(json.loads(first.readline()), {'line_written': later})
+                self.eventually(lambda: entered.exists(), 'the deferred parent endpoint was not entered')
+                self.action(first, exit_fixture=True)
+            else:
+                self.action(first, body='First direct result.', complete_task=False)
+            self.assertEqual(first.readline(), b'')
+            self.eventually(lambda: entered.exists(), 'the parent report endpoint was not entered')
+            self.assertIsNone(direct.poll(), 'the direct owner ended while parent delivery was held')
+            self.eventually(lambda: select.select([self.server], [], [], 0)[0],
+                            'queued worker guidance did not start while parent delivery was held')
+            second, continued = self.accept('parent')
+            self.assertEqual(continued['native'], started['native'])
+            self.assertIn('[id: direct-held-guidance]', continued['prompt'])
+            report_id = entered.read_text()
+            if deferred:
+                self.assertEqual(report_id, 'direct-held-parent:episode:1')
+            boundary = json.loads((records / (report_id.encode().hex() + '.json')).read_text())
+            self.assertEqual(boundary['body'], 'First direct result.')
+            self.assertFalse(boundary['snapshot']['taskCompletion']['confirmed'])
+            self.assertIsNone(self.coord('delivery', report_id)['receipt'])
+        finally:
+            release.write_text('Parent may settle.\n')
+        self.action(second, body='Guidance was handled.', complete_task=False)
+        self.assertEqual(second.readline(), b'')
+        self.finish(direct)
+        self.shutdown_idle_database_owner('The queued direct continuation did not settle.')
+        self.assertIsNotNone(self.coord('delivery', report_id)['receipt'])
+        retained = [json.loads(path.read_text()) for path in records.iterdir()]
+        self.assertIn('Guidance was handled.', [row['body'] for row in retained])
+
+    def test_turn_report_keeps_the_parent_record_when_notification_has_no_endpoint(self):
+        self.coord('attach', 'root', 'muse', 'native-root', '')
+        self.player()
+        self.prepare_input('unreachable-parent-task', 'parent', 'Report this result.', kind='task')
+        self.connect('parent')
+        observer = self.spawn(*self.receive_args('parent'))
+        stream, started = self.accept('parent')
+        self.action(stream, body='The work and remaining question are retained.', complete_task=False)
+        self.assertEqual(stream.readline(), b'')
+        stdout, stderr = self.finish(observer, ok=False)
+        self.assertIn('no active delivery endpoint', stdout + stderr)
+        reports = self.coord('turns', 'parent')
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0]['reportBody'], 'The work and remaining question are retained.')
+        report = self.coord('delivery', reports[0]['id'])
+        self.assertEqual((report['recipient'], report['receipt']), ('root', None))
+        self.assertEqual([row['id'] for row in self.coord('inbox', 'root') if row['id'] == report['id']],
+                         [report['id']])
+        self.assertEqual(self.coord('inbox', 'parent'), [])
+        self.assertTrue(self.coord('session', 'parent')['taskCompletion']['open'])
+        boundary = self.coord('turn-boundary', report['id'])
+        self.assertEqual(boundary['snapshot']['recipient'], 'root')
+        self.assertEqual(boundary['snapshot']['native'], started['native'])
+        self.assertTrue(boundary['snapshot']['taskCompletion']['open'])
+        self.assertEqual(boundary['notificationAttempts'][-1]['stage'], 'delivery-returned:refused')
+        handler = self.directory / 'root-report-handler.py'
+        handler.write_text('#!' + sys.executable + '\n' +
+            'import json,subprocess,sys\n' +
+            f'exe={str(EXE)!r}; db={str(self.db)!r}\n' +
+            'row=subprocess.run([exe,db,"delivery",sys.argv[1]],check=True,capture_output=True,text=True)\n' +
+            'assert json.loads(row.stdout)["id"]==sys.argv[1]\n' +
+            'subprocess.run([exe,db,"ack",sys.argv[1],"root","Reviewed the retained turn."],check=True,capture_output=True,text=True)\n')
+        handler.chmod(0o700)
+        self.coord('connect', 'root', 'native-root', json.dumps([str(handler)]))
+        self.coord('notify-turn', report['id'])
+        replayed = self.coord('turn-boundary', report['id'])
+        self.assertEqual(replayed['body'], boundary['body'])
+        self.assertEqual(replayed['snapshot'], boundary['snapshot'])
+        self.assertIsNotNone(replayed['receipt'])
+        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'delivery-returned')
+        self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
+        self.shutdown_idle_database_owner('The unreachable parent fixture did not settle.')
+
+    def test_later_report_refusal_keeps_the_owned_native_drain(self):
+        self.player()
+        self.prepare_input('later-report-task', 'parent', 'Retain both native episodes.', kind='task')
+        self.connect('parent')
+        observer = self.spawn(*self.receive_args('parent'))
+        stream, _ = self.accept('parent')
+        self.action(stream, body='The first result is retained.', complete_task=False, hold_exit=True)
+        self.assertEqual(json.loads(stream.readline()), {'terminal_written': True})
+        first = self.eventually(lambda: next((row for row in self.coord('turns', 'parent')
+                             if row['reportBody'] == 'The first result is retained.'), None),
+                                'the first native terminal was not retained')
+        self.coord('connect', 'root', 'native-root', json.dumps(['/usr/bin/false']))
+        later = json.dumps({'type': 'result', 'result': 'The later result is retained.', 'is_error': False})
+        self.action(stream, stdout_line=later)
+        self.assertEqual(json.loads(stream.readline()), {'line_written': later})
+        later_id = first['id'] + ':episode:1'
+        self.eventually(lambda: (row := self.coord('turn-boundary', later_id)) and
+                        isinstance(row, dict) and row['notificationAttempts'] and
+                        row['notificationAttempts'][-1]['stage'] == 'delivery-returned:refused',
+                        'the later report and its refused notification were not retained')
+        boundary = self.coord('turn-boundary', later_id)
+        self.assertEqual(boundary['body'], 'The later result is retained.')
+        self.assertEqual(boundary['snapshot']['enclosingInvocation']['reportId'], first['id'])
+        self.assertNotEqual(boundary['notificationAttempts'][-1]['code'], 0)
+        self.assertIsNone(observer.poll(), 'the observer released the owned native after notification refusal')
+        self.action(stream, stdout_line=json.dumps({'type': 'fixture_progress', 'marker': 'after-refusal'}))
+        self.assertTrue(json.loads(stream.readline())['line_written'])
+        self.action(stream, exit_fixture=True)
+        stdout, stderr = self.finish(observer, ok=False)
+        self.assertIn('session delivery failed', stdout + stderr)
+        self.assertIn('after-refusal', self.output_log('parent').read_text())
+        physical = self.coord('turn-boundary', first['id'])['outcome']
+        self.assertEqual(physical['status'], 'exit 0')
+        self.assertTrue(physical['stderrPath'].endswith('/native.stderr'))
+        self.assertIn('#manifest:', physical['invocation'])
+        self.assertIn(':birth:', physical['invocation'])
+        self.assertEqual(physical['invocationQualification'], 'host-manifest-native-birth')
+        self.assertEqual(boundary['snapshot']['enclosingInvocation']['invocation'], physical['invocation'])
+
+    def test_admitted_orientation_failure_retains_not_started_boundary(self):
+        self.player()
+        self.prepare_input('orientation-task', 'parent', 'Preserve this complete task.', kind='task')
+        self.coord('connect', 'root', 'native-root', json.dumps(['/usr/bin/false']))
+        with sqlite3.connect(self.db) as database:
+            database.execute('ALTER TABLE sections RENAME TO retained_sections')
+            database.execute('CREATE VIEW sections AS SELECT * FROM orientation_unavailable')
+        try:
+            observer = self.spawn(*self.receive_args('parent'))
+            stdout, stderr = self.finish(observer, ok=False)
+            self.assertIn('orientation_unavailable', stdout + stderr)
+            self.assert_no_start()
+            reports = self.coord('turns', 'parent')
+            failure = next(row for row in reports if 'Receive orientation failed:' in row['reportBody'])
+            boundary = self.coord('turn-boundary', failure['id'])
+            self.assertEqual(boundary['outcome']['status'], 'start failed')
+            self.assertTrue(boundary['outcome']['incomplete'])
+            self.assertIsNone(boundary['outcome']['invocation'])
+            self.assertIn('orientation_unavailable', boundary['outcome']['error'])
+            self.assertIsNone(self.coord('delivery', 'orientation-task')['receipt'])
+            self.assertEqual(boundary['snapshot']['execution']['id'], failure['id'])
+            self.assertEqual(boundary['snapshot']['execution']['phase'], 'exited')
+            self.assertTrue(boundary['notificationAttempts'])
+        finally:
+            with sqlite3.connect(self.db) as database:
+                database.execute('DROP VIEW sections')
+                database.execute('ALTER TABLE retained_sections RENAME TO sections')
 
     def test_ack_failure_still_joins_queued_continuation(self):
         self.player()
@@ -2755,6 +2995,15 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         self.assertEqual([m['id'] for m in self.coord('inbox', 'parent')], ['input'])
         startup_report = next(m for m in self.coord('inbox', 'root') if 'without a native result (exit 127)' in m['body'])
+        startup_boundary = self.coord('turn-boundary', startup_report['id'])
+        self.assertEqual(startup_boundary['snapshot']['recipient'], 'root')
+        self.assertEqual(startup_boundary['event']['type'], 'observer-outcome')
+        self.assertIsNone(startup_boundary['event']['nativeFrame'])
+        self.assertEqual(startup_boundary['outcome']['status'], 'exit 127')
+        self.assertTrue(startup_boundary['outcome']['incomplete'])
+        self.assertEqual(len(startup_boundary['outcomes']), 1)
+        self.assertEqual(startup_boundary['outcomes'][0]['status'], 'exit 127')
+        self.assertEqual(startup_boundary['body'], startup_report['body'])
         self.assertIn('Output: '+str(self.output_log('parent')), startup_report['body'])
         startup_stderr = pathlib.Path(startup_report['body'].split(' Stderr: ', 1)[1]).read_bytes()
         reference = self.reference_startup_stderr(self.directory / 'missing executable', 'parent')
@@ -2783,6 +3032,12 @@ class Receive(unittest.TestCase):
         parent, notified = self.accept_or_child_exit(failed, 'startup failure did not notify parent')
         self.assertEqual(notified['session'], 'root')
         startup_report = next(m for m in self.coord('inbox', 'root') if 'without a native result (exit 127)' in m['body'])
+        startup_boundary = self.coord('turn-boundary', startup_report['id'])
+        self.assertEqual(startup_boundary['event']['type'], 'observer-outcome')
+        self.assertIsNone(startup_boundary['event']['nativeFrame'])
+        self.assertEqual(startup_boundary['outcome']['status'], 'exit 127')
+        self.assertEqual(startup_boundary['outcomes'][-1]['status'], 'exit 127')
+        self.assertEqual(startup_boundary['snapshot']['recipient'], 'root')
         self.assertIn(startup_report['body'], notified['prompt'])
         self.assertIn('Output: '+str(self.output_log('parent')), startup_report['body'])
         startup_stderr = pathlib.Path(startup_report['body'].split(' Stderr: ', 1)[1]).read_bytes()
@@ -3060,7 +3315,8 @@ class Receive(unittest.TestCase):
         self.assertIn('Direct retained work.', resumed['prompt'])
         self.assertIn('previous native conversation lineage is saved-routed', resumed['prompt'])
         self.action(second)
-        self.finish(child)
+        stdout, stderr = self.finish(child, ok=False)
+        self.assertIn('no recorded coordinator or operator recipient', stdout + stderr)
         turns = self.coord('turns', 'routed')
         self.assertEqual(len(turns), 2)
         failed_turns = [turn for turn in turns if cause in turn['reportBody']]

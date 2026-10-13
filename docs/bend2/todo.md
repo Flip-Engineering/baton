@@ -39,13 +39,13 @@ Baton2 follow-up work for contributors.
   grammar to the remaining agent commands.
 
 - [#713: Route unchanged native-turn reports through the coordinator](https://github.com/Flip-Engineering/baton/issues/713).
-  Successful turn settlement can create a self-addressed task continuation
-  while the assignment is open and the worker inbox is empty. Wonder Full and
+  The installed runtime can create a self-addressed task continuation while
+  the assignment is open and the worker inbox is empty. Wonder Full and
   Synthesis repeated unchanged held-work reports; later Muse turns returned
-  quota errors. Deliver the turn report to the recorded coordinator for its
-  next-work decision. Keep the worker assignment, original input, provider
-  errors and owned validation process intact. New guidance reaches the same
-  native conversation through ordinary delivery.
+  quota errors. The source correction routes the retained turn report to the
+  recorded coordinator and makes that delivery result explicit. New work
+  follows ordinary coordinator task or guidance input in the same native
+  conversation. Remote native qualification and installation remain open.
 
 - [#712: Report gone native attempts without stale running state](https://github.com/Flip-Engineering/baton/issues/712).
   Normal CLI and Orchestra UI observations must show a gone or unknown native
