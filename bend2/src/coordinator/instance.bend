@@ -292,23 +292,48 @@ def cursor_result(read: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Stri
     case Done{result}: result
 
 @unsafe
-def fork_each(+db: String, +chan: Chan(Event), pairs: List<(String & String)>, flying: List<Flight>, failed: Bool) -> IO(List<Flight> & Bool):
+def append_failure(+failures: List<String>, +label: String, code: U32, cause: String) -> List<String>:
+  Con{label ++ " failed (" ++ U32.show(code) ++ "): " ++ cause, failures}
+
+def append_write_failure(failures: List<String>, label: String, written: Result<&1,&1,U32 & String,Unit>) -> List<String>:
+  match written:
+    case Done{unit}: failures
+    case Fail{(code,cause)}: append_failure(failures,label,code,cause)
+
+def failure_text(failures: List<String>) -> String:
+  match failures:
+    case Nil{}: ""
+    case failure <> rest: failure ++ "\n" ++ failure_text(rest)
+
+def failed_parent_report(+db: String, +session: String, +startedSeq: String, failures: List<String>) -> IO(List<String>):
+  do IO<List<String>>:
+    body = "The fixed coordinator could not resolve the failed native admission for this session. The existing owed input remains unchanged and its admission may be uncertain. Review this failure and decide whether to continue: " ++ failure_text(failures)
+    report : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.Report{"fixed-serve-failure:" ++ session ++ ":" ++ startedSeq ++ ":" ++ failure_text(failures),session,body})
+    match report:
+      case Done{row}: IO.pure(List<String>,failures)
+      case Fail{(code,cause)}: IO.pure(List<String>,append_failure(failures,"Accountable parent failure report",code,cause))
+
+def fork_each(+db: String, +chan: Chan(Event), pairs: List<(String & String)>, flying: List<Flight>, failures: List<String>) -> IO(List<Flight> & List<String>):
   match pairs:
-    case Nil{}: IO.pure(List<Flight> & Bool,(flying,failed))
-    case (+session, harness) <> rest: do IO<List<Flight> & Bool>:
+    case Nil{}: IO.pure(List<Flight> & List<String>,(flying,failures))
+    case (+session, harness) <> rest: do IO<List<Flight> & List<String>>:
       cursor_read : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,DB.Sql.query(db,owed_cursor_sql(session)))
       started : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,cursor_result(cursor_read))
       match started:
-        case Fail{(code,cause)}: do IO<List<Flight> & Bool>:
+        case Fail{(code,cause)}: do IO<List<Flight> & List<String>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not read its owed-input cursor: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-          fork_each(db,chan,rest,flying,True{})
-        case Done{cursor}: do IO<List<Flight> & Bool>:
+          recorded = append_write_failure(append_failure(failures,"Serve task " ++ session ++ " owed-input cursor read",code,cause),"Serve task " ++ session ++ " cursor diagnostic write",logged)
+          reported : List<String> <- failed_parent_report(db,session,"cursor-unavailable",recorded)
+          fork_each(db,chan,rest,flying,reported)
+        case Done{cursor}: do IO<List<Flight> & List<String>>:
           task_start : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Event>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Event>),IO.fork(Result<&1,&1,U32 & String,Event>,Store.capture(Event,serve_and_report(db, session, Tx.trim_nl(cursor), chan))))
           match task_start:
-            case Fail{(code,cause)}: do IO<List<Flight> & Bool>:
+            case Fail{(code,cause)}: do IO<List<Flight> & List<String>>:
               logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not start: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-              fork_each(db,chan,rest,flying,True{})
-            case Done{task}: fork_each(db,chan,rest,Con{Flight{session,task},flying},failed)
+              recorded = append_write_failure(append_failure(failures,"Serve task " ++ session ++ " fork",code,cause),"Serve task " ++ session ++ " fork diagnostic write",logged)
+              reported : List<String> <- failed_parent_report(db,session,Tx.trim_nl(cursor),recorded)
+              fork_each(db,chan,rest,flying,reported)
+            case Done{task}: fork_each(db,chan,rest,Con{Flight{session,task},flying},failures)
 
 # Sessions outside the receive route are refused aloud whenever no native
 # holds them: the refusal names the session, its harness and the route that
@@ -345,215 +370,232 @@ def refuse_each(+db: String, pairs: List<(String & String)>, refused: List<Strin
     canonical : String <- IO.try(String, Lock.SessionLock.canonical(db))
     refuse_loop(canonical, pairs, refused)
 
-def fork_both(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, fresh_refuse: List<(String & String)>, flying: List<Flight>, +refused: List<String>, failed: Bool, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def fork_both(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, fresh_refuse: List<(String & String)>, flying: List<Flight>, +refused: List<String>, failures: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    forked : List<Flight> & Bool <- fork_each(db, chan, fresh_serve, flying, failed)
-    (flying_now,failed_now)=forked
+    forked : List<Flight> & List<String> <- fork_each(db, chan, fresh_serve, flying, failures)
+    (flying_now,failures_now)=forked
     refused_result : Result<&1,&1,U32 & String,List<String>> <- Store.capture(List<String>,refuse_each(db,fresh_refuse,refused))
     match refused_result:
       case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
         logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve refusal inspection failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-        again(True{},flying_now,refused)
-      case Done{refused_now}: again(failed_now,flying_now,refused_now)
+        recorded = append_write_failure(append_failure(failures_now,"Serve refusal inspection",code,cause),"Serve refusal diagnostic write",logged)
+        again(recorded,flying_now,refused)
+      case Done{refused_now}: again(failures_now,flying_now,refused_now)
 
-def fork_refusing(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, stripped_refuse: List<(String & String)> & List<String>, flying: List<Flight>, failed: Bool, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def fork_refusing(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, stripped_refuse: List<(String & String)> & List<String>, flying: List<Flight>, failures: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match stripped_refuse:
-    case (fresh_refuse, refused): fork_both(db, chan, fresh_serve, fresh_refuse, flying, refused, failed, again)
+    case (fresh_refuse, refused): fork_both(db, chan, fresh_serve, fresh_refuse, flying, refused, failures, again)
 
-def fork_serving(+db: String, +chan: Chan(Event), stripped_serve: List<(String & String)> & List<Flight>, refuse: List<(String & String)>, refused: List<String>, failed: Bool, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def fork_serving(+db: String, +chan: Chan(Event), stripped_serve: List<(String & String)> & List<Flight>, refuse: List<(String & String)>, refused: List<String>, failures: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match stripped_serve:
-    case (fresh_serve, flying): fork_refusing(db, chan, fresh_serve, strip_known(refused, refuse), flying, failed, again)
+    case (fresh_serve, flying): fork_refusing(db, chan, fresh_serve, strip_known(refused, refuse), flying, failures, again)
 
-def fork_unrefused(+db: String, +chan: Chan(Event), stripped: List<(String & String)> & List<String>, refuse: List<(String & String)>, flying: List<Flight>, failed: Bool, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def fork_unrefused(+db: String, +chan: Chan(Event), stripped: List<(String & String)> & List<String>, refuse: List<(String & String)>, flying: List<Flight>, failures: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match stripped:
-    case (serve, refused): fork_serving(db, chan, strip_flight_known(flying, serve), refuse, refused, failed, again)
+    case (serve, refused): fork_serving(db, chan, strip_flight_known(flying, serve), refuse, refused, failures, again)
 
-def fork_new(+db: String, +chan: Chan(Event), serve: List<(String & String)>, refuse: List<(String & String)>, flying: List<Flight>, refused: List<String>, failed: Bool, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
-  fork_unrefused(db, chan, strip_known(refused, serve), refuse, flying, failed, again)
+def fork_new(+db: String, +chan: Chan(Event), serve: List<(String & String)>, refuse: List<(String & String)>, flying: List<Flight>, refused: List<String>, failures: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+  fork_unrefused(db, chan, strip_known(refused, serve), refuse, flying, failures, again)
 
-def fork_fresh(+db: String, +chan: Chan(Event), fresh: List<(String & String)> & List<(String & String)>, flying: List<Flight>, refused: List<String>, failed: Bool, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def fork_fresh(+db: String, +chan: Chan(Event), fresh: List<(String & String)> & List<(String & String)>, flying: List<Flight>, refused: List<String>, failures: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match fresh:
-    case (serve, refuse): fork_new(db, chan, serve, refuse, flying, refused, failed, again)
+    case (serve, refuse): fork_new(db, chan, serve, refuse, flying, refused, failures, again)
 
-def kept(result: Result<&1,&1,U32 & String,Unit>, failed: Bool) -> IO(Bool):
-  match result:
-    case Done{unit}: IO.pure(Bool, failed)
-    case Fail{error}: IO.pure(Bool, True{})
+def close_guarded(handle: U32, guard: U32, failures: List<String>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match failures:
+    case Nil{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+    case causes: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(1,"The serve retained these owned failures:\n" ++ failure_text(failures))})
 
-def release_guard(guard: U32, failed: Bool) -> IO(Bool):
-  do IO<Bool>:
-    result : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(guard)
-    kept(result, failed)
-
-def close_guarded(handle: U32, guard: U32, failed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
-  match failed:
-    case True{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(1,"The serve recorded an owned task failure.")})
-    case False{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
-
-def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +session: String, +startedSeq: String, result: Result<&1,&1,U32 & String,Unit>, failed: Bool, flying: List<Flight>, refused: List<String>, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +session: String, +startedSeq: String, result: Result<&1,&1,U32 & String,Unit>, failures: List<String>, flying: List<Flight>, refused: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match result:
     case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+      task_failures = append_write_failure(append_failure(failures,"Serve task " ++ session,code,cause),"Serve task " ++ session ++ " diagnostic write",logged)
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
         case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not inspect pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
-          again(True{},flying,Con{session,without_id(refused,session)})
+          retained = append_write_failure(append_failure(task_failures,"Failed task pending-input snapshot",read_code,read_cause),"Failed task snapshot diagnostic write",noted)
+          reported : List<String> <- failed_parent_report(db,session,startedSeq,retained)
+          again(reported,flying,Con{session,without_id(refused,session)})
         case Done{snapshot_now}: do IO<Result<&1,&1,U32 & String,Unit>>:
           latest : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN " ++ owed_cursor_expr(session) ++ " > CAST(" ++ C.q(startedSeq) ++ " AS INTEGER) THEN 1 ELSE 0 END;")
           match latest:
             case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
               noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not compare pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
-              fork_fresh(db,chan,snapshot_now,flying,Con{session,without_id(refused,session)},True{},again)
+              retained = append_write_failure(append_failure(task_failures,"Failed task owed-cursor comparison",read_code,read_cause),"Failed task cursor diagnostic write",noted)
+              reported : List<String> <- failed_parent_report(db,session,startedSeq,retained)
+              fork_fresh(db,chan,snapshot_now,flying,Con{session,without_id(refused,session)},reported,again)
             case Done{value}:
               match String.eq(Tx.trim_nl(value),"1"):
-                case True{}: fork_fresh(db,chan,snapshot_now,flying,without_id(refused,session),True{},again)
-                case False{}: fork_fresh(db,chan,snapshot_now,flying,Con{session,without_id(refused,session)},True{},again)
+                case True{}: fork_fresh(db,chan,snapshot_now,flying,without_id(refused,session),task_failures,again)
+                case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
+                  reported : List<String> <- failed_parent_report(db,session,startedSeq,task_failures)
+                  fork_fresh(db,chan,snapshot_now,flying,Con{session,without_id(refused,session)},reported,again)
     case Done{unit}: do IO<Result<&1,&1,U32 & String,Unit>>:
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
         case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not inspect pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
-          again(True{},flying,refused)
-        case Done{snapshot_now}: fork_fresh(db,chan,snapshot_now,flying,refused,failed,again)
+          retained = append_write_failure(append_failure(failures,"Completed task pending-input snapshot",read_code,read_cause),"Completed task snapshot diagnostic write",noted)
+          again(retained,flying,refused)
+        case Done{snapshot_now}: fork_fresh(db,chan,snapshot_now,flying,refused,failures,again)
 
-def settled_task_failed(result: Result<&1,&1,U32 & String,Unit>) -> IO(Bool):
+def settled_task_failed(result: Result<&1,&1,U32 & String,Unit>) -> IO(List<String>):
   match result:
-    case Done{unit}: IO.pure(Bool,False{})
-    case Fail{(code,cause)}: do IO<Bool>:
+    case Done{unit}: IO.pure(List<String>,Nil{})
+    case Fail{(code,cause)}: do IO<List<String>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task settled during coordinator close: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-      IO.pure(Bool,True{})
+      IO.pure(List<String>,append_write_failure(append_failure(Nil{},"Serve task settled during coordinator close",code,cause),"Serve task close diagnostic write",logged))
 
-def relay_result_failed(result: Result<&1,&1,U32 & String,Event>) -> IO(Bool):
+def relay_result_failed(result: Result<&1,&1,U32 & String,Event>) -> IO(List<String>):
   match result:
-    case Done{event}: IO.pure(Bool,False{})
-    case Fail{(code,cause)}: do IO<Bool>:
+    case Done{event}: IO.pure(List<String>,Nil{})
+    case Fail{(code,cause)}: do IO<List<String>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve completion relay failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-      IO.pure(Bool,True{})
+      IO.pure(List<String>,append_write_failure(append_failure(Nil{},"Serve completion relay",code,cause),"Serve relay diagnostic write",logged))
 
-def settled_relay_failed(result: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Event>>) -> IO(Bool):
+def settled_relay_failed(result: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Event>>) -> IO(List<String>):
   match result:
-    case Fail{(code,cause)}: do IO<Bool>:
+    case Fail{(code,cause)}: do IO<List<String>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve relay join failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-      IO.pure(Bool,True{})
+      IO.pure(List<String>,append_write_failure(append_failure(Nil{},"Serve relay join",code,cause),"Serve relay join diagnostic write",logged))
     case Done{inner}: relay_result_failed(inner)
 
-def notice_event_failed(+cause: String, failed: Bool) -> IO(Bool):
-  match String.is_empty(cause):
-    case True{}: IO.pure(Bool,failed)
-    case False{}: do IO<Bool>:
-      logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Coordinator " ++ cause ++ "\n"))
-      IO.pure(Bool,True{})
+def append_all_failures(first: List<String>, second: List<String>) -> List<String>:
+  match first:
+    case Nil{}: second
+    case item <> rest: Con{item,append_all_failures(rest,second)}
 
-def join_flights(flying: List<Flight>, failed: Bool) -> IO(Bool):
+def notice_event_failed(+cause: String, failures: List<String>) -> IO(List<String>):
+  match String.is_empty(cause):
+    case True{}: IO.pure(List<String>,failures)
+    case False{}: do IO<List<String>>:
+      logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Coordinator " ++ cause ++ "\n"))
+      recorded = append_failure(failures,"Coordinator notice",1,cause)
+      IO.pure(List<String>,append_write_failure(recorded,"Coordinator notice diagnostic write",logged))
+
+def join_flights(flying: List<Flight>, failures: List<String>) -> IO(List<String>):
   match flying:
-    case Nil{}: IO.pure(Bool,failed)
-    case Flight{session,relay_task} <> rest: do IO<Bool>:
+    case Nil{}: IO.pure(List<String>,failures)
+    case Flight{session,relay_task} <> rest: do IO<List<String>>:
       joined : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Event>> <- Store.capture(Result<&1,&1,U32 & String,Event>,IO.join(Result<&1,&1,U32 & String,Event>,relay_task))
-      relay_failed : Bool <- settled_relay_failed(joined)
-      join_flights(rest,Bool.or(failed,relay_failed))
+      relay_failures : List<String> <- settled_relay_failed(joined)
+      join_flights(rest,append_all_failures(failures,relay_failures))
 
 @unsafe
-def drain_received(handle: U32, guard: U32, chan: Chan(Event), flying: List<Flight>, failed: Bool, received: Maybe<&1,Event>, again: List<Flight> -> Bool -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def drain_received(handle: U32, guard: U32, chan: Chan(Event), flying: List<Flight>, failures: List<String>, received: Maybe<&1,Event>, again: List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match flying:
-    case Nil{}: close_guarded(handle,guard,failed)
+    case Nil{}: close_guarded(handle,guard,failures)
     case current <> rest:
       match received:
         case None{}: do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The coordinator event channel closed before its owned tasks reported completion.\n"))
-          joined_failed : Bool <- join_flights(Con{current,rest},True{})
-          close_guarded(handle,guard,joined_failed)
+          closed_failures : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Chan.close(Event,chan))
+          notice_failures = append_write_failure(append_failure(failures,"Coordinator event channel closed before task completion",1,"The event channel closed before owned tasks reported completion."),"Coordinator drain diagnostic write",logged)
+          all_failures = append_write_failure(notice_failures,"Coordinator event channel close",closed_failures)
+          joined_failures : List<String> <- join_flights(Con{current,rest},all_failures)
+          close_guarded(handle,guard,joined_failures)
         case Some{event}:
           match event:
             case TaskDone{session,startedSeq,result}: do IO<Result<&1,&1,U32 & String,Unit>>:
-              task_failed : Bool <- settled_task_failed(result)
+              task_failures : List<String> <- settled_task_failed(result)
               match take_flight(Con{current,rest},session):
-                case (None{},remaining): again(remaining,True{})
+                case (None{},remaining): again(remaining,append_all_failures(failures,append_all_failures(task_failures,Con{"TaskDone arrived without an owned Flight relay for " ++ session,Nil{}})))
                 case (Some{relay_task},remaining): do IO<Result<&1,&1,U32 & String,Unit>>:
                   joined : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Event>> <- Store.capture(Result<&1,&1,U32 & String,Event>,IO.join(Result<&1,&1,U32 & String,Event>,relay_task))
-                  relay_failed : Bool <- settled_relay_failed(joined)
-                  again(remaining,Bool.or(Bool.or(failed,task_failed),relay_failed))
-            case Committed{}: again(Con{current,rest},failed)
+                  relay_failures : List<String> <- settled_relay_failed(joined)
+                  again(remaining,append_all_failures(failures,append_all_failures(task_failures,relay_failures)))
+            case Committed{}: again(Con{current,rest},failures)
             case Gap{cause}: do IO<Result<&1,&1,U32 & String,Unit>>:
-              notice_failed : Bool <- notice_event_failed(cause,failed)
-              again(Con{current,rest},notice_failed)
+              notice_failures : List<String> <- notice_event_failed(cause,failures)
+              again(Con{current,rest},notice_failures)
             case Closed{cause}: do IO<Result<&1,&1,U32 & String,Unit>>:
-              notice_failed : Bool <- notice_event_failed(cause,failed)
-              again(Con{current,rest},notice_failed)
+              notice_failures : List<String> <- notice_event_failed(cause,failures)
+              again(Con{current,rest},notice_failures)
 
 
 @unsafe
-def drain_flying(+handle: U32, +guard: U32, +chan: Chan(Event), flying: List<Flight>, failed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
+def drain_flying(+handle: U32, +guard: U32, +chan: Chan(Event), flying: List<Flight>, failures: List<String>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match flying:
-    case Nil{}: close_guarded(handle,guard,failed)
+    case Nil{}: close_guarded(handle,guard,failures)
     case current <> rest: do IO<Result<&1,&1,U32 & String,Unit>>:
       observed : Result<&1,&1,U32 & String,Maybe<&1,Event>> <- Store.capture(Maybe<&1,Event>,Chan.recv(Event,chan))
       match observed:
         case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The coordinator could not read its owned completion: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-          closed : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Chan.close(Event,chan))
-          joined_failed : Bool <- join_flights(Con{current,rest},True{})
-          close_guarded(handle,guard,joined_failed)
+          recorded = append_write_failure(append_failure(failures,"Coordinator completion read",code,cause),"Coordinator completion diagnostic write",logged)
+          closed_failures : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Chan.close(Event,chan))
+          recorded_close = append_write_failure(recorded,"Coordinator event channel close",closed_failures)
+          joined_failures : List<String> <- join_flights(Con{current,rest},recorded_close)
+          close_guarded(handle,guard,joined_failures)
         case Done{received}:
-          drain_received(handle,guard,chan,Con{current,rest},failed,received,flying_next => failed_next => drain_flying(handle,guard,chan,flying_next,failed_next))
+          drain_received(handle,guard,chan,Con{current,rest},failures,received,flying_next => failures_next => drain_flying(handle,guard,chan,flying_next,failures_next))
 
 # TaskDone releases the in-flight entry and replays pending input. A failed
-# session prints its actual cause. Input committed while that task was flying
-# is reconsidered from its sequence; the same attempted input awaits explicit
-# coordinator guidance. Committed and Gap replay the current snapshot.
+# task with a newer owed cursor replays the current snapshot. A failed task
+# with the same cursor retains the input and sends its failure to the recorded
+# parent for an ordinary continuation decision. Committed and Gap replay the
+# current snapshot.
 # Closed releases the coordinator role and closes its subscription.
 @unsafe
-def on_event(+db: String, handle: U32, guard: U32, +chan: Chan(Event), event: Event, failed: Bool, flying: List<Flight>, refused: List<String>, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def on_event(+db: String, handle: U32, guard: U32, +chan: Chan(Event), event: Event, failures: List<String>, flying: List<Flight>, refused: List<String>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match event:
     case TaskDone{+session, startedSeq, result}:
       match take_flight(flying,session):
         case (None{},remaining): do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve received a completion without an owned relay for " ++ session ++ ".\n"))
-          task_completed(db,handle,guard,chan,session,startedSeq,result,True{},remaining,refused,again)
+          missing = append_write_failure(append_failure(failures,"TaskDone without owned relay for " ++ session,1,"No Flight relay was retained."),"Missing relay diagnostic write",logged)
+          task_completed(db,handle,guard,chan,session,startedSeq,result,missing,remaining,refused,again)
         case (Some{relay_task},remaining): do IO<Result<&1,&1,U32 & String,Unit>>:
           joined : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Event>> <- Store.capture(Result<&1,&1,U32 & String,Event>,IO.join(Result<&1,&1,U32 & String,Event>,relay_task))
-          relay_failed : Bool <- settled_relay_failed(joined)
-          task_completed(db,handle,guard,chan,session,startedSeq,result,Bool.or(failed,relay_failed),remaining,refused,again)
+          relay_failures : List<String> <- settled_relay_failed(joined)
+          task_completed(db,handle,guard,chan,session,startedSeq,result,append_all_failures(failures,relay_failures),remaining,refused,again)
     case Committed{}: do IO<Result<&1,&1,U32 & String,Unit>>:
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
         case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve could not inspect committed input: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-          again(True{},flying,refused)
-        case Done{rows}: fork_fresh(db,chan,rows,flying,Nil{},failed,again)
+          recorded = append_write_failure(append_failure(failures,"Committed-input snapshot",code,cause),"Committed-input snapshot diagnostic write",logged)
+          again(recorded,flying,refused)
+        case Done{rows}: fork_fresh(db,chan,rows,flying,Nil{},failures,again)
     case Gap{cause}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      notice_failed : Bool <- notice_event_failed(cause,failed)
+      notice_failures : List<String> <- notice_event_failed(cause,failures)
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
         case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve could not inspect changed input: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-          again(True{},flying,refused)
-        case Done{rows}: fork_fresh(db,chan,rows,flying,Nil{},notice_failed,again)
+          recorded = append_write_failure(append_failure(notice_failures,"Changed-input snapshot",code,cause),"Changed-input snapshot diagnostic write",logged)
+          again(recorded,flying,refused)
+        case Done{rows}: fork_fresh(db,chan,rows,flying,Nil{},notice_failures,again)
     case Closed{cause}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      notice_failed : Bool <- notice_event_failed(cause,failed)
-      drain_flying(handle, guard, chan, flying, notice_failed)
+      notice_failures : List<String> <- notice_event_failed(cause,failures)
+      drain_flying(handle, guard, chan, flying, notice_failures)
 
-def dispatch_maybe(db: String, handle: U32, guard: U32, chan: Chan(Event), failed: Bool, flying: List<Flight>, refused: List<String>, event: Maybe<&1,Event>, again: Bool -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+def dispatch_maybe(db: String, handle: U32, guard: U32, chan: Chan(Event), failures: List<String>, flying: List<Flight>, refused: List<String>, event: Maybe<&1,Event>, again: List<String> -> List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match event:
     case None{}: do IO<Result<&1,&1,U32 & String,Unit>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The serve event channel closed; the serve exits.\n"))
-      drain_flying(handle, guard, chan, flying, True{})
-    case Some{ev}: on_event(db, handle, guard, chan, ev, failed, flying, refused, again)
+      recorded = append_write_failure(append_failure(failures,"Coordinator event channel",1,"The serve event channel closed; the serve exits."),"Event channel diagnostic write",logged)
+      drain_flying(handle, guard, chan, flying, recorded)
+    case Some{ev}: on_event(db, handle, guard, chan, ev, failures, flying, refused, again)
 
 # The main loop blocks only on the shared event channel. The drive itself is
 # the only self-recursive definition; every handler above is ordered before
 # its callers and the loop state travels as three separate values through one
 # affine continuation.
 @unsafe
-def drive(+db: String, +handle: U32, +guard: U32, +chan: Chan(Event), failed: Bool, flying: List<Flight>, refused: List<String>) -> IO(Result<&1,&1,U32 & String,Unit>):
+def drive(+db: String, +handle: U32, +guard: U32, +chan: Chan(Event), failures: List<String>, flying: List<Flight>, refused: List<String>) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     observed : Result<&1,&1,U32 & String,Maybe<&1,Event>> <- Store.capture(Maybe<&1,Event>,Chan.recv(Event,chan))
     match observed:
       case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
         logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The coordinator could not read an event: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
-        drain_flying(handle,guard,chan,flying,True{})
+        closed : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Chan.close(Event,chan))
+        recorded = append_write_failure(append_write_failure(append_failure(failures,"Coordinator event read",code,cause),"Coordinator event-read diagnostic write",logged),"Coordinator event channel close",closed)
+        drain_flying(handle,guard,chan,flying,recorded)
       case Done{event}:
-        dispatch_maybe(db, handle, guard, chan, failed, flying, refused, event, failed_next => flying_next => refused_next => drive(db, handle, guard, chan, failed_next, flying_next, refused_next))
+        dispatch_maybe(db, handle, guard, chan, failures, flying, refused, event, failures_next => flying_next => refused_next => drive(db, handle, guard, chan, failures_next, flying_next, refused_next))
 
 def arm(db: String, handle: U32, chan: Chan(Event)) -> IO(Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Event>)>):
   do IO<Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Event>)>>:
@@ -614,13 +656,13 @@ def close_owned(+handle: U32, guard: U32, chan: Chan(Event), waiter_task: Chan(R
     released_result : Result<&1,&1,U32 & String,Unit> <- close_effect_result("guard release",released)
     IO.pure(Result<&1,&1,U32 & String,Unit>,close_combine(settled,close_combine(interrupted_result,close_combine(channel_result,close_combine(waiter_result,close_combine(closed_result,released_result))))))
 
-def drive_new(+db: String, +handle: U32, +guard: U32, +chan: Chan(Event), failed: Bool, fresh: List<(String & String)> & List<(String & String)>) -> IO(Result<&1,&1,U32 & String,Unit>):
+def drive_new(+db: String, +handle: U32, +guard: U32, +chan: Chan(Event), failures: List<String>, fresh: List<(String & String)> & List<(String & String)>) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     armed : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Event>)> <- arm(db, handle, chan)
     match armed:
       case Fail{(code,cause)}: close_initial(handle,guard,code,"Coordinator notice waiter failed to start: " ++ cause)
       case Done{waiter_task}: do IO<Result<&1,&1,U32 & String,Unit>>:
-        driven : Result<&1,&1,U32 & String,Unit> <- fork_fresh(db, chan, fresh, Nil{}, Nil{}, failed, failed_next => flying_next => refused_next => drive(db, handle, guard, chan, failed_next, flying_next, refused_next))
+        driven : Result<&1,&1,U32 & String,Unit> <- fork_fresh(db, chan, fresh, Nil{}, Nil{}, failures, failures_next => flying_next => refused_next => drive(db, handle, guard, chan, failures_next, flying_next, refused_next))
         close_owned(handle,guard,chan,waiter_task,driven)
 
 def admitted(+db: String, guard: U32, subscribed: Result<&1,&1,U32 & String,U32 & String>) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -640,7 +682,7 @@ def admitted(+db: String, guard: U32, subscribed: Result<&1,&1,U32 & String,U32 
               fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
               match fresh:
                 case Fail{(code,cause)}: close_initial(handle,guard,code,"The initial coordinator snapshot failed: " ++ cause)
-                case Done{rows}: drive_new(db,handle,guard,chan,False{},rows)
+                case Done{rows}: drive_new(db,handle,guard,chan,Nil{},rows)
 
 def enter(+db: String, guarded: Result<&1,&1,U32 & String,U32>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match guarded:
