@@ -229,8 +229,14 @@ def blocked_owner_sql(+session: String) -> String:
 
 # An assignment remains open across native turns. Its worker explicitly asks
 # the recorded parent to confirm completion through ordinary messages.
+# A direct child task uses its request ID plus :task-input and stores the full
+# prompt in that self-authored task-assignment message.
 def task_assignment_sql(+session: String) -> String:
-  "(SELECT a.seq FROM messages a WHERE a.recipient=" ++ session ++ " AND ((a.sender<>a.recipient AND a.kind IN ('task','guidance','recovery')) OR a.kind='task-assignment') ORDER BY a.seq DESC LIMIT 1)"
+  "(SELECT a.seq FROM messages a JOIN sessions assigned_worker ON assigned_worker.id=a.recipient WHERE a.recipient=" ++ session
+  ++ " AND ((assigned_worker.parent IS NULL AND ((a.sender<>a.recipient AND a.kind IN ('task','guidance','recovery')) OR a.kind='task-assignment'))"
+  ++ " OR (assigned_worker.parent IS NOT NULL AND ((a.sender=assigned_worker.parent AND a.kind IN ('task','guidance','recovery','task-assignment'))"
+  ++ " OR (a.sender=a.recipient AND a.kind='task-assignment' AND substr(a.id,-11)=':task-input'))))"
+  ++ " ORDER BY a.seq DESC LIMIT 1)"
 
 def task_request_sql(+session: String) -> String:
   "(SELECT r.id FROM messages r WHERE r.sender=" ++ session ++ " AND r.recipient=(SELECT task_parent.parent FROM sessions task_parent WHERE task_parent.id=" ++ session ++ ") AND r.kind='completion-request' AND r.seq>coalesce(" ++ task_assignment_sql(session) ++ ",0) ORDER BY r.seq DESC LIMIT 1)"
