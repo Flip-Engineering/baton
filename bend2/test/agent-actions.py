@@ -152,9 +152,8 @@ class AgentActions(unittest.TestCase):
 
     def test_implicit_codex_native_requires_one_exact_session(self):
         native = 'fixture-codex-thread-714'
-        self.legacy('attach', 'context-codex', 'codex', native, self.endpoint)
-        self.legacy('role', 'context-codex', 'principal-conductor')
-        self.legacy('message', 'context-report', 'worker-a', 'context-codex',
+        self.legacy('attach', 'root', 'codex', native, self.endpoint)
+        self.legacy('message', 'context-report', 'worker-a', 'root',
                     'report', 'Retained Codex report.')
         env = {'BATON_DATABASE': str(self.db), 'CODEX_THREAD_ID': native}
         inbox = self.invoke('inbox', cwd=self.directory, environment=env)
@@ -180,13 +179,13 @@ class AgentActions(unittest.TestCase):
         self.assertTrue(unknown.stderr)
         self.assertEqual(self.stored_messages(), before)
 
-        self.legacy('attach', 'context-second', 'codex', native, self.endpoint)
+        self.legacy('attach', 'other-root', 'codex', native, self.endpoint)
         ambiguous = self.invoke('send', 'worker-a', '--kind', 'guidance', '--text',
                                 'Never admitted under ambiguous native.',
                                 cwd=self.directory, success=False, environment=env)
         self.assertTrue(ambiguous.stderr)
         self.assertEqual(self.stored_messages(), before)
-        self.assertEqual(self.invoke('as', 'context-codex', 'inbox',
+        self.assertEqual(self.invoke('as', 'root', 'inbox',
                                      cwd=self.directory, environment=env)[0]['id'],
                          'context-report')
 

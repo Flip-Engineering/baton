@@ -302,6 +302,10 @@ def cli(args: List<String>) -> IO(Unit):
     case "acknowledge" <> rest: AgentCommand.implicit(".",False{},AgentActions.parse(Con{"acknowledge",rest}))
     case "help" <> rest: AgentCommand.implicit(".",False{},AgentActions.parse(Con{"help",rest}))
     case "--project" <> path <> rest: normal_cli(Con{"--project",Con{path,rest}})
+    case db <> "inbox" <> Nil{}: AgentCommand.in_database(db,AgentActions.Inbox{})
+    case db <> "read" <> rest: AgentCommand.in_database(db,AgentActions.parse(Con{"read",rest}))
+    case db <> "send" <> rest: AgentCommand.in_database(db,AgentActions.parse(Con{"send",rest}))
+    case db <> "acknowledge" <> rest: AgentCommand.in_database(db,AgentActions.parse(Con{"acknowledge",rest}))
     case db <> "as" <> session <> rest: AgentCommand.database(db,session,rest)
     case flag <> database <> Nil{}: instance_owner_cli(database,flag)
     case flag <> db <> owner <> launch_query <> target_dir <> adapter_dir <> Nil{}:

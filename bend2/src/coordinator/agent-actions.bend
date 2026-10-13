@@ -113,8 +113,8 @@ def parse(args: List<String>) -> Action:
 
 def help(action: String) -> String:
   match action:
-    case "inbox": "inbox\nRead every pending message for SESSION with complete bodies. Reading preserves pending receipts.\n"
+    case "inbox": "inbox\nRead every pending message for the current agent with complete bodies. Reading preserves pending receipts.\n"
     case "read": "read ID...\nRead complete stored messages in argument order. Acknowledged messages remain readable. Each ID has its own result.\n"
     case "send": "send RECIPIENT --kind KIND (--text TEXT | --file PATH) [--id ID] [and RECIPIENT ...]\nEach clause supplies its own recipient, kind, body and optional ID. Omitted IDs are generated and returned. Explicit IDs retain existing exact-retry behavior. Each message reports admission, wake and receipt. PATH - reads stdin.\n"
-    case "acknowledge": "acknowledge ID... --receipt TEXT\nRecord handling separately for each message owned by SESSION. Return each stored receipt; the first receipt remains retained.\n"
+    case "acknowledge": "acknowledge ID... --receipt TEXT\nRecord handling separately for each message owned by the current agent. Return each stored receipt; the first receipt remains retained.\n"
     case other: "usage: baton ACTION ARGS\n       baton --project PATH ACTION ARGS\n       baton as SESSION ACTION ARGS\nActions: inbox, read ID..., send RECIPIENT --kind KIND (--text TEXT | --file PATH), acknowledge ID... --receipt TEXT.\nBaton reads the database and session from the agent launch context. Existing Codex conversations resolve their session through the registered project and native conversation ID. --project PATH selects another registered project; as SESSION selects an explicit actor. Read IDs retain the existing public read scope. Use baton help ACTION for action-specific help. Multiple reads, independent sends and acknowledgements fit one invocation and return an individual result for each item.\n"

@@ -138,12 +138,12 @@ def in_project(path: String, +session: String, action: A.Action) -> IO(Unit):
 
 def project(path: String, +session: String, args: List<String>) -> IO(Unit):
   Bool.pick(IO(Unit),String.is_empty(session),
-    execute("","",A.Invalid{"as requires SESSION; use baton2 as SESSION help."}),
+    execute("","",A.Invalid{"as requires SESSION; use baton as SESSION help."}),
     in_project(path,session,A.parse(args)))
 
 def database(db: String, +session: String, args: List<String>) -> IO(Unit):
   Bool.pick(IO(Unit),String.is_empty(session),
-    execute("","",A.Invalid{"as requires SESSION; use baton2 as SESSION help."}),
+    execute("","",A.Invalid{"as requires SESSION; use baton as SESSION help."}),
     execute(db,session,A.parse(args)))
 
 def help() -> String:
@@ -209,3 +209,11 @@ def as_context(path: String, +session: String, args: List<String>) -> IO(Unit):
   Bool.pick(IO(Unit),String.is_empty(session),
     execute("","",A.Invalid{"as requires SESSION; use baton help."}),
     as_action(path,session,A.parse(args)))
+
+def in_database(+db: String, action: A.Action) -> IO(Unit):
+  match action:
+    case A.Help{action}: execute("","",A.Help{action})
+    case A.Invalid{cause}: execute("","",A.Invalid{cause})
+    case valid: do IO<Unit>:
+      session : String <- implicit_session(db)
+      execute(db,session,valid)
