@@ -811,6 +811,7 @@ class Coordinator(unittest.TestCase):
     def test_inspection_replay_returns_first_report_after_attempt_facts_change(self):
         from receive import install_public_queue_codex
         install_public_queue_codex(self, self.temp.name)
+        self.operator()
         self.call('attach', 'root', 'codex', 'root-native', '')
         self.observe('changed-inspection', 'worker',
                      json.dumps({'type': 'result', 'result': 'Original inspected report.'}),
@@ -822,6 +823,11 @@ class Coordinator(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             db.execute("UPDATE turn_notification_attempts SET cause='Later retained host detail' "
                        "WHERE report_id='changed-inspection' AND route LIKE 'codex-inbox:%'")
+            db.execute("UPDATE messages SET recipient='worker' WHERE id=?", (first['id'],))
+        wrong_recipient = self.call('queue-transfer', 'changed-inspection', token, success=False)
+        self.assertIn('queue-transfer-refused', wrong_recipient.stderr)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE messages SET recipient='operator' WHERE id=?", (first['id'],))
         replay = self.call('queue-transfer', 'changed-inspection', token)
         self.assertEqual(replay['id'], first['id'])
         self.assertEqual(replay['body'], first['body'])

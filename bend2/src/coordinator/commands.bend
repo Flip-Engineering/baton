@@ -384,10 +384,10 @@ def report_recipient(+session: String) -> String:
 def queue_transfer_sql(+id: String, +token: String) -> String:
   +report_id = q(queue_transfer_id(token))
   +recipient = report_recipient("m.recipient")
-  +body = "json_object('type','codex-admission-inspection','selected'," ++ queue_attempt_row(queue_attempt_claim(),queue_attempt_selected_route()) ++ ")"
+  +body = "json_object('type','codex-admission-inspection','inspectionRecipient'," ++ recipient ++ ",'selected'," ++ queue_attempt_row(queue_attempt_claim(),queue_attempt_selected_route()) ++ ")"
   +source = "messages m JOIN sessions s ON s.id=m.recipient JOIN codex_inbox_wakes w ON w.session=m.recipient LEFT JOIN messages src ON w.token IS NOT NULL AND lower(hex(src.id))=substr(w.token,1,instr(w.token,':')-1)"
   +selected = "m.id=" ++ q(id) ++ " AND w.token=" ++ q(token) ++ " AND lower(hex(m.id))=substr(w.token,1,instr(w.token,':')-1) AND " ++ recipient ++ " IS NOT NULL AND EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route='codex-inbox:' || w.session || ':' || w.native || ':' || w.token AND a.stage IN ('endpoint-started','endpoint-returned','endpoint-refused'))"
-  +exact = "t.id=" ++ report_id ++ " AND t.sender=m.recipient AND t.kind='report' AND CASE WHEN json_valid(t.body) THEN json_extract(t.body,'$.type')='codex-admission-inspection' AND json_extract(t.body,'$.selected.message.id')=m.id AND json_extract(t.body,'$.selected.claim.token')=w.token ELSE 0 END"
+  +exact = "t.id=" ++ report_id ++ " AND t.sender=m.recipient AND t.kind='report' AND CASE WHEN json_valid(t.body) THEN json_extract(t.body,'$.type')='codex-admission-inspection' AND json_extract(t.body,'$.selected.message.id')=m.id AND json_extract(t.body,'$.selected.claim.token')=w.token AND t.recipient=coalesce(json_extract(t.body,'$.inspectionRecipient')," ++ recipient ++ ") ELSE 0 END"
   +current = "t.body=" ++ body
   "CREATE TABLE IF NOT EXISTS codex_inbox_wakes(session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),native TEXT NOT NULL,token TEXT NOT NULL,cause TEXT NOT NULL DEFAULT '');"
   ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ report_id ++ ",m.recipient," ++ recipient ++ ",'report'," ++ body ++ " FROM " ++ source ++ " WHERE " ++ selected ++ message_upsert()
