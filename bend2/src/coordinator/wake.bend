@@ -12,6 +12,7 @@ def admitted_message_id(command: C.Command) -> String:
   match command:
     case C.Message{id,sender,recipient,kind,body}: id
     case C.Report{id,sender,body}: id
+    case C.QueueTransfer{id,token}: C.queue_transfer_id(token)
     case C.Ask{id,player,body}: id
     case C.Observe{id,player,event,sealed}: id
     case other: ""

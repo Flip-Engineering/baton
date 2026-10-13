@@ -35,6 +35,7 @@ def naming_refused(+saved: String) -> Bool:
 
 def refused(+saved: String) -> Bool:
   Bool.or(naming_refused(saved),
+    Bool.or(Tx.starts_with(saved,"{\"error\":\"queue-transfer-refused\""),
     Bool.or(Tx.starts_with(saved,"{\"error\":\"turn-boundary-conflict\""),
     Bool.or(Tx.starts_with(saved,"{\"error\":\"task-continuation-retired\""),
     Bool.or(Tx.starts_with(saved,"{\"error\":\"player-assignment-conflict\""),
@@ -44,7 +45,7 @@ def refused(+saved: String) -> Bool:
             Bool.or(Tx.starts_with(saved,"{\"error\":\"finding-id-conflict\""),
               Bool.or(Tx.starts_with(saved,"{\"error\":\"knowledge-notice-conflict\""),
                 Bool.or(Tx.starts_with(saved,"{\"error\":\"promotion-id-conflict\""),
-                  Tx.starts_with(saved,"{\"error\":\"promotion-notice-conflict\"")))))))))))
+                  Tx.starts_with(saved,"{\"error\":\"promotion-notice-conflict\""))))))))))))
 
 # Change-publication contract for the coordinator queue. The projection
 # installer runs before the writer's own transaction begins; the committed
@@ -125,6 +126,11 @@ def commit(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, St
 
 def read(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
   match command:
+    case C.QueueAttempt{id}: do IO<Result<&1, &1, U32 & String, String>>:
+      installed : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='codex_inbox_wakes';")
+      match installed:
+        case Fail{error}: IO.pure(Result<&1, &1, U32 & String, String>,Fail{error})
+        case Done{row}: Bool.pick(IO(Result<&1, &1, U32 & String, String>),String.eq(row,"1\n"),DB.Sql.read(db,C.sql(C.QueueAttempt{id})),DB.Sql.read(db,C.sql(C.QueueAttemptAbsent{id})))
     case C.TurnBoundary{id}: do IO<Result<&1, &1, U32 & String, String>>:
       installed : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='turn_boundaries';")
       match installed:

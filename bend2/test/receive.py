@@ -949,7 +949,10 @@ class Receive(unittest.TestCase):
                     self.assertTrue(self.coord('session', name)['taskCompletion']['open'])
                     self.assertIsNotNone(self.coord('delivery', assignment)['receipt'])
                     first_report = self.coord('turns', name)[0]
-                    sealed_boundary = self.coord('turn-boundary', first_report['id'])['snapshot']
+                    first_boundary = self.coord('turn-boundary', first_report['id'])
+                    sealed_boundary = first_boundary['snapshot']
+                    self.assertEqual(first_boundary['body'], 'Intermediate work is retained.')
+                    self.assertNotEqual(first_boundary['event'].get('type'), 'observer-outcome')
                     self.assertEqual(sealed_boundary['taskCompletion']['assignmentId'], assignment)
                     self.assertEqual(sealed_boundary['recipient'], 'root')
                     self.assertEqual(sealed_boundary['native'], started['native'])
@@ -998,6 +1001,50 @@ class Receive(unittest.TestCase):
                                      ['Intermediate work is retained.', 'The coordinator confirmed this task.'])
                     self.assertIn(reports[0]['id'], [json.loads(line)['id'] for line in parent_records.read_text().splitlines()])
                     self.assertEqual(self.coord('delivery', name + '-confirmed')['receipt'], 'native-reviewed')
+
+    def test_direct_queued_guidance_starts_while_parent_report_endpoint_is_held(self):
+        entered = self.directory / 'held-parent-entered'
+        release = self.directory / 'release-held-parent'
+        handler = self.directory / 'held-parent-handler.py'
+        handler.write_text('#!' + sys.executable + '\n' +
+            'import json,pathlib,subprocess,sys,time\n' +
+            f'exe={str(EXE)!r}; db={str(self.db)!r}; entered=pathlib.Path({str(entered)!r}); '
+            f'release=pathlib.Path({str(release)!r})\n' +
+            'message=json.loads(subprocess.check_output([exe,db,"delivery",sys.argv[1]],text=True))\n' +
+            'assert message["kind"]=="report" and message["body"]=="First direct result."\n' +
+            'entered.write_text(message["id"])\n' +
+            'while not release.exists(): time.sleep(0.02)\n' +
+            'subprocess.run([exe,db,"ack",message["id"],"root","Parent accepted report."],'
+            'check=True,capture_output=True,text=True)\n')
+        handler.chmod(0o700)
+        self.coord('connect', 'root', 'native-root', json.dumps([str(handler)]))
+        self.player()
+        self.connect('parent')
+        task = self.directory / 'direct-held-parent-task.txt'
+        task.write_text('Continue the direct task.')
+        direct = self.spawn('turn', 'parent', 'direct-held-parent', self.fixture, 'parent', 'low',
+                            self.directory, task, self.directory / 'direct-held-parent.jsonl', '')
+        first, started = self.accept('parent')
+        self.coord('message', 'direct-held-guidance', 'root', 'parent', 'guidance',
+                   'Continue while the parent reviews the first report.')
+        try:
+            self.action(first, body='First direct result.', complete_task=False)
+            self.assertEqual(first.readline(), b'')
+            self.eventually(lambda: entered.exists(), 'the parent report endpoint was not entered')
+            self.assertIsNone(direct.poll(), 'the direct owner ended while parent delivery was held')
+            self.eventually(lambda: select.select([self.server], [], [], 0)[0],
+                            'queued worker guidance did not start while parent delivery was held')
+            second, continued = self.accept('parent')
+            self.assertEqual(continued['native'], started['native'])
+            self.assertIn('[id: direct-held-guidance]', continued['prompt'])
+            self.assertIsNone(self.coord('delivery', entered.read_text())['receipt'])
+        finally:
+            release.write_text('Parent may settle.\n')
+        self.action(second, body='Guidance was handled.', complete_task=False)
+        self.assertEqual(second.readline(), b'')
+        self.finish(direct)
+        self.shutdown_idle_database_owner('The queued direct continuation did not settle.')
+        self.assertIsNotNone(self.coord('delivery', entered.read_text())['receipt'])
 
     def test_turn_report_keeps_the_parent_record_when_notification_has_no_endpoint(self):
         self.coord('attach', 'root', 'muse', 'native-root', '')

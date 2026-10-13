@@ -52,7 +52,8 @@ enum { BP_SPAWN, BP_WRITE, BP_CLOSE, BP_READ, BP_READ_AWAKE, BP_WAIT, BP_SIGNAL,
        BP_INSTANCE_ATTACH_OWNED, BP_INSTANCE_SHUTDOWN, BP_INSTANCE_RETIRE,
        BP_INSTANCE_COMMIT, BP_INSTANCE_RESTORE, BP_INSTANCE_REPLAY,
        BP_INSTANCE_JOB, BP_RETAIN_WITH_FILE, BP_INSTANCE_ADMIT_WITH_FILE,
-       BP_INSTANCE_SUBSCRIBE, BP_INSTANCE_NOTICE, BP_INSTANCE_UNSUBSCRIBE,
+       BP_INSTANCE_SUBSCRIBE, BP_INSTANCE_NOTICE, BP_INSTANCE_INTERRUPT_NOTICE,
+       BP_INSTANCE_UNSUBSCRIBE,
        BP_INSTANCE_PUBLISH, BP_INSTANCE_STATE, BP_INSTANCE_PREPARE,
        BP_INSTANCE_PREPARE_WITH_FILE, BP_INSTANCE_START, BP_INSTANCE_CANCEL,
        BP_INSTANCE_OWNER_WITNESS, BP_INSTANCE_ENSURE_OWNER_WITNESS,
@@ -4143,6 +4144,15 @@ static void br_instance_notice_call(BatonProcessCall *call) {
   memcpy(call->text,text,(size_t)written+1);
   call->length=(size_t)written;
 }
+/* End reads on this subscription while the coordinator still owns its handle.
+   The coordinator joins its notice reader before it unsubscribes and frees the
+   retained connection. */
+static void br_instance_interrupt_notice_call(BatonProcessCall *call) {
+  BatonRetained *retained=call->child?call->child->retained:NULL;
+  if(!retained || retained->socket<0) {call->error=EBADF;return;}
+  if(shutdown(retained->socket,SHUT_RDWR)<0 && errno!=ENOTCONN)
+    call->error=errno;
+}
 /* Ends the subscription locally. The owner drops the connection when it reads
    the closed socket, so no request is needed and a dead owner costs nothing. */
 static void br_instance_unsubscribe_call(BatonProcessCall *call) {
@@ -4331,6 +4341,7 @@ static void baton_process_call(IoWork *w) {
   if(call->kind==BP_INSTANCE_ENSURE_OWNER_WITNESS) { br_instance_owner_witness(call,1);return; }
   if(call->kind==BP_INSTANCE_SUBSCRIBE) { br_instance_subscribe_call(call);return; }
   if(call->kind==BP_INSTANCE_NOTICE) { br_instance_notice_call(call);return; }
+  if(call->kind==BP_INSTANCE_INTERRUPT_NOTICE) { br_instance_interrupt_notice_call(call);return; }
   if(call->kind==BP_INSTANCE_UNSUBSCRIBE) { br_instance_unsubscribe_call(call);return; }
   if(call->kind==BP_INSTANCE_PUBLISH) { br_instance_publish_call(call);return; }
   if(call->kind==BP_RETAIN || call->kind==BP_ATTACH || call->kind==BP_ATTACH_OWNED || call->kind==BP_RECOVERY || call->kind==BP_KEEPER || call->kind==BP_CONTROL_WRITE || call->kind==BP_CONTROL_SIGNAL ||
@@ -4719,6 +4730,9 @@ BP_EFFECT(baton_instance_subscribe,CID_INSTANCE_SUBSCRIBE,BP_INSTANCE_SUBSCRIBE)
 #endif
 #ifdef CID_INSTANCE_NOTICE
 BP_EFFECT(baton_instance_notice,CID_INSTANCE_NOTICE,BP_INSTANCE_NOTICE)
+#endif
+#ifdef CID_INSTANCE_INTERRUPT_NOTICE
+BP_EFFECT(baton_instance_interrupt_notice,CID_INSTANCE_INTERRUPT_NOTICE,BP_INSTANCE_INTERRUPT_NOTICE)
 #endif
 #ifdef CID_INSTANCE_UNSUBSCRIBE
 BP_EFFECT(baton_instance_unsubscribe,CID_INSTANCE_UNSUBSCRIBE,BP_INSTANCE_UNSUBSCRIBE)

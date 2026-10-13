@@ -238,10 +238,21 @@ def m17_refused_conversation_restarts_the_attempt(db,session,id,log,stderr,curso
 # passing the undecorated attempt, breaks this proof.
 def observed_dispatch(+db: String, +session: String, +id: String, +log: String, cursor: String, +native: String, cwd: String, +attempt: String, handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    exited : Unit <- Turn.record_exit(db,session,id,log,attempt,attempt ++ "/native.stderr",outcome)
-    closed : Bool <- Stop.stopped(db,session)
-    gone : Bool <- Turn.refusal(attempt ++ "/native.stderr", Bool.not(String.is_empty(native)), outcome)
-    Receive.complete_or_restart(db,session,id,log,attempt ++ "/native.stderr",cursor,native,cwd,handle,lock,outcome,deliveries,again,Bool.and(gone,Bool.not(closed)),superseded)
+    exited : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.record_exit(db,session,id,log,attempt,attempt ++ "/native.stderr",outcome))
+    closed : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Stop.stopped(db,session))
+    gone : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Turn.refusal(attempt ++ "/native.stderr",Bool.not(String.is_empty(native)),outcome))
+    match closed:
+      case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        settled : Result<&1,&1,U32 & String,Unit> <- Receive.completed(db,session,id,log,attempt ++ "/native.stderr",cursor,handle,lock,outcome,deliveries,again,True{})
+        IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,Turn.combine(Fail{error},settled)))
+      case Done{stopped}:
+        match gone:
+          case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
+            settled : Result<&1,&1,U32 & String,Unit> <- Receive.completed(db,session,id,log,attempt ++ "/native.stderr",cursor,handle,lock,outcome,deliveries,again,True{})
+            IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,Turn.combine(Fail{error},settled)))
+          case Done{refused}: do IO<Result<&1,&1,U32 & String,Unit>>:
+            settled : Result<&1,&1,U32 & String,Unit> <- Receive.complete_or_restart(db,session,id,log,attempt ++ "/native.stderr",cursor,native,cwd,handle,lock,outcome,deliveries,again,Bool.and(refused,Bool.not(stopped)),superseded)
+            IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(exited,settled))
 
 law m17_the_observed_dispatch_is_the_refusal_it_read:
   for +db: String
@@ -270,18 +281,18 @@ def m17_the_observed_dispatch_is_the_refusal_it_read(db,session,id,log,cursor,na
 # breaks this proof.
 def restart_records_before_releasing_and_waking(+db: String, +session: String, +id: String, +cursor: String, native: String, cwd: String, +handle: U32, lock: Maybe<U32>, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    recorded : String <- IO.try(String,DB.Sql.query(db,"SELECT EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":recovery-input") ++ ");"))
-    saved : Unit <- Receive.record_recovery(db,session,id,native,cwd,String.eq(recorded,"1\n"))
-    observer_released : Unit <- Receive.release_observer(lock)
-    native_released : Unit <- IO.try(Unit,P.ProcessChild.release(handle))
-    delivery_task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,Delivery.deliver(db,id ++ ":recovery","1",""))
-    next : Result<&1,&1,U32 & String,Unit> <- again(Unit{})
-    woken : Result<&1,&1,U32 & String,Unit> <- Receive.wake_due(db,session,cursor,launch => Receive.wake_launch(db,launch))
-    delivered : Result<&1,&1,U32 & String,String> <- IO.join(Result<&1,&1,U32 & String,String>,delivery_task)
-    questions : Result<&1,&1,U32 & String,Unit> <- NativeRequests.settle(deliveries)
-    acknowledged : Unit <- IO.try(Unit,P.ProcessChild.acknowledge(handle))
-    retired : Unit <- IO.try(Unit,Custody.Instance.retire(handle))
-    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Delivery.wake_result(delivered),Turn.combine(questions,Turn.combine(next,woken))))
+    +recorded : Result<&1,&1,U32 & String,String> <- Store.capture(String,IO.try(String,DB.Sql.query(db,"SELECT EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":recovery-input") ++ ");")))
+    +saved : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Receive.record_recovery(db,session,id,native,cwd,Receive.recovery_recorded(recorded)))
+    observer_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Receive.release_observer(lock))
+    native_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,P.ProcessChild.release(handle)))
+    delivery_task : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,String>),IO.fork(Result<&1,&1,U32 & String,String>,Store.capture(String,IO.try(String,Receive.recovery_delivery(db,id,saved)))))
+    next : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,Receive.recovery_continue(saved,again)))
+    woken : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,Receive.recovery_wake(db,session,cursor,saved)))
+    delivered : Result<&1,&1,U32 & String,String> <- Receive.join_string_fork(delivery_task)
+    questions : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,NativeRequests.settle(deliveries)))
+    +acknowledged : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.acknowledge(handle)
+    retired : Result<&1,&1,U32 & String,Unit> <- Receive.recovery_retire(handle,acknowledged)
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Receive.recovery_read_result(recorded),Turn.combine(saved,Turn.combine(observer_released,Turn.combine(native_released,Turn.combine(Delivery.wake_result(delivered),Turn.combine(questions,Turn.combine(next,Turn.combine(woken,Turn.combine(acknowledged,retired)))))))))
 
 law m17_restart_records_before_releasing_and_waking:
   for +db: String
@@ -359,8 +370,8 @@ def m17_recovery_input_is_one_guarded_transaction(db,session,id,native,note):
 
 # M-8: one owner resolves the durable attempt before admitting another native.
 law acquired_native_owner_resolves_recorded_attempt:
-  for db: String
-  for session: String
+  for +db: String
+  for +session: String
   for cmd: String
   for model: String
   for effort: String
@@ -368,17 +379,21 @@ law acquired_native_owner_resolves_recorded_attempt:
   for log: String
   for lock: U32
   for again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)
-  {Receive.acquired(db,session,cmd,model,effort,cwd,log,Some{lock},again) == Receive.acquired_recorded(db,session,cmd,model,effort,cwd,log,lock,again) : IO(Result<&1,&1,U32 & String,Unit>)}
+  {Receive.acquired(db,session,cmd,model,effort,cwd,log,Some{lock},again) == (do IO<Result<&1,&1,U32 & String,Unit>>:
+    ensured : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Store.ensure_before_begin(db))
+    match ensured:
+      case Fail{error}: Receive.prelaunch_refused(lock,error)
+      case Done{unit}: Receive.acquired_recorded(db,session,cmd,model,effort,cwd,log,lock,again)) : IO(Result<&1,&1,U32 & String,Unit>)}
 
 def acquired_native_owner_resolves_recorded_attempt(db,session,cmd,model,effort,cwd,log,lock,again):
   {==}
 
 def recorded_attempt_before_pending(+db: String, +session: String, cmd: String, model: String, effort: String, cwd: String, log: String, +lock: U32, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    +directory : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='retained'),'');"))
-    +attempt : String <- IO.pure(String,Tx.trim_nl(directory))
-    recovery : Maybe<String> <- IO.try(Maybe<String>,P.ProcessChild.recovery_argv(attempt))
-    Receive.acquired_attempt(db,session,cmd,model,effort,cwd,log,lock,attempt,recovery,again)
+    prepared : Result<&1,&1,U32 & String,String & Maybe<String>> <- Store.capture(String & Maybe<String>,Receive.recorded_preflight(db,session))
+    match prepared:
+      case Fail{error}: Receive.prelaunch_refused(lock,error)
+      case Done{(attempt,recovery)}: Receive.acquired_attempt(db,session,cmd,model,effort,cwd,log,lock,attempt,recovery,again)
 
 law native_admission_reads_current_attempt_before_pending_input:
   for +db: String
@@ -414,18 +429,17 @@ def surviving_attempt_recovery_preserves_its_guard(db,session,cmd,model,effort,c
 
 def completion_prepares_before_owner_release(+db: String, +session: String, +id: String, +log: String, stderr: String, +cursor: String, +handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), +superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    failed : Bool <- Receive.outcome_failed(db,outcome)
-    transient : Bool <- Receive.transient_provider_error(db,outcome)
+    +failed_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Receive.outcome_failed(db,outcome))
+    +failed : Bool <- IO.pure(Bool,Receive.observed_bool(failed_read,True{}))
+    +transient_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Receive.transient_provider_error(db,outcome))
+    +transient : Bool <- IO.pure(Bool,Receive.observed_bool(transient_read,False{}))
     +pending_cursor : String <- IO.pure(String,Bool.pick(String,Bool.and(failed,Bool.not(Bool.and(transient,Receive.observation_clear(outcome)))),cursor,"0"))
-    prepared : Unit <- Turn.prepare(db,session,id,log,stderr,outcome)
-    observer_released : Unit <- Receive.release_observer(lock)
-    native_released : Unit <- IO.try(Unit,P.ProcessChild.release(handle))
-    finished : Result<&1,&1,U32 & String,Unit> <- Receive.finish_pending(db,session,id,log,pending_cursor,outcome,deliveries,again,u => Receive.ack_then_retire(handle),superseded)
-    match superseded:
-      case True{}: IO.pure(Result<&1,&1,U32 & String,Unit>,finished)
-      case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-        woken : Result<&1,&1,U32 & String,Unit> <- Receive.wake_due(db,session,pending_cursor,target => Receive.wake_launch(db,target))
-        IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(finished,woken))
+    prepared : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Turn.prepare(db,session,id,log,stderr,outcome))
+    observer_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Receive.release_observer(lock))
+    native_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,P.ProcessChild.release(handle)))
+    finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,Receive.finish_pending(db,session,id,log,pending_cursor,outcome,deliveries,again,u => Receive.ack_then_retire(handle),superseded)))
+    woken : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,Receive.wake_if_kept(db,session,pending_cursor,superseded,Turn.combine(prepared,Turn.combine(observer_released,Turn.combine(native_released,finished))))))
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Receive.observed_bool_result(failed_read),Turn.combine(Receive.observed_bool_result(transient_read),woken)))
 
 law native_completion_is_committed_before_owner_release:
   for +db: String
@@ -579,9 +593,9 @@ def retained_observation_uses_the_reconciled_input_cursor(db,session,id,log,curs
 
 def guarded_attempt_observation(+db: String, +session: String, +id: String, cursor: String, cmd: String, model: String, effort: String, +cwd: String, +log: String, harness: String, +directory: String, native: String, +handle: U32, lock: Maybe<U32>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), adopted: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    reconciled : Unit <- Stop.observing(db,session,id,directory)
+    reconciled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Stop.observing(db,session,id,directory))
     observation : Turn.Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- Turn.retained_output(db,session,id,log,harness,directory,handle,"unknown")
-    Receive.completed_observation(db,session,id,log,cursor,native,cwd,directory,handle,lock,observation,again,adopted,cmd)
+    Receive.completed_observation(db,session,id,log,cursor,native,cwd,directory,handle,lock,Turn.with_start_record(reconciled,observation),again,adopted,cmd)
 
 law guarded_observation_preserves_its_adopted_origin:
   for +db: String

@@ -398,6 +398,7 @@ class Coordinator(unittest.TestCase):
             db.execute('INSERT INTO turn_outcomes VALUES (?,?,?,?,?,?,?,?,?)',
                        (41, 'migration-report', 'worker', 'attempt#handle:2', 'exit 7',
                         'Original provider failure.', 1, 'original-output', 'original-stderr'))
+            db.execute('DELETE FROM coordinator_upgrade WHERE version=3')
             db.execute('DROP TABLE turn_notification_attempts')
             db.execute('CREATE TABLE turn_notification_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, '
                        'report_id TEXT NOT NULL REFERENCES messages(id), recipient TEXT NOT NULL, '
@@ -419,9 +420,16 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(attempt, (23, 'migration-report', 'root', 'endpoint-refused', 7,
                                    'Original endpoint failure.', '', '', ''))
         self.assertIn(2, versions)
+        self.assertIn(3, versions)
+        with sqlite3.connect(self.db) as db:
+            db.execute('INSERT INTO turn_outcomes(report_id,player,invocation,invocation_cause,'
+                       'status,error,incomplete,output,stderr) VALUES (?,?,?,?,?,?,?,?,?)',
+                       ('migration-report', 'worker', 'attempt#handle:2', '', 'exit 7',
+                        'Later complete physical observation.', 0, 'later-output', 'later-stderr'))
         boundary = self.call('turn-boundary', 'migration-report')
         self.assertEqual(boundary['outcomes'][0]['invocation'], 'attempt#handle:2')
         self.assertEqual(boundary['outcomes'][0]['invocationQualification'], 'unavailable')
+        self.assertEqual(boundary['outcomes'][1]['error'], 'Later complete physical observation.')
         self.assertEqual(boundary['notificationAttempts'][0]['cause'], 'Original endpoint failure.')
 
     def test_public_terminal_refuses_another_players_retained_direct_request(self):
@@ -735,10 +743,94 @@ class Coordinator(unittest.TestCase):
                      if (row['route'] or '').startswith('codex-inbox:')]
         self.assertEqual(attempted[-1]['stage'], 'endpoint-started')
         self.assertIsNone(boundary['receipt'])
+        inspected = self.call('queue-attempt', 'uncertain-codex-report')
+        self.assertEqual(inspected['message']['body'], 'A retained result with uncertain admission.')
+        self.assertEqual(inspected['claim']['sourceMessage'], 'uncertain-codex-report')
+        self.assertEqual(inspected['claim']['native'], 'root-native')
+        self.assertEqual(inspected['attempts'][-1]['stage'], 'endpoint-started')
+        self.assertEqual(inspected['attempts'][-1]['route'], attempted[-1]['route'])
         refused = self.call('notify-turn', 'uncertain-codex-report', success=False)
         self.assertIn('fixture-attempt-update-refused', refused.stderr + refused.stdout)
         self.assertEqual(len([line for line in calls.read_text().splitlines() if line]), 1)
         self.assertEqual(self.call('turn-boundary', 'uncertain-codex-report')['event'], boundary['event'])
+
+        # Simulate a route change after the host effect while the old attempt remains uncertain.
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE sessions SET native='replacement-native' WHERE id='root'")
+        changed = self.call('notify-turn', 'uncertain-codex-report', success=False)
+        self.assertIn('retains wake claim', changed.stderr + changed.stdout)
+        selected = self.call('queue-attempt', 'uncertain-codex-report')
+        self.assertEqual(selected['claim']['native'], 'root-native')
+        self.assertEqual(selected['claim']['token'], inspected['claim']['token'])
+        self.assertTrue(any(row['route'] == attempted[-1]['route'] and
+                            row['stage'] == 'endpoint-started'
+                            for row in selected['attempts']))
+        self.assertIsNone(self.call('delivery', 'uncertain-codex-report')['receipt'])
+        self.assertEqual(len([line for line in calls.read_text().splitlines() if line]), 1)
+
+        no_owner = self.call('queue-transfer', 'uncertain-codex-report',
+                             inspected['claim']['token'], success=False)
+        self.assertIn('queue-transfer-refused', no_owner.stderr)
+        self.operator()
+        transferred = self.call('queue-transfer', 'uncertain-codex-report',
+                                inspected['claim']['token'])
+        self.assertEqual((transferred['sender'], transferred['recipient'], transferred['kind']),
+                         ('root', 'operator', 'report'))
+        inspection = json.loads(transferred['body'])
+        self.assertEqual(inspection['type'], 'codex-admission-inspection')
+        self.assertEqual(inspection['selected']['message']['body'],
+                         'A retained result with uncertain admission.')
+        self.assertEqual(inspection['selected']['claim']['native'], 'root-native')
+        self.assertEqual(inspection['selected']['claim']['token'], inspected['claim']['token'])
+        self.assertEqual(self.call('inbox', 'operator')[0]['id'], transferred['id'])
+        self.assertEqual(self.call('queue-transfer', 'uncertain-codex-report',
+                                   inspected['claim']['token'])['id'], transferred['id'])
+        self.call('ack', transferred['id'], 'operator', 'Inspection received; host effect is unresolved.')
+        self.assertEqual(self.call('delivery', transferred['id'])['receipt'],
+                         'Inspection received; host effect is unresolved.')
+        refused_transfer = self.call('queue-transfer', 'uncertain-codex-report',
+                                     'different-token', success=False)
+        self.assertIn('queue-transfer-refused', refused_transfer.stderr)
+        self.assertIsNone(self.call('delivery', 'uncertain-codex-report')['receipt'])
+        self.assertEqual(len([line for line in calls.read_text().splitlines() if line]), 1)
+
+    def test_one_codex_admission_covers_later_messages_in_the_same_unhandled_inbox(self):
+        from receive import install_public_queue_codex
+        calls = install_public_queue_codex(self, self.temp.name)
+        self.call('attach', 'root', 'codex', 'root-native', '')
+        self.observe('first-inbox-report', 'worker',
+                     json.dumps({'type': 'result', 'result': 'First complete report.'}))
+        first = self.call('turn-boundary', 'first-inbox-report')
+        self.assertIsNone(first['receipt'])
+        self.assertEqual(len([line for line in calls.read_text().splitlines() if line]), 1)
+        self.observe('second-inbox-report', 'worker',
+                     json.dumps({'type': 'result', 'result': 'Second complete report.'}))
+        second = self.call('turn-boundary', 'second-inbox-report')
+        self.assertIsNone(second['receipt'])
+        self.assertEqual(len([line for line in calls.read_text().splitlines() if line]), 1)
+        inspected = self.call('queue-attempt', 'second-inbox-report')
+        self.assertEqual(inspected['message']['body'], 'Second complete report.')
+        self.assertEqual(inspected['claim']['sourceMessage'], 'first-inbox-report')
+        self.assertEqual(inspected['claim']['sourceBody'], 'First complete report.')
+        self.assertEqual(len([row for row in inspected['attempts']
+                              if row['stage'] == 'endpoint-returned']), 1)
+        self.call('ack', 'first-inbox-report', 'root', 'First report reviewed.')
+        remaining = self.call('queue-attempt', 'second-inbox-report')
+        self.assertEqual(remaining['claim']['sourceMessage'], 'first-inbox-report')
+        self.assertIsNone(remaining['message']['receipt'])
+        self.assertEqual(len([row for row in remaining['attempts']
+                              if row['stage'] == 'endpoint-returned']), 1)
+        self.assertEqual(self.call('delivery', 'first-inbox-report')['body'], 'First complete report.')
+        self.assertEqual(self.call('delivery', 'second-inbox-report')['body'], 'Second complete report.')
+
+    def test_queue_attempt_read_preserves_a_message_before_any_codex_claim(self):
+        text = 'Original owed input with Unicode λ🙂.\n' * 20
+        self.call('message', 'unclaimed-input', 'root', 'worker', 'task', text)
+        inspected = self.call('queue-attempt', 'unclaimed-input')
+        self.assertEqual(inspected['message']['body'], text)
+        self.assertEqual(inspected['claim']['status'], 'unrecorded')
+        self.assertEqual(inspected['attempts'], [])
+        self.assertIsNone(self.call('delivery', 'unclaimed-input')['receipt'])
 
     def test_occupied_stopped_handoff_id_cannot_suppress_the_original_report(self):
         self.operator()

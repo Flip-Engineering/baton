@@ -19,6 +19,9 @@ import ../git/text.bend as Tx
 import ../host/text.bend as Text
 import ../context/request.bend as Req
 
+type SelectedReceive is Type:
+  SelectedReceive{id: String, native: String, route: String, thinking: String, workspace: String, attempt: String, harness: String, storage: String, prompt: String, recovery: String, allowed: Bool}
+
 def field(+db: String, session: String, name: String, +supplied: String) -> IO(String):
   do IO<String>:
     value : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN " ++ C.q(supplied) ++ "<>'' THEN " ++ C.q(supplied) ++ " ELSE " ++ name ++ " END FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
@@ -414,6 +417,25 @@ def finish_pending_result(finished: Result<&1,&1,U32 & String,Unit>, questions: 
     case Fail{error}: finish_pending_known(finished,questions,ack,failed,superseded,outcome,transient,owed,False{},Fail{error})
     case Done{unit}: finish_pending_known(finished,questions,ack,failed,superseded,outcome,transient,owed,True{},Done{unit})
 
+def join_unit_fork(start: Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Unit>)>) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match start:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
+    case Done{task}: do IO<Result<&1,&1,U32 & String,Unit>>:
+      joined : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>> <- Store.capture(Result<&1,&1,U32 & String,Unit>,IO.join(Result<&1,&1,U32 & String,Unit>,task))
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.prompt_sent(joined))
+
+def joined_string(result: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>>) -> Result<&1,&1,U32 & String,String>:
+  match result:
+    case Fail{error}: Fail{error}
+    case Done{settled}: settled
+
+def join_string_fork(start: Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>) -> IO(Result<&1,&1,U32 & String,String>):
+  match start:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
+    case Done{task}: do IO<Result<&1,&1,U32 & String,String>>:
+      joined : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,IO.join(Result<&1,&1,U32 & String,String>,task))
+      IO.pure(Result<&1,&1,U32 & String,String>,joined_string(joined))
+
 # The exit-status synthesis suppresses only the provider failure a complete observation
 # superseded, or a classified complete provider failure whose owed continuation succeeded;
 # every other Result below keeps its own combination, and an attempt whose
@@ -424,13 +446,13 @@ def finish_pending(+db: String, +session: String, id: String, log: String, +curs
     +failed : Bool <- IO.pure(Bool,observed_bool(failed_read,True{}))
     +owed_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,wake_owed(db,session,cursor))
     +owed : Bool <- IO.pure(Bool,observed_bool(owed_read,False{}))
-    delivery_task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,Turn.finish(db,session,id,log,outcome))))
-    continued_task : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),superseded,IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),continue_pending(db,session,cursor,again)))))
-    finished : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,IO.join(Result<&1,&1,U32 & String,Unit>,delivery_task)))
+    delivery_task : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Unit>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Unit>),IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,Turn.finish(db,session,id,log,outcome)))))
+    continued_task : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Unit>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Unit>),IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),superseded,IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),continue_pending(db,session,cursor,again))))))
+    finished : Result<&1,&1,U32 & String,Unit> <- join_unit_fork(delivery_task)
     questions : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,NativeRequests.settle(deliveries)))
     +stopped : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Stop.stopped(db,session))
     ack : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,acknowledge_if_observed(stopped_ack_incomplete(stopped,outcome),acknowledge)))
-    next : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,IO.join(Result<&1,&1,U32 & String,Unit>,continued_task)))
+    next : Result<&1,&1,U32 & String,Unit> <- join_unit_fork(continued_task)
     +transient_read : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,transient_provider_error(db,outcome))
     +transient : Bool <- IO.pure(Bool,observed_bool(transient_read,False{}))
     settled : Result<&1,&1,U32 & String,Unit> <- finish_pending_result(finished,questions,ack,failed,superseded,outcome,transient,owed,next)
@@ -527,11 +549,11 @@ def restart_pending(+db: String, +session: String, +id: String, +cursor: String,
     +recorded : Result<&1,&1,U32 & String,String> <- Store.capture(String,IO.try(String,DB.Sql.query(db,"SELECT EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":recovery-input") ++ ");")))
     +saved : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,record_recovery(db,session,id,native,cwd,recovery_recorded(recorded)))
     observer_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,release_observer(lock))
-    native_released : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.release(handle)
-    delivery_task : Chan(Result<&1,&1,U32 & String,String>) <- IO.fork(Result<&1,&1,U32 & String,String>,Store.capture(String,IO.try(String,recovery_delivery(db,id,saved))))
+    native_released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,P.ProcessChild.release(handle)))
+    delivery_task : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,String>),IO.fork(Result<&1,&1,U32 & String,String>,Store.capture(String,IO.try(String,recovery_delivery(db,id,saved)))))
     next : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,recovery_continue(saved,again)))
     woken : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,recovery_wake(db,session,cursor,saved)))
-    delivered : Result<&1,&1,U32 & String,String> <- Store.capture(String,IO.try(String,IO.join(Result<&1,&1,U32 & String,String>,delivery_task)))
+    delivered : Result<&1,&1,U32 & String,String> <- join_string_fork(delivery_task)
     questions : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,NativeRequests.settle(deliveries)))
     +acknowledged : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.acknowledge(handle)
     retired : Result<&1,&1,U32 & String,Unit> <- recovery_retire(handle,acknowledged)
@@ -661,8 +683,10 @@ def advanced_completed(db: String, session: String, id: String, attempt: String,
 def completed_profile(+db: String, +session: String, +id: String, log: String, cursor: String, native: String, cwd: String, +attempt: String, handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), adopted: Bool, superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match superseded:
     case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      proceed : Bool <- transient_precheck(db,session,outcome)
-      completed_transient(db,session,id,log,cursor,native,cwd,attempt,handle,lock,outcome,deliveries,again,adopted,proceed)
+      proceed : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,transient_precheck(db,session,outcome))
+      match proceed:
+        case Fail{cause}: completed_transient(db,session,id,log,cursor,native,cwd,attempt,handle,lock,Turn.with_direct_read_error(outcome,"Provider classification",cause),deliveries,again,adopted,False{})
+        case Done{selected}: completed_transient(db,session,id,log,cursor,native,cwd,attempt,handle,lock,outcome,deliveries,again,adopted,selected)
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
       observed : Result<&1,&1,U32 & String,Unit> <- observed_output(db,session,id,log,cursor,native,cwd,attempt,handle,lock,(outcome,deliveries),u => IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),adopted,True{})
       advanced_completed(db,session,id,attempt,again,observed)
@@ -729,9 +753,14 @@ def completed_routed(+db: String, +session: String, +id: String, +log: String, c
 def completed_observation(+db: String, +session: String, +id: String, log: String, cursor: String, +native: String, +cwd: String, +attempt: String, handle: U32, lock: Maybe<U32>, observation: Turn.Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), adopted: Bool, cmd: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   (+outcome,deliveries)=observation
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    +superseded : Bool <- Subs.profile_handoff(db,session,id,terminal_event(outcome),native,cmd,cwd)
-    routed : Bool <- route_decided(db,session,id,outcome,superseded)
-    completed_routed(db,session,id,log,cursor,native,cwd,attempt,handle,lock,outcome,deliveries,again,adopted,superseded,routed)
+    advanced : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,Subs.profile_handoff(db,session,id,terminal_event(outcome),native,cmd,cwd))
+    match advanced:
+      case Fail{cause}: completed_routed(db,session,id,log,cursor,native,cwd,attempt,handle,lock,Turn.with_direct_read_error(outcome,"Profile handoff",cause),deliveries,again,adopted,False{},False{})
+      case Done{superseded}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        decision : Result<&1,&1,U32 & String,Bool> <- Store.capture(Bool,route_decided(db,session,id,outcome,superseded))
+        match decision:
+          case Fail{cause}: completed_routed(db,session,id,log,cursor,native,cwd,attempt,handle,lock,Turn.with_direct_read_error(outcome,"Route decision",cause),deliveries,again,adopted,superseded,False{})
+          case Done{routed}: completed_routed(db,session,id,log,cursor,native,cwd,attempt,handle,lock,outcome,deliveries,again,adopted,superseded,routed)
 
 def started(+db: String, +session: String, +id: String, +log: String, cursor: String, native: String, cwd: String, +attempt: String, harness: String, level: String, lock: U32, start: P.RetainedStart, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), cmd: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   match start:
@@ -751,63 +780,94 @@ def started(+db: String, +session: String, +id: String, +log: String, cursor: St
 # native process exists: the claim names the head unacknowledged message as
 # owner and fences the generation past any stale row, so a driver that dies
 # before launch never suppresses the next wake.
+def admitted_prelaunch(+db: String, +session: String) -> IO(String):
+  do IO<String>:
+    head : String <- wake_found(db,session,"0")
+    owned : Unit <- Store.claim(db,session,head)
+    +policy : Logs.Policy <- Logs.policy(db,session)
+    IO.pure(String,Turn.policy_level(policy))
+
 def start_admitted(+db: String, +session: String, +id: String, +cmd: String, route: String, thinking: String, +workspace: String, +log: String, +lock: U32, cursor: String, +native: String, +attempt: String, +harness: String, storage: String, prompt: String, recovery: String, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), allowed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match allowed:
     case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
-      IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(2,"Session is terminally stopped; queued input will not execute. Read its session and retained inbox.")})
+      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{(2,"Session is terminally stopped; queued input will not execute. Read its session and retained inbox.")},released))
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      head : String <- wake_found(db,session,"0")
-      owned : Unit <- Store.claim(db,session,head)
-      +policy : Logs.Policy <- Logs.policy(db,session)
-      +level : String <- IO.pure(String,Turn.policy_level(policy))
-      start : P.RetainedStart <- IO.try(P.RetainedStart,Turn.retained(db,session,attempt,cmd,route,thinking,workspace,native,harness,storage,prompt,lock,recovery,level))
-      started(db,session,id,log,cursor,native,workspace,attempt,harness,level,lock,start,again,cmd)
+      prepared : Result<&1,&1,U32 & String,String> <- Store.capture(String,admitted_prelaunch(db,session))
+      match prepared:
+        case Fail{error}: started(db,session,id,log,cursor,native,workspace,attempt,harness,"unknown",lock,P.Unstarted{"Receive prelaunch failed: " ++ error_text(error)},again,cmd)
+        case Done{level}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          admitted : Result<&1,&1,U32 & String,P.RetainedStart> <- Turn.retained(db,session,attempt,cmd,route,thinking,workspace,native,harness,storage,prompt,lock,recovery,level)
+          match admitted:
+            case Fail{error}: started(db,session,id,log,cursor,native,workspace,attempt,harness,level,lock,P.Unstarted{"Receive native admission failed: " ++ error_text(error)},again,cmd)
+            case Done{start}: started(db,session,id,log,cursor,native,workspace,attempt,harness,level,lock,start,again,cmd)
+
+def prelaunch_refused(lock: U32, error: U32 & String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  do IO<Result<&1,&1,U32 & String,Unit>>:
+    released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(Fail{error},released))
+
+def selected_preflight(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, cursor: String) -> IO(SelectedReceive):
+  do IO<SelectedReceive>:
+    +executable : String <- IO.try(String,Lock.SessionLock.executable())
+    +harness : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
+    supported : Unit <- Turn.supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),String.eq(harness,"muse\n")))))
+    +native : String <- field(db,session,"native","")
+    +route : String <- field(db,session,"model",model)
+    +thinking : String <- field(db,session,"effort",effort)
+    +workspace : String <- field(db,session,"workspace",cwd)
+    storage : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN parent IS NULL THEN " ++ C.q(db ++ ".root-sessions") ++ " ELSE " ++ C.q(db ++ ".session-") ++ " || lower(hex(id)) END FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
+    ident : String <- IO.try(String,DB.Sql.query(db,"SELECT 'receive:' || " ++ C.q(session) ++ " || ':' || CAST(" ++ C.q(cursor) ++ " AS INTEGER) || ':' || lower(hex(randomblob(16)));"))
+    +id : String <- IO.pure(String,Tx.trim_nl(ident))
+    body : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce(group_concat(body,char(10)||char(10)), '') FROM (SELECT 'Message (' || kind || ') from ' || sender || ' [id: ' || id || ']:' || char(10) || body AS body FROM messages WHERE recipient=" ++ C.q(session) ++ " AND receipt IS NULL AND " ++ C.owed_input_sql("messages") ++ " AND seq<=CAST(" ++ C.q(cursor) ++ " AS INTEGER) ORDER BY seq);"))
+    directory : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.q(db ++ ".attempt-") ++ " || lower(hex(" ++ C.q(id) ++ "));"))
+    +attempt : String <- IO.pure(String,Tx.trim_nl(directory))
+    recovery : String <- IO.pure(String,P.argv([executable,"--recover-receive",db,session,id,cursor,cmd,route,thinking,workspace,log,harness,attempt,native]))
+    allowed : Bool <- Stop.admit(db,session,id,"retained",attempt)
+    orientation : String <- orientation_text(db,session)
+    IO.pure(SelectedReceive,SelectedReceive{id,native,route,thinking,workspace,attempt,harness,Tx.trim_nl(storage),instructions(executable,db,session,orientation) ++ body,recovery,allowed})
 
 def selected(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +lock: U32, +cursor: String, present: Bool, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match present:
     case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
+      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
       empty : Result<&1,&1,U32 & String,Unit> <- receive_status(db,session,"empty")
-      continue_pending(db,session,cursor,again)
+      continued : Result<&1,&1,U32 & String,Unit> <- continue_pending(db,session,cursor,again)
+      IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(released,Turn.combine(empty,continued)))
     case True{}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      +executable : String <- IO.try(String,Lock.SessionLock.executable())
-      +harness : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
-      supported : Unit <- Turn.supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),String.eq(harness,"muse\n")))))
-      +native : String <- field(db,session,"native","")
-      +route : String <- field(db,session,"model",model)
-      +thinking : String <- field(db,session,"effort",effort)
-      +workspace : String <- field(db,session,"workspace",cwd)
-      storage : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN parent IS NULL THEN " ++ C.q(db ++ ".root-sessions") ++ " ELSE " ++ C.q(db ++ ".session-") ++ " || lower(hex(id)) END FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
-      ident : String <- IO.try(String,DB.Sql.query(db,"SELECT 'receive:' || " ++ C.q(session) ++ " || ':' || CAST(" ++ C.q(cursor) ++ " AS INTEGER) || ':' || lower(hex(randomblob(16)));"))
-      +id : String <- IO.pure(String,Tx.trim_nl(ident))
-      body : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce(group_concat(body,char(10)||char(10)), '') FROM (SELECT 'Message (' || kind || ') from ' || sender || ' [id: ' || id || ']:' || char(10) || body AS body FROM messages WHERE recipient=" ++ C.q(session) ++ " AND receipt IS NULL AND " ++ C.owed_input_sql("messages") ++ " AND seq<=CAST(" ++ C.q(cursor) ++ " AS INTEGER) ORDER BY seq);"))
-      directory : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.q(db ++ ".attempt-") ++ " || lower(hex(" ++ C.q(id) ++ "));"))
-      +attempt : String <- IO.pure(String,Tx.trim_nl(directory))
-      recovery : String <- IO.pure(String,P.argv([executable,"--recover-receive",db,session,id,cursor,cmd,route,thinking,workspace,log,harness,attempt,native]))
-      allowed : Bool <- Stop.admit(db,session,id,"retained",attempt)
-      orientation : String <- orientation_text(db,session)
-      start_admitted(db,session,id,cmd,route,thinking,workspace,log,lock,cursor,native,attempt,harness,Tx.trim_nl(storage),instructions(executable,db,session,orientation) ++ body,recovery,again,allowed)
+      prepared : Result<&1,&1,U32 & String,SelectedReceive> <- Store.capture(SelectedReceive,selected_preflight(db,session,cmd,model,effort,cwd,log,cursor))
+      match prepared:
+        case Fail{error}: prelaunch_refused(lock,error)
+        case Done{SelectedReceive{id,native,route,thinking,workspace,attempt,harness,storage,prompt,recovery,allowed}}:
+          start_admitted(db,session,id,cmd,route,thinking,workspace,log,lock,cursor,native,attempt,harness,storage,prompt,recovery,again,allowed)
 
 def acquired_pending(+db: String, +session: String, cmd: String, model: String, effort: String, cwd: String, log: String, lock: U32, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    +cursor : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce(max(seq),0) FROM messages WHERE recipient=" ++ C.q(session) ++ " AND receipt IS NULL AND " ++ C.owed_input_sql("messages") ++ ";"))
-    selected(db,session,cmd,model,effort,cwd,log,lock,cursor,Bool.not(String.eq(cursor,"0\n")),again)
+    read : Result<&1,&1,U32 & String,String> <- Store.capture(String,IO.try(String,DB.Sql.query(db,"SELECT coalesce(max(seq),0) FROM messages WHERE recipient=" ++ C.q(session) ++ " AND receipt IS NULL AND " ++ C.owed_input_sql("messages") ++ ";")))
+    match read:
+      case Fail{error}: prelaunch_refused(lock,error)
+      case Done{cursor}: selected(db,session,cmd,model,effort,cwd,log,lock,cursor,Bool.not(String.eq(cursor,"0\n")),again)
 
 def observe_guarded(+db: String, +session: String, +id: String, cursor: String, cmd: String, model: String, effort: String, +cwd: String, +log: String, harness: String, +directory: String, native: String, +handle: U32, lock: Maybe<U32>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), adopted: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    reconciled : Unit <- Stop.observing(db,session,id,directory)
+    reconciled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Stop.observing(db,session,id,directory))
     observation : Turn.Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- Turn.retained_output(db,session,id,log,harness,directory,handle,"unknown")
-    completed_observation(db,session,id,log,cursor,native,cwd,directory,handle,lock,observation,again,adopted,cmd)
+    completed_observation(db,session,id,log,cursor,native,cwd,directory,handle,lock,Turn.with_start_record(reconciled,observation),again,adopted,cmd)
+
+def recover_prepare(+db: String, +session: String, +directory: String, flag: String, saved_session: String, saved_directory: String, lock: U32) -> IO(U32):
+  do IO<U32>:
+    valid : Unit <- Stop.error_result("Recorded native recovery arguments differ from the current session; retain the attempt and inspect its manifest.",Bool.and(String.eq(flag,"--recover-receive"),Bool.and(String.eq(session,saved_session),String.eq(directory,saved_directory))))
+    IO.try(U32,Custody.Instance.attach_owned(db,directory,lock))
 
 def recover_owned(+db: String, +session: String, +directory: String, +lock: U32, args: List<&2,String>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match args:
     case executable <> flag <> saved_db <> saved_session <> id <> cursor <> cmd <> model <> effort <> cwd <> log <> harness <> saved_directory <> native <> Nil{}:
       do IO<Result<&1,&1,U32 & String,Unit>>:
-        valid : Unit <- Stop.error_result("Recorded native recovery arguments differ from the current session; retain the attempt and inspect its manifest.",Bool.and(String.eq(flag,"--recover-receive"),Bool.and(String.eq(session,saved_session),String.eq(directory,saved_directory))))
-        handle : U32 <- IO.try(U32,Custody.Instance.attach_owned(db,directory,lock))
-        observe_guarded(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,handle,Some{lock},again,True{})
-    case other: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(2,"Recorded native recovery arguments are invalid; retain the attempt and inspect its manifest.")})
+        attached : Result<&1,&1,U32 & String,U32> <- Store.capture(U32,recover_prepare(db,session,directory,flag,saved_session,saved_directory,lock))
+        match attached:
+          case Fail{error}: prelaunch_refused(lock,error)
+          case Done{handle}: observe_guarded(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,handle,Some{lock},again,True{})
+    case other: prelaunch_refused(lock,(2,"Recorded native recovery arguments are invalid; retain the attempt and inspect its manifest."))
 
 def acquired_attempt(db: String, session: String, cmd: String, model: String, effort: String, cwd: String, log: String, lock: U32, directory: String, recovery: Maybe<String>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match recovery:
@@ -815,19 +875,28 @@ def acquired_attempt(db: String, session: String, cmd: String, model: String, ef
     case Some{args}: recover_owned(db,session,directory,lock,String.split(args,Char.from_u32(0)),again)
 
 # The canonical guard owner resolves the current durable attempt before admission.
-def acquired_recorded(+db: String, +session: String, cmd: String, model: String, effort: String, cwd: String, log: String, +lock: U32, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
-  do IO<Result<&1,&1,U32 & String,Unit>>:
+def recorded_preflight(+db: String, +session: String) -> IO(String & Maybe<String>):
+  do IO<String & Maybe<String>>:
     +directory : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='retained'),'');"))
     +attempt : String <- IO.pure(String,Tx.trim_nl(directory))
     recovery : Maybe<String> <- IO.try(Maybe<String>,P.ProcessChild.recovery_argv(attempt))
-    acquired_attempt(db,session,cmd,model,effort,cwd,log,lock,attempt,recovery,again)
+    IO.pure(String & Maybe<String>,(attempt,recovery))
+
+def acquired_recorded(+db: String, +session: String, cmd: String, model: String, effort: String, cwd: String, log: String, +lock: U32, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+  do IO<Result<&1,&1,U32 & String,Unit>>:
+    prepared : Result<&1,&1,U32 & String,String & Maybe<String>> <- Store.capture(String & Maybe<String>,recorded_preflight(db,session))
+    match prepared:
+      case Fail{error}: prelaunch_refused(lock,error)
+      case Done{(attempt,recovery)}: acquired_attempt(db,session,cmd,model,effort,cwd,log,lock,attempt,recovery,again)
 
 def acquired(+db: String, session: String, cmd: String, model: String, effort: String, cwd: String, log: String, result: Maybe<U32>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match result:
     case None{}: receive_status(db,session,"queued")
     case Some{lock}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      ensured : Unit <- Store.ensure_before_begin(db)
-      acquired_recorded(db,session,cmd,model,effort,cwd,log,lock,again)
+      ensured : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Store.ensure_before_begin(db))
+      match ensured:
+        case Fail{error}: prelaunch_refused(lock,error)
+        case Done{unit}: acquired_recorded(db,session,cmd,model,effort,cwd,log,lock,again)
 
 def registered(exists: Bool) -> IO(Unit):
   match exists:

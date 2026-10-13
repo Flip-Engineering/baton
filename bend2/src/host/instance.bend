@@ -137,6 +137,11 @@ def Instance.subscribe(database: String, after_cursor: String, expected_generati
 def Instance.notice(handle: U32) -> IO(Result<&1,&1,U32 & String,String>):
   import "./process-spawn.c"
 
+# Ends an outstanding notice read while the subscription handle remains owned.
+# Join the reader before calling unsubscribe on this handle.
+def Instance.interrupt_notice(handle: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
+  import "./process-spawn.c"
+
 # Ends a subscription locally. The owner drops the connection when it reads the
 # closed socket, so no request is needed.
 def Instance.unsubscribe(handle: U32) -> IO(Result<&1,&1,U32 & String,Unit>):

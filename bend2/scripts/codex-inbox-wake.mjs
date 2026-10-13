@@ -192,7 +192,7 @@ async function currentTurn(proxy, threadId) {
   throw new Error('Public Codex active thread ' + threadId + ' returned no in-progress turn identity after cursor exhaustion: ' + JSON.stringify(page));
 }
 
-async function deliver(proxy, threadId, text) {
+async function deliver(proxy, threadId, text, admissionStarted = () => {}) {
   let { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
   if (thread.status.type === 'notLoaded') ({ thread } = await proxy.rpc('thread/resume', { threadId }));
   const input = [{ type: 'text', text }];
@@ -200,9 +200,11 @@ async function deliver(proxy, threadId, text) {
   if (thread.status.type === 'active') {
     const current = await currentTurn(proxy, threadId);
     method = 'turn/steer';
+    admissionStarted({ method, turnId: current.id });
     result = await proxy.rpc(method, { threadId, input, expectedTurnId: current.id });
   } else {
     method = 'turn/start';
+    admissionStarted({ method, turnId: null });
     result = await proxy.rpc(method, { threadId, input });
   }
   record({ type: 'codexInboxAdmission', threadId, method, result });
@@ -274,6 +276,7 @@ async function openInbox(executable, database, session, threadId) {
       if (!after || after.native !== threadId || after.stopped !== row.stopped)
         throw new Error('Baton session changed while its owed input was read: ' + JSON.stringify({ session, before: row, after }));
       return { ...after, pendingCount: owed.length, inputSeq: owed.at(-1)?.seq ?? null,
+        inputIds: owed.map(message => message.id), inputKey: JSON.stringify(owed.map(message => message.id)),
         message: owed[0]?.id ?? null };
     },
     close() { db.close(); },
@@ -449,10 +452,10 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
   };
   let taskInput, taskOpen;
   const unconfirmedTask = async row => {
-    if (taskInput !== row.inputSeq || taskOpen === undefined) {
+    if (taskInput !== row.inputKey || taskOpen === undefined) {
       const state = await coordinatorCommand(executable, database, ['session', session]);
       taskOpen = Boolean(state.taskCompletion?.open);
-      taskInput = row.inputSeq;
+      taskInput = row.inputKey;
       if (taskOpen && !row.pendingCount) record({ type: 'codexInboxTaskAwaitingConfirmation',
         session, threadId, taskCompletion: state.taskCompletion });
     }
@@ -514,7 +517,45 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
   };
   const subscription = committedChanges(executable, database, events);
   let failure;
-  const attemptedInputs = new Set();
+  const attemptedInputs = new Map();
+  const reportedUncertain = new Set();
+  const historyFailures = [];
+  const historyCause = () => new Error('Managed Codex turn history has unnotified outcomes: ' +
+    JSON.stringify(historyFailures.map(error => String(error.stack || error))));
+  const admitOwed = async row => {
+    const key = row.inputKey;
+    const overlapping = [...attemptedInputs.values()].find(attempted =>
+      (attempted.status === 'uncertain' || attempted.status === 'admitted-unbound') &&
+      attempted.ids.some(id => row.inputIds.includes(id)));
+    if (overlapping) {
+      const error = new Error('Managed Codex input overlaps an unresolved public admission. Inspect its exact retained turn and select an explicit handling path: ' +
+        JSON.stringify({ session, threadId, owedIds: row.inputIds, admission: overlapping }));
+      error.blockedUncertain = true;
+      throw error;
+    }
+    let result;
+    try {
+      result = await deliver(proxy, threadId, inbox.pointer(row), started => {
+        attemptedInputs.set(key, { status: 'uncertain', ids: row.inputIds, ...started });
+        record({ type: 'codexInboxAdmissionStarted', session, threadId, ids: row.inputIds, ...started });
+      });
+    } catch (error) {
+      const attempted = attemptedInputs.get(key);
+      throw new Error('Managed Codex input admission requires coordinator inspection: ' +
+        JSON.stringify({ session, threadId, ids: row.inputIds, admission: attempted ?? 'not-started' }) +
+        '\n' + String(error.stack || error), { cause: error });
+    }
+    const started = attemptedInputs.get(key);
+    if (started) {
+      const turnId = result?.turn?.id ?? result?.turnId ?? started.turnId;
+      attemptedInputs.set(key, {
+        ...started, status: turnId ? 'admitted' : 'admitted-unbound', turnId,
+      });
+      if (!turnId) throw new Error('Managed Codex accepted input without a turn identity. Inspect the exact retained admission before any overlapping input: ' +
+        JSON.stringify({ session, threadId, ids: row.inputIds, result }));
+    }
+    return result;
+  };
   try {
     await subscription.readiness;
     await proxy.connect();
@@ -522,10 +563,17 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     if (row.stopped) return;
     await proxy.rpc('thread/resume', { threadId });
     record({ type: 'codexInboxSubscribed', session, threadId });
-    await reconcileHistory();
+    try { await reconcileHistory(); }
+    catch (error) {
+      historyFailures.push(error);
+      record({ type: 'codexInboxHistoryReconciliationRefused', session, threadId,
+        cause: String(error.stack || error) });
+    }
     row = await readCommittedInbox(inbox, events, session, threadId);
-    if (!row.pendingCount && !await unconfirmedTask(row)) return;
-    let lastAdmission, lastInput = row.inputSeq;
+    if (!row.pendingCount && !await unconfirmedTask(row)) {
+      if (historyFailures.length) throw historyCause();
+      return;
+    }
     let event = { initial: true };
     for (;;) {
       if (event.error) throw event.error;
@@ -534,54 +582,75 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         record({ type: 'codexInboxTurnSettled', session, threadId, turnId: event.params.turn.id,
           status: event.params.turn.status, ...(event.params.turn.error ? { error: event.params.turn.error } : {}) });
         if (['completed', 'failed', 'interrupted'].includes(event.params.turn.status)) {
-          const boundary = await retainTurn(event.params.turn.id);
+          const matching = [...attemptedInputs].filter(([, attempted]) =>
+            attempted.status === 'admitted' && attempted.turnId === event.params.turn.id);
+          for (const [key, attempted] of attemptedInputs) {
+            if (attempted.status === 'admitted' && attempted.turnId === event.params.turn.id)
+              attemptedInputs.set(key, { ...attempted, status: 'settled' });
+          }
+          const reportId = 'codex-managed:' + session + ':' + event.params.turn.id;
+          try { await retainTurn(event.params.turn.id); }
+          catch (error) {
+            historyFailures.push(error);
+            record({ type: 'codexInboxTerminalNotificationRefused', session, threadId,
+              turnId: event.params.turn.id, reportId, cause: String(error.stack || error) });
+          }
+          const after = await readCommittedInbox(inbox, events, session, threadId);
+          for (const [key, attempted] of matching) {
+            const stillOwed = after.inputIds.some(id => attempted.ids.includes(id));
+            if (!stillOwed || event.params.turn.status === 'completed' || recoverableTurn(event.params.turn)) {
+              attemptedInputs.delete(key);
+              if (stillOwed) record({ type: 'codexInboxSettledInputStillOwed', session, threadId,
+                turnId: event.params.turn.id, messageIds: attempted.ids, reportId });
+            }
+          }
           if (event.params.turn.status !== 'completed' && !recoverableTurn(event.params.turn)) {
-            lastAdmission = JSON.stringify([event.params.turn.id, row.inputSeq]);
             record({ type: 'codexInboxTurnRetained', session, threadId, turn: event.params.turn,
-              reportId: boundary.reportId });
+              reportId });
           }
         }
       }
       if (row.stopped || (!row.pendingCount && !await unconfirmedTask(row))) {
         record({ type: 'codexInboxReleased', session, threadId, stopped: Boolean(row.stopped), pendingCount: row.pendingCount });
+        if (historyFailures.length) throw historyCause();
         return;
       }
       if (!row.pendingCount) {
         event = await events.next();
         continue;
       }
-      if (event.change && row.inputSeq === lastInput) { event = await events.next(); continue; }
-      lastInput = row.inputSeq;
       const { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
       if (thread.status.type === 'idle') {
         const turns = await proxy.rpc('thread/turns/list', { threadId, sortDirection: 'desc', itemsView: 'notLoaded' });
         const latest = turns.data[0];
-        const settlement = JSON.stringify([latest?.id ?? null, row.inputSeq]);
         if (event.initial && (latest?.status === 'interrupted' ||
           (latest?.status === 'failed' && !recoverableTurn(latest)))) {
-          lastAdmission = settlement;
-          attemptedInputs.add(row.inputSeq);
           record({ type: 'codexInboxTurnRetained', session, threadId, turn: latest });
-        } else if (settlement !== lastAdmission && !attemptedInputs.has(row.inputSeq)) {
+          await notifyFailure(new Error('Managed Codex retained terminal requires coordinator decision before pending input admission: ' +
+            JSON.stringify({ session, threadId, turnId: latest.id, status: latest.status, messageIds: row.inputIds })));
+        } else if (!attemptedInputs.has(row.inputKey)) {
           row = await readCommittedInbox(inbox, events, session, threadId);
           if (!row.stopped && row.pendingCount) {
-            lastAdmission = settlement;
-            attemptedInputs.add(row.inputSeq);
-            try { await deliver(proxy, threadId, inbox.pointer(row)); }
+            try { await admitOwed(row); }
             catch (error) {
               if (proxy.readerError) throw error;
-              await notifyFailure(error);
+              if (!error.blockedUncertain || !reportedUncertain.has(row.inputKey)) {
+                await notifyFailure(error);
+                if (error.blockedUncertain) reportedUncertain.add(row.inputKey);
+              }
             }
           }
         }
-      } else if (thread.status.type === 'active' && !attemptedInputs.has(row.inputSeq)) {
+      } else if (thread.status.type === 'active' && !attemptedInputs.has(row.inputKey)) {
         row = await readCommittedInbox(inbox, events, session, threadId);
         if (!row.stopped && row.pendingCount) {
-          attemptedInputs.add(row.inputSeq);
-          try { await deliver(proxy, threadId, inbox.pointer(row)); }
+          try { await admitOwed(row); }
           catch (error) {
             if (proxy.readerError) throw error;
-            await notifyFailure(error);
+            if (!error.blockedUncertain || !reportedUncertain.has(row.inputKey)) {
+              await notifyFailure(error);
+              if (error.blockedUncertain) reportedUncertain.add(row.inputKey);
+            }
           }
         }
       } else if (thread.status.type === 'systemError' || thread.status.type === 'notLoaded') {
@@ -590,8 +659,8 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       event = await events.next();
     }
   } catch (error) {
-    failure = error;
-    try { if (error !== notificationFailure) await notifyFailure(error); }
+    failure = historyFailures.length ? new Error(String(error.stack || error) + '\n' + historyCause().message, { cause: error }) : error;
+    try { if (error !== notificationFailure) await notifyFailure(failure); }
     catch (reportError) {
       record({ type: 'codexInboxNoticeFailureReportRefused', session, threadId,
         cause: String(reportError.stack || reportError) });
@@ -603,22 +672,26 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         const owed = await readCommittedInbox(inbox, events, session, threadId);
         if (owed.stopped) break;
         const { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
-        if (thread.status.type === 'idle') await reconcileHistory();
-        if (owed.pendingCount && !attemptedInputs.has(owed.inputSeq) &&
+        if (thread.status.type === 'idle') {
+          try { await reconcileHistory(); }
+          catch (historyError) {
+            failure = new Error(String(failure.stack || failure) +
+              '\nManaged turn history also failed: ' + String(historyError.stack || historyError));
+          }
+        }
+        if (owed.pendingCount && !attemptedInputs.has(owed.inputKey) &&
           (thread.status.type === 'idle' || thread.status.type === 'active')) {
-          // Record the attempted input before the public RPC. An uncertain RPC
-          // result cannot authorize an automatic replay of the same message.
-          attemptedInputs.add(owed.inputSeq);
-          const admitted = await deliver(proxy, threadId, inbox.pointer(owed));
+          const admitted = await admitOwed(owed);
           record({ type: 'codexInboxOwedInputContinuedAfterNoticeFailure',
             session, threadId, message: owed.message, admission: admitted });
           continue;
         }
         if (thread.status.type === 'idle') {
           if (!owed.pendingCount) break;
-          if (attemptedInputs.has(owed.inputSeq))
+          if (attemptedInputs.has(owed.inputKey))
             throw new Error('Managed Codex input remains unacknowledged after its attempted admission: ' +
-              JSON.stringify({ session, threadId, message: owed.message, inputSeq: owed.inputSeq }) +
+              JSON.stringify({ session, threadId, messageIds: owed.inputIds,
+                admission: attemptedInputs.get(owed.inputKey) }) +
               '. The coordinator must inspect the retained turn and choose an explicit continuation.');
         }
         if (thread.status.type !== 'idle' && thread.status.type !== 'active')
@@ -641,7 +714,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     } catch (continuationError) {
       record({ type: 'codexInboxOwedInputContinuationRefused',
         session, threadId, cause: String(continuationError.stack || continuationError) });
-      failure = new Error(String(error.stack || error) +
+      failure = new Error(String(failure.stack || failure) +
         '\nOwed input continuation also failed: ' + String(continuationError.stack || continuationError));
     }
     throw failure;
