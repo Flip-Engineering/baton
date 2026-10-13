@@ -75,6 +75,13 @@ The existing database-first commands remain available. `BATON_DATABASE` and
 project or actor takes precedence over that part of the launch context. Missing
 context reports how to launch or select an actor before applying the command.
 
+The leading words `session`, `player`, `players`, `assignment`,
+`completion-request`, `completion-confirmed` and `guide` select contextual
+commands. Session IDs such as `read`, `inbox` and `send` are accepted by these
+inspection commands. Address a database file named with one of those seven
+command words through `./NAME` or its full path, for example
+`baton2 ./session player worker`.
+
 [#714](https://github.com/Flip-Engineering/baton/issues/714) covers these
 contextual reads, inbox actions and explicit task messages. [#715](https://github.com/Flip-Engineering/baton/issues/715)
 also tracks contextual managed commands, worktree operations, knowledge,

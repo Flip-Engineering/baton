@@ -44,10 +44,11 @@ class AgentActions(unittest.TestCase):
                         str(self.directory / name), 'HEAD')
             self.legacy('connect', name, '', self.endpoint)
 
-    def shutdown_private_owner(self):
-        if not self.db.exists():
+    def shutdown_private_owner(self, database=None):
+        database = self.db if database is None else database
+        if not database.exists():
             return
-        result = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
+        result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -200,6 +201,68 @@ class AgentActions(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.invoke(self.db, *args, cwd=self.directory,
                                              environment=env), self.legacy(*args))
+
+    def test_new_inspection_words_accept_ids_named_after_old_actions(self):
+        self.legacy('project', self.repo)
+        for name in ('read', 'inbox', 'send'):
+            self.legacy('attach', name, 'fixture', '', self.endpoint)
+        before = self.stored_messages()
+        delivered = self.endpoint_output()
+        env = {'BATON_DATABASE': str(self.db), 'BATON_SESSION': 'root'}
+        for prefix in ((), ('--project', self.repo), ('as', 'root')):
+            for name in ('read', 'inbox', 'send'):
+                for action, legacy_action in (('session', 'session'),
+                                              ('player', 'player'),
+                                              ('assignment', 'session')):
+                    with self.subTest(prefix=prefix, action=action, name=name):
+                        self.assertEqual(
+                            self.invoke(*prefix, action, name, cwd=self.directory,
+                                        environment=env),
+                            self.legacy(legacy_action, name))
+        self.assertEqual(self.stored_messages(), before)
+        self.assertEqual(self.endpoint_output(), delivered)
+
+    def test_malformed_task_actions_report_grammar_before_resolving_context(self):
+        before = self.stored_messages()
+        delivered = self.endpoint_output()
+        absent_db = self.directory / 'unopened.db'
+        absent_project = self.directory / 'unregistered-project'
+        env = {'BATON_DATABASE': str(absent_db), 'BATON_SESSION': 'missing-actor'}
+        causes = {
+            'completion-request': 'completion-request accepts --text TEXT or --file PATH '
+                                  'and optional --id ID; use help completion-request.',
+            'completion-confirmed': 'completion-confirmed accepts --request REQUEST_ID, '
+                                    'optional --to PLAYER, and optional --id ID.',
+            'guide': 'guide expects --to SESSION and its documented named arguments; '
+                     'use help guide.',
+        }
+        for prefix in ((), ('--project', absent_project), ('as', 'root')):
+            for action, cause in causes.items():
+                for old_verb in ('read', 'inbox', 'send'):
+                    with self.subTest(prefix=prefix, action=action, old_verb=old_verb):
+                        refused = self.invoke(*prefix, action, old_verb,
+                                              cwd=self.directory, environment=env,
+                                              success=False)
+                        self.assertEqual(refused.returncode, 2)
+                        self.assertEqual(refused.stdout, '')
+                        self.assertEqual(refused.stderr.splitlines()[0], cause)
+                        self.assertFalse(absent_db.exists())
+                        self.assertFalse(absent_project.exists())
+                        self.assertEqual(self.stored_messages(), before)
+                        self.assertEqual(self.endpoint_output(), delivered)
+
+    def test_reserved_database_name_uses_explicit_relative_path(self):
+        database = self.directory / 'session'
+        self.addCleanup(self.shutdown_private_owner, database)
+        self.invoke('./session', 'attach', 'reserved-reader', 'fixture', '',
+                    self.endpoint, cwd=self.directory)
+        env = {'BATON_DATABASE': str(self.db), 'BATON_SESSION': 'worker-b'}
+        for args in (('session', 'reserved-reader'), ('player', 'reserved-reader'),
+                     ('players',)):
+            with self.subTest(args=args):
+                self.assertEqual(self.invoke('./session', *args, cwd=self.directory,
+                                             environment=env),
+                                 self.invoke(database, *args))
 
     def test_contextual_session_player_and_assignment_reads_use_existing_views(self):
         self.legacy('message', 'assignment-input', 'root', 'worker-a',

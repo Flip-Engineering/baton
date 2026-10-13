@@ -43,7 +43,7 @@ def contextual(args: List<String>) -> Route:
     case Nil{}: Legacy{Nil{}}
     case +verb <> rest: contextual_args(String.eq(verb,"--project"),contextual_verb(verb),verb,rest)
 
-def parse(args: List<String>) -> Route:
+def legacy_route(args: List<String>) -> Route:
   match args:
     case "as" <> session <> rest: Action{Current{session,rest}}
     case "inbox" <> rest: Action{Implicit{".",False{},A.parse(Con{"inbox",rest})}}
@@ -63,3 +63,13 @@ def parse(args: List<String>) -> Route:
     case db <> "send" <> rest: Action{InDatabase{db,A.parse(Con{"send",rest})}}
     case db <> "acknowledge" <> rest: Action{InDatabase{db,A.parse(Con{"acknowledge",rest})}}
     case other: contextual(other)
+
+def leading_contextual(known: Bool, verb: String, args: List<String>) -> Route:
+  match known:
+    case True{}: contextual_current(True{},verb,args)
+    case False{}: legacy_route(Con{verb,args})
+
+def parse(args: List<String>) -> Route:
+  match args:
+    case Nil{}: legacy_route(Nil{})
+    case +verb <> rest: leading_contextual(contextual_verb(verb),verb,rest)
