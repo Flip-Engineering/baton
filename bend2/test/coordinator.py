@@ -1,11 +1,15 @@
 """Exercise persistence and message delivery using separate native processes."""
 import concurrent.futures
+import fcntl
 import json
 import pathlib
 import os
+import queue
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -15,6 +19,7 @@ EXE = ROOT / '.scratch/bend2/baton2'
 class Coordinator(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
+        self.addCleanup(self.temp.cleanup)
         self.db = pathlib.Path(self.temp.name) / 'state.db'
         self.repo = pathlib.Path(self.temp.name) / 'repository'
         self.repo.mkdir()
@@ -34,8 +39,23 @@ class Coordinator(unittest.TestCase):
         self.call('role', 'root', 'principal-conductor')
         self.player('worker')
 
-    def tearDown(self):
-        self.temp.cleanup()
+    def ipc_directory(self):
+        runtime = os.environ.get('XDG_RUNTIME_DIR')
+        candidates = ([pathlib.Path(runtime) / 'baton2'] if runtime else [])
+        candidates.extend((pathlib.Path(f'/tmp/baton2-{os.geteuid()}'),
+                           pathlib.Path(os.environ['HOME']) / '.local/state/baton2'))
+        for path in candidates:
+            try:
+                path.mkdir(parents=True, exist_ok=True, mode=0o700)
+                info = path.lstat()
+                if path.is_symlink() or not path.is_dir() or info.st_uid != os.geteuid():
+                    continue
+                if info.st_mode & 0o077:
+                    path.chmod(0o700)
+                return path
+            except OSError:
+                continue
+        self.fail('no per-user Baton2 IPC directory')
 
     def call(self, *args, success=True):
         p = subprocess.run([str(EXE), str(self.db), *args], text=True, capture_output=True)
@@ -1095,6 +1115,142 @@ class Coordinator(unittest.TestCase):
         self.assertIn('turn-boundary-conflict', refused.stderr + refused.stdout)
         self.assertEqual(self.call('session', 'worker'), before)
         self.assertEqual(self.call('turns', 'worker'), [])
+
+    def test_refusal_releases_earlier_session_lock_after_later_acquisition_failure(self):
+        first = 'unsupported-first'
+        second = 'unsupported-second'
+        self.player(first, harness='muse')
+        self.player(second, harness='claude-code')
+        self.call('message', 'refusal-first-task', 'root', first, 'task',
+                  'Retain the first unsupported session input.')
+        self.call('message', 'refusal-second-task', 'root', second, 'task',
+                  'Retain the second unsupported session input.')
+        stopped = 'unsupported-stopped'
+        self.player(stopped, harness='muse')
+        self.call('message', 'refusal-stopped-task', 'root', stopped, 'task',
+                  'Retain input covered by the existing stop.')
+        self.call('stop', stopped, 'refusal-stop', 'Keep the explicit stop unchanged.')
+        with sqlite3.connect(self.db) as db:
+            stop_before = db.execute(
+                'SELECT id,reason,attempt,signal,outcome,native_status,report_id '
+                'FROM session_stops WHERE session=?', (stopped,)).fetchone()
+        self.assertIsNotNone(stop_before)
+
+        db_identity = self.db.stat()
+        ipc = self.ipc_directory()
+        first_lock = ipc / (f'owner-{db_identity.st_dev:x}-{db_identity.st_ino:x}'
+                            f'.lock-{first.encode().hex()}')
+        second_lock = ipc / (f'owner-{db_identity.st_dev:x}-{db_identity.st_ino:x}'
+                             f'.lock-{second.encode().hex()}')
+        second_lock.mkdir()
+
+        def assert_lock_released(lock_path):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with lock_path.open('a+b') as lock_file:
+                    try:
+                        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        time.sleep(0.01)
+                        continue
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+                    return
+            self.fail(f'session lock remained held after refusal processing: {lock_path}')
+
+        serve = subprocess.Popen([str(EXE), str(self.db), 'serve'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, bufsize=1)
+        lines = queue.Queue()
+        captured = []
+
+        def read_serve_output():
+            for line in serve.stdout:
+                lines.put(line)
+
+        reader = threading.Thread(target=read_serve_output, daemon=True)
+        reader.start()
+
+        def clean_serve():
+            if serve.poll() is None:
+                subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
+                               text=True, capture_output=True)
+            try:
+                serve.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                serve.kill()
+                serve.wait()
+            reader.join(timeout=5)
+            serve.stderr.close()
+
+        self.addCleanup(clean_serve)
+        ready = lines.get(timeout=15)
+        captured.append(ready)
+        self.assertIn('generation', json.loads(ready))
+
+        refusal_counts = {first: 0, second: 0}
+        saw_later_acquisition_failure = False
+        deadline = time.monotonic() + 15
+        while (not saw_later_acquisition_failure or refusal_counts[first] < 1) and time.monotonic() < deadline:
+            line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            captured.append(line)
+            saw_later_acquisition_failure |= line.startswith(
+                'Serve refusal lock acquisition failed for ' + second + ' ')
+            if line.startswith('serve-refused '):
+                refusal_counts[line.split(' ', 2)[1]] += 1
+        self.assertTrue(saw_later_acquisition_failure, ''.join(captured))
+        self.assertGreaterEqual(refusal_counts[first], 1, ''.join(captured))
+        assert_lock_released(first_lock)
+
+        second_lock.rmdir()
+        self.call('message', 'refusal-first-guidance', 'root', first, 'guidance',
+                  'New first-session guidance permits another refusal check.')
+        self.call('message', 'refusal-second-guidance', 'root', second, 'guidance',
+                  'New second-session guidance permits another refusal check.')
+        deadline = time.monotonic() + 15
+        while (refusal_counts[first] < 2 or refusal_counts[second] < 1) and time.monotonic() < deadline:
+            line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            captured.append(line)
+            if line.startswith('serve-refused '):
+                refusal_counts[line.split(' ', 2)[1]] += 1
+        self.assertGreaterEqual(refusal_counts[first], 2, ''.join(captured))
+        self.assertGreaterEqual(refusal_counts[second], 1, ''.join(captured))
+
+        for lock_path in (first_lock, second_lock):
+            assert_lock_released(lock_path)
+
+        shutdown = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
+                                  text=True, capture_output=True)
+        self.assertEqual(shutdown.returncode, 0, shutdown.stderr)
+        serve.wait(timeout=15)
+        reader.join(timeout=5)
+        while not lines.empty():
+            captured.append(lines.get_nowait())
+        stdout = ''.join(captured)
+        stderr = serve.stderr.read()
+        self.assertNotEqual(serve.returncode, 0, stdout + stderr)
+        self.assertIn('Refused session ' + second + ' lock acquisition', stderr,
+                      stdout + stderr)
+        self.assertIn('Is a directory', stderr, stdout + stderr)
+
+        expected_messages = {
+            'refusal-first-task': (first, 'task', 'Retain the first unsupported session input.'),
+            'refusal-second-task': (second, 'task', 'Retain the second unsupported session input.'),
+            'refusal-first-guidance': (first, 'guidance',
+                                       'New first-session guidance permits another refusal check.'),
+            'refusal-second-guidance': (second, 'guidance',
+                                        'New second-session guidance permits another refusal check.'),
+            'refusal-stopped-task': (stopped, 'task', 'Retain input covered by the existing stop.'),
+        }
+        for ident, (recipient, kind, body) in expected_messages.items():
+            retained = self.call('delivery', ident)
+            self.assertEqual((retained['sender'], retained['recipient'], retained['kind'],
+                              retained['body'], retained['receipt']),
+                             ('root', recipient, kind, body, None), ident)
+        with sqlite3.connect(self.db) as db:
+            stop_after = db.execute(
+                'SELECT id,reason,attempt,signal,outcome,native_status,report_id '
+                'FROM session_stops WHERE session=?', (stopped,)).fetchone()
+        self.assertEqual(stop_after, stop_before)
 
     def test_player_connection_retains_parentage_and_requested_route(self):
         self.call('message', 'guide-1', 'root', 'worker', 'guide', 'Continue.')
