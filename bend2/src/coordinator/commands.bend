@@ -1067,39 +1067,92 @@ def index_sequence_condition(condition: String, +value: String, after: Bool) -> 
   Bool.pick(String,index_integer(value),
     condition ++ Bool.pick(String,after," AND m.seq>CAST("," AND m.seq<=CAST(") ++ q(value) ++ " AS INTEGER)","")
 
+type IndexOption is Data:
+  IndexSelect{}
+  IndexPretty{}
+  IndexSender{}
+  IndexRecipient{}
+  IndexKind{}
+  IndexState{}
+  IndexAfter{}
+  IndexThrough{}
+  IndexUnknown{}
+
+type IndexVerb is Data:
+  PendingVerb{}
+  InboxVerb{}
+  BasicVerb{}
+
+def index_option_kind(+option: String) -> IndexOption:
+  Bool.pick(IndexOption,String.eq(option,"--index"),IndexSelect{},
+    Bool.pick(IndexOption,String.eq(option,"--pretty"),IndexPretty{},
+      Bool.pick(IndexOption,String.eq(option,"--sender"),IndexSender{},
+        Bool.pick(IndexOption,String.eq(option,"--recipient"),IndexRecipient{},
+          Bool.pick(IndexOption,String.eq(option,"--kind"),IndexKind{},
+            Bool.pick(IndexOption,String.eq(option,"--state"),IndexState{},
+              Bool.pick(IndexOption,String.eq(option,"--after-seq"),IndexAfter{},
+                Bool.pick(IndexOption,String.eq(option,"--through-seq"),IndexThrough{},IndexUnknown{}))))))))
+
+def index_state_condition(+value: String) -> String:
+  Bool.pick(String,String.eq(value,"pending"),"m.receipt IS NULL AND " ++ owed_input_sql("m"),
+    Bool.pick(String,String.eq(value,"acknowledged"),"m.receipt IS NOT NULL",
+      Bool.pick(String,String.eq(value,"all"),"1","")))
+
+def index_value(option: IndexOption, value: String, args: List<String>, +base: Command, +inbox: Bool, +condition: String, +state: String, +index: Bool, +pretty: Bool, +filtered: Bool) -> Command:
+  match option:
+    case IndexSender{}:
+      index_options(args,base,inbox,condition ++ " AND m.sender=" ++ q(value),state,index,pretty,True{})
+    case IndexRecipient{}:
+      index_options(args,base,inbox,condition ++ " AND m.recipient=" ++ q(value),state,index,pretty,True{})
+    case IndexKind{}:
+      index_options(args,base,inbox,condition ++ " AND m.kind=" ++ q(value),state,index,pretty,True{})
+    case IndexState{}:
+      +next_state = index_state_condition(value)
+      Bool.pick(Command,Bool.not(String.is_empty(next_state)),index_options(args,base,inbox,condition,next_state,index,pretty,True{}),Invalid{})
+    case IndexAfter{}:
+      +next_condition = index_sequence_condition(condition,value,True{})
+      Bool.pick(Command,Bool.not(String.is_empty(next_condition)),index_options(args,base,inbox,next_condition,state,index,pretty,True{}),Invalid{})
+    case IndexThrough{}:
+      +next_condition = index_sequence_condition(condition,value,False{})
+      Bool.pick(Command,Bool.not(String.is_empty(next_condition)),index_options(args,base,inbox,next_condition,state,index,pretty,True{}),Invalid{})
+    case other: Invalid{}
+
 # Option values are consumed literally, including values that name another option.
+def index_value_args(option: IndexOption, args: List<String>, +base: Command, +inbox: Bool, +condition: String, +state: String, +index: Bool, +pretty: Bool, +filtered: Bool) -> Command:
+  match args:
+    case Nil{}: Invalid{}
+    case value <> rest: index_value(option,value,rest,base,inbox,condition,state,index,pretty,filtered)
+
+def index_option(option: IndexOption, args: List<String>, +base: Command, +inbox: Bool, +condition: String, +state: String, +index: Bool, +pretty: Bool, +filtered: Bool) -> Command:
+  match option:
+    case IndexSelect{}: index_options(args,base,inbox,condition,state,True{},pretty,filtered)
+    case IndexPretty{}: index_options(args,base,inbox,condition,state,index,True{},filtered)
+    case IndexUnknown{}: Invalid{}
+    case other: index_value_args(other,args,base,inbox,condition,state,index,pretty,filtered)
+
 def index_options(args: List<String>, +base: Command, +inbox: Bool, +condition: String, +state: String, +index: Bool, +pretty: Bool, +filtered: Bool) -> Command:
   match args:
     case Nil{}: index_finish(base,inbox,condition,state,index,pretty,filtered)
-    case "--index" <> rest: index_options(rest,base,inbox,condition,state,True{},pretty,filtered)
-    case "--pretty" <> rest: index_options(rest,base,inbox,condition,state,index,True{},filtered)
-    case "--sender" <> value <> rest:
-      index_options(rest,base,inbox,condition ++ " AND m.sender=" ++ q(value),state,index,pretty,True{})
-    case "--recipient" <> value <> rest:
-      index_options(rest,base,inbox,condition ++ " AND m.recipient=" ++ q(value),state,index,pretty,True{})
-    case "--kind" <> value <> rest:
-      index_options(rest,base,inbox,condition ++ " AND m.kind=" ++ q(value),state,index,pretty,True{})
-    case "--state" <> value <> rest:
-      match value:
-        case "pending": index_options(rest,base,inbox,condition,"m.receipt IS NULL AND " ++ owed_input_sql("m"),index,pretty,True{})
-        case "acknowledged": index_options(rest,base,inbox,condition,"m.receipt IS NOT NULL",index,pretty,True{})
-        case "all": index_options(rest,base,inbox,condition,"1",index,pretty,True{})
-        case _: Invalid{}
-    case "--after-seq" <> value <> rest:
-      +next_condition = index_sequence_condition(condition,value,True{})
-      Bool.pick(Command,Bool.not(String.is_empty(next_condition)),index_options(rest,base,inbox,next_condition,state,index,pretty,True{}),Invalid{})
-    case "--through-seq" <> value <> rest:
-      +next_condition = index_sequence_condition(condition,value,False{})
-      Bool.pick(Command,Bool.not(String.is_empty(next_condition)),index_options(rest,base,inbox,next_condition,state,index,pretty,True{}),Invalid{})
-    case _: Invalid{}
+    case +option <> rest: index_option(index_option_kind(option),rest,base,inbox,condition,state,index,pretty,filtered)
+
+def index_verb(+verb: String) -> IndexVerb:
+  Bool.pick(IndexVerb,String.eq(verb,"pending"),PendingVerb{},
+    Bool.pick(IndexVerb,String.eq(verb,"inbox"),InboxVerb{},BasicVerb{}))
+
+def parse_index_verb(kind: IndexVerb, verb: String, args: List<String>) -> Command:
+  match kind:
+    case PendingVerb{}:
+      index_options(args,Pending{},False{},"1","m.receipt IS NULL AND " ++ owed_input_sql("m"),False{},False{},False{})
+    case InboxVerb{}:
+      match args:
+        case Nil{}: parse_basic(Con{verb,Nil{}})
+        case +id <> rest: index_options(rest,Inbox{id},True{},"m.recipient=" ++ q(id),"m.receipt IS NULL AND " ++ owed_input_sql("m"),False{},False{},False{})
+    case BasicVerb{}: parse_basic(Con{verb,args})
 
 def parse(args: List<String>) -> Command:
   match args:
-    case "pending" <> rest:
-      index_options(rest,Pending{},False{},"1","m.receipt IS NULL AND " ++ owed_input_sql("m"),False{},False{},False{})
-    case "inbox" <> +id <> rest:
-      index_options(rest,Inbox{id},True{},"m.recipient=" ++ q(id),"m.receipt IS NULL AND " ++ owed_input_sql("m"),False{},False{},False{})
-    case other: parse_basic(other)
+    case Nil{}: parse_basic(Nil{})
+    case +verb <> rest: parse_index_verb(index_verb(verb),verb,rest)
 
 law help_word_selects_the_help_command:
   {parse(["help"]) == Help{} : Command}
