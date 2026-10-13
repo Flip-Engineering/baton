@@ -471,7 +471,7 @@ def fork_both(+db: String, +chan: Chan(Event), fresh_serve: List<(String & Strin
   do IO<Result<&1,&1,U32 & String,Unit>>:
     forked : ForkResult <- fork_each(db, chan, fresh_serve, flying, failures, refused)
     match forked:
-      case ForkResult{flying_now,failures_now,blocked_now}: do IO<Result<&1,&1,U32 & String,Unit>>:
+      case ForkResult{flying_now,failures_now,+blocked_now}: do IO<Result<&1,&1,U32 & String,Unit>>:
         refused_result : Result<&1,&1,U32 & String,List<Blocked>> <- Store.capture(List<Blocked>,refuse_each(db,fresh_refuse,blocked_now))
         match refused_result:
           case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
@@ -618,7 +618,7 @@ def join_flights(flying: List<Flight>, failures: List<String>) -> IO(List<String
 def refresh_blocked(+db: String, blocked: List<Blocked>, failures: List<String>) -> IO(List<Blocked> & List<String>):
   match blocked:
     case Nil{}: IO.pure(List<Blocked> & List<String>,(Nil{},failures))
-    case Blocked{+session,cursor,report} <> rest:
+    case Blocked{+session,+cursor,+report} <> rest:
       match String.is_empty(cursor):
         case True{}: match String.is_empty(report):
           case True{}: refresh_blocked(db,rest,failures)
@@ -627,21 +627,21 @@ def refresh_blocked(+db: String, blocked: List<Blocked>, failures: List<String>)
             read : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,cursor_result(read_result))
             tail : List<Blocked> & List<String> <- refresh_blocked(db,rest,failures)
             match (read,tail):
-              case (Fail{(code,cause)},(kept,causes)): (Con{Blocked{session,cursor,report},kept},append_failure(causes,"Refused session " ++ session ++ " report cursor refresh",code,cause))
+              case (Fail{(code,cause)},(kept,causes)): IO.pure(List<Blocked> & List<String>,(Con{Blocked{session,cursor,report},kept},append_failure(causes,"Refused session " ++ session ++ " report cursor refresh",code,cause)))
               case (Done{value},(kept,causes)):
                 match String.eq(Tx.trim_nl(value),"1"):
-                  case True{}: (kept,causes)
-                  case False{}: (Con{Blocked{session,cursor,report},kept},causes)
+                  case True{}: IO.pure(List<Blocked> & List<String>,(kept,causes))
+                  case False{}: IO.pure(List<Blocked> & List<String>,(Con{Blocked{session,cursor,report},kept},causes))
         case False{}: do IO<List<Blocked> & List<String>>:
             read_result : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,DB.Sql.query(db,"SELECT CASE WHEN " ++ owed_cursor_expr(session) ++ " > CAST(" ++ C.q(cursor) ++ " AS INTEGER) THEN 1 ELSE 0 END;"))
             read : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,cursor_result(read_result))
             tail : List<Blocked> & List<String> <- refresh_blocked(db,rest,failures)
             match (read,tail):
-              case (Fail{(code,cause)},(kept,causes)): (Con{Blocked{session,cursor,report},kept},append_failure(causes,"Refused session " ++ session ++ " cursor refresh",code,cause))
+              case (Fail{(code,cause)},(kept,causes)): IO.pure(List<Blocked> & List<String>,(Con{Blocked{session,cursor,report},kept},append_failure(causes,"Refused session " ++ session ++ " cursor refresh",code,cause)))
               case (Done{value},(kept,causes)):
                 match String.eq(Tx.trim_nl(value),"1"):
-                  case True{}: (kept,causes)
-                  case False{}: (Con{Blocked{session,cursor,report},kept},causes)
+                  case True{}: IO.pure(List<Blocked> & List<String>,(kept,causes))
+                  case False{}: IO.pure(List<Blocked> & List<String>,(Con{Blocked{session,cursor,report},kept},causes))
 
 @unsafe
 def drain_received(handle: U32, guard: U32, chan: Chan(Event), flying: List<Flight>, failures: List<String>, received: Maybe<&1,Event>, again: List<Flight> -> List<String> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -658,7 +658,7 @@ def drain_received(handle: U32, guard: U32, chan: Chan(Event), flying: List<Flig
           close_guarded(handle,guard,joined_failures)
         case Some{event}:
           match event:
-            case TaskDone{session,startedSeq,result}: do IO<Result<&1,&1,U32 & String,Unit>>:
+            case TaskDone{+session,startedSeq,result}: do IO<Result<&1,&1,U32 & String,Unit>>:
               task_failures : List<String> <- settled_task_failed(result)
               match take_flight(Con{current,rest},session,"serve"):
                 case (None{},remaining): again(remaining,append_all_failures(failures,append_all_failures(task_failures,Con{"TaskDone arrived without an owned Flight relay for " ++ session,Nil{}})))
