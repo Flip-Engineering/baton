@@ -695,12 +695,16 @@ def start_admitted(+db: String, +session: String, +id: String, +cmd: String, rou
       start : P.RetainedStart <- IO.try(P.RetainedStart,Turn.retained(db,session,attempt,cmd,route,thinking,workspace,native,harness,storage,prompt,lock,recovery,level))
       started(db,session,id,log,cursor,native,workspace,attempt,harness,level,lock,start,again,cmd)
 
-# A durable input-to-attempt relation for the supported same-conversation
-# continuation. Every retained message carried into this attempt's prompt is
-# recorded with the attempt directory in the same transaction that reads the
-# bodies, so the carried set and the recorded set agree. Admission stays in
-# messages, handling stays in the recipient-owned receipt; this row is the
-# transport fact. Rows survive acknowledgement as delivery evidence.
+# A prompt-selection record for the supported same-conversation continuation.
+# Every retained message gathered into this attempt's prompt is recorded with
+# the attempt directory in the same transaction that reads the bodies, so the
+# selected set and the recorded set agree. This row proves selection only: it
+# is written before Stop.admit and before the native process launches, so a
+# refused or failed attempt still leaves selection rows with no transport.
+# Admission stays in messages; the launch outcome stays in the executions
+# phase for the attempt directory (starting versus running); handling stays in
+# the recipient-owned receipt. Rows survive acknowledgement as selection
+# evidence.
 def continuation_inputs_sql(+session: String, +cursor: String, +attempt: String) -> String:
   "BEGIN IMMEDIATE;"
   ++ "CREATE TABLE IF NOT EXISTS attempt_inputs(attempt TEXT NOT NULL, message TEXT NOT NULL REFERENCES messages(id), seq INTEGER NOT NULL, PRIMARY KEY(attempt, message));"

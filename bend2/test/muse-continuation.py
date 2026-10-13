@@ -1,14 +1,15 @@
-"""Headless Muse continuation input: admission, delivery and handling stay separate (issue #671).
+"""Headless Muse continuation input: admission, selection, launch and handling stay separate (issue #671).
 
 The supported headless path carries no live steer channel: `muse exec`
 reads its task from the prompt file with stdin closed, and peer messaging
 excludes headless surfaces. Committed guidance waits for the
 same-conversation continuation after native settlement. This suite proves,
-against the real coordinator binary, that guidance admitted while a Muse
-turn is live stays pending with no new native launch, that the settled
-turn's continuation resumes the same native conversation with the complete
-bodies in its prompt, that the carried set is recorded per attempt, and
-that only the recipient-owned ack records handling.
+against the real coordinator binary, four distinct facts with truthful
+unknowns: admission stores the row; selection records the carried set per
+attempt before Stop.admit and before launch; the executions phase for the
+attempt directory records the actual launch outcome (running means the
+native process spawned; anything else means no transport happened); and
+only the recipient-owned ack records handling.
 """
 import importlib.util
 import json
@@ -184,17 +185,20 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-muse-fresh')
         self.assertIn('Live correction body.', second[0]['prompt'])
 
-        # Transport is a recorded fact while handling is still owed: the
-        # carried set names this attempt, and the receipt is still null.
-        attempts = self.query("SELECT directory FROM executions WHERE session='root'")
+        # Selection names this attempt while handling is still owed, and the
+        # executions phase records the actual launch: running means the
+        # native process spawned with this prompt, which is the transport
+        # fact. The receipt is still null.
+        attempts = self.query("SELECT directory, phase FROM executions WHERE session='root'")
         self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0][1], 'running')
         rows = self.carried_inputs('g1')
         self.assertEqual(rows, [(attempts[0][0], 'g1')])
         self.assertIsNone(json.loads(self.coord('delivery', 'g1'))['receipt'])
         delivered = json.loads(self.coord('input', 'g1'))
         self.assertEqual(delivered['handling']['status'], 'pending')
 
-        # Only the recipient-owned ack records handling; the delivery row
+        # Only the recipient-owned ack records handling; the selection row
         # survives it as evidence.
         self.ack.write_text('ack\n')
         self.release.write_text('2\n')
@@ -204,6 +208,55 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertEqual(handled['handling']['status'], 'acknowledged')
         self.assertEqual(handled['handling']['receipt'], 'muse reviewed this input')
         self.assertEqual(self.carried_inputs('g1'), rows)
+
+    def test_stopped_session_holds_input_without_selection_or_launch(self):
+        launched = json.loads(self.coord('start', 'root', 'muse', str(self.native), 'muse-model',
+                                         'low', str(self.repo), str(self.log), 'task-1',
+                                         str(self.task)))
+        self.assertEqual(launched['state'], 'launched')
+        self.coord('recruit', 'child', 'root', 'omp', 'child-model', 'low', str(self.repo),
+                   'child-branch', str(self.checkouts / 'child'), self.base)
+        self.eventually(lambda: self.calls_made()[:1], 'The Muse turn did not start.')
+        stopped = json.loads(self.coord('stop', 'root', 's1', 'Halt the worker.'))
+        self.assertEqual(stopped['status'], 'stopped')
+        self.coord('report', 'g2', 'child', 'Stopped-session body.')
+        self.assertEqual(len(self.calls_made()), 1)
+        self.release.write_text('1\n')
+        # The live turn settles, but the stopped session starts no
+        # continuation: no selection rows, no new executions row, no new
+        # native call, and the receipt stays null.
+        self.eventually(lambda: self.query("SELECT phase FROM executions WHERE session='root'"
+                                           ) == [('exited',)],
+                        'The live turn never settled.')
+        time.sleep(3)
+        self.assertEqual(len(self.calls_made()), 1)
+        self.assertEqual(self.carried_inputs('g2'), [])
+        self.assertEqual(len(self.query("SELECT directory FROM executions WHERE session='root'")), 1)
+        self.assertIsNone(json.loads(self.coord('delivery', 'g2'))['receipt'])
+        held = json.loads(self.coord('input', 'g2'))
+        self.assertEqual(held['admission']['status'], 'admitted')
+        self.assertEqual(held['handling']['status'], 'pending')
+
+    def test_failed_launch_selects_without_transport(self):
+        launched = json.loads(self.coord('start', 'w3', 'muse', '/nonexistent/muse-fixture',
+                                         'muse-model', 'low', str(self.repo), str(self.log),
+                                         'task-3', str(self.task)))
+        self.assertEqual(launched['state'], 'launched')
+        # The native process never spawns, but selection ran first: the
+        # carried set names the attempt while executions records the failed
+        # launch outcome, and the receipt stays null.
+        phases = self.eventually(
+            lambda: [row for row in self.query(
+                "SELECT phase, status FROM executions WHERE session='w3'")
+                     if row[0] == 'exited'][:1],
+            'No failed launch was recorded.')
+        self.assertIn('start failed', phases[0][1])
+        self.assertEqual(self.calls_made(), [])
+        rows = self.carried_inputs('task-3')
+        self.assertTrue(rows, 'Selection recorded nothing for the failed attempt.')
+        self.assertIsNone(json.loads(self.coord('delivery', 'task-3'))['receipt'])
+        unhandled = json.loads(self.coord('input', 'task-3'))
+        self.assertEqual(unhandled['handling']['status'], 'pending')
 
 
 if __name__ == '__main__':
