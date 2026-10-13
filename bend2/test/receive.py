@@ -900,7 +900,7 @@ class Receive(unittest.TestCase):
         self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
                          ['Original result complete.', 'Queued result complete.'])
 
-    def test_workers_continue_successful_native_turns_until_their_coordinator_confirms(self):
+    def test_parent_guidance_continues_open_work_in_the_same_native_conversation(self):
         for harness in ('codex', 'omp', 'muse', 'claude-code'):
             for entry in ('receive', 'direct'):
                 with self.subTest(harness=harness, entry=entry):
@@ -922,28 +922,38 @@ class Receive(unittest.TestCase):
                     self.assertIn('completion-request', started['prompt'])
                     self.action(first, body='Intermediate work is retained.', complete_task=False)
                     self.assertEqual(first.readline(), b'')
+                    self.eventually(lambda: self.coord('turns', name), 'The first report was not retained.')
+                    self.assertEqual(self.coord('inbox', name), [])
+                    self.assertTrue(self.coord('session', name)['taskCompletion']['open'])
+                    self.assertIsNotNone(self.coord('delivery', assignment)['receipt'])
+                    if entry == 'direct':
+                        self.finish(observer)
+
+                    guidance = name + '-guidance'
+                    self.coord('message', guidance, 'root', name, 'guidance',
+                               'Continue the assigned work and report the result.')
                     second, continued = self.accept(name)
                     self.assertEqual(continued['native'], started['native'])
-                    self.assertIn('task-continuation', continued['prompt'])
-                    self.assertIsNotNone(self.coord('delivery', assignment)['receipt'])
+                    self.assertIn('Continue the assigned work', continued['prompt'])
+                    self.assertIn(guidance, continued['prompt'])
+                    self.assertFalse(any(message['sender'] == name and message['kind'] == 'task-continuation'
+                                         for message in self.coord('inbox', name)))
                     state = self.coord('session', name)['taskCompletion']
+                    self.assertEqual(state['assignmentId'], guidance)
                     self.assertTrue(state['open'])
-                    self.assertEqual(state['assignmentId'], assignment)
-                    self.assertFalse(any(message['sender'] == name and message['kind'] == 'completion-request'
-                                         for message in self.coord('inbox', 'root')))
 
                     request = name + '-ready'
                     self.action(second, completion_request=[request, 'The task result is ready.'])
                     requested = json.loads(second.readline())
                     self.assertEqual((requested['sender'], requested['recipient'], requested['kind']),
                                      (name, 'root', 'completion-request'))
-                    self.assertTrue(self.coord('session', name)['taskCompletion']['open'])
                     self.coord('ack', request, 'root', 'Reviewed the completed assignment.')
                     self.coord('message', name + '-confirmed', 'root', name, 'completion-confirmed', request)
                     self.action(second, body='The coordinator confirmed this task.',
                                 ack_inbox=True, complete_task=False)
                     self.assertEqual(second.readline(), b'')
-                    self.finish(observer)
+                    if entry == 'receive':
+                        self.finish(observer)
                     self.shutdown_idle_database_owner('The confirmed worker did not settle naturally.')
                     self.assertEqual(self.coord('inbox', name), [])
                     state = self.coord('session', name)['taskCompletion']
@@ -952,7 +962,32 @@ class Receive(unittest.TestCase):
                     reports = self.coord('turns', name)
                     self.assertEqual([report['reportBody'] for report in reports],
                                      ['Intermediate work is retained.', 'The coordinator confirmed this task.'])
+                    self.eventually(lambda: self.codex_calls.exists() and
+                                    reports[0]['id'] in self.codex_calls.read_text(),
+                                    'The first retained report did not notify the recorded parent.')
                     self.assertEqual(self.coord('delivery', name + '-confirmed')['receipt'], 'native-reviewed')
+
+    def test_turn_report_keeps_the_parent_record_when_notification_has_no_endpoint(self):
+        self.coord('attach', 'root', 'muse', 'native-root', '')
+        self.player()
+        self.prepare_input('unreachable-parent-task', 'parent', 'Report this result.', kind='task')
+        self.connect('parent')
+        observer = self.spawn(*self.receive_args('parent'))
+        stream, started = self.accept('parent')
+        self.action(stream, body='The work and remaining question are retained.')
+        self.assertEqual(stream.readline(), b'')
+        stdout, stderr = self.finish(observer, ok=False)
+        self.assertIn('no active delivery endpoint', stdout + stderr)
+        reports = self.coord('turns', 'parent')
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0]['reportBody'], 'The work and remaining question are retained.')
+        report = self.coord('delivery', reports[0]['id'])
+        self.assertEqual((report['recipient'], report['receipt']), ('root', None))
+        self.assertEqual([row['id'] for row in self.coord('inbox', 'root') if row['id'] == report['id']],
+                         [report['id']])
+        self.assertEqual(self.coord('inbox', 'parent'), [])
+        self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
+        self.shutdown_idle_database_owner('The unreachable parent fixture did not settle.')
 
     def test_ack_failure_still_joins_queued_continuation(self):
         self.player()

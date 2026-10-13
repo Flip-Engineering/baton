@@ -366,13 +366,13 @@ class Coordinator(unittest.TestCase):
         self.call('message', 'leaf-task', 'worker', 'leaf', 'task', 'Complete the assigned work.')
         self.call('ack', 'leaf-task', 'leaf', 'The task was read and handled.')
         self.assertTrue(self.call('session', 'leaf')['taskCompletion']['open'])
-        first = self.call('continue-task', 'leaf', 'leaf-native-one')
-        self.assertEqual(first['continuationId'], 'leaf-native-one:task-continuation')
-        self.call('continue-task', 'leaf', 'leaf-native-one')
-        self.assertEqual([row['id'] for row in self.call('inbox', 'leaf')],
-                         ['leaf-native-one:task-continuation'])
+        retired = self.call('continue-task', 'leaf', 'leaf-native-one', success=False)
+        self.assertEqual(retired.returncode, 2)
+        self.assertIn('task-continuation-retired', retired.stderr)
+        self.assertIn('ordinary task or guidance', retired.stderr)
+        self.assertEqual(self.call('continue-task', 'leaf', 'leaf-native-one', success=False).returncode, 2)
+        self.assertEqual(self.call('inbox', 'leaf'), [])
         self.assertEqual(self.call('inbox', 'worker'), [])
-        self.call('ack', first['continuationId'], 'leaf', 'Continued the assignment.')
 
         self.call('message', 'leaf-ready', 'leaf', 'worker', 'completion-request',
                   'The assigned result is ready for the immediate coordinator.')
@@ -391,7 +391,7 @@ class Coordinator(unittest.TestCase):
         self.assertTrue(state['confirmed'])
         self.assertFalse(state['open'])
         self.call('ack', 'leaf-confirmed', 'leaf', 'The coordinator confirmed completion.')
-        self.assertIsNone(self.call('continue-task', 'leaf', 'leaf-native-two')['continuationId'])
+        self.assertEqual(self.call('continue-task', 'leaf', 'leaf-native-two', success=False).returncode, 2)
 
         self.call('message', 'leaf-next', 'worker', 'leaf', 'guidance', 'Complete the next work.')
         state = self.call('session', 'leaf')['taskCompletion']
@@ -399,7 +399,7 @@ class Coordinator(unittest.TestCase):
         self.assertFalse(state['confirmed'])
         self.assertIsNone(state['requestId'])
         self.call('stop', 'leaf', 'operator-stop', 'The operator stopped this worker.')
-        self.assertIsNone(self.call('continue-task', 'leaf', 'after-stop')['continuationId'])
+        self.assertEqual(self.call('continue-task', 'leaf', 'after-stop', success=False).returncode, 2)
         self.assertIsNone(self.call('delivery', 'leaf-next')['receipt'])
 
         self.operator()
@@ -407,7 +407,7 @@ class Coordinator(unittest.TestCase):
         principal = self.call('session', 'root')['taskCompletion']
         self.assertIsNone(principal['coordinator'])
         self.assertFalse(principal['open'])
-        self.assertIsNone(self.call('continue-task', 'root', 'principal-native')['continuationId'])
+        self.assertEqual(self.call('continue-task', 'root', 'principal-native', success=False).returncode, 2)
 
     def operator(self, role=True):
         self.call('attach', 'operator', 'operator', '', '')

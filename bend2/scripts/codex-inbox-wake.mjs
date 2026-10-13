@@ -278,9 +278,9 @@ async function openInbox(executable, database, session, threadId) {
         '\nRead all owed input with baton2 DATABASE inbox RECIPIENT. Read complete stored bodies with baton2 DATABASE delivery MESSAGE. ' +
         'Handle the work in this continuation. Acknowledge each handled own message with baton2 DATABASE ack MESSAGE RECIPIENT RECEIPT. ' +
         'Read your inbox again before ending the turn. Admission records the queued input. The recipient-owned receipt records handling and acknowledgement. ' +
-        'A native turn ending does not finish your task. Continue your assignment until its immediate coordinator confirms completion. ' +
+        'A native turn records its result for your coordinator. Report unfinished work and the next action in your turn result. Further task input or guidance starts another turn in this native conversation. ' +
         (row.parent ? 'When the task is ready, send one completion-request message from ' + session + ' to ' + row.parent +
-          ' with your result and remaining work. Continue useful work while it is reviewed. The coordinator sends guidance or completion-confirmed with the request ID as its body. ' :
+          ' with your result and remaining work. The coordinator sends guidance or completion-confirmed with the request ID as its body. ' :
           'This parentless session follows the operator task. ') +
         'Coordinator executable/database argv: ' + JSON.stringify([executable, database]) +
         '. Use message REQUEST_ID SESSION PARENT completion-request SUMMARY and acknowledge each handled own input separately. Explicit operator stops remain effective.';
@@ -418,13 +418,6 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     }
     return taskOpen;
   };
-  const continueTask = async turnId => {
-    const state = await coordinatorCommand(executable, database, ['continue-task', session, turnId]);
-    taskOpen = Boolean(state.taskCompletion?.open);
-    taskInput = undefined;
-    record({ type: 'codexInboxTaskContinuation', session, threadId, turnId,
-      continuationId: state.continuationId, taskCompletion: state.taskCompletion });
-  };
   proxy.onNotification = message => {
     if (message.error) events.push(message);
     else if (message.params?.threadId === threadId && message.method === 'turn/completed') {
@@ -458,28 +451,11 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           }
         }
       }
-      if (event.method === 'turn/completed' && !row.stopped &&
-        (event.params.turn.status === 'completed' || recoverableTurn(event.params.turn))) {
-        await continueTask(event.params.turn.id);
-        row = await readCommittedInbox(inbox, events, session, threadId);
-      }
       if (row.stopped || (!row.pendingCount && !await unconfirmedTask(row))) {
         record({ type: 'codexInboxReleased', session, threadId, stopped: Boolean(row.stopped), pendingCount: row.pendingCount });
         return;
       }
       if (!row.pendingCount) {
-        if (event.initial) {
-          const { thread } = await proxy.rpc('thread/read', { threadId, includeTurns: false });
-          if (thread.status.type === 'idle') {
-            const turns = await proxy.rpc('thread/turns/list', { threadId, sortDirection: 'desc', itemsView: 'notLoaded' });
-            const latest = turns.data[0];
-            if (latest?.status === 'completed' || recoverableTurn(latest)) {
-              await continueTask(latest.id);
-              row = await readCommittedInbox(inbox, events, session, threadId);
-              if (row.pendingCount) continue;
-            }
-          }
-        }
         event = await events.next();
         continue;
       }

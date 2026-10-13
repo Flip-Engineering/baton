@@ -251,7 +251,7 @@ class NativeFailureOutput(unittest.TestCase):
         started, request = fixture.accept_child(original, 'parent')
         task_body = task.read_text()
         prompt = request['prompt']
-        self.assertIn('A native turn ending does not finish your task.', prompt)
+        self.assertIn('A native turn ending records its result for your coordinator.', prompt)
         self.assertIn('completion-request', prompt)
         self.assertIn('completion-confirmed', prompt)
         self.assertIn('knowledge-search READER', prompt)

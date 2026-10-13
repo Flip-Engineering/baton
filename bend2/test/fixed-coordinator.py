@@ -964,18 +964,21 @@ finally:
         self.assertTrue(self.coord('session', 'w1')['taskCompletion']['open'])
         self.assertTrue(any('--follow' in process['command'] for process in self.owned_processes()))
         self.release('w1-app', settle=True)
-        self.eventually(starts, 'Successful App settlement did not continue its open assignment.')
-        self.assertEqual(len(starts()), 1)
+        self.eventually(lambda: self.coord('turns', 'w1'), 'The App settlement did not retain its report.')
+        self.assertEqual(starts(), [])
         self.assertEqual(len(self.connections('w1-app')), 1)
-        continuation = self.inbox('w1')
-        self.assertEqual([message['kind'] for message in continuation], ['task-continuation'])
-        self.assertIsNone(continuation[0]['receipt'])
+        self.assertEqual(self.inbox('w1'), [])
+
+        self.coord('message', 'managed-guidance', 'root', 'w1', 'guidance',
+                   'Continue the remaining task in the recorded native conversation.')
+        self.eventually(starts, 'Coordinator guidance did not wake the open assignment.')
+        self.assertEqual(len(starts()), 1)
+        self.coord('ack', 'managed-guidance', 'w1', 'The worker handled coordinator guidance.')
 
         self.coord('message', 'managed-ready', 'w1', 'root', 'completion-request',
                    'The managed worker task result is ready.')
         self.coord('ack', 'managed-ready', 'root', 'The immediate coordinator reviewed the result.')
         self.coord('message', 'managed-confirmed', 'root', 'w1', 'completion-confirmed', 'managed-ready')
-        self.coord('ack', continuation[0]['id'], 'w1', 'The worker handled its continuation input.')
         self.coord('ack', 'managed-confirmed', 'w1', 'The worker handled coordinator confirmation.')
         self.eventually(lambda: events('codexInboxReleased'), 'The confirmed App worker did not settle.')
         self.assertFalse(self.coord('session', 'w1')['taskCompletion']['open'])

@@ -241,6 +241,40 @@ def deliver(+db: String, +id: String, +condition: String, saved: String) -> IO(R
     +kind : String <- IO.pure(String,Tx.trim_nl(value))
     routed(db,id,condition,saved,kind,String.is_empty(kind))
 
+# A terminal report must reach a recipient's recorded delivery path. Ordinary
+# messages retain their endpointless storage behavior.
+def turn_endpointless(+db: String, +id: String, +condition: String, +saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    row : String <- IO.try(String,DB.Sql.query(db,endpointless_harness_sql(id,condition)))
+    +harness : String <- IO.pure(String,Tx.trim_nl(row))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(harness,"codex"),
+      codex_queue_mode(db,id,condition,saved,False{}),
+      IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Turn report " ++ id ++ " is committed, but its coordinator has no active delivery endpoint. Inspect the retained report and recipient inbox.")}))
+
+def normal_turn_report(+db: String, +id: String, +condition: String, +saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    encoded : String <- IO.try(String,DB.Sql.query(db,endpoint_sql(id,condition)))
+    +argv : String <- IO.pure(String,Tx.trim_nl(encoded))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(argv),
+      turn_endpointless(db,id,condition,saved),launch(db,id,saved,argv))
+
+def turn_report_pending(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    value : String <- IO.try(String,DB.Sql.query(db,stopped_kind_sql(id,"1")))
+    +kind : String <- IO.pure(String,Tx.trim_nl(value))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(kind),
+      normal_turn_report(db,id,"1",saved),
+      stopped_delivery(db,id,notification => normal_turn_report(db,notification,"1",saved),Bool.or(String.eq(kind,"report"),String.eq(kind,"question"))))
+
+def turn_report_handled_sql(id: String) -> String:
+  "SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NOT NULL) OR EXISTS(SELECT 1 FROM messages WHERE id='stopped-input:' || lower(hex(" ++ C.q(id) ++ ")) AND receipt IS NOT NULL) THEN 1 ELSE 0 END;"
+
+def turn_report(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    row : String <- IO.try(String,DB.Sql.query(db,turn_report_handled_sql(id)))
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),
+      IO.pure(Result<&1,&1,U32 & String,String>,Done{saved}),turn_report_pending(db,id,saved))
+
 def wake_result(result: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,Unit>:
   match result:
     case Fail{error}: Fail{error}

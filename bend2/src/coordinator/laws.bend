@@ -1109,6 +1109,15 @@ law completion_preparation_checks_the_upstream_recipient:
 def completion_preparation_checks_the_upstream_recipient(db,player,id,log,stderr,outcome):
   {==}
 
+law public_task_continuation_names_the_coordinator_decision:
+  for session: String
+  for id: String
+  {C.sql(C.TaskContinue{session,id}) ==
+    "SELECT json_object('error','task-continuation-retired','session'," ++ C.q(session) ++ ",'turn'," ++ C.q(id) ++ ",'next','The coordinator reads the retained turn report and sends ordinary task or guidance input when more work is owed.');" : String}
+
+def public_task_continuation_names_the_coordinator_decision(session,id):
+  {==}
+
 law completion_delivery_checks_the_upstream_recipient:
   for +db: String
   for +player: String
