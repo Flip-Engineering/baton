@@ -265,12 +265,28 @@ def owed_cursor_expr(+session: String) -> String:
 def owed_cursor_sql(+session: String) -> String:
   "SELECT " ++ owed_cursor_expr(session) ++ ";"
 
-def report_send(sent: Bool) -> IO(Event):
+def result_detail(+label: String, result: Result<&1,&1,U32 & String,Unit>) -> String:
+  match result:
+    case Done{unit}: label ++ " completed successfully."
+    case Fail{(code,cause)}: label ++ " failed (" ++ U32.show(code) ++ "): " ++ cause
+
+def event_detail(event: Event) -> String:
+  match event:
+    case TaskDone{session,startedSeq,result}: result_detail("TaskDone for " ++ session ++ " at owed-input cursor " ++ startedSeq,result)
+    case ReportDone{report_id,result}: result_detail("ReportDone for " ++ report_id,result)
+    case Committed{}: "Committed event."
+    case Gap{cause}: "Gap event: " ++ cause
+    case Closed{cause}: "Closed event: " ++ cause
+
+def report_send(sent: Bool, +event: Event) -> IO(Event):
   match sent:
-    case True{}: IO.pure(Event, Committed{})
+    case True{}: IO.pure(Event,event)
     case False{}: do IO<Event>:
-      logged : Unit <- IO.write("completion relay could not queue its event; the serve exits.\n")
-      IO.die(Event, 1, "The event channel refused a completion.")
+      detail = event_detail(event)
+      logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The event channel refused " ++ detail ++ "\n"))
+      match logged:
+        case Done{unit}: IO.die(Event,1,"The event channel refused " ++ detail)
+        case Fail{(code,cause)}: IO.die(Event,1,"The event channel refused " ++ detail ++ "; event-send diagnostic write failed (" ++ U32.show(code) ++ "): " ++ cause)
 
 def report_delivery_result(read: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit>>) -> Result<&1,&1,U32 & String,Unit>:
   match read:
@@ -286,10 +302,10 @@ def deliver_report_and_report(+db: String, +report_id: String, +chan: Chan(Event
 # A failed send means the event loop is gone; the diagnostic stays on the
 # serve log and the serve exits instead of dropping a completion silently.
 # Unsatisfied work stays in the database for the next serve to replay.
-def send_or_die(chan: Chan(Event), event: Event) -> IO(Event):
+def send_or_die(chan: Chan(Event), +event: Event) -> IO(Event):
   do IO<Event>:
     sent : Bool <- Chan.send(Event, chan, event)
-    report_send(sent)
+    report_send(sent,event)
 
 # Each child captures its task and sends its actual result before completing.
 # The owner retains the child join handle until it consumes TaskDone.
