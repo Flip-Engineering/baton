@@ -261,6 +261,66 @@ class Coordinator(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute('SELECT * FROM messages ORDER BY seq').fetchall(), before)
 
+    def test_message_index_consumes_literal_values_and_keeps_repeated_filters(self):
+        rows = [
+            ('literal-filter', '--state', 'root', '--pretty', 'Literal values.', None),
+            ('pending-filter', 'worker', 'root', 'report', 'Pending body.', None),
+            ('handled-filter', 'worker', 'root', 'report', 'Handled body.', ''),
+            ('option-recipient', 'worker', '--index', 'report', 'Literal inbox ID.', None),
+        ]
+        with sqlite3.connect(self.db) as db:
+            db.executemany('INSERT INTO messages(id,sender,recipient,kind,body,receipt) '
+                           'VALUES(?,?,?,?,?,?)', rows)
+            before = db.execute('SELECT * FROM messages ORDER BY seq').fetchall()
+        literal = self.call('pending', '--sender', '--state', '--kind', '--pretty',
+                            '--recipient', 'root', '--index')
+        self.assertEqual([row['id'] for row in literal], ['literal-filter'])
+        full = self.call('inbox', '--index')
+        self.assertEqual([(row['id'], row['body']) for row in full],
+                         [('option-recipient', 'Literal inbox ID.')])
+        literal_recipient = self.call('inbox', '--index', '--recipient', '--index',
+                                      '--index', '--pretty')
+        self.assertEqual([row['id'] for row in literal_recipient], ['option-recipient'])
+        repeated = self.call('pending', '--pretty', '--sender', 'worker', '--index',
+                             '--sender', 'worker', '--kind', 'report', '--recipient', 'root',
+                             '--state', 'pending', '--state', 'acknowledged', '--state', 'all',
+                             '--index', '--pretty')
+        self.assertEqual([row['id'] for row in repeated], ['pending-filter', 'handled-filter'])
+        for option, first, second in (('--sender', 'worker', 'root'),
+                                      ('--recipient', 'root', 'worker'),
+                                      ('--kind', 'report', 'guidance')):
+            with self.subTest(option=option):
+                self.assertEqual(self.call('pending', '--index', option, first,
+                                           option, second, '--state', 'all'), [])
+        handled = self.call('pending', '--index', '--sender', 'worker', '--recipient', 'root',
+                            '--state', 'all', '--state', 'acknowledged')
+        self.assertEqual([row['id'] for row in handled], ['handled-filter'])
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT * FROM messages ORDER BY seq').fetchall(), before)
+
+    def test_message_index_rejects_incomplete_unknown_and_surplus_options(self):
+        with sqlite3.connect(self.db) as db:
+            before = db.execute('SELECT * FROM messages ORDER BY seq').fetchall()
+        invalid = [('--index', option) for option in
+                   ('--sender', '--recipient', '--kind', '--state',
+                    '--after-seq', '--through-seq')]
+        invalid += [('--sender', '--index'), ('--pretty', '--kind', '--index'),
+                    ('--index', 'surplus'), ('--pretty', 'surplus'),
+                    ('--index', '--unknown', 'value'), ('--Index',),
+                    ('--index', '--state', 'ALL'),
+                    ('--index', '--state', '--index'),
+                    ('--index', '--state', 'unknown', '--state', 'all')]
+        for value in ('', '+', '-', '1.0', '１２', '--index'):
+            invalid += [('--index', option, value) for option in
+                        ('--after-seq', '--through-seq')]
+        for prefix in (('pending',), ('inbox', 'root')):
+            for options in invalid:
+                with self.subTest(prefix=prefix, options=options):
+                    self.call(*prefix, *options, success=False)
+        self.call('inbox', success=False)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute('SELECT * FROM messages ORDER BY seq').fetchall(), before)
+
     def test_codex_thread_event_records_resume_identity_before_report(self):
         self.player('codex', 'root', 'codex', 'gpt-6-astra', 'low',
                   '/retained/codex', 'codex-branch', 'base')
