@@ -19,6 +19,7 @@ import ./ui-view.bend as UiView
 import ./control.bend as Control
 import ./wake.bend as Wake
 import ./message-batch.bend as MessageBatch
+import ./agent-command.bend as AgentCommand
 import ../host/text.bend as T
 import ../host/process.bend as P
 import ../host/instance.bend as Custody
@@ -59,7 +60,7 @@ def log_answer(+saved: String) -> IO(Unit):
 
 def execute(+db: String, command: C.Command) -> IO(Unit):
   match command:
-    case C.Help{}: IO.write(usage() ++ Knowledge.tool_help())
+    case C.Help{}: IO.write(AgentCommand.help() ++ usage() ++ Knowledge.tool_help())
     case C.Invalid{}: IO.die(Unit,2,usage() ++ Knowledge.tool_help())
     case C.Stop{session,id,reason}: Stop.run(db,session,id,reason,False{})
     case C.ForceStop{session,id}: Stop.run(db,session,id,"",True{})
@@ -229,9 +230,12 @@ def keeper(directory: String, lock: Maybe<&2,U32>) -> IO(Unit):
 
 def normal_cli(args: List<String>) -> IO(Unit):
   match args:
+    case "as" <> session <> rest: AgentCommand.project(".",session,rest)
+    case "--project" <> path <> "as" <> session <> rest: AgentCommand.project(path,session,rest)
     case "--project" <> path <> rest: do IO<Unit>:
       db : String <- Project.database(path)
       execute(db,C.parse(rest))
+    case db <> "as" <> session <> rest: AgentCommand.database(db,session,rest)
     case +verb <> Nil{}:
       Bool.pick(IO(Unit),Bool.or(String.eq(verb,"help"),Bool.or(String.eq(verb,"-h"),String.eq(verb,"--help"))),execute("",C.Help{}),execute(verb,C.Invalid{}))
     case db <> rest: execute(db,C.parse(rest))
@@ -285,7 +289,9 @@ def observe_context_runtime_cli(+flag: String, +db: String, +owner: String,
 
 def cli(args: List<String>) -> IO(Unit):
   match args:
+    case "as" <> session <> rest: AgentCommand.project(".",session,rest)
     case "--project" <> path <> rest: normal_cli(Con{"--project",Con{path,rest}})
+    case db <> "as" <> session <> rest: AgentCommand.database(db,session,rest)
     case flag <> database <> Nil{}: instance_owner_cli(database,flag)
     case flag <> db <> owner <> launch_query <> target_dir <> adapter_dir <> Nil{}:
       observe_context_runtime_cli(flag, db, owner, launch_query, target_dir, adapter_dir)

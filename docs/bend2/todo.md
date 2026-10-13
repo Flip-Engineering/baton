@@ -4,6 +4,25 @@ The [open GitHub issues](https://github.com/Flip-Engineering/baton/issues?q=is%3
 retain findings, ownership and acceptance requirements. This page links current
 Baton2 follow-up work for contributors.
 
+- [#715: Simplify agent commands with a contextual action grammar](https://github.com/Flip-Engineering/baton/issues/715).
+  Extend the context resolver and named actions in
+  [#714](https://github.com/Flip-Engineering/baton/issues/714) to session and
+  player inspection, assignments, completion, native attempts, managed commands,
+  worktrees, knowledge and project settings. Keep explicit context overrides,
+  per-item results, existing command forms and domain ownership.
+
+- [#714: Simplify agent inbox commands with a contextual action grammar](https://github.com/Flip-Engineering/baton/issues/714).
+  Provide short, named actions for complete inbox reads, multiple message reads,
+  sends and recipient-owned acknowledgements. Resolve the registered project
+  and session context, support explicit overrides, and expand the actions into
+  the existing native operations. Update pending-input notes with the supported
+  short commands and a brief batching explanation. Related work remains in
+  [#671](https://github.com/Flip-Engineering/baton/issues/671),
+  [#703](https://github.com/Flip-Engineering/baton/issues/703) and
+  [#685](https://github.com/Flip-Engineering/baton/issues/685).
+  [#715](https://github.com/Flip-Engineering/baton/issues/715) extends this
+  grammar to the remaining agent commands.
+
 - [#713: Route unchanged native-turn reports through the coordinator](https://github.com/Flip-Engineering/baton/issues/713).
   Successful turn settlement can create a self-addressed task continuation
   while the assignment is open and the worker inbox is empty. Wonder Full and
