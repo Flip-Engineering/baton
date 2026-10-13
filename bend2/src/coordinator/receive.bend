@@ -695,6 +695,22 @@ def start_admitted(+db: String, +session: String, +id: String, +cmd: String, rou
       start : P.RetainedStart <- IO.try(P.RetainedStart,Turn.retained(db,session,attempt,cmd,route,thinking,workspace,native,harness,storage,prompt,lock,recovery,level))
       started(db,session,id,log,cursor,native,workspace,attempt,harness,level,lock,start,again,cmd)
 
+# A prompt-selection record for the supported same-conversation continuation.
+# Every retained message gathered into this attempt's prompt is recorded with
+# the attempt directory in the same transaction that reads the bodies, so the
+# selected set and the recorded set agree. This row proves selection only: it
+# is written before Stop.admit and before the native process launches, so a
+# refused or failed attempt still leaves selection rows with no transport.
+# Admission stays in messages; the launch outcome stays in the executions
+# phase for the attempt directory (starting versus running); handling stays in
+# the recipient-owned receipt. Rows survive acknowledgement as selection
+# evidence.
+def continuation_inputs_sql(+session: String, +cursor: String, +attempt: String) -> String:
+  "BEGIN IMMEDIATE;"
+  ++ "CREATE TABLE IF NOT EXISTS attempt_inputs(attempt TEXT NOT NULL, message TEXT NOT NULL REFERENCES messages(id), seq INTEGER NOT NULL, PRIMARY KEY(attempt, message));"
+  ++ "INSERT INTO attempt_inputs(attempt,message,seq) SELECT " ++ C.q(attempt) ++ ",id,seq FROM messages WHERE recipient=" ++ C.q(session) ++ " AND receipt IS NULL AND seq<=CAST(" ++ C.q(cursor) ++ " AS INTEGER) ON CONFLICT(attempt,message) DO NOTHING;"
+  ++ "SELECT coalesce(group_concat(body,char(10)||char(10)), '') FROM (SELECT 'Message (' || kind || ') from ' || sender || ' [id: ' || id || ']:' || char(10) || body AS body FROM messages WHERE recipient=" ++ C.q(session) ++ " AND receipt IS NULL AND seq<=CAST(" ++ C.q(cursor) ++ " AS INTEGER) ORDER BY seq);COMMIT;"
+
 def selected(+db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +lock: U32, +cursor: String, present: Bool, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match present:
     case False{}: do IO<Result<&1,&1,U32 & String,Unit>>:
@@ -712,9 +728,9 @@ def selected(+db: String, +session: String, +cmd: String, +model: String, +effor
       storage : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN parent IS NULL THEN " ++ C.q(db ++ ".root-sessions") ++ " ELSE " ++ C.q(db ++ ".session-") ++ " || lower(hex(id)) END FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
       ident : String <- IO.try(String,DB.Sql.query(db,"SELECT 'receive:' || " ++ C.q(session) ++ " || ':' || CAST(" ++ C.q(cursor) ++ " AS INTEGER) || ':' || lower(hex(randomblob(16)));"))
       +id : String <- IO.pure(String,Tx.trim_nl(ident))
-      body : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce(group_concat(body,char(10)||char(10)), '') FROM (SELECT 'Message (' || kind || ') from ' || sender || ' [id: ' || id || ']:' || char(10) || body AS body FROM messages WHERE recipient=" ++ C.q(session) ++ " AND receipt IS NULL AND seq<=CAST(" ++ C.q(cursor) ++ " AS INTEGER) ORDER BY seq);"))
       directory : String <- IO.try(String,DB.Sql.query(db,"SELECT " ++ C.q(db ++ ".attempt-") ++ " || lower(hex(" ++ C.q(id) ++ "));"))
       +attempt : String <- IO.pure(String,Tx.trim_nl(directory))
+      body : String <- IO.try(String,DB.Sql.query(db,continuation_inputs_sql(session,cursor,attempt)))
       recovery : String <- IO.pure(String,P.argv([executable,"--recover-receive",db,session,id,cursor,cmd,route,thinking,workspace,log,harness,attempt,native]))
       allowed : Bool <- Stop.admit(db,session,id,"retained",attempt)
       orientation : String <- orientation_text(db,session)
