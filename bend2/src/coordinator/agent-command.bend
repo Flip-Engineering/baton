@@ -1,4 +1,5 @@
 import Base
+import ./agent-input.bend as AgentInput
 import ./agent-actions.bend as A
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
@@ -117,10 +118,10 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
     case A.Invalid{cause}: IO.die(Unit,2,cause ++ "\n" ++ A.help(""))
     case A.Inbox{}: do IO<Unit>:
       saved : String <- IO.try(String,Store.read(db,C.Inbox{session}))
-      IO.write(saved)
+      AgentInput.output(db,session,saved,False{})
     case A.Read{ids}: do IO<Unit>:
       saved : String <- ids_json(db,session,ids,"",False{})
-      IO.write(saved)
+      AgentInput.output(db,session,saved,True{})
     case A.Acknowledge{ids,receipt}: do IO<Unit>:
       saved : String <- ids_json(db,session,ids,receipt,True{})
       IO.write(saved)

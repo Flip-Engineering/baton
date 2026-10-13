@@ -9,7 +9,10 @@ Baton2 follow-up work for contributors.
   [#714](https://github.com/Flip-Engineering/baton/issues/714) to session and
   player inspection, assignments, completion, native attempts, managed commands,
   worktrees, knowledge and project settings. Keep explicit context overrides,
-  per-item results, existing command forms and domain ownership.
+  per-item results, existing command forms and domain ownership. The native input
+  status source candidate records complete owned action reads and routine handling
+  after successful native settlement. Its compiler, controlled fixture and
+  integration acceptance remain open.
 
 - [#714: Simplify agent inbox commands with a contextual action grammar](https://github.com/Flip-Engineering/baton/issues/714).
   Provide short, named actions for complete inbox reads, multiple message reads,

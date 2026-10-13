@@ -56,7 +56,7 @@ enum { BP_SPAWN, BP_WRITE, BP_CLOSE, BP_READ, BP_READ_AWAKE, BP_WAIT, BP_SIGNAL,
        BP_INSTANCE_PUBLISH, BP_INSTANCE_STATE, BP_INSTANCE_PREPARE,
        BP_INSTANCE_PREPARE_WITH_FILE, BP_INSTANCE_START, BP_INSTANCE_CANCEL,
        BP_INSTANCE_OWNER_WITNESS, BP_INSTANCE_ENSURE_OWNER_WITNESS,
-       BP_INSTANCE_RECOVER };
+       BP_INSTANCE_RECOVER, BP_INSTANCE_INPUT_WITNESS };
 
 static int baton_pipe(int fds[2]) {
   if (pipe(fds)) return errno;
@@ -3783,6 +3783,85 @@ static int br_instance_job(BatonProcessCall *call) {
   free(directory);
   return 0;
 }
+/* Input exposure uses the admitted native birth and manifest. Complete handling
+   additionally requires a natural zero status and a verified full spool checkpoint. */
+static int br_instance_input_witness(BatonProcessCall *call) {
+  char *directory=realpath(call->directory,NULL);
+  if(!directory)return errno;
+  int error=br_admission_verify(directory,call->database,-1);
+  BrBirth birth={0},current={0};uint64_t manifest=0,device=0,inode=0,offset=0;
+  char *spool=error?NULL:br_path(directory,"stdout");
+  int fd=spool?open(spool,O_RDONLY|O_CLOEXEC|O_NOFOLLOW):-1;
+  if(!error && fd<0)error=spool?errno:ENOMEM;
+  free(spool);
+  if(!error)error=br_checkpoint_custody(directory,fd,&birth,&manifest,&device,&inode);
+  if(!error)error=br_attempt_manifest_verify(directory);
+  if(!error && birth.pid<=1)error=EINVAL;
+  int live=0,birth_error=0,lifetime_error=0;
+  if(!error) {
+    int ended=0,life=br_lifetime(directory,&ended);
+    if(life<0 && !ended)lifetime_error=errno;
+    if(life>=0) {
+      struct pollfd observed={life,POLLIN,0};
+      int ready;do {ready=poll(&observed,1,0);}while(ready<0 && errno==EINTR);
+      if(ready<0)lifetime_error=errno;
+      else if(observed.revents&(POLLIN|POLLHUP|POLLERR))ended=1;
+      if(close(life) && !lifetime_error)lifetime_error=errno;
+    }
+    birth_error=br_birth(birth.pid,&current);
+    if(!birth_error && !lifetime_error && !ended)live=br_same_birth(birth,current);
+  }
+  struct stat before={0},after={0};
+  if(!error && fstat(fd,&before))error=errno;
+  if(!error && before.st_size<0)error=EINVAL;
+  int checkpoint_error=error?error:br_checkpoint_verified_offset(directory,fd,&offset);
+  int checkpoint=!checkpoint_error;
+  if(!error && fstat(fd,&after))error=errno;
+  if(!error && (before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+      before.st_size!=after.st_size))checkpoint=0;
+  if(fd>=0 && close(fd) && !error)error=errno;
+  char *status_path=error?NULL:br_path(directory,"status");
+  if(!error && !status_path)error=ENOMEM;
+  FILE *status_file=status_path?fopen(status_path,"r"):NULL;
+  int status=0,known=0,status_error=status_file?0:status_path?errno:ENOMEM;
+  if(status_file) {
+    char trailing;
+    known=fscanf(status_file,"%d %c",&status,&trailing)==1;
+    if(!known)status_error=EINVAL;
+    if(ferror(status_file)) {status_error=errno?errno:EIO;known=0;}
+    if(fclose(status_file)) {status_error=errno?errno:EIO;known=0;}
+  } else if(!error && status_path && errno!=ENOENT)error=errno;
+  free(status_path);
+  int complete=!error && known && WIFEXITED(status) && WEXITSTATUS(status)==0 &&
+    checkpoint && offset==(uint64_t)after.st_size;
+  char *escaped=!error?br_json_escape(directory):NULL;
+  if(!error && !escaped)error=ENOMEM;
+  const char *format="{\"directory\":\"%s\",\"identity\":\"%016llx:%d:%llu:%llu:%llu:%llu\","
+    "\"nativePid\":%d,\"nativeBirth\":\"%llu:%llu\",\"live\":%s,\"complete\":%s,"
+    "\"birthLookupCause\":%d,\"lifetimeCause\":%d,\"statusReadCause\":%d,\"checkpointCause\":%d,"
+    "\"statusKnown\":%s,\"status\":%d,\"checkpointVerified\":%s,"
+    "\"consumed\":\"%llu\",\"spoolBytes\":\"%llu\"}";
+  int length=error?-1:snprintf(NULL,0,format,escaped,(unsigned long long)manifest,birth.pid,
+    (unsigned long long)birth.first,(unsigned long long)birth.second,
+    (unsigned long long)device,(unsigned long long)inode,birth.pid,
+    (unsigned long long)birth.first,(unsigned long long)birth.second,
+    live?"true":"false",complete?"true":"false",birth_error,lifetime_error,status_error,checkpoint_error,known?"true":"false",status,
+    checkpoint?"true":"false",(unsigned long long)offset,(unsigned long long)after.st_size);
+  if(!error && length<0)error=EIO;
+  char *text=!error?malloc((size_t)length+1):NULL;
+  if(!error && !text)error=ENOMEM;
+  if(!error) {
+    int written=snprintf(text,(size_t)length+1,format,escaped,(unsigned long long)manifest,birth.pid,
+      (unsigned long long)birth.first,(unsigned long long)birth.second,
+      (unsigned long long)device,(unsigned long long)inode,birth.pid,
+      (unsigned long long)birth.first,(unsigned long long)birth.second,
+      live?"true":"false",complete?"true":"false",birth_error,lifetime_error,status_error,checkpoint_error,known?"true":"false",status,
+      checkpoint?"true":"false",(unsigned long long)offset,(unsigned long long)after.st_size);
+    if(written!=length)error=EIO;
+    else {call->text=text;text=NULL;call->length=(size_t)written;}
+  }
+  free(text);free(escaped);free(directory);return error;
+}
 static int br_instance_shutdown(BatonProcessCall *call) {
   for(;;) {
     BrOwnerRecord record={0};
@@ -4308,6 +4387,7 @@ static void baton_process_call(IoWork *w) {
      child->retained->observer_only) { call->error=EPERM;return; }
   if(call->kind==BP_SPAWN) { baton_child_spawn(call);return; }
   if(call->kind==BP_INSTANCE_RECOVER) { call->error=br_instance_recover(call);return; }
+  if(call->kind==BP_INSTANCE_INPUT_WITNESS) { call->error=br_instance_input_witness(call);return; }
   if(call->kind==BP_INSTANCE_OWNER_WITNESS) { br_instance_owner_witness(call,0);return; }
   if(call->kind==BP_INSTANCE_ENSURE_OWNER_WITNESS) { br_instance_owner_witness(call,1);return; }
   if(call->kind==BP_INSTANCE_SUBSCRIBE) { br_instance_subscribe_call(call);return; }
@@ -4381,6 +4461,7 @@ static Term baton_process_pack(Env e, IoWork *w) {
     else if(call->kind==BP_INPUT_CLOSED) value=(Term)call->signal;
     else if(call->kind==BP_WAIT) value=io_str(e,call->text,call->length);
     else if(call->kind==BP_INSTANCE_STATE || call->kind==BP_INSTANCE_RESTORE || call->kind==BP_INSTANCE_JOB ||
+            call->kind==BP_INSTANCE_INPUT_WITNESS ||
             call->kind==BP_INSTANCE_NOTICE || call->kind==BP_INSTANCE_OWNER_WITNESS ||
             call->kind==BP_INSTANCE_ENSURE_OWNER_WITNESS)
       value=io_str(e,call->text?call->text:"",call->length);
@@ -4530,7 +4611,7 @@ static Term baton_process_begin(Env e, Term *f, IoWork *w, int kind) {
       call->cursor=io_cstr(e,f[1],&length);
       call->generation=io_cstr(e,f[2],&length);
     } else {call->text=io_cstr(e,f[1],&length);call->length=length;}
-  } else if(kind==BP_INSTANCE_ATTACH || kind==BP_INSTANCE_ATTACH_OWNED || kind==BP_INSTANCE_RECOVER || kind==BP_INSTANCE_JOB) {
+  } else if(kind==BP_INSTANCE_ATTACH || kind==BP_INSTANCE_ATTACH_OWNED || kind==BP_INSTANCE_RECOVER || kind==BP_INSTANCE_JOB || kind==BP_INSTANCE_INPUT_WITNESS) {
     u64 length=0;call->database=io_cstr(e,f[0],&length);
     call->directory=io_cstr(e,f[1],&length);
     if(strlen(call->directory)!=length)call->error=EINVAL;
@@ -4688,6 +4769,9 @@ BP_EFFECT(baton_instance_replay,CID_INSTANCE_REPLAY,BP_INSTANCE_REPLAY)
 #endif
 #ifdef CID_INSTANCE_JOB
 BP_EFFECT(baton_instance_job,CID_INSTANCE_JOB,BP_INSTANCE_JOB)
+#endif
+#ifdef CID_INSTANCE_INPUT_WITNESS
+BP_EFFECT(baton_instance_input_witness,CID_INSTANCE_INPUT_WITNESS,BP_INSTANCE_INPUT_WITNESS)
 #endif
 #ifdef CID_PROCESSCHILD_RETAIN_WITH_FILE
 BP_EFFECT(baton_process_retain_with_file,CID_PROCESSCHILD_RETAIN_WITH_FILE,BP_RETAIN_WITH_FILE)
