@@ -12,6 +12,18 @@ type Route is Type:
   Action{context: Context}
   Legacy{args: List<String>}
 
+type Head is Data:
+  CurrentHead{}
+  ImplicitHead{}
+  ProjectHead{}
+  DatabaseHead{}
+
+type TailVerb is Data:
+  AsVerb{}
+  InboxVerb{}
+  ActionVerb{}
+  OtherVerb{}
+
 def contextual_verb(+verb: String) -> Bool:
   Bool.or(String.eq(verb,"session"),
     Bool.or(String.eq(verb,"player"),
@@ -20,69 +32,88 @@ def contextual_verb(+verb: String) -> Bool:
           Bool.or(String.eq(verb,"completion-request"),
             Bool.or(String.eq(verb,"completion-confirmed"),String.eq(verb,"guide")))))))
 
-def contextual_current(known: Bool, verb: String, args: List<String>) -> Route:
-  match known:
-    case True{}: Action{Implicit{".",False{},A.parse(Con{verb,args})}}
-    case False{}: Legacy{Con{verb,args}}
+def action_verb(+verb: String, project: Bool) -> Bool:
+  Bool.or(String.eq(verb,"read"),
+    Bool.or(String.eq(verb,"send"),
+      Bool.or(String.eq(verb,"acknowledge"),Bool.and(project,String.eq(verb,"help")))))
 
-def contextual_project(known: Bool, path: String, verb: String, args: List<String>) -> Route:
+def classify_head(+verb: String) -> Head:
+  Bool.pick(Head,String.eq(verb,"as"),CurrentHead{},
+    Bool.pick(Head,Bool.or(String.eq(verb,"inbox"),action_verb(verb,True{})),ImplicitHead{},
+      Bool.pick(Head,String.eq(verb,"--project"),ProjectHead{},DatabaseHead{})))
+
+def classify_tail(+verb: String, project: Bool) -> TailVerb:
+  Bool.pick(TailVerb,String.eq(verb,"as"),AsVerb{},
+    Bool.pick(TailVerb,String.eq(verb,"inbox"),InboxVerb{},
+      Bool.pick(TailVerb,action_verb(verb,project),ActionVerb{},OtherVerb{})))
+
+def database_as(db: String, args: List<String>) -> Route:
+  match args:
+    case session <> rest: Action{Explicit{db,session,rest}}
+    case Nil{}: Legacy{Con{db,Con{"as",Nil{}}}}
+
+def database_inbox(db: String, args: List<String>) -> Route:
+  match args:
+    case Nil{}: Action{InDatabase{db,A.Inbox{}}}
+    case other: Legacy{Con{db,Con{"inbox",other}}}
+
+def database_verb(kind: TailVerb, db: String, verb: String, args: List<String>) -> Route:
+  match kind:
+    case AsVerb{}: database_as(db,args)
+    case InboxVerb{}: database_inbox(db,args)
+    case ActionVerb{}: Action{InDatabase{db,A.parse(Con{verb,args})}}
+    case OtherVerb{}: Legacy{Con{db,Con{verb,args}}}
+
+def database_args(db: String, args: List<String>) -> Route:
+  match args:
+    case Nil{}: Legacy{Con{db,Nil{}}}
+    case +verb <> rest: database_verb(classify_tail(verb,False{}),db,verb,rest)
+
+def project_as(path: String, args: List<String>) -> Route:
+  match args:
+    case session <> rest: Action{Project{path,session,rest}}
+    case Nil{}: database_args("--project",Con{path,Con{"as",Nil{}}})
+
+def project_inbox(path: String, args: List<String>) -> Route:
+  match args:
+    case Nil{}: Action{Implicit{path,True{},A.Inbox{}}}
+    case other: database_args("--project",Con{path,Con{"inbox",other}})
+
+def project_verb(kind: TailVerb, path: String, verb: String, args: List<String>) -> Route:
+  match kind:
+    case AsVerb{}: project_as(path,args)
+    case InboxVerb{}: project_inbox(path,args)
+    case ActionVerb{}: Action{Implicit{path,True{},A.parse(Con{verb,args})}}
+    case OtherVerb{}: database_args("--project",Con{path,Con{verb,args}})
+
+def project_contextual(known: Bool, path: String, +verb: String, args: List<String>) -> Route:
   match known:
     case True{}: Action{Implicit{path,True{},A.parse(Con{verb,args})}}
-    case False{}: Legacy{Con{"--project",Con{path,Con{verb,args}}}}
+    case False{}: project_verb(classify_tail(verb,True{}),path,verb,args)
 
-def contextual_args(project: Bool, known: Bool, verb: String, args: List<String>) -> Route:
-  match project:
-    case True{}:
-      match args:
-        case path <> +action <> rest: contextual_project(contextual_verb(action),path,action,rest)
-        case other: Legacy{Con{verb,other}}
-    case False{}: contextual_current(known,verb,args)
-
-def contextual(args: List<String>) -> Route:
+def project_args(args: List<String>) -> Route:
   match args:
-    case Nil{}: Legacy{Nil{}}
-    case +verb <> rest: contextual_args(String.eq(verb,"--project"),contextual_verb(verb),verb,rest)
+    case path <> +verb <> rest: project_contextual(contextual_verb(verb),path,verb,rest)
+    case other: database_args("--project",other)
 
-def legacy_route(args: List<String>) -> Route:
+def current_args(args: List<String>) -> Route:
   match args:
-    case "as" <> session <> rest: Action{Current{session,rest}}
-    case "inbox" <> rest: Action{Implicit{".",False{},A.parse(Con{"inbox",rest})}}
-    case "read" <> rest: Action{Implicit{".",False{},A.parse(Con{"read",rest})}}
-    case "send" <> rest: Action{Implicit{".",False{},A.parse(Con{"send",rest})}}
-    case "acknowledge" <> rest: Action{Implicit{".",False{},A.parse(Con{"acknowledge",rest})}}
-    case "help" <> rest: Action{Implicit{".",False{},A.parse(Con{"help",rest})}}
-    case "--project" <> path <> "as" <> session <> rest: Action{Project{path,session,rest}}
-    case "--project" <> path <> "inbox" <> Nil{}: Action{Implicit{path,True{},A.Inbox{}}}
-    case "--project" <> path <> "read" <> rest: Action{Implicit{path,True{},A.parse(Con{"read",rest})}}
-    case "--project" <> path <> "send" <> rest: Action{Implicit{path,True{},A.parse(Con{"send",rest})}}
-    case "--project" <> path <> "acknowledge" <> rest: Action{Implicit{path,True{},A.parse(Con{"acknowledge",rest})}}
-    case "--project" <> path <> "help" <> rest: Action{Implicit{path,True{},A.parse(Con{"help",rest})}}
-    case db <> "as" <> session <> rest: Action{Explicit{db,session,rest}}
-    case db <> "inbox" <> Nil{}: Action{InDatabase{db,A.Inbox{}}}
-    case db <> "read" <> rest: Action{InDatabase{db,A.parse(Con{"read",rest})}}
-    case db <> "send" <> rest: Action{InDatabase{db,A.parse(Con{"send",rest})}}
-    case db <> "acknowledge" <> rest: Action{InDatabase{db,A.parse(Con{"acknowledge",rest})}}
-    case other: contextual(other)
+    case session <> rest: Action{Current{session,rest}}
+    case Nil{}: Legacy{Con{"as",Nil{}}}
 
-def leading_project(known: Bool, path: String, verb: String, args: List<String>) -> Route:
-  match known:
-    case True{}: contextual_project(True{},path,verb,args)
-    case False{}: legacy_route(Con{"--project",Con{path,Con{verb,args}}})
-
-def project_before_legacy(project: Bool, verb: String, args: List<String>) -> Route:
-  match project:
-    case True{}:
-      match args:
-        case path <> +action <> rest: leading_project(contextual_verb(action),path,action,rest)
-        case other: legacy_route(Con{verb,other})
-    case False{}: legacy_route(Con{verb,args})
+def head_route(kind: Head, verb: String, args: List<String>) -> Route:
+  match kind:
+    case CurrentHead{}: current_args(args)
+    case ImplicitHead{}: Action{Implicit{".",False{},A.parse(Con{verb,args})}}
+    case ProjectHead{}: project_args(args)
+    case DatabaseHead{}: database_args(verb,args)
 
 def leading_contextual(known: Bool, +verb: String, args: List<String>) -> Route:
   match known:
-    case True{}: contextual_current(True{},verb,args)
-    case False{}: project_before_legacy(String.eq(verb,"--project"),verb,args)
+    case True{}: Action{Implicit{".",False{},A.parse(Con{verb,args})}}
+    case False{}: head_route(classify_head(verb),verb,args)
 
 def parse(args: List<String>) -> Route:
   match args:
-    case Nil{}: legacy_route(Nil{})
+    case Nil{}: Legacy{Nil{}}
     case +verb <> rest: leading_contextual(contextual_verb(verb),verb,rest)
