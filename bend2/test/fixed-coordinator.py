@@ -1174,6 +1174,8 @@ finally:
                     if line.endswith('\n') for call in [json.loads(line)]
                     if call['method'] == method and call.get('params', {}).get('threadId') == 'native-w1']
 
+        self.eventually(lambda: len(app_calls('thread/read')) >= 3,
+                        'the failure notice commit did not return control to the managed event loop')
         refused_calls = [call for call in app_calls('thread/read') if call.get('_fixtureRefusal')]
         self.assertEqual(len(refused_calls), 1, 'the controlled prestart RPC refusal was not exact')
         self.assertEqual(app_calls('turn/start'), [],
