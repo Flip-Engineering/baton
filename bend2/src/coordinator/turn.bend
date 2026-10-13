@@ -220,11 +220,11 @@ def physical_invocation(+db: String, +directory: String) -> IO(String & String):
     job : Result<&1,&1,U32 & String,String> <- Custody.Instance.job(db,directory)
     match job:
       case Fail{error}: IO.pure(String & String,("","Invocation witness for " ++ directory ++ " could not be read: " ++ error_text(error)))
-      case Done{facts}: do IO<String & String>:
+      case Done{+facts}: do IO<String & String>:
         key : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN json_valid(" ++ C.q(facts) ++ ") AND json_extract(" ++ C.q(facts) ++ ",'$.manifestKnown')=1 AND json_extract(" ++ C.q(facts) ++ ",'$.birthKnown')=1 THEN " ++ C.q(directory ++ "#manifest:") ++ " || json_extract(" ++ C.q(facts) ++ ",'$.attemptManifest') || ':birth:' || json_extract(" ++ C.q(facts) ++ ",'$.nativeBirth') ELSE '' END;")
         match key:
           case Fail{error}: IO.pure(String & String,("","Invocation witness for " ++ directory ++ " could not be decoded: " ++ error_text(error)))
-          case Done{value}:
+          case Done{+value}:
             Bool.pick(String & String,String.is_empty(Tx.trim_nl(value)),("","Invocation witness for " ++ directory ++ " is unavailable. Host facts: " ++ facts),(Tx.trim_nl(value),""))
 
 def outcome_exact(id: String, retained: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,Unit>:
@@ -1180,8 +1180,8 @@ def direct_join_report(start: Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & 
         case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error})
         case Done{settled}: IO.pure(Result<&1,&1,U32 & String,Unit>,Delivery.wake_result(settled))
 
-def direct_setup_note(+db: String, +player: String, +id: String, log: String, +cause: String) -> IO(Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>):
-  do IO<Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>>:
+def direct_setup_note(+db: String, +player: String, +id: String, log: String, +cause: String) -> IO(Result<&1,&1,U32 & String,Unit> & String):
+  do IO<Result<&1,&1,U32 & String,Unit> & String>:
     raw_setup_id : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id ++ ":setup") ++ ") THEN " ++ C.q(id ++ ":setup:") ++ " || lower(hex(randomblob(16))) ELSE " ++ C.q(id ++ ":setup") ++ " END;"))
     +setup_id : String <- IO.pure(String,Tx.trim_nl(raw_setup_id))
     +outcome : Outcome <- IO.pure(Outcome,Ended{"setup failed","","Direct turn setup failed: " ++ id ++ ": " ++ cause,True{}})
@@ -1189,8 +1189,14 @@ def direct_setup_note(+db: String, +player: String, +id: String, log: String, +c
     exited : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,record_exit(db,player,setup_id,log,"",directory ++ "/native.stderr",outcome))
     settled : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Stop.exited(db,player,id,"setup failed","","Direct turn setup failed: " ++ id ++ ": " ++ cause,generation_log(log,id)))
     prepared : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,prepare(db,player,setup_id,log,directory ++ "/native.stderr",outcome))
-    delivered : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,String>),IO.fork(Result<&1,&1,U32 & String,String>,Store.capture(String,IO.try(String,Delivery.turn_report(db,setup_id,"")))))
-    IO.pure(Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>,(combine(exited,combine(settled,prepared)),delivered))
+    IO.pure(Result<&1,&1,U32 & String,Unit> & String,(combine(exited,combine(settled,prepared)),setup_id))
+
+def direct_setup_start(+db: String, note: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & String>) -> IO(Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>>):
+  match note:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>>,Fail{error})
+    case Done{(recorded,setup_id)}: do IO<Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>>>:
+      delivery : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,String>),IO.fork(Result<&1,&1,U32 & String,String>,Store.capture(String,IO.try(String,Delivery.turn_report(db,setup_id,"")))))
+      IO.pure(Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>>,Done{(recorded,delivery)})
 
 def direct_setup_join(note: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match note:
@@ -1202,11 +1208,12 @@ def direct_setup_join(note: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,
 def direct_setup_failure(-A: Type, +db: String, +player: String, +id: String, log: String, lock: U32, error: U32 & String) -> IO(A):
   (+code,+cause)=error
   do IO<A>:
-    noted : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>> <- Store.capture(Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>,direct_setup_note(db,player,id,log,U32.show(code) ++ ": " ++ cause))
+    noted : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & String> <- Store.capture(Result<&1,&1,U32 & String,Unit> & String,direct_setup_note(db,player,id,log,U32.show(code) ++ ": " ++ cause))
     released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
+    dispatched : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Unit> & Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,String>)>> <- direct_setup_start(db,noted)
     +outcome : Outcome <- IO.pure(Outcome,Ended{"setup failed","","Direct turn setup failed: " ++ id ++ ": " ++ U32.show(code) ++ ": " ++ cause,True{}})
     worker_task : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Unit>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Unit>),IO.fork(Result<&1,&1,U32 & String,Unit>,Store.capture(Unit,IO.try(Unit,direct_wake(db,player,id,outcome)))))
-    report : Result<&1,&1,U32 & String,Unit> <- direct_setup_join(noted)
+    report : Result<&1,&1,U32 & String,Unit> <- direct_setup_join(dispatched)
     worker : Result<&1,&1,U32 & String,Unit> <- direct_join_owned(worker_task)
     IO.die(A,code,append_write_error(cause,combine(released,combine(report,worker))))
 

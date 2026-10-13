@@ -21,10 +21,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
 
-def write_public_queue_codex(directory, calls):
+def write_public_queue_codex(directory, calls, fail_after_steer=False, lock_path=None):
     executable = pathlib.Path(directory) / 'codex'
     executable.write_text('#!' + sys.executable + '\n' + r'''
-import base64,hashlib,json,pathlib,struct,sys
+import base64,fcntl,hashlib,json,pathlib,struct,sys
 assert sys.argv[1:]==['app-server','proxy'], sys.argv
 def exact(n):
     data=b''
@@ -61,19 +61,26 @@ while True:
     elif method=='thread/read':result={'thread':{'id':request['params']['threadId'],'status':{'type':'active'}}}
     elif method=='thread/turns/list':result={'data':[{'id':'fixture-turn','status':'inProgress'}],'nextCursor':None}
     elif method=='turn/steer':
+        if __LOCK_PATH__ is not None:
+            with pathlib.Path(__LOCK_PATH__).open('rb') as lock:
+                try:fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:sys.exit(17)
+                fcntl.flock(lock.fileno(),fcntl.LOCK_UN)
+            request['fixtureLockFree']=True
         with pathlib.Path(__CALLS__).open('a') as output:
             output.write(json.dumps(request)+chr(10))
+        if __FAIL_AFTER_STEER__: sys.exit(9)
         result={'turnId':'fixture-turn'}
     else:raise AssertionError(request)
     reply({'id':request['id'],'result':result})
-'''.replace('__CALLS__', repr(str(calls))))
+'''.replace('__CALLS__', repr(str(calls))).replace('__FAIL_AFTER_STEER__', repr(fail_after_steer)).replace('__LOCK_PATH__', repr(str(lock_path) if lock_path is not None else None)))
     executable.chmod(0o700)
 
 
-def install_public_queue_codex(testcase, directory):
+def install_public_queue_codex(testcase, directory, fail_after_steer=False, lock_path=None):
     directory = pathlib.Path(directory)
     calls = directory / 'public-queue-calls.jsonl'
-    write_public_queue_codex(directory, calls)
+    write_public_queue_codex(directory, calls, fail_after_steer, lock_path)
     previous = os.environ.get('PATH')
     if previous is None:
         testcase.addCleanup(os.environ.pop, 'PATH', None)

@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 
-from receive import install_public_queue_codex
+from receive import install_public_queue_codex, write_public_queue_codex
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1023,6 +1023,36 @@ else:
                 self.assertIn('different retained request', result['stderr'])
                 self.assertEqual(self.call('delivery', ident), retained)
                 self.assertFalse(changed.with_suffix('.effect').exists())
+
+    def test_direct_setup_parent_delivery_starts_after_session_lock_release(self):
+        runtime = self.directory / 'runtime'
+        runtime.mkdir()
+        self.environment['XDG_RUNTIME_DIR'] = str(runtime)
+        self.root()
+        session = 'setup-lock-order'
+        self.recruit(session, 'omp')
+        assignment = self.call('player', session)
+        ident = session + '-turn'
+        native = 'saved-' + session
+        self.call('connect', session, native, '')
+        info = self.db.stat()
+        lock = (runtime / 'baton2' /
+                ('owner-%x-%x.lock-%s' % (info.st_dev, info.st_ino, session.encode().hex())))
+        write_public_queue_codex(self.directory, self.public_queue_calls, lock_path=lock)
+        failed = self.call('turn', session, ident, self.fixture,
+                           assignment['model'], assignment['effort'], assignment['workspace'],
+                           self.task, self.directory / ident / 'native.jsonl', native, ok=False)
+        self.assertIn('Native control setup failed', failed['stderr'])
+        self.assertTrue(lock.is_file())
+        calls = [json.loads(line) for line in self.public_queue_calls.read_text().splitlines() if line]
+        checked = [call for call in calls if call.get('fixtureLockFree')]
+        self.assertEqual(len(checked), 1)
+        self.assertEqual(checked[0]['method'], 'turn/steer')
+        self.assertIn(ident + ':setup', json.dumps(checked[0]))
+        setup = self.call('turn-boundary', ident + ':setup')
+        self.assertEqual(setup['outcome']['status'], 'setup failed')
+        self.assertTrue(any(row['stage'] == 'endpoint-returned'
+                            for row in setup['notificationAttempts']))
 
     def test_project_resume_recovers_direct_setup_failure_and_interruption(self):
         self.root()

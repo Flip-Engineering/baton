@@ -694,14 +694,9 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(boundary['body'], 'Build remains owned and active.')
         self.assertIsNone(boundary['receipt'])
 
-    def test_explicit_replay_retries_the_same_failed_codex_report(self):
+    def test_spawned_codex_failure_retains_the_original_attempt(self):
         from receive import install_public_queue_codex
-        previous = os.environ.get('PATH', '')
-        self.addCleanup(os.environ.__setitem__, 'PATH', previous)
-        os.environ['PATH'] = self.temp.name + os.pathsep + previous
-        proxy = pathlib.Path(self.temp.name) / 'codex'
-        proxy.write_text('#!/bin/sh\nexit 9\n')
-        proxy.chmod(0o700)
+        calls = install_public_queue_codex(self, self.temp.name, fail_after_steer=True)
         self.call('attach', 'root', 'codex', 'root-native', '')
         event = json.dumps({'type': 'result', 'result': 'One retained result.', 'is_error': False})
         self.observe('retry-report', 'worker', event, success=False)
@@ -710,20 +705,72 @@ class Coordinator(unittest.TestCase):
         sealed = self.call('turn-boundary', 'retry-report')
         self.assertEqual(sealed['notificationAttempts'][-1]['stage'], 'delivery-returned:refused')
         selected = [attempt for attempt in sealed['notificationAttempts']
-                    if attempt['stage'] == 'endpoint-refused']
+                    if attempt['stage'] == 'endpoint-started']
         self.assertTrue(selected)
         self.assertIn('codex-inbox:root:root-native:', selected[-1]['route'])
-        self.assertEqual(selected[-1]['hostResult'], 'codex-inbox-admission')
+        self.assertEqual(selected[-1]['hostResult'], 'codex-inbox-poststart')
+        first = [json.loads(line) for line in calls.read_text().splitlines() if line]
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]['method'], 'turn/steer')
         self.observe('other-report', 'worker', json.dumps({'type': 'result', 'result': 'Separate result.'}), success=False)
         self.call('notify-turn', 'other-report', success=False)
-        calls = install_public_queue_codex(self, self.temp.name)
-        self.call('notify-turn', 'retry-report')
+        install_public_queue_codex(self, self.temp.name)
+        self.call('notify-turn', 'retry-report', success=False)
         replayed = self.call('turn-boundary', 'retry-report')
         self.assertEqual(replayed['snapshot'], sealed['snapshot'])
         self.assertEqual(replayed['event'], sealed['event'])
         self.assertIsNone(replayed['receipt'])
+        self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'delivery-returned:refused')
+        self.assertEqual([attempt['route'] for attempt in replayed['notificationAttempts']
+                          if attempt['stage'] == 'endpoint-started'],
+                         [selected[-1]['route']])
+        self.assertEqual([json.loads(line) for line in calls.read_text().splitlines() if line], first)
+
+    def test_proven_prestart_codex_refusal_can_retry_the_same_report(self):
+        from receive import install_public_queue_codex
+        previous = os.environ.get('PATH', '')
+        self.addCleanup(os.environ.__setitem__, 'PATH', previous)
+        os.environ['PATH'] = self.temp.name
+        self.call('attach', 'root', 'codex', 'root-native', '')
+        event = json.dumps({'type': 'result', 'result': 'One retained result.', 'is_error': False})
+        self.observe('prestart-report', 'worker', event, success=False)
+        sealed = self.call('turn-boundary', 'prestart-report')
+        selected = [attempt for attempt in sealed['notificationAttempts']
+                    if attempt['stage'] == 'endpoint-refused']
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]['hostResult'], 'codex-inbox-prestart')
+        self.assertIsNone(sealed['receipt'])
+        calls = install_public_queue_codex(self, self.temp.name)
+        os.environ['PATH'] = self.temp.name + os.pathsep + previous
+        self.call('notify-turn', 'prestart-report')
+        replayed = self.call('turn-boundary', 'prestart-report')
+        self.assertEqual(replayed['snapshot'], sealed['snapshot'])
+        self.assertEqual(replayed['event'], sealed['event'])
+        self.assertIsNone(replayed['receipt'])
         self.assertEqual(replayed['notificationAttempts'][-1]['stage'], 'delivery-returned')
-        self.assertIn('retry-report', calls.read_text())
+        self.assertIn('prestart-report', calls.read_text())
+
+    def test_unclassified_codex_refusal_keeps_its_original_claim(self):
+        from receive import install_public_queue_codex
+        previous = os.environ.get('PATH', '')
+        self.addCleanup(os.environ.__setitem__, 'PATH', previous)
+        os.environ['PATH'] = self.temp.name
+        self.call('attach', 'root', 'codex', 'root-native', '')
+        event = json.dumps({'type': 'result', 'result': 'Retained legacy result.'})
+        self.observe('legacy-refusal', 'worker', event, success=False)
+        original = self.call('queue-attempt', 'legacy-refusal')
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE turn_notification_attempts SET host_result='' "
+                       "WHERE report_id='legacy-refusal' AND route LIKE 'codex-inbox:%'")
+        calls = install_public_queue_codex(self, self.temp.name)
+        os.environ['PATH'] = self.temp.name + os.pathsep + previous
+        self.call('notify-turn', 'legacy-refusal', success=False)
+        retained = self.call('queue-attempt', 'legacy-refusal')
+        self.assertEqual(retained['claim']['token'], original['claim']['token'])
+        self.assertEqual(retained['message']['body'], original['message']['body'])
+        self.assertEqual(len([row for row in retained['attempts']
+                              if (row['route'] or '').startswith('codex-inbox:')]), 1)
+        self.assertFalse(calls.exists())
 
     def test_uncertain_codex_attempt_record_refuses_replay_without_a_second_admission(self):
         from receive import install_public_queue_codex
