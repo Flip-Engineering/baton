@@ -56,16 +56,21 @@ def completed_at(+log: String, saved: String, run: Result<&1,&1,U32 & String,Str
 # The selected endpoint and its completed host result belong to this one
 # retained attempt. Classification and recipient acknowledgement remain separate.
 def route_start_sql(+id: String, +argv: String, canonical: Bool) -> String:
-  "INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report'" ++ Bool.pick(String,canonical," AND m.receipt IS NULL","") ++ ";SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;"
+  "INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report'" ++ Bool.pick(String,canonical," AND m.receipt IS NULL","") ++ " AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'');SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;"
 
 def host_result(run: Result<&1,&1,U32 & String,String>) -> String:
   match run:
-    case Done{output}: "returned"
-    case Fail{(code,detail)}: "refused " ++ U32.show(code) ++ ": " ++ detail
+    case Fail{(code,detail)}: "host-result-unknown-after-invocation: " ++ U32.show(code) ++ ": " ++ detail
+    case Done{output}:
+      match Tx.run_res(Done{output}):
+        case T.RRun{T.SExit{0},text}: "returned"
+        case T.RRun{T.SExit{code},text}: "endpoint-returned:exit " ++ U32.show(code)
+        case T.RRun{T.SSignal{signal},text}: "endpoint-returned:signal " ++ U32.show(signal)
+        case T.RSpawn{detail}: "host-result-unclassified: " ++ detail
 
 def route_finished_sql(+attempt: String, +log: String, +host: String, started: Bool, result: Result<&1,&1,U32 & String,String>) -> String:
   match result:
-    case Done{output}: "UPDATE turn_notification_attempts SET stage='endpoint-returned',code=0,cause='Recipient handling is recorded by its receipt.',log=" ++ C.q(log) ++ ",host_result=" ++ C.q(host) ++ " WHERE id=" ++ attempt ++ " AND stage='endpoint-started';SELECT changes();"
+    case Done{output}: "UPDATE turn_notification_attempts SET stage='endpoint-returned',code=0,cause='The endpoint returned successfully. Recipient handling remains unconfirmed until its receipt is recorded.',log=" ++ C.q(log) ++ ",host_result=" ++ C.q(host) ++ " WHERE id=" ++ attempt ++ " AND stage='endpoint-started';SELECT changes();"
     case Fail{(code,cause)}: "UPDATE turn_notification_attempts SET stage=" ++ C.q(Bool.pick(String,started,"endpoint-started","endpoint-refused")) ++ ",code=" ++ U32.show(code) ++ ",cause=" ++ C.q(cause) ++ ",log=" ++ C.q(log) ++ ",host_result=" ++ C.q(host) ++ " WHERE id=" ++ attempt ++ " AND stage='endpoint-started';SELECT changes();"
 
 def route_record_failure(result: Result<&1,&1,U32 & String,String>, code: U32, cause: String) -> Result<&1,&1,U32 & String,String>:
@@ -83,8 +88,16 @@ def route_finished(+db: String, attempt: String, log: String, host: String, star
     case False{}: do IO<Result<&1,&1,U32 & String,String>>:
       recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,route_finished_sql(attempt,log,host,started,result))
       match recorded:
-        case Fail{(code,cause)}: IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,code,cause))
-        case Done{row}: Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),IO.pure(Result<&1,&1,U32 & String,String>,result),IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,1,"The selected notification attempt changed before settlement.")))
+        case Fail{(code,cause)}: IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,code,cause ++ " Selected endpoint disposition: " ++ host ++ ". Retained log: " ++ log))
+        case Done{row}: Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),IO.pure(Result<&1,&1,U32 & String,String>,result),IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,1,"The selected notification attempt changed before settlement. Selected endpoint disposition: " ++ host ++ ". Retained log: " ++ log)))
+
+def launch_host(+db: String, saved: String, selected: String, +attempt: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    +log : String <- IO.pure(String,Bool.pick(String,String.is_empty(attempt),db ++ ".root.log",db ++ ".notification-" ++ attempt ++ ".log"))
+    +run : Result<&1,&1,U32 & String,String> <- Process.Process.run(selected,".")
+    +host : String <- IO.pure(String,host_result(run))
+    result : Result<&1,&1,U32 & String,String> <- completed_at(log,saved,run)
+    route_finished(db,attempt,log,host,True{},result)
 
 def launch(db: String, id: String, saved: String, argv: String, canonical: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
@@ -93,19 +106,18 @@ def launch(db: String, id: String, saved: String, argv: String, canonical: Bool)
     match started:
       case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
       case Done{row}:
-        match Bool.and(canonical,String.is_empty(Tx.trim_nl(row))):
+        +attempt : String <- IO.pure(String,Tx.trim_nl(row))
+        match String.is_empty(attempt):
+          case False{}: launch_host(db,saved,selected,attempt)
           case True{}: do IO<Result<&1,&1,U32 & String,String>>:
-            handled : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NOT NULL) THEN 1 ELSE 0 END;")
-            match handled:
+            disposition : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report' AND receipt IS NOT NULL) THEN 'handled' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report') THEN 'pending-report' ELSE 'other-message' END;")
+            match disposition:
               case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
-              case Done{state}: IO.pure(Result<&1,&1,U32 & String,String>,Bool.pick(Result<&1,&1,U32 & String,String>,String.eq(state,"1\n"),Done{saved},Fail{(2,"Canonical report " ++ id ++ " has no selected notification attempt; no endpoint was started.")}))
-          case False{}: do IO<Result<&1,&1,U32 & String,String>>:
-            +attempt : String <- IO.pure(String,Tx.trim_nl(row))
-            +log : String <- IO.pure(String,Bool.pick(String,String.is_empty(attempt),db ++ ".root.log",db ++ ".notification-" ++ attempt ++ ".log"))
-            +run : Result<&1,&1,U32 & String,String> <- Process.Process.run(selected,".")
-            +host : String <- IO.pure(String,host_result(run))
-            result : Result<&1,&1,U32 & String,String> <- completed_at(log,saved,run)
-            route_finished(db,attempt,log,host,False{},result)
+              case Done{state}:
+                match Tx.trim_nl(state):
+                  case "handled": IO.pure(Result<&1,&1,U32 & String,String>,Done{saved})
+                  case "pending-report": IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Report " ++ id ++ " has a retained host attempt and no recipient receipt. Inspect the selected attempt before any further endpoint admission.")})
+                  case other: launch_host(db,saved,selected,attempt)
 
 # A stopped recipient retains its original message and receipt. Its parent gets
 # one ordinary report naming the retained input and work.
@@ -178,7 +190,7 @@ def endpointless_recipient_sql(id: String, condition: String) -> String:
 def queue_retry_sql(recipient: String, id: String, retry: Bool) -> String:
   match retry:
     case False{}: ""
-    case True{}: "DELETE FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND substr(token,1,instr(token,':')-1)=lower(hex(" ++ C.q(id) ++ ")) AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=" ++ C.q(id) ++ " AND a.route='codex-inbox:' || codex_inbox_wakes.session || ':' || codex_inbox_wakes.native || ':' || codex_inbox_wakes.token AND NOT (a.stage='endpoint-refused' AND coalesce(a.host_result,'')='codex-inbox-prestart'));"
+    case True{}: "DELETE FROM codex_inbox_wakes WHERE session=" ++ C.q(recipient) ++ " AND substr(token,1,instr(token,':')-1)=lower(hex(" ++ C.q(id) ++ ")) AND EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=" ++ C.q(id) ++ " AND a.route='codex-inbox:' || codex_inbox_wakes.session || ':' || codex_inbox_wakes.native || ':' || codex_inbox_wakes.token AND a.stage='endpoint-refused' AND coalesce(a.host_result,'')='codex-inbox-prestart') AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=" ++ C.q(id) ++ " AND a.route='codex-inbox:' || codex_inbox_wakes.session || ':' || codex_inbox_wakes.native || ':' || codex_inbox_wakes.token AND NOT (a.stage='endpoint-refused' AND coalesce(a.host_result,'')='codex-inbox-prestart'));"
 
 def queue_claim_sql(+id: String, +condition: String, +recipient: String, +native: String, retry: Bool) -> String:
   "BEGIN IMMEDIATE;"

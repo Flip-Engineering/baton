@@ -356,6 +356,9 @@ def queue_attempt_claim() -> String:
 def queue_attempt_absent_claim() -> String:
   "json_object('status','unrecorded','condition','No current Codex wake claim table is present.')"
 
+def queue_attempt_absent_row() -> String:
+  "json_object('message',json_patch(" ++ delivery_row() ++ ",json_object('seq',m.seq)),'claim'," ++ queue_attempt_absent_claim() ++ ",'attempts',json('[]'),'decision','Inspect the selected attempt and the complete recipient inbox. queue-transfer MESSAGE_ID TOKEN reports the selected host attempt to its recorded parent or operator. That owner makes an explicit handling decision before any new host admission.')"
+
 def queue_transfer_id(token: String) -> String:
   "codex-claim-inspection:" ++ token
 
@@ -381,14 +384,15 @@ def report_recipient(+session: String) -> String:
 def queue_transfer_sql(+id: String, +token: String) -> String:
   +report_id = q(queue_transfer_id(token))
   +recipient = report_recipient("m.recipient")
-  +body = "json_object('type','codex-admission-inspection','selected'," ++ queue_attempt_row(queue_attempt_claim(),queue_attempt_selected_route()) ++ ")"
+  +body = "json_object('type','codex-admission-inspection','inspectionRecipient'," ++ recipient ++ ",'selected'," ++ queue_attempt_row(queue_attempt_claim(),queue_attempt_selected_route()) ++ ")"
   +source = "messages m JOIN sessions s ON s.id=m.recipient JOIN codex_inbox_wakes w ON w.session=m.recipient LEFT JOIN messages src ON w.token IS NOT NULL AND lower(hex(src.id))=substr(w.token,1,instr(w.token,':')-1)"
-  +selected = "m.id=" ++ q(id) ++ " AND w.token=" ++ q(token) ++ " AND lower(hex(m.id))=substr(w.token,1,instr(w.token,':')-1) AND " ++ recipient ++ " IS NOT NULL AND EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route='codex-inbox:' || w.session || ':' || w.native || ':' || w.token AND a.stage IN ('endpoint-started','endpoint-returned','endpoint-refused'))"
-  +exact = "t.id=" ++ report_id ++ " AND t.sender=m.recipient AND t.recipient=" ++ recipient ++ " AND t.kind='report' AND t.body=" ++ body
+  +selected = "m.id=" ++ q(id) ++ " AND w.token=" ++ q(token) ++ " AND lower(hex(m.id))=substr(w.token,1,instr(w.token,':')-1) AND src.recipient=w.session AND " ++ recipient ++ " IS NOT NULL AND EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route='codex-inbox:' || w.session || ':' || w.native || ':' || w.token AND a.stage IN ('endpoint-started','endpoint-returned','endpoint-refused'))"
+  +exact = "t.id=" ++ report_id ++ " AND t.sender=m.recipient AND t.kind='report' AND CASE WHEN json_valid(t.body) THEN json_extract(t.body,'$.type')='codex-admission-inspection' AND json_extract(t.body,'$.selected.message.id')=m.id AND json_extract(t.body,'$.selected.message.sender')=m.sender AND json_extract(t.body,'$.selected.message.recipient')=m.recipient AND json_extract(t.body,'$.selected.message.kind')=m.kind AND json_extract(t.body,'$.selected.message.body')=m.body AND json_extract(t.body,'$.selected.claim.token')=w.token AND json_extract(t.body,'$.selected.claim.session')=w.session AND json_extract(t.body,'$.selected.claim.native')=w.native AND json_extract(t.body,'$.selected.claim.sourceMessage')=src.id AND json_extract(t.body,'$.selected.claim.sourceBody')=src.body AND t.recipient=coalesce(json_extract(t.body,'$.inspectionRecipient')," ++ recipient ++ ") ELSE 0 END"
+  +current = "t.body=" ++ body
   "CREATE TABLE IF NOT EXISTS codex_inbox_wakes(session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),native TEXT NOT NULL,token TEXT NOT NULL,cause TEXT NOT NULL DEFAULT '');"
   ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ report_id ++ ",m.recipient," ++ recipient ++ ",'report'," ++ body ++ " FROM " ++ source ++ " WHERE " ++ selected ++ message_upsert()
   ++ "SELECT json_object('error','queue-transfer-refused','message'," ++ q(id) ++ ",'token'," ++ q(token) ++ ",'condition','The selected attempt, exact source message, available parent or operator, or inspection report identity did not match. Read queue-attempt MESSAGE and delivery INSPECTION_ID.') WHERE NOT EXISTS(SELECT 1 FROM messages t CROSS JOIN " ++ source ++ " WHERE " ++ selected ++ " AND " ++ exact ++ ");"
-  ++ "SELECT json_patch(json_object('id',t.id,'sender',t.sender,'recipient',t.recipient,'kind',t.kind,'body',t.body,'receipt',t.receipt)," ++ input_state_sql("t") ++ ") FROM messages t CROSS JOIN " ++ source ++ " WHERE " ++ selected ++ " AND " ++ exact ++ ";"
+  ++ "SELECT json_patch(json_object('id',t.id,'sender',t.sender,'recipient',t.recipient,'kind',t.kind,'body',t.body,'receipt',t.receipt,'inspectionReplay',CASE WHEN " ++ current ++ " THEN 'unchanged' ELSE 'retained-original-current-facts-changed' END)," ++ input_state_sql("t") ++ ") FROM messages t CROSS JOIN " ++ source ++ " WHERE " ++ selected ++ " AND " ++ exact ++ ";"
 
 def last_assistant_sql(+event: String) -> String:
   "(SELECT " ++ last_assistant_sql_expr("native_frame.value") ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame)"
@@ -488,11 +492,11 @@ def completion_sql_expr(+id: String, +player: String, +event: String) -> String:
   "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ recipient ++ ",'report'," ++ terminal_body_expr(event) ++ " WHERE " ++ new_turn ++ ";"
   ++ "INSERT INTO turns(id,worker,event) SELECT " ++ q(id) ++ "," ++ q(player) ++ "," ++ event ++ " WHERE " ++ new_turn ++ " AND EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ " AND sender=" ++ q(player) ++ " AND recipient=" ++ recipient ++ " AND kind='report' AND body=" ++ terminal_body_expr(event) ++ ");"
   ++ completion_boundary_sql(id,player)
-  ++ "SELECT CASE WHEN g.state IN ('conflict','request-conflict','native-conflict','missing-player','invalid-frame') THEN json_object('error','turn-boundary-conflict','reportId'," ++ q(id) ++ ",'player'," ++ q(player) ++ ",'condition',g.state) ELSE json_object('player'," ++ q(player) ++ ",'native',g.native,'eventType',coalesce(json_extract(" ++ event ++ ",'$.type'),json_extract(" ++ event ++ ",'$.payload_type')),'reportId',CASE WHEN g.state IN ('new','unrouted','same','historical-same') THEN " ++ q(id) ++ " ELSE NULL END,'recipient',g.recipient,'routeStatus',CASE WHEN g.state='unrouted' THEN 'missing-recipient' ELSE 'recorded' END,'reconciliation',CASE WHEN " ++ completion_pending_sql(player) ++ ">0 THEN json_object('pendingCount'," ++ completion_pending_sql(player) ++ ",'oldestPendingId'," ++ completion_oldest_sql(player) ++ ",'next','Reconcile the pending input before completion; wake the session or record the blocked cause.') ELSE NULL END) END FROM temp.baton_observation_guard g;"
+  ++ "SELECT CASE WHEN g.state='invalid-frame' THEN json_object('error','turn-boundary-conflict','reportId'," ++ q(id) ++ ",'player'," ++ q(player) ++ ",'condition',g.state,'rawFrame',(SELECT raw FROM temp.baton_observation_frame)) WHEN g.state IN ('conflict','request-conflict','native-conflict','missing-player') THEN json_object('error','turn-boundary-conflict','reportId'," ++ q(id) ++ ",'player'," ++ q(player) ++ ",'condition',g.state) ELSE json_object('player'," ++ q(player) ++ ",'native',g.native,'eventType',coalesce(json_extract(" ++ event ++ ",'$.type'),json_extract(" ++ event ++ ",'$.payload_type')),'reportId',CASE WHEN g.state IN ('new','unrouted','same','historical-same') THEN " ++ q(id) ++ " ELSE NULL END,'recipient',g.recipient,'routeStatus',CASE WHEN g.state='unrouted' THEN 'missing-recipient' ELSE 'recorded' END,'reconciliation',CASE WHEN " ++ completion_pending_sql(player) ++ ">0 THEN json_object('pendingCount'," ++ completion_pending_sql(player) ++ ",'oldestPendingId'," ++ completion_oldest_sql(player) ++ ",'next','Reconcile the pending input before completion; wake the session or record the blocked cause.') ELSE NULL END) END FROM temp.baton_observation_guard g;"
 
 # The SQL query owns these temporary relations for one complete transaction.
 def observation_frame_sql(+event: String) -> String:
-  "CREATE TEMP TABLE baton_observation_frame(value TEXT NOT NULL,valid INTEGER NOT NULL);INSERT INTO temp.baton_observation_frame(value,valid) SELECT CASE WHEN json_valid(value) THEN value END,json_valid(value) FROM (SELECT " ++ q(event) ++ " AS value);"
+  "CREATE TEMP TABLE baton_observation_frame(raw TEXT NOT NULL,value TEXT NOT NULL,valid INTEGER NOT NULL);INSERT INTO temp.baton_observation_frame(raw,value,valid) SELECT raw,CASE WHEN json_valid(raw) THEN raw ELSE '{}' END,json_valid(raw) FROM (SELECT " ++ q(event) ++ " AS raw);"
 
 def observation_frame() -> String:
   "(SELECT value FROM temp.baton_observation_frame)"
@@ -675,7 +679,7 @@ def sql(command: Command) -> String:
       "SELECT " ++ queue_attempt_row(queue_attempt_claim(),queue_attempt_selected_route()) ++ " FROM messages m JOIN sessions s ON s.id=m.recipient LEFT JOIN codex_inbox_wakes w ON w.session=m.recipient LEFT JOIN messages src ON w.token IS NOT NULL AND lower(hex(src.id))=substr(w.token,1,instr(w.token,':')-1) WHERE m.id=" ++ q(id) ++ ";"
     case QueueTransfer{id,token}: queue_transfer_sql(id,token)
     case QueueAttemptAbsent{id}:
-      "SELECT " ++ queue_attempt_row(queue_attempt_absent_claim(),"") ++ " FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ q(id) ++ ";"
+      "SELECT " ++ queue_attempt_absent_row() ++ " FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ q(id) ++ ";"
     case Pending{}:
       "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ delivery_row() ++ " AS item FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.receipt IS NULL AND " ++ owed_input_sql("m") ++ " ORDER BY m.seq);"
     case PendingIndex{}: message_index_sql("messages m JOIN sessions s ON s.id=m.recipient","1","m.receipt IS NULL AND " ++ owed_input_sql("m"))

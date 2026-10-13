@@ -772,6 +772,145 @@ class Coordinator(unittest.TestCase):
                               if (row['route'] or '').startswith('codex-inbox:')]), 1)
         self.assertFalse(calls.exists())
 
+    def test_missing_codex_attempt_rows_do_not_authorize_retry(self):
+        from receive import install_public_queue_codex
+        previous = os.environ.get('PATH', '')
+        self.addCleanup(os.environ.__setitem__, 'PATH', previous)
+        os.environ['PATH'] = self.temp.name
+        self.call('attach', 'root', 'codex', 'root-native', '')
+        self.observe('claim-without-attempt', 'worker',
+                     json.dumps({'type': 'result', 'result': 'Retain unknown admission.'}),
+                     success=False)
+        with sqlite3.connect(self.db) as db:
+            db.execute("DELETE FROM turn_notification_attempts WHERE report_id='claim-without-attempt'")
+        calls = install_public_queue_codex(self, self.temp.name)
+        os.environ['PATH'] = self.temp.name + os.pathsep + previous
+        self.call('notify-turn', 'claim-without-attempt', success=False)
+        retained = self.call('queue-attempt', 'claim-without-attempt')
+        self.assertEqual(retained['claim']['status'], 'selected')
+        self.assertEqual(retained['claim']['sourceMessage'], 'claim-without-attempt')
+        self.assertEqual(retained['attempts'], [])
+        self.assertFalse(calls.exists())
+
+    def test_generic_endpoint_log_failure_keeps_host_result_and_fences_replay(self):
+        self.call('connect', 'root', 'root-native', '["/usr/bin/true"]')
+        pathlib.Path(str(self.db) + '.notification-1.log').mkdir()
+        event = json.dumps({'type': 'result', 'result': 'Generic endpoint result.'})
+        self.observe('generic-log-failure', 'worker', event, success=False)
+        boundary = self.call('turn-boundary', 'generic-log-failure')
+        attempts = [row for row in boundary['notificationAttempts'] if row['route']]
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]['hostResult'], 'returned')
+        self.assertEqual(attempts[0]['stage'], 'endpoint-started')
+        self.observe('generic-log-failure', 'worker', event, success=False)
+        replay = self.call('turn-boundary', 'generic-log-failure')
+        replay_attempts = [row for row in replay['notificationAttempts'] if row['route']]
+        self.assertEqual(len(replay_attempts), 1)
+        self.assertEqual(replay_attempts[0]['hostResult'], 'returned')
+
+    def test_historical_generic_report_replay_stops_after_host_attempt(self):
+        self.call('connect', 'root', 'root-native', '["/usr/bin/true"]')
+        body = 'Historical report has a retained endpoint attempt.'
+        self.call('message', 'generic-historical-report', 'worker', 'root', 'report', body)
+        with sqlite3.connect(self.db) as db:
+            before = db.execute("SELECT count(*) FROM turn_notification_attempts "
+                                "WHERE report_id='generic-historical-report' AND route<>''").fetchone()[0]
+        self.assertEqual(before, 1)
+        self.call('message', 'generic-historical-report', 'worker', 'root', 'report', body,
+                  success=False)
+        with sqlite3.connect(self.db) as db:
+            after = db.execute("SELECT count(*) FROM turn_notification_attempts "
+                               "WHERE report_id='generic-historical-report' AND route<>''").fetchone()[0]
+        self.assertEqual(after, 1)
+
+    def test_generic_attempt_zero_change_error_retains_host_and_log_context(self):
+        self.call('connect', 'root', 'root-native', '["/usr/bin/true"]')
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TRIGGER retain_generic_attempt BEFORE UPDATE ON "
+                       "turn_notification_attempts WHEN OLD.route<>'' "
+                       "BEGIN SELECT RAISE(IGNORE); END")
+        result = self.observe('generic-zero-change', 'worker',
+                              json.dumps({'type': 'result', 'result': 'Host returned.'}),
+                              success=False)
+        response = result.stderr + result.stdout
+        log = str(self.db) + '.notification-1.log'
+        self.assertIn('Selected endpoint disposition: returned', response)
+        self.assertIn(log, response)
+        self.assertTrue(pathlib.Path(log).is_file())
+        boundary = self.call('turn-boundary', 'generic-zero-change')
+        selected = [row for row in boundary['notificationAttempts'] if row['route']]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]['stage'], 'endpoint-started')
+        self.assertIsNone(selected[0]['hostResult'])
+
+    def test_generic_attempt_persistence_error_retains_host_and_log_context(self):
+        self.call('connect', 'root', 'root-native', '["/usr/bin/true"]')
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TRIGGER refuse_generic_attempt_update BEFORE UPDATE ON "
+                       "turn_notification_attempts WHEN OLD.route<>'' "
+                       "BEGIN SELECT RAISE(ABORT,'generic-attempt-persistence-refused'); END")
+        result = self.observe('generic-persistence-failure', 'worker',
+                              json.dumps({'type': 'result', 'result': 'Host returned.'}),
+                              success=False)
+        response = result.stderr + result.stdout
+        self.assertIn('generic-attempt-persistence-refused', response)
+        self.assertIn('Selected endpoint disposition: returned', response)
+        self.assertIn('.notification-1.log', response)
+
+    def test_inspection_replay_returns_first_report_after_attempt_facts_change(self):
+        from receive import install_public_queue_codex
+        install_public_queue_codex(self, self.temp.name)
+        self.operator()
+        self.call('attach', 'root', 'codex', 'root-native', '')
+        source_body = 'Original inspected report.'
+        self.observe('changed-inspection', 'worker',
+                     json.dumps({'type': 'result', 'result': source_body}),
+                     success=False)
+        selected = self.call('queue-attempt', 'changed-inspection')
+        token = selected['claim']['token']
+        first = self.call('queue-transfer', 'changed-inspection', token)
+        self.assertEqual(first['recipient'], 'operator')
+        original_recipient = first['recipient']
+        self.call('ack', first['id'], original_recipient, 'First inspection received.')
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE turn_notification_attempts SET cause='Later retained host detail' "
+                       "WHERE report_id='changed-inspection' AND route LIKE 'codex-inbox:%'")
+            db.execute("UPDATE messages SET recipient='worker' WHERE id=?", (first['id'],))
+        wrong_recipient = self.call('queue-transfer', 'changed-inspection', token, success=False)
+        self.assertIn('queue-transfer-refused', wrong_recipient.stderr)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE messages SET recipient=? WHERE id=?", (original_recipient, first['id']))
+            db.execute("UPDATE messages SET body='Replaced inspection source body.' "
+                       "WHERE id='changed-inspection'")
+        wrong_source = self.call('queue-transfer', 'changed-inspection', token, success=False)
+        self.assertIn('queue-transfer-refused', wrong_source.stderr)
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE messages SET body=? WHERE id='changed-inspection'", (source_body,))
+        replay = self.call('queue-transfer', 'changed-inspection', token)
+        self.assertEqual(replay['id'], first['id'])
+        self.assertEqual(replay['body'], first['body'])
+        self.assertEqual(replay['receipt'], 'First inspection received.')
+        self.assertEqual(replay['inspectionReplay'],
+                         'retained-original-current-facts-changed')
+
+    def test_malformed_observation_keeps_raw_frame_and_invalid_classification(self):
+        result = self.observe('malformed-observation', 'worker', '{broken', success=False)
+        response = result.stderr + result.stdout
+        self.assertNotIn('NOT NULL', response)
+        self.assertIn('invalid-frame', response)
+        self.assertIn('{broken', response)
+
+    def test_queue_attempt_reads_when_both_optional_tables_are_absent(self):
+        self.call('message', 'absent-attempt-tables', 'root', 'worker', 'task',
+                  'The original input remains readable.')
+        with sqlite3.connect(self.db) as db:
+            db.execute('DROP TABLE codex_inbox_wakes')
+            db.execute('DROP TABLE turn_notification_attempts')
+        inspected = self.call('queue-attempt', 'absent-attempt-tables')
+        self.assertEqual(inspected['message']['body'], 'The original input remains readable.')
+        self.assertEqual(inspected['claim']['status'], 'unrecorded')
+        self.assertEqual(inspected['attempts'], [])
+
     def test_uncertain_codex_attempt_record_refuses_replay_without_a_second_admission(self):
         from receive import install_public_queue_codex
         calls = install_public_queue_codex(self, self.temp.name)
