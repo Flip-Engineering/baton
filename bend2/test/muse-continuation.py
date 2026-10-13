@@ -240,9 +240,21 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.coord('recruit', 'child', 'root', 'omp', 'child-model', 'low', str(self.repo),
                    'child-branch', str(self.checkouts / 'child'), self.base)
         self.eventually(lambda: self.calls_made()[:1], 'The Muse turn did not start.')
-        stopped = json.loads(self.coord('stop', 'root', 's1', 'Halt the worker.'))
-        self.assertEqual(stopped['status'], 'stopped')
+        # The guidance is admitted while the turn is still live: reporting to
+        # a stopped session is itself refused (exit 2, message retained), so
+        # the stopped-before-admission case is staged live-report then stop.
         self.coord('report', 'g2', 'child', 'Stopped-session body.')
+        stopped = json.loads(self.coord('stop', 'root', 's1', 'Halt the worker.'))
+        # The stop receipt names the outcome as of the command's final read:
+        # 'requested' while the live attempt is still settling, 'stopped'
+        # once its exit is finalized (observed both across runs against the
+        # same binary: the stop halts the attempt and the receipt reflects
+        # finalization timing). The admission barrier is the stop row itself
+        # (Stop.admit refuses when any session_stops row exists), not this
+        # string, so the test pins the row and the refusal below, not the
+        # transient outcome.
+        self.assertIn(stopped['status'], ('requested', 'stopped'))
+        self.assertEqual(stopped['session'], 'root')
         self.assertEqual(len(self.calls_made()), 1)
         self.release.write_text('1\n')
         # The live turn settles first; settlement is event-observed, never
@@ -273,7 +285,15 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertEqual(held['attemptRelation']['status'], 'unrecorded')
 
     def test_failed_launch_selects_without_transport(self):
-        launched = json.loads(self.coord('start', 'w3', 'muse', '/nonexistent/muse-fixture',
+        # A missing executable fails synchronously in native setup (control.c
+        # kind 5 ENOENT, exit 2) with no execution row at all. The recorded
+        # 'start failed' outcome needs resolution to succeed and spawn to
+        # fail, so this driver resolves (regular file, execute bit) but can
+        # never spawn (absent interpreter).
+        unspawnable = self.directory / 'unspawnable-muse'
+        unspawnable.write_text('#!/nonexistent/interpreter-671\nexit 0\n')
+        unspawnable.chmod(0o700)
+        launched = json.loads(self.coord('start', 'w3', 'muse', str(unspawnable),
                                          'muse-model', 'low', str(self.repo), str(self.log),
                                          'task-3', str(self.task)))
         self.assertEqual(launched['state'], 'launched')
