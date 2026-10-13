@@ -9,6 +9,19 @@ import ../host/sqlite.bend as DB
 import ../context/raw.bend as Raw
 import ../git/text.bend as Tx
 
+type ContextSource is Data:
+  Direct{db: String, session: String}
+  Registered{path: String, session: String}
+  Current{session: String}
+  Implicit{path: String, registered: Bool}
+  Database{db: String}
+
+type ParsedRequest is Type:
+  Parsed{source: ContextSource, action: A.Action}
+
+type PreparedRequest is Type:
+  Prepared{db: String, session: String, action: A.Action}
+
 def ack_result(+index: String, +id: String, result: Result<&1,&1,U32 & String,String>) -> String:
   match result:
     case Fail{(code,cause)}: Batch.read_failed(index,id,code,cause)
@@ -129,24 +142,6 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
       saved : String <- sends_json(db,session,items)
       IO.write(saved)
 
-def in_project(path: String, +session: String, action: A.Action) -> IO(Unit):
-  match action:
-    case A.Help{action}: execute("",session,A.Help{action})
-    case A.Invalid{cause}: execute("",session,A.Invalid{cause})
-    case valid: do IO<Unit>:
-      db : String <- Project.database(path)
-      execute(db,session,valid)
-
-def project(path: String, +session: String, args: List<String>) -> IO(Unit):
-  Bool.pick(IO(Unit),String.is_empty(session),
-    execute("","",A.Invalid{"as requires SESSION; use baton as SESSION help."}),
-    in_project(path,session,A.parse(args)))
-
-def database(db: String, +session: String, args: List<String>) -> IO(Unit):
-  Bool.pick(IO(Unit),String.is_empty(session),
-    execute("","",A.Invalid{"as requires SESSION; use baton as SESSION help."}),
-    execute(db,session,A.parse(args)))
-
 def help() -> String:
   A.help("")
 
@@ -189,40 +184,49 @@ def implicit_database(+path: String, registered: Bool) -> IO(String):
       +db : String <- environment("BATON_DATABASE")
       Bool.pick(IO(String),String.is_empty(db),Project.database(path),IO.pure(String,db))
 
-def implicit(path: String, registered: Bool, action: A.Action) -> IO(Unit):
-  match action:
-    case A.Help{action}: execute("","",A.Help{action})
-    case A.Invalid{cause}: execute("","",A.Invalid{cause})
-    case valid: do IO<Unit>:
+def parsed_session(source: ContextSource, session: String, args: List<String>, cause: String) -> ParsedRequest:
+  match String.is_empty(session):
+    case True{}: Parsed{Direct{"",""},A.Invalid{cause}}
+    case False{}: Parsed{source,A.parse(args)}
+
+def parsed_request(request: Route.Context) -> ParsedRequest:
+  match request:
+    case Route.Explicit{db,+session,args}: parsed_session(Direct{db,session},session,args,"as requires SESSION; use baton as SESSION help.")
+    case Route.Project{path,+session,args}: parsed_session(Registered{path,session},session,args,"as requires SESSION; use baton as SESSION help.")
+    case Route.Current{+session,args}: parsed_session(Current{session},session,args,"as requires SESSION; use baton help.")
+    case Route.Implicit{path,registered,action}: Parsed{Implicit{path,registered},action}
+    case Route.InDatabase{db,action}: Parsed{Database{db},action}
+
+def resolve_source(source: ContextSource) -> IO(String & String):
+  match source:
+    case Direct{db,session}: IO.pure(String & String,(db,session))
+    case Registered{path,session}: do IO<String & String>:
+      db : String <- Project.database(path)
+      IO.pure(String & String,(db,session))
+    case Current{session}: do IO<String & String>:
+      db : String <- implicit_database(".",False{})
+      IO.pure(String & String,(db,session))
+    case Implicit{path,registered}: do IO<String & String>:
       +db : String <- implicit_database(path,registered)
       session : String <- implicit_session(db)
-      execute(db,session,valid)
-
-def as_action(path: String, +session: String, action: A.Action) -> IO(Unit):
-  match action:
-    case A.Help{action}: execute("",session,A.Help{action})
-    case A.Invalid{cause}: execute("",session,A.Invalid{cause})
-    case valid: do IO<Unit>:
-      db : String <- implicit_database(path,False{})
-      execute(db,session,valid)
-
-def as_context(path: String, +session: String, args: List<String>) -> IO(Unit):
-  Bool.pick(IO(Unit),String.is_empty(session),
-    execute("","",A.Invalid{"as requires SESSION; use baton help."}),
-    as_action(path,session,A.parse(args)))
-
-def in_database(+db: String, action: A.Action) -> IO(Unit):
-  match action:
-    case A.Help{action}: execute("","",A.Help{action})
-    case A.Invalid{cause}: execute("","",A.Invalid{cause})
-    case valid: do IO<Unit>:
+      IO.pure(String & String,(db,session))
+    case Database{+db}: do IO<String & String>:
       session : String <- implicit_session(db)
-      execute(db,session,valid)
+      IO.pure(String & String,(db,session))
+
+def prepare_request(request: Route.Context) -> IO(PreparedRequest):
+  match parsed_request(request):
+    case Parsed{source,action}:
+      match action:
+        case A.Help{action}: IO.pure(PreparedRequest,Prepared{"","",A.Help{action}})
+        case A.Invalid{cause}: IO.pure(PreparedRequest,Prepared{"","",A.Invalid{cause}})
+        case valid: do IO<PreparedRequest>:
+          context : String & String <- resolve_source(source)
+          (db,session)=context
+          IO.pure(PreparedRequest,Prepared{db,session,valid})
 
 def route(request: Route.Context) -> IO(Unit):
-  match request:
-    case Route.Explicit{db,session,args}: database(db,session,args)
-    case Route.Project{path,session,args}: project(path,session,args)
-    case Route.Current{session,args}: as_context(".",session,args)
-    case Route.Implicit{path,registered,action}: implicit(path,registered,action)
-    case Route.InDatabase{db,action}: in_database(db,action)
+  do IO<Unit>:
+    prepared : PreparedRequest <- prepare_request(request)
+    match prepared:
+      case Prepared{db,session,action}: execute(db,session,action)
