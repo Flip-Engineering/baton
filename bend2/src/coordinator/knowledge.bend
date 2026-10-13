@@ -420,13 +420,13 @@ def v1_handoff_eval_notice(+id: String, +promoter: String, +source_kind: String,
   +owner = promotion_owner(destination_kind,destination)
   +first = "NOT EXISTS(SELECT 1 FROM knowledge_promotions_v1 WHERE record_id=" ++ C.q(finding) ++ " AND destination_kind=" ++ C.q(destination_kind) ++ " AND destination=" ++ C.q(destination) ++ " AND id<>" ++ C.q(id) ++ ")"
   +fire = v1_promotion_stored(id,promoter,source_kind,source,destination_kind,destination,finding) ++ " AND " ++ first ++ " AND NOT (" ++ V1.eval_coordinate_reused(v1_handoff_eval_table(finding),C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"),promotion_eval_request_id(finding,destination_kind,destination)) ++ ")"
-  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ promotion_eval_notice_id(finding,destination_kind,destination) ++ "," ++ C.q(promoter) ++ "," ++ owner ++ ",'question',json_object('evaluationRequest'," ++ promotion_eval_request_id(finding,destination_kind,destination) ++ ",'recordId'," ++ C.q(finding) ++ ",'destinationKind'," ++ C.q(destination_kind) ++ ",'destination'," ++ C.q(destination) ++ ",'requestedBy'," ++ C.q(promoter) ++ ",'trigger','handoff') WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
+  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ promotion_eval_notice_id(finding,destination_kind,destination) ++ "," ++ C.q(promoter) ++ "," ++ owner ++ ",'question'," ++ V1.eval_notice_body(promotion_eval_request_id(finding,destination_kind,destination),C.q(finding),C.q(destination_kind),C.q(destination),C.q(promoter),C.q("handoff")) ++ " WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
 
 def v1_handoff_eval_occupied(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
   +owner = promotion_owner(destination_kind,destination)
   +first = "NOT EXISTS(SELECT 1 FROM knowledge_promotions_v1 WHERE record_id=" ++ C.q(finding) ++ " AND destination_kind=" ++ C.q(destination_kind) ++ " AND destination=" ++ C.q(destination) ++ " AND id<>" ++ C.q(id) ++ ")"
   +fire = v1_promotion_stored(id,promoter,source_kind,source,destination_kind,destination,finding) ++ " AND " ++ first ++ " AND NOT (" ++ V1.eval_coordinate_reused(v1_handoff_eval_table(finding),C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"),promotion_eval_request_id(finding,destination_kind,destination)) ++ ")"
-  V1.eval_notice_occupied(promotion_eval_notice_id(finding,destination_kind,destination),C.q(promoter),owner,promotion_eval_request_id(finding,destination_kind,destination),fire)
+  V1.eval_notice_occupied(promotion_eval_notice_id(finding,destination_kind,destination),C.q(promoter),owner,V1.eval_notice_body(promotion_eval_request_id(finding,destination_kind,destination),C.q(finding),C.q(destination_kind),C.q(destination),C.q(promoter),C.q("handoff")),fire)
 
 def v1_promotion_notice_body() -> String:
   "json_object('promotion',p.id,'recordId',p.record_id,'author',p.author,'source',p.source,'destination',p.destination,'promotedBy',p.promoted_by,'sourceKind',p.source_kind,'destinationKind',p.destination_kind,'evaluationRequestId'," ++ V1.eval_request_id("p.record_id","p.destination_kind","p.destination",C.q("handoff")) ++ ")"
@@ -437,13 +437,15 @@ def v1_promotion_notice_stored_body(+id: String) -> String:
 # A c516-era promotion notice retains its raw request linkage: replay keeps
 # the stored row and raises no conflict for the recomputed framed body.
 def v1_promotion_legacy_notice(+id: String, +promoter: String, +destination_kind: String, +destination: String, +finding: String) -> String:
-  "EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(promotion_notice_id(id)) ++ " AND sender=" ++ C.q(promoter) ++ " AND recipient=" ++ promotion_owner(destination_kind,destination) ++ " AND kind='question' AND json_extract(body,'$.evaluationRequestId')='eval:v1:' || " ++ C.q(finding) ++ " || ':' || " ++ C.q(destination_kind) ++ " || ':' || " ++ C.q(destination) ++ " || ':handoff')"
+  +retained = v1_promotion_request_retained(finding,destination_kind,destination)
+  +body = "(SELECT json_object('promotion',p.id,'recordId',p.record_id,'author',p.author,'source',p.source,'destination',p.destination,'promotedBy',p.promoted_by,'sourceKind',p.source_kind,'destinationKind',p.destination_kind,'evaluationRequestId'," ++ retained ++ ") FROM knowledge_promotions_v1 p WHERE p.id=" ++ C.q(id) ++ ")"
+  "EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(promotion_notice_id(id)) ++ " AND sender=" ++ C.q(promoter) ++ " AND recipient=" ++ promotion_owner(destination_kind,destination) ++ " AND kind='question' AND " ++ retained ++ " IS NOT NULL AND " ++ V1.legacy_notice_same("body",body) ++ ")"
 
 # The answer names the retained request: the oldest same-coordinate row,
 # raw or framed. Historical ids are never replaced and no decision is
-# invented; the row is read, not synthesized.
+# invented; the stored table and complete coordinates select the row.
 def v1_promotion_request_retained(+finding: String, +destination_kind: String, +destination: String) -> String:
-  "(SELECT e.id FROM knowledge_evaluations e WHERE e.record_id=" ++ C.q(finding) ++ " AND e.destination_kind=" ++ C.q(destination_kind) ++ " AND e.destination=" ++ C.q(destination) ++ " AND e.trigger='handoff' ORDER BY e.rowid LIMIT 1)"
+  V1.eval_retained_id(v1_handoff_eval_table(finding),C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"))
 
 def v1_promotion_notice_statement(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
   +coordinates = v1_promotion_coordinates(id,promoter,source_kind,source,destination_kind,destination,finding)
@@ -474,8 +476,17 @@ def eval_answer_row(+id_expr: String, +extra: String) -> String:
 def eval_explicit_id(+record_id: String, +dest_kind: String, +dest: String) -> String:
   V1.eval_request_id(C.q(record_id),C.q(dest_kind),C.q(dest),C.q("explicit"))
 
+def eval_explicit_retained_id(+record_id: String, +dest_kind: String, +dest: String) -> String:
+  V1.eval_retained_id(v1_handoff_eval_table(record_id),C.q(record_id),C.q(dest_kind),C.q(dest),C.q("explicit"))
+
 def eval_notice_body() -> String:
-  "json_object('evaluationRequest',e.id,'recordId',e.record_id,'destinationKind',e.destination_kind,'destination',e.destination,'requestedBy',e.requested_by,'trigger',e.trigger)"
+  V1.eval_notice_body("e.id","e.record_id","e.destination_kind","e.destination","e.requested_by","e.trigger")
+
+# Explicit replay addresses the notice of the retained request. Historical
+# requests use their original :notice message and keep its original receipt.
+def eval_explicit_effective_nid(+record_id: String, +dest_kind: String, +dest: String) -> String:
+  +retained = eval_explicit_retained_id(record_id,dest_kind,dest)
+  "CASE WHEN " ++ retained ++ "=" ++ eval_explicit_id(record_id,dest_kind,dest) ++ " THEN " ++ retained ++ " || ':eval-notice' ELSE " ++ retained ++ " || ':notice' END"
 
 # The destination must exist under the requested kind: a session-kind
 # request names a live session, a group-kind request a live Ensemble, and
@@ -500,16 +511,16 @@ def eval_explicit_errors(+record_id: String, +dest_kind: String, +dest: String, 
   ++ "SELECT json_object('error','eval-unknown-requester','requestedBy'," ++ C.q(requester) ++ ") WHERE " ++ eval_explicit_record(record_id) ++ " AND " ++ eval_endpoint_exists(dest_kind,dest) ++ " AND NOT " ++ eval_explicit_requester(requester) ++ ";"
 
 def eval_explicit_statements(+record_id: String, +dest_kind: String, +dest: String, +requester: String) -> String:
-  +table = "(SELECT CASE WHEN EXISTS(SELECT 1 FROM knowledge_v1 WHERE id=" ++ C.q(record_id) ++ ") THEN 'knowledge_v1' ELSE 'knowledge_edges_v1' END)"
+  +table = v1_handoff_eval_table(record_id)
   +gate = eval_explicit_record(record_id) ++ " AND " ++ eval_endpoint_exists(dest_kind,dest) ++ " AND " ++ eval_explicit_requester(requester)
   +owner = promotion_owner(dest_kind,dest)
   +nid = eval_explicit_id(record_id,dest_kind,dest) ++ " || ':eval-notice'"
   +fresh = "coalesce((" ++ gate ++ "),0) AND NOT (" ++ V1.eval_coordinate_reused(table,C.q(record_id),C.q(dest_kind),C.q(dest),C.q("explicit"),eval_explicit_id(record_id,dest_kind,dest)) ++ ")"
   V1.eval_insert(table,C.q(record_id),C.q(dest_kind),C.q(dest),C.q("explicit"),C.q(requester),"coalesce((" ++ gate ++ "),0)")
   ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ nid ++ "," ++ C.q(requester) ++ "," ++ owner ++ ",'question'," ++ eval_notice_body() ++ " FROM knowledge_evaluations e WHERE e.id=" ++ eval_explicit_id(record_id,dest_kind,dest) ++ " AND " ++ fresh ++ " ON CONFLICT(id) DO NOTHING;"
-  ++ V1.eval_notice_occupied(nid,C.q(requester),owner,eval_explicit_id(record_id,dest_kind,dest),fresh)
+  ++ V1.eval_notice_occupied(nid,C.q(requester),owner,V1.eval_notice_body(eval_explicit_id(record_id,dest_kind,dest),C.q(record_id),C.q(dest_kind),C.q(dest),C.q(requester),C.q("explicit")),fresh)
   ++ eval_explicit_errors(record_id,dest_kind,dest,requester)
-  ++ eval_answer_row(eval_explicit_id(record_id,dest_kind,dest),"")
+  ++ eval_answer_row(eval_explicit_retained_id(record_id,dest_kind,dest),"")
 
 # Retained decisions are rationale rows only: the decider must be the
 # destination session for session-kind requests or own the destination
@@ -681,7 +692,7 @@ def request_evaluation(+db: String, +record_id: String, +dest_kind: String, +des
   do IO<Unit>:
     +saved : String <- IO.try(String,Store.transact_sql(db,commit_v1_sql(eval_explicit_statements(record_id,dest_kind,dest,requester))))
     Bool.pick(IO(Unit),Store.refused(saved),IO.die(Unit,2,saved),do IO<Unit>:
-      raw : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ eval_explicit_id(record_id,dest_kind,dest) ++ " || ':eval-notice';"))
+      raw : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ eval_explicit_effective_nid(record_id,dest_kind,dest) ++ ";"))
       delivery : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,Tx.trim_nl(raw),saved)
       answered(delivery))
 

@@ -577,3 +577,101 @@ class KnowledgeEval(unittest.TestCase):
         self.record(node('grand', 'up-r1', 'question'))
         again = self.call('delivery', 'up-r1:notice')
         self.assertEqual(again['receipt'], 'Reviewed receipt.')
+
+    def occupied_eval_case(self, path, variant, change):
+        ident = 'occupied-' + path + '-' + variant
+        destination = 'sibling' if path == 'handoff' else 'grand'
+        requester = destination
+        trigger = 'handoff' if path == 'handoff' else 'authored'
+        if path == 'edge':
+            self.record(node('grand', ident + '-source', 'evidence'))
+            self.record(node('grand', ident + '-target', 'claim'))
+        elif path == 'handoff':
+            self.record(node('grand', ident, 'question'))
+        request_id = req(ident, destination, trigger)
+        nid = enotice(ident, destination, trigger)
+        body = {'evaluationRequest': request_id, 'recordId': ident,
+                'destinationKind': 'session', 'destination': destination,
+                'requestedBy': requester, 'trigger': trigger}
+        if variant == 'missing':
+            del body['evaluationRequest']
+        elif variant == 'plain':
+            body = 'Retained ordinary message text.'
+        else:
+            body.update(change)
+        text = body if isinstance(body, str) else json.dumps(body, separators=(',', ':'))
+        receipt = 'Original occupied receipt.'
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body', 'receipt'],
+                  [(nid, requester, destination, 'question', text, receipt)])
+        before = self.call('delivery', nid)
+        if path == 'node':
+            refused = self.record(node('grand', ident, 'question'), success=False)
+        elif path == 'edge':
+            refused = self.relate(edge('grand', ident, 'supports',
+                                      (ident + '-source', 'evidence'),
+                                      (ident + '-target', 'claim'),
+                                      details={'bearing': 'test bearing'}), success=False)
+        else:
+            refused = self.call('promote', ident + '-promotion', 'sibling',
+                                'grand', 'sibling', ident, success=False)
+        self.assertIn('eval-notice-occupied', refused.stderr)
+        self.assertNotIn('malformed JSON', refused.stderr)
+        held = [row for row in self.evaluations(ident) if row['trigger'] == trigger]
+        self.assertEqual([row['requestId'] for row in held], [request_id])
+        self.assertEqual(self.call('delivery', nid), before)
+
+    def test_matching_headers_missing_null_and_plain_bodies_refuse(self):
+        for path in ('node', 'edge', 'handoff'):
+            for variant, change in (('missing', {}),
+                                    ('null', {'evaluationRequest': None}),
+                                    ('plain', {})):
+                with self.subTest(path=path, variant=variant):
+                    self.occupied_eval_case(path, variant, change)
+
+    def test_same_request_different_notice_content_refuses(self):
+        for path in ('node', 'edge', 'handoff'):
+            for field, value in (('recordId', 'foreign-record'),
+                                 ('destinationKind', 'group'),
+                                 ('destination', 'foreign-destination'),
+                                 ('requestedBy', 'root'),
+                                 ('trigger', 'explicit')):
+                with self.subTest(path=path, field=field):
+                    self.occupied_eval_case(path, field, {field: value})
+
+    def test_exact_eval_notice_replay_preserves_first_receipt(self):
+        payload = node('grand', 'exact-receipt', 'question')
+        answer = self.record(payload)
+        nid = enotice('exact-receipt', 'grand')
+        self.call('ack', nid, 'grand', 'First review receipt.')
+        before = self.call('delivery', nid)
+        self.assertEqual(self.record(payload), answer)
+        self.assertEqual(self.call('delivery', nid), before)
+
+    def test_plain_legacy_notice_conflicts_preserve_committed_rows(self):
+        nid = 'plain-record:notice'
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body', 'receipt'],
+                  [(nid, 'grand', 'worker', 'question', 'Plain record notice.',
+                    'Retained record receipt.')])
+        before = self.call('delivery', nid)
+        refused = self.record(node('grand', 'plain-record', 'question'), success=False)
+        self.assertIn('knowledge-notice-conflict', refused.stderr)
+        self.assertNotIn('malformed JSON', refused.stderr)
+        self.assertEqual([row['requestId'] for row in self.evaluations('plain-record')],
+                         [req('plain-record', 'grand')])
+        self.assertEqual(self.call('delivery', nid), before)
+
+        self.record(node('grand', 'plain-promotion-record', 'question'))
+        nid = 'plain-promotion:promotion-notice'
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body', 'receipt'],
+                  [(nid, 'sibling', 'sibling', 'question', 'Plain promotion notice.',
+                    'Retained promotion receipt.')])
+        before = self.call('delivery', nid)
+        refused = self.call('promote', 'plain-promotion', 'sibling', 'grand',
+                            'sibling', 'plain-promotion-record', success=False)
+        self.assertIn('promotion-notice-conflict', refused.stderr)
+        self.assertNotIn('malformed JSON', refused.stderr)
+        held = [row for row in self.evaluations('plain-promotion-record')
+                if row['trigger'] == 'handoff']
+        self.assertEqual([row['requestId'] for row in held],
+                         [req('plain-promotion-record', 'sibling', 'handoff')])
+        self.assertEqual(self.call('delivery', nid), before)

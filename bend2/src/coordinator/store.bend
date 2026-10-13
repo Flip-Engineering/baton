@@ -25,7 +25,11 @@ def naming_refused(+saved: String) -> Bool:
               Tx.starts_with(saved,"{\"error\":\"report-recipient-missing\"")))))))
 
 def refused(+saved: String) -> Bool:
-  Bool.or(naming_refused(saved),
+  Bool.or(Bool.or(naming_refused(saved),
+    Bool.or(Tx.starts_with(saved,"{\"error\":\"eval-notice-occupied\""),
+      Bool.or(Tx.starts_with(saved,"{\"error\":\"eval-unknown-record\""),
+        Bool.or(Tx.starts_with(saved,"{\"error\":\"eval-unknown-destination\""),
+          Tx.starts_with(saved,"{\"error\":\"eval-unknown-requester\""))))),
     Bool.or(Tx.starts_with(saved,"{\"error\":\"player-assignment-conflict\""),
       Bool.or(Tx.starts_with(saved,"{\"error\":\"message-route-denied\""),
         Bool.or(Tx.starts_with(saved,"{\"error\":\"invalid-endpoint\""),

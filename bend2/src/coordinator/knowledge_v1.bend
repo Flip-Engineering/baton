@@ -45,6 +45,17 @@ def eval_request_id(+record_id: String, +dest_kind: String, +dest: String, +trig
 def eval_coordinate_reused(+table: String, +record: String, +kind: String, +dest: String, +trigger: String, +framed: String) -> String:
   "EXISTS(SELECT 1 FROM knowledge_evaluations WHERE record_table=" ++ table ++ " AND record_id=" ++ record ++ " AND destination_kind=" ++ kind ++ " AND destination=" ++ dest ++ " AND trigger=" ++ trigger ++ " AND id<>" ++ framed ++ ")"
 
+def eval_retained_id(+table: String, +record: String, +kind: String, +dest: String, +trigger: String) -> String:
+  "(SELECT id FROM knowledge_evaluations WHERE record_table=" ++ table ++ " AND record_id=" ++ record ++ " AND destination_kind=" ++ kind ++ " AND destination=" ++ dest ++ " AND trigger=" ++ trigger ++ " ORDER BY rowid LIMIT 1)"
+
+def eval_notice_body(+req: String, +record: String, +kind: String, +dest: String, +requester: String, +trigger: String) -> String:
+  "json_object('evaluationRequest'," ++ req ++ ",'recordId'," ++ record ++ ",'destinationKind'," ++ kind ++ ",'destination'," ++ dest ++ ",'requestedBy'," ++ requester ++ ",'trigger'," ++ trigger ++ ")"
+
+# Historical notices keep their stored text. JSON comparison is evaluated
+# only for valid stored JSON and accepts the complete historical body.
+def legacy_notice_same(+stored: String, +expected: String) -> String:
+  "CASE WHEN json_valid(" ++ stored ++ ") THEN coalesce(json(" ++ stored ++ ")=" ++ expected ++ ",0) ELSE 0 END"
+
 def eval_insert(+record_table: String, +record_id: String, +dest_kind: String, +dest: String, +trigger: String, +requester: String, +gate: String) -> String:
   +framed = eval_request_id(record_id,dest_kind,dest,trigger)
   "INSERT INTO knowledge_evaluations(id,record_table,record_id,destination_kind,destination,trigger,requested_by,decision,rationale,decided_by) SELECT " ++ framed ++ "," ++ record_table ++ "," ++ record_id ++ "," ++ dest_kind ++ "," ++ dest ++ "," ++ trigger ++ "," ++ requester ++ ",NULL,NULL,NULL WHERE " ++ gate ++ " AND NOT (" ++ eval_coordinate_reused(record_table,record_id,dest_kind,dest,trigger,framed) ++ ") ON CONFLICT(id) DO NOTHING;"
@@ -255,21 +266,21 @@ def node_eval_notice(+node: String) -> String:
   +id = "json_extract(" ++ j ++ ",'$.id')"
   +author = "json_extract(" ++ j ++ ",'$.author')"
   +fire = node_stored(node) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_v1"),id,C.q("session"),author,C.q("authored"),node_eval_request_id(node)) ++ ")"
-  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ node_eval_notice_id(node) ++ "," ++ author ++ ",(SELECT id FROM sessions WHERE id=" ++ author ++ "),'question',json_object('evaluationRequest'," ++ node_eval_request_id(node) ++ ",'recordId'," ++ id ++ ",'destinationKind','session','destination'," ++ author ++ ",'requestedBy'," ++ author ++ ",'trigger','authored') WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
+  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ node_eval_notice_id(node) ++ "," ++ author ++ ",(SELECT id FROM sessions WHERE id=" ++ author ++ "),'question'," ++ eval_notice_body(node_eval_request_id(node),id,C.q("session"),author,author,C.q("authored")) ++ " WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
 
-# Verify-before-deliver: the stored row at a fresh eval notice id must carry
-# this event (sender, recipient, kind and request binding). A foreign
-# occupant refuses truthfully with eval-notice-occupied instead of reporting
-# linked delivery of an unrelated message. The request row stays committed
-# and foreign rows and receipts are untouched.
-def eval_notice_occupied(+nid: String, +sender: String, +recipient: String, +req: String, +event: String) -> String:
-  "SELECT json_object('error','eval-notice-occupied','id'," ++ nid ++ ",'stored',json_object('sender',sender,'recipient',recipient,'kind',kind),'condition','This evaluation notice identity is already stored with different content.','next','Read delivery ID for the stored message and retain it; retry the new input under a different ID.') FROM messages WHERE id=" ++ nid ++ " AND " ++ event ++ " AND NOT (sender=" ++ sender ++ " AND recipient=" ++ recipient ++ " AND kind='question' AND json_extract(body,'$.evaluationRequest')=" ++ req ++ ");"
+# The stored notice must equal the event's headers and complete body.
+# The comparison returns a Boolean for every occupant, including plain text
+# and JSON with missing or null fields. The request remains committed and
+# the original message and receipt remain stored when a conflict is returned.
+def eval_notice_occupied(+nid: String, +sender: String, +recipient: String, +body: String, +event: String) -> String:
+  "SELECT json_object('error','eval-notice-occupied','id'," ++ nid ++ ",'stored',json_object('sender',sender,'recipient',recipient,'kind',kind),'condition','This evaluation notice identity is already stored with different content.','next','Read delivery ID for the stored message and retain it; retry the new input under a different ID.') FROM messages WHERE id=" ++ nid ++ " AND " ++ event ++ " AND NOT coalesce((sender=" ++ sender ++ " AND recipient=" ++ recipient ++ " AND kind='question' AND body=" ++ body ++ "),0);"
 
 def node_eval_occupied(+node: String) -> String:
   +j = C.q(node)
+  +id = "json_extract(" ++ j ++ ",'$.id')"
   +author = "json_extract(" ++ j ++ ",'$.author')"
   +fire = node_stored(node) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_v1"),"json_extract(" ++ j ++ ",'$.id')",C.q("session"),author,C.q("authored"),node_eval_request_id(node)) ++ ")"
-  eval_notice_occupied(node_eval_notice_id(node),author,"(SELECT id FROM sessions WHERE id=" ++ author ++ ")",node_eval_request_id(node),fire)
+  eval_notice_occupied(node_eval_notice_id(node),author,"(SELECT id FROM sessions WHERE id=" ++ author ++ ")",eval_notice_body(node_eval_request_id(node),id,C.q("session"),author,author,C.q("authored")),fire)
 
 def node_notice(+node: String) -> String:
   +j = C.q(node)
@@ -279,7 +290,9 @@ def node_notice(+node: String) -> String:
   +parent = "(SELECT parent FROM sessions WHERE id=" ++ author ++ ")"
   +body = "json_object('finding'," ++ id ++ ",'author'," ++ author ++ ")"
   +same = "EXISTS(SELECT 1 FROM knowledge_v1 WHERE id=" ++ id ++ " AND " ++ node_same(node) ++ ")"
-  +legacy = "EXISTS(SELECT 1 FROM messages WHERE id=" ++ nid ++ " AND sender=" ++ author ++ " AND recipient=" ++ parent ++ " AND kind='question' AND json_extract(body,'$.finding')=" ++ id ++ " AND json_extract(body,'$.author')=" ++ author ++ ")"
+  +retained = eval_retained_id(C.q("knowledge_v1"),id,C.q("session"),author,C.q("authored"))
+  +legacybody = "json_object('finding'," ++ id ++ ",'author'," ++ author ++ ",'evaluationRequestId'," ++ retained ++ ",'evaluationDestinationKind','session','evaluationDestination'," ++ author ++ ")"
+  +legacy = "EXISTS(SELECT 1 FROM messages WHERE id=" ++ nid ++ " AND sender=" ++ author ++ " AND recipient=" ++ parent ++ " AND kind='question' AND " ++ retained ++ " IS NOT NULL AND " ++ legacy_notice_same("body",legacybody) ++ ")"
   "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ nid ++ "," ++ author ++ "," ++ parent ++ ",'question'," ++ body ++ " WHERE " ++ same ++ " AND " ++ parent ++ " IS NOT NULL"
   ++ " ON CONFLICT(id) DO NOTHING;"
   ++ "SELECT json_object('error','knowledge-notice-conflict','id'," ++ nid ++ ",'stored',json_object('sender',sender,'recipient',recipient,'kind',kind),'condition','This knowledge identity is already stored with different content.','next','Read knowledge and retain the stored record, then retry the new input under a different ID.') FROM messages WHERE id=" ++ nid ++ " AND " ++ parent ++ " IS NOT NULL AND " ++ same ++ " AND NOT (sender=" ++ author ++ " AND recipient=" ++ parent ++ " AND kind='question' AND body=" ++ body ++ ") AND NOT (" ++ legacy ++ ");"
@@ -303,12 +316,12 @@ def v1_edge_promotions() -> String:
 # Open evaluation requests travel on every v1 envelope as retained review
 # state: pending rows and recorded decisions alike, oldest first. Legacy
 # envelopes carry no such member; legacy rows never open requests.
-def v1_evaluations(+idcol: String) -> String:
-  "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('requestId',e.id,'trigger',e.trigger,'destinationKind',e.destination_kind,'destination',e.destination,'requestedBy',e.requested_by,'decision',e.decision,'rationale',e.rationale,'decidedBy',e.decided_by) AS item FROM knowledge_evaluations e WHERE e.record_id=" ++ idcol ++ " ORDER BY e.rowid))"
+def v1_evaluations(+table: String, +idcol: String) -> String:
+  "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('requestId',e.id,'trigger',e.trigger,'destinationKind',e.destination_kind,'destination',e.destination,'requestedBy',e.requested_by,'decision',e.decision,'rationale',e.rationale,'decidedBy',e.decided_by) AS item FROM knowledge_evaluations e WHERE e.record_table=" ++ C.q(table) ++ " AND e.record_id=" ++ idcol ++ " ORDER BY e.rowid))"
 
 def v1_edge_envelope(+alias: String) -> String:
   +r = alias ++ "."
-  "json_object('id'," ++ r ++ "id,'author'," ++ r ++ "author,'kind'," ++ r ++ "kind,'schemaId','urn:baton:knowledge:schema:1','source',json(" ++ r ++ "source),'target',json(" ++ r ++ "target),'context',json(" ++ r ++ "context),'basis',json(" ++ r ++ "basis),'rationale'," ++ r ++ "rationale,'limits'," ++ r ++ "limits,'uncertainty'," ++ r ++ "uncertainty,'details',json(" ++ r ++ "details),'provenance','authored','schemaVersion'," ++ r ++ "schema_version,'promotions'," ++ v1_edge_promotions() ++ ",'evaluations'," ++ v1_evaluations(r ++ "id") ++ ")"
+  "json_object('id'," ++ r ++ "id,'author'," ++ r ++ "author,'kind'," ++ r ++ "kind,'schemaId','urn:baton:knowledge:schema:1','source',json(" ++ r ++ "source),'target',json(" ++ r ++ "target),'context',json(" ++ r ++ "context),'basis',json(" ++ r ++ "basis),'rationale'," ++ r ++ "rationale,'limits'," ++ r ++ "limits,'uncertainty'," ++ r ++ "uncertainty,'details',json(" ++ r ++ "details),'provenance','authored','schemaVersion'," ++ r ++ "schema_version,'promotions'," ++ v1_edge_promotions() ++ ",'evaluations'," ++ v1_evaluations("knowledge_edges_v1",r ++ "id") ++ ")"
 
 # Promotion envelopes resolve through knowledge_promotions_v1 keyed by raw
 # record_id. Table separation is the version scoping: a legacy row and a v1
@@ -321,7 +334,7 @@ def v1_node_relations() -> String:
 
 def node_envelope(+alias: String) -> String:
   +n = alias ++ "."
-  "json_object('id'," ++ n ++ "id,'author'," ++ n ++ "author,'kind'," ++ n ++ "kind,'schemaId','urn:baton:knowledge:schema:1','statement'," ++ n ++ "statement,'context',json(" ++ n ++ "context),'evidence',json(" ++ n ++ "evidence),'limits'," ++ n ++ "limits,'uncertainty'," ++ n ++ "uncertainty,'details',json(" ++ n ++ "details),'provenance','authored','schemaVersion'," ++ n ++ "schema_version,'promotions'," ++ v1_promotions() ++ ",'relations'," ++ v1_node_relations() ++ ",'evaluations'," ++ v1_evaluations(n ++ "id") ++ ")"
+  "json_object('id'," ++ n ++ "id,'author'," ++ n ++ "author,'kind'," ++ n ++ "kind,'schemaId','urn:baton:knowledge:schema:1','statement'," ++ n ++ "statement,'context',json(" ++ n ++ "context),'evidence',json(" ++ n ++ "evidence),'limits'," ++ n ++ "limits,'uncertainty'," ++ n ++ "uncertainty,'details',json(" ++ n ++ "details),'provenance','authored','schemaVersion'," ++ n ++ "schema_version,'promotions'," ++ v1_promotions() ++ ",'relations'," ++ v1_node_relations() ++ ",'evaluations'," ++ v1_evaluations("knowledge_v1",n ++ "id") ++ ")"
 
 def node_answer(+node: String) -> String:
   +j = C.q(node)
@@ -488,13 +501,14 @@ def edge_eval_notice(+edge: String) -> String:
   +id = "json_extract(" ++ j ++ ",'$.id')"
   +author = "json_extract(" ++ j ++ ",'$.author')"
   +fire = edge_stored(edge) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_edges_v1"),id,C.q("session"),author,C.q("authored"),edge_eval_request_id(edge)) ++ ")"
-  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ edge_eval_notice_id(edge) ++ "," ++ author ++ ",(SELECT id FROM sessions WHERE id=" ++ author ++ "),'question',json_object('evaluationRequest'," ++ edge_eval_request_id(edge) ++ ",'recordId'," ++ id ++ ",'destinationKind','session','destination'," ++ author ++ ",'requestedBy'," ++ author ++ ",'trigger','authored') WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
+  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ edge_eval_notice_id(edge) ++ "," ++ author ++ ",(SELECT id FROM sessions WHERE id=" ++ author ++ "),'question'," ++ eval_notice_body(edge_eval_request_id(edge),id,C.q("session"),author,author,C.q("authored")) ++ " WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
 
 def edge_eval_occupied(+edge: String) -> String:
   +j = C.q(edge)
+  +id = "json_extract(" ++ j ++ ",'$.id')"
   +author = "json_extract(" ++ j ++ ",'$.author')"
   +fire = edge_stored(edge) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_edges_v1"),"json_extract(" ++ j ++ ",'$.id')",C.q("session"),author,C.q("authored"),edge_eval_request_id(edge)) ++ ")"
-  eval_notice_occupied(edge_eval_notice_id(edge),author,"(SELECT id FROM sessions WHERE id=" ++ author ++ ")",edge_eval_request_id(edge),fire)
+  eval_notice_occupied(edge_eval_notice_id(edge),author,"(SELECT id FROM sessions WHERE id=" ++ author ++ ")",eval_notice_body(edge_eval_request_id(edge),id,C.q("session"),author,author,C.q("authored")),fire)
 
 def edge_answer(+edge: String) -> String:
   +j = C.q(edge)
