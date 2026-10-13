@@ -1202,7 +1202,7 @@ def codex_claim_retry_requires_positive_prestart_evidence(recipient,id):
 law generic_host_attempt_identity_blocks_replay:
   for +id: String
   for +argv: String
-  {Delivery.route_start_sql(id,argv,True{}) == ("INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report' AND m.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'' AND NOT (a.stage='endpoint-refused' AND a.host_result LIKE 'endpoint-not-started:%'));SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;") : String}
+  {Delivery.route_start_sql(id,argv,True{}) == ("INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report' AND m.receipt IS NULL AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'');SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;") : String}
 
 def generic_host_attempt_identity_blocks_replay(id,argv):
   {==}

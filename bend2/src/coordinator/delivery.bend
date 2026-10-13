@@ -56,19 +56,17 @@ def completed_at(+log: String, saved: String, run: Result<&1,&1,U32 & String,Str
 # The selected endpoint and its completed host result belong to this one
 # retained attempt. Classification and recipient acknowledgement remain separate.
 def route_start_sql(+id: String, +argv: String, canonical: Bool) -> String:
-  "INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report'" ++ Bool.pick(String,canonical," AND m.receipt IS NULL","") ++ " AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'' AND NOT (a.stage='endpoint-refused' AND a.host_result LIKE 'endpoint-not-started:%'));SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;"
+  "INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report'" ++ Bool.pick(String,canonical," AND m.receipt IS NULL","") ++ " AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'');SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;"
 
 def host_result(run: Result<&1,&1,U32 & String,String>) -> String:
-  match Tx.run_res(run):
-    case T.RRun{T.SExit{0},output}: "returned"
-    case T.RRun{T.SExit{code},output}: "endpoint-returned:exit " ++ U32.show(code)
-    case T.RRun{T.SSignal{signal},output}: "endpoint-returned:signal " ++ U32.show(signal)
-    case T.RSpawn{detail}: "endpoint-not-started: " ++ detail
-
-def host_started(run: Result<&1,&1,U32 & String,String>) -> Bool:
-  match Tx.run_res(run):
-    case T.RRun{status,output}: True{}
-    case T.RSpawn{detail}: False{}
+  match run:
+    case Fail{(code,detail)}: "host-result-unknown-after-invocation: " ++ U32.show(code) ++ ": " ++ detail
+    case Done{output}:
+      match Tx.run_res(Done{output}):
+        case T.RRun{T.SExit{0},text}: "returned"
+        case T.RRun{T.SExit{code},text}: "endpoint-returned:exit " ++ U32.show(code)
+        case T.RRun{T.SSignal{signal},text}: "endpoint-returned:signal " ++ U32.show(signal)
+        case T.RSpawn{detail}: "host-result-unclassified: " ++ detail
 
 def route_finished_sql(+attempt: String, +log: String, +host: String, started: Bool, result: Result<&1,&1,U32 & String,String>) -> String:
   match result:
@@ -99,7 +97,7 @@ def launch_host(db: String, id: String, saved: String, selected: String, attempt
     +run : Result<&1,&1,U32 & String,String> <- Process.Process.run(selected,".")
     +host : String <- IO.pure(String,host_result(run))
     result : Result<&1,&1,U32 & String,String> <- completed_at(log,saved,run)
-    route_finished(db,attempt,log,host,host_started(run),result)
+    route_finished(db,attempt,log,host,True{},result)
 
 def launch(db: String, id: String, saved: String, argv: String, canonical: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
