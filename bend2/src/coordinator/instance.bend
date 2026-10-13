@@ -395,7 +395,7 @@ def failed_parent_report(+db: String, +chan: Chan(Event), +session: String, +sta
         match saved:
           case Fail{(code,cause)}: IO.pure(List<String> & List<Flight>,(append_failure(failures,"Accountable parent failure report",code,cause),flying))
           case Done{row}: do IO<List<String> & List<Flight>>:
-            retained_read : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(String,DB.Sql.query(db,"SELECT count(*) FROM messages WHERE id=" ++ C.q(failure_report_id(session,startedSeq,failures)) ++ " AND sender=" ++ C.q(session) ++ " AND recipient=" ++ C.report_recipient(C.q(session)) ++ " AND kind='report';"))
+            retained_read : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,DB.Sql.query(db,"SELECT count(*) FROM messages WHERE id=" ++ C.q(failure_report_id(session,startedSeq,failures)) ++ " AND sender=" ++ C.q(session) ++ " AND recipient=" ++ C.report_recipient(C.q(session)) ++ " AND kind='report';"))
             retained : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,cursor_result(retained_read))
             match retained:
               case Fail{(code,cause)}: IO.pure(List<String> & List<Flight>,(append_failure(failures,"Accountable parent failure report receipt check",code,cause),flying))
@@ -623,7 +623,7 @@ def refresh_blocked(+db: String, blocked: List<Blocked>, failures: List<String>)
         case True{}: match String.is_empty(report):
           case True{}: refresh_blocked(db,rest,failures)
           case False{}: do IO<List<Blocked> & List<String>>:
-            read_result : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(String,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(report) ++ ") AND " ++ owed_cursor_expr(session) ++ " > coalesce((SELECT seq FROM messages WHERE id=" ++ C.q(report) ++ "),0) THEN 1 ELSE 0 END;"))
+            read_result : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(report) ++ ") AND " ++ owed_cursor_expr(session) ++ " > coalesce((SELECT seq FROM messages WHERE id=" ++ C.q(report) ++ "),0) THEN 1 ELSE 0 END;"))
             read : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,cursor_result(read_result))
             tail : List<Blocked> & List<String> <- refresh_blocked(db,rest,failures)
             match (read,tail):
@@ -633,7 +633,7 @@ def refresh_blocked(+db: String, blocked: List<Blocked>, failures: List<String>)
                   case True{}: (kept,causes)
                   case False{}: (Con{Blocked{session,cursor,report},kept},causes)
         case False{}: do IO<List<Blocked> & List<String>>:
-            read_result : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(String,DB.Sql.query(db,"SELECT CASE WHEN " ++ owed_cursor_expr(session) ++ " > CAST(" ++ C.q(cursor) ++ " AS INTEGER) THEN 1 ELSE 0 END;"))
+            read_result : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,DB.Sql.query(db,"SELECT CASE WHEN " ++ owed_cursor_expr(session) ++ " > CAST(" ++ C.q(cursor) ++ " AS INTEGER) THEN 1 ELSE 0 END;"))
             read : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,cursor_result(read_result))
             tail : List<Blocked> & List<String> <- refresh_blocked(db,rest,failures)
             match (read,tail):
