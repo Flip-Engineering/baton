@@ -9,7 +9,12 @@ unknowns: admission stores the row; selection records the carried set per
 attempt before Stop.admit and before launch; the executions phase for the
 attempt directory records the actual launch outcome (running means the
 native process spawned; anything else means no transport happened); and
-only the recipient-owned ack records handling.
+only the recipient-owned ack records handling. Admission, handling, the
+public execution phase, and the public attempt-relation status are
+asserted through the public input and delivery commands. The
+message-to-attempt linkage is asserted through fixture-internal SQLite
+only: the public input detail honestly reports that relation unrecorded,
+and wiring that read surface belongs to its current owner.
 """
 import importlib.util
 import json
@@ -201,6 +206,12 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertIsNone(json.loads(self.coord('delivery', 'g1'))['receipt'])
         delivered = json.loads(self.coord('input', 'g1'))
         self.assertEqual(delivered['handling']['status'], 'pending')
+        # The public surface carries the launch outcome without private
+        # SQL: the recipient-current execution phase is running. The public
+        # attempt relation honestly reports unrecorded; wiring that read
+        # surface belongs to its current owner.
+        self.assertEqual(delivered['recipientCurrent']['execution']['phase'], 'running')
+        self.assertEqual(delivered['attemptRelation']['status'], 'unrecorded')
 
         # Only the recipient-owned ack records handling; the selection row
         # survives it as evidence.
@@ -241,6 +252,7 @@ class MuseHeadlessContinuation(unittest.TestCase):
         held = json.loads(self.coord('input', 'g2'))
         self.assertEqual(held['admission']['status'], 'admitted')
         self.assertEqual(held['handling']['status'], 'pending')
+        self.assertEqual(held['attemptRelation']['status'], 'unrecorded')
 
     def test_failed_launch_selects_without_transport(self):
         launched = json.loads(self.coord('start', 'w3', 'muse', '/nonexistent/muse-fixture',
@@ -262,6 +274,11 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertIsNone(json.loads(self.coord('delivery', 'task-3'))['receipt'])
         unhandled = json.loads(self.coord('input', 'task-3'))
         self.assertEqual(unhandled['handling']['status'], 'pending')
+        # Public launch outcome without private SQL: the execution never
+        # reaches running, and the public attempt relation stays unrecorded.
+        self.assertNotEqual(unhandled['recipientCurrent']['execution']['phase'], 'running')
+        self.assertIn('start failed', unhandled['recipientCurrent']['execution']['status'])
+        self.assertEqual(unhandled['attemptRelation']['status'], 'unrecorded')
 
 
 if __name__ == '__main__':
