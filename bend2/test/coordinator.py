@@ -823,6 +823,26 @@ class Coordinator(unittest.TestCase):
                                "WHERE report_id='generic-historical-report' AND route<>''").fetchone()[0]
         self.assertEqual(after, 1)
 
+    def test_generic_attempt_zero_change_error_retains_host_and_log_context(self):
+        self.call('connect', 'root', 'root-native', '["/usr/bin/true"]')
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TRIGGER retain_generic_attempt BEFORE UPDATE ON "
+                       "turn_notification_attempts WHEN OLD.route<>'' "
+                       "BEGIN SELECT RAISE(IGNORE); END")
+        result = self.observe('generic-zero-change', 'worker',
+                              json.dumps({'type': 'result', 'result': 'Host returned.'}),
+                              success=False)
+        response = result.stderr + result.stdout
+        log = str(self.db) + '.notification-1.log'
+        self.assertIn('Selected endpoint disposition: returned', response)
+        self.assertIn(log, response)
+        self.assertTrue(pathlib.Path(log).is_file())
+        boundary = self.call('turn-boundary', 'generic-zero-change')
+        selected = [row for row in boundary['notificationAttempts'] if row['route']]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]['stage'], 'endpoint-started')
+        self.assertIsNone(selected[0]['hostResult'])
+
     def test_inspection_replay_returns_first_report_after_attempt_facts_change(self):
         from receive import install_public_queue_codex
         install_public_queue_codex(self, self.temp.name)
