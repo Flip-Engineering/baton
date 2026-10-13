@@ -732,7 +732,10 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           if (!row.stopped && row.pendingCount) {
             try { await admitOwed(row); }
             catch (error) {
-              if (proxy.readerError) throw error;
+              if (proxy.readerError) {
+                if (!attemptedInputs.has(row.inputKey)) failureNoticeInputKeys.add(row.inputKey);
+                throw error;
+              }
               if (!error.blockedUncertain || !reportedUncertain.has(row.inputKey)) {
                 ownFailureNotice(error, error.blockedUncertain || attemptedInputs.has(row.inputKey) ? null : row.inputKey);
                 if (error.blockedUncertain) reportedUncertain.add(row.inputKey);
@@ -746,7 +749,10 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         if (!row.stopped && row.pendingCount) {
           try { await admitOwed(row); }
           catch (error) {
-            if (proxy.readerError) throw error;
+            if (proxy.readerError) {
+              if (!attemptedInputs.has(row.inputKey)) failureNoticeInputKeys.add(row.inputKey);
+              throw error;
+            }
             if (!error.blockedUncertain || !reportedUncertain.has(row.inputKey)) {
               ownFailureNotice(error, error.blockedUncertain || attemptedInputs.has(row.inputKey) ? null : row.inputKey);
               if (error.blockedUncertain) reportedUncertain.add(row.inputKey);
@@ -771,7 +777,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           recoveryHistoryStarted = true;
           startHistoryReconciliation();
         }
-        if (owed.pendingCount && !attemptedInputs.has(owed.inputKey) &&
+        if (owed.pendingCount && !attemptedInputs.has(owed.inputKey) && !failureNoticeInputKeys.has(owed.inputKey) &&
           (thread.status.type === 'idle' || thread.status.type === 'active')) {
           const admitted = await admitOwed(owed);
           record({ type: 'codexInboxOwedInputContinuedAfterNoticeFailure',
