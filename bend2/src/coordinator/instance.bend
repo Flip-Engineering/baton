@@ -377,7 +377,7 @@ def start_report_delivery(+db: String, +chan: Chan(Event), +report_id: String, f
 @unsafe
 def failed_parent_report(+db: String, +chan: Chan(Event), +session: String, +startedSeq: String, +failures: List<String>, flying: List<Flight>) -> IO(List<String> & List<Flight>):
   do IO<List<String> & List<Flight>>:
-    body = "The fixed coordinator could not resolve the failed native admission for this session at owed-input cursor " ++ startedSeq ++ ". The existing input remains owed and its admission may be uncertain. Review this ordinary report and decide whether to send new work: " ++ failure_text(failures)
+    body = "The fixed coordinator could not resolve the failed native admission for this session at owed-input cursor " ++ startedSeq ++ ". The existing input remains owed and its admission may be uncertain. Review this ordinary report and decide whether to send new guidance: " ++ failure_text(failures)
     report : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,Store.apply(db,C.Report{failure_report_id(session,startedSeq,failures),session,body}))
     match report:
       case Fail{(code,cause)}: IO.pure(List<String> & List<Flight>,(append_failure(failures,"Accountable parent failure report operation",code,cause),flying))
