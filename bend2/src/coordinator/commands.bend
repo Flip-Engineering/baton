@@ -341,7 +341,7 @@ def input_detail_row() -> String:
   ++ ",'reads',json_object('message',json_array('delivery',m.id),'recipient',json_array('player',m.recipient),'roster',json_array('players'),'turns',json_array('turns',m.recipient),'inbox',json_array('inbox',m.recipient,'--index','--state','all')))"
 
 # The selected claim and recorded endpoint outcomes identify one Codex wake.
-# Historical claims removed by receipt or route change remain in their
+# Historical claims removed by receipt or an explicit safe retry remain in their
 # recorded attempts, with their original message ID and physical result.
 def queue_attempt_row(claim: String, selected_route: String) -> String:
   "json_object('message',json_patch(" ++ delivery_row() ++ ",json_object('seq',m.seq)),'claim'," ++ claim
