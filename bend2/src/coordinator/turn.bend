@@ -1592,7 +1592,7 @@ def direct_second_started(+db: String, +player: String, +id: String, +log: Strin
 
 
 # Every fallible relaunch preparation step completes under capture before host admission.
-def direct_relaunch_prepare(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +harness: String, +directory: String, +prompt: String, +conversation: String, mode: String) -> IO(DirectRelaunch):
+def direct_relaunch_prepare(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +harness: String, +directory: String, +prompt: String, +conversation: String, +mode: String) -> IO(DirectRelaunch):
   do IO<DirectRelaunch>:
     +next_directory : String <- Bool.pick(IO(String),String.eq(mode,"continued"),direct_continued_directory(db,player,directory),IO.pure(String,Bool.pick(String,String.eq(mode,"fresh"),directory ++ ".fresh",directory)))
     +next_prompt : String <- Bool.pick(IO(String),String.eq(mode,"fresh"),refused_note(cwd,prompt),IO.pure(String,prompt))
