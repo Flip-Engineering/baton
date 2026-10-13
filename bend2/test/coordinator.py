@@ -843,6 +843,20 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(selected[0]['stage'], 'endpoint-started')
         self.assertIsNone(selected[0]['hostResult'])
 
+    def test_generic_attempt_persistence_error_retains_host_and_log_context(self):
+        self.call('connect', 'root', 'root-native', '["/usr/bin/true"]')
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TRIGGER refuse_generic_attempt_update BEFORE UPDATE ON "
+                       "turn_notification_attempts WHEN OLD.route<>'' "
+                       "BEGIN SELECT RAISE(ABORT,'generic-attempt-persistence-refused'); END")
+        result = self.observe('generic-persistence-failure', 'worker',
+                              json.dumps({'type': 'result', 'result': 'Host returned.'}),
+                              success=False)
+        response = result.stderr + result.stdout
+        self.assertIn('generic-attempt-persistence-refused', response)
+        self.assertIn('Selected endpoint disposition: returned', response)
+        self.assertIn('.notification-1.log', response)
+
     def test_inspection_replay_returns_first_report_after_attempt_facts_change(self):
         from receive import install_public_queue_codex
         install_public_queue_codex(self, self.temp.name)

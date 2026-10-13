@@ -88,10 +88,10 @@ def route_finished(+db: String, attempt: String, log: String, host: String, star
     case False{}: do IO<Result<&1,&1,U32 & String,String>>:
       recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,route_finished_sql(attempt,log,host,started,result))
       match recorded:
-        case Fail{(code,cause)}: IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,code,cause ++ " Selected endpoint disposition: " ++ host))
+        case Fail{(code,cause)}: IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,code,cause ++ " Selected endpoint disposition: " ++ host ++ ". Retained log: " ++ log))
         case Done{row}: Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),IO.pure(Result<&1,&1,U32 & String,String>,result),IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,1,"The selected notification attempt changed before settlement. Selected endpoint disposition: " ++ host ++ ". Retained log: " ++ log)))
 
-def launch_host(db: String, id: String, saved: String, selected: String, attempt: String) -> IO(Result<&1,&1,U32 & String,String>):
+def launch_host(+db: String, saved: String, selected: String, +attempt: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     +log : String <- IO.pure(String,Bool.pick(String,String.is_empty(attempt),db ++ ".root.log",db ++ ".notification-" ++ attempt ++ ".log"))
     +run : Result<&1,&1,U32 & String,String> <- Process.Process.run(selected,".")
@@ -108,7 +108,7 @@ def launch(db: String, id: String, saved: String, argv: String, canonical: Bool)
       case Done{row}:
         +attempt : String <- IO.pure(String,Tx.trim_nl(row))
         match String.is_empty(attempt):
-          case False{}: launch_host(db,id,saved,selected,attempt)
+          case False{}: launch_host(db,saved,selected,attempt)
           case True{}: do IO<Result<&1,&1,U32 & String,String>>:
             disposition : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report' AND receipt IS NOT NULL) THEN 'handled' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report') THEN 'pending-report' ELSE 'other-message' END;")
             match disposition:
@@ -117,7 +117,7 @@ def launch(db: String, id: String, saved: String, argv: String, canonical: Bool)
                 match Tx.trim_nl(state):
                   case "handled": IO.pure(Result<&1,&1,U32 & String,String>,Done{saved})
                   case "pending-report": IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Report " ++ id ++ " has a retained host attempt and no recipient receipt. Inspect the selected attempt before any further endpoint admission.")})
-                  case other: launch_host(db,id,saved,selected,attempt)
+                  case other: launch_host(db,saved,selected,attempt)
 
 # A stopped recipient retains its original message and receipt. Its parent gets
 # one ordinary report naming the retained input and work.
