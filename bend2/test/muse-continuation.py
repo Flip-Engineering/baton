@@ -170,9 +170,11 @@ class MuseHeadlessContinuation(unittest.TestCase):
         # starts no new native conversation. Reports flow upward to the
         # recorded parent, which is the supported route into this session.
         self.coord('report', 'g1', 'child', 'Live correction body.')
+        self.coord('report', 'g3', 'child', 'Second live body.')
         self.assertEqual(len(self.calls_made()), 1)
         self.assertIsNone(json.loads(self.coord('delivery', 'g1'))['receipt'])
         self.assertEqual(self.carried_inputs('g1'), [])
+        self.assertEqual(self.carried_inputs('g3'), [])
         admitted = json.loads(self.coord('input', 'g1'))
         self.assertEqual(admitted['admission']['status'], 'admitted')
         self.assertEqual(admitted['handling']['status'], 'pending')
@@ -184,6 +186,7 @@ class MuseHeadlessContinuation(unittest.TestCase):
                          'native-muse-fresh')
         self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-muse-fresh')
         self.assertIn('Live correction body.', second[0]['prompt'])
+        self.assertIn('Second live body.', second[0]['prompt'])
 
         # Selection names this attempt while handling is still owed, and the
         # executions phase records the actual launch: running means the
@@ -194,6 +197,7 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertEqual(attempts[0][1], 'running')
         rows = self.carried_inputs('g1')
         self.assertEqual(rows, [(attempts[0][0], 'g1')])
+        self.assertEqual(self.carried_inputs('g3'), [(attempts[0][0], 'g3')])
         self.assertIsNone(json.loads(self.coord('delivery', 'g1'))['receipt'])
         delivered = json.loads(self.coord('input', 'g1'))
         self.assertEqual(delivered['handling']['status'], 'pending')
@@ -208,6 +212,7 @@ class MuseHeadlessContinuation(unittest.TestCase):
         self.assertEqual(handled['handling']['status'], 'acknowledged')
         self.assertEqual(handled['handling']['receipt'], 'muse reviewed this input')
         self.assertEqual(self.carried_inputs('g1'), rows)
+        self.assertEqual(self.carried_inputs('g3'), [(attempts[0][0], 'g3')])
 
     def test_stopped_session_holds_input_without_selection_or_launch(self):
         launched = json.loads(self.coord('start', 'root', 'muse', str(self.native), 'muse-model',
