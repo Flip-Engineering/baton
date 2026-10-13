@@ -732,10 +732,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
           if (!row.stopped && row.pendingCount) {
             try { await admitOwed(row); }
             catch (error) {
-              if (proxy.readerError) {
-                if (!attemptedInputs.has(row.inputKey)) failureNoticeInputKeys.add(row.inputKey);
-                throw error;
-              }
+              if (proxy.readerError) throw error;
               if (!error.blockedUncertain || !reportedUncertain.has(row.inputKey)) {
                 ownFailureNotice(error, error.blockedUncertain || attemptedInputs.has(row.inputKey) ? null : row.inputKey);
                 if (error.blockedUncertain) reportedUncertain.add(row.inputKey);
@@ -749,10 +746,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         if (!row.stopped && row.pendingCount) {
           try { await admitOwed(row); }
           catch (error) {
-            if (proxy.readerError) {
-              if (!attemptedInputs.has(row.inputKey)) failureNoticeInputKeys.add(row.inputKey);
-              throw error;
-            }
+            if (proxy.readerError) throw error;
             if (!error.blockedUncertain || !reportedUncertain.has(row.inputKey)) {
               ownFailureNotice(error, error.blockedUncertain || attemptedInputs.has(row.inputKey) ? null : row.inputKey);
               if (error.blockedUncertain) reportedUncertain.add(row.inputKey);
