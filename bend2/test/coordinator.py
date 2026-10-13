@@ -490,20 +490,18 @@ class Coordinator(unittest.TestCase):
             self.assertTrue(state['open'])
             self.call('ack', ident, 'worker', 'Parent assignment input was reviewed.')
 
-        # A retained direct turn records its task input and retained request.
+        # A retained direct turn records a self-authored task input whose ID
+        # carries the exact public request ID suffix.
         with sqlite3.connect(self.db) as database:
             direct_body = 'A retained direct child task.'
-            database.execute('INSERT INTO direct_turn_requests '
-                             '(id,session,harness,command,model,effort,workspace,task_path,task,output,native,directory) '
-                             'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                             ('worker-direct', 'worker', 'omp', 'fixture-command',
-                              'requested-model', 'high', str(self.repo), 'direct-task.txt',
-                              direct_body, str(self.repo / 'direct.log'), 'worker-native',
-                              str(self.repo / 'direct-attempt')))
             database.execute('INSERT INTO messages(id,sender,recipient,kind,body) '
                              'VALUES(?,?,?,?,?)',
                              ('worker-direct:task-input', 'worker', 'worker',
                               'task-assignment', direct_body))
+            database.execute('INSERT INTO messages(id,sender,recipient,kind,body) '
+                             'VALUES(?,?,?,?,?)',
+                             ('worker-self-assignment', 'worker', 'worker',
+                              'task-assignment', 'This unlinked self row is not a direct task input.'))
             # Receive and project recovery paths also create self-authored rows.
             database.execute('INSERT INTO messages(id,sender,recipient,kind,body) '
                              'VALUES(?,?,?,?,?)',
@@ -512,6 +510,7 @@ class Coordinator(unittest.TestCase):
         state = self.call('session', 'worker')['taskCompletion']
         self.assertEqual(state['assignmentId'], 'worker-direct:task-input')
         self.call('ack', 'worker-self-recovery', 'worker', 'Self recovery notice was reviewed.')
+        self.call('ack', 'worker-self-assignment', 'worker', 'Unlinked self task input was reviewed.')
 
         request = 'worker-completion-request'
         self.call('message', request, 'worker', 'root', 'completion-request',
