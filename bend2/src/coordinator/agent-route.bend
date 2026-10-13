@@ -12,6 +12,37 @@ type Route is Type:
   Action{context: Context}
   Legacy{args: List<String>}
 
+def contextual_verb(+verb: String) -> Bool:
+  Bool.or(String.eq(verb,"session"),
+    Bool.or(String.eq(verb,"player"),
+      Bool.or(String.eq(verb,"players"),
+        Bool.or(String.eq(verb,"assignment"),
+          Bool.or(String.eq(verb,"completion-request"),
+            Bool.or(String.eq(verb,"completion-confirmed"),String.eq(verb,"guide")))))))
+
+def contextual_current(known: Bool, verb: String, args: List<String>) -> Route:
+  match known:
+    case True{}: Action{Implicit{".",False{},A.parse(Con{verb,args})}}
+    case False{}: Legacy{Con{verb,args}}
+
+def contextual_project(known: Bool, path: String, verb: String, args: List<String>) -> Route:
+  match known:
+    case True{}: Action{Implicit{path,True{},A.parse(Con{verb,args})}}
+    case False{}: Legacy{Con{"--project",Con{path,Con{verb,args}}}}
+
+def contextual_args(project: Bool, known: Bool, verb: String, args: List<String>) -> Route:
+  match project:
+    case True{}:
+      match args:
+        case path <> +action <> rest: contextual_project(contextual_verb(action),path,action,rest)
+        case other: Legacy{Con{verb,other}}
+    case False{}: contextual_current(known,verb,args)
+
+def contextual(args: List<String>) -> Route:
+  match args:
+    case Nil{}: Legacy{Nil{}}
+    case +verb <> rest: contextual_args(String.eq(verb,"--project"),contextual_verb(verb),verb,rest)
+
 def parse(args: List<String>) -> Route:
   match args:
     case "as" <> session <> rest: Action{Current{session,rest}}
@@ -31,4 +62,4 @@ def parse(args: List<String>) -> Route:
     case db <> "read" <> rest: Action{InDatabase{db,A.parse(Con{"read",rest})}}
     case db <> "send" <> rest: Action{InDatabase{db,A.parse(Con{"send",rest})}}
     case db <> "acknowledge" <> rest: Action{InDatabase{db,A.parse(Con{"acknowledge",rest})}}
-    case other: Legacy{other}
+    case other: contextual(other)

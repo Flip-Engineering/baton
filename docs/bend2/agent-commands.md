@@ -37,15 +37,13 @@ baton as worker inbox
 baton help send
 ```
 
-Read session, Player and assignment state through the same launch context.
-`as SESSION` selects the actor; the database comes from the launch context or
-registered project:
+Read session, Player and assignment state through the same launch context:
 
 ```sh
-baton as worker session
-baton as root player worker
-baton as root players
-baton as worker assignment
+baton session
+baton player worker
+baton players
+baton assignment
 ```
 
 `session` and `assignment` accept an optional session ID. Their output uses the
@@ -56,9 +54,9 @@ Workers send a completion request with a complete report body. A coordinator
 confirms a request by sending its exact message ID as the confirmation body:
 
 ```sh
-baton as worker completion-request --text 'The assigned work is complete.'
-baton as root completion-confirmed --request completion-request-id
-baton as root guide --to worker --text 'Continue the assigned work and report the result.'
+baton completion-request --text 'The assigned work is complete.'
+baton completion-confirmed --request completion-request-id
+baton guide --to worker --text 'Continue the assigned work and report the result.'
 ```
 
 The completion request uses the current session's recorded parent. A parentless
