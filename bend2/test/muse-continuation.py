@@ -101,6 +101,9 @@ class MuseHeadlessContinuation(unittest.TestCase):
                        capture_output=True, env=self.environment)
         subprocess.run(['git', '-C', str(self.repo), 'commit', '-q', '-m', 'seed'], check=True,
                        capture_output=True, env=self.environment)
+        self.base = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], check=True,
+                                   capture_output=True, text=True,
+                                   env=self.environment).stdout.strip()
         self.db = self.directory / 'state.db'
         self.calls = self.directory / 'muse-calls.jsonl'
         self.release = self.directory / 'release-level'
@@ -158,11 +161,14 @@ class MuseHeadlessContinuation(unittest.TestCase):
                                          'low', str(self.repo), str(self.log), 'task-1',
                                          str(self.task)))
         self.assertEqual(launched['state'], 'launched')
+        self.coord('recruit', 'child', 'root', 'omp', 'child-model', 'low', str(self.repo),
+                   'child-branch', str(self.checkouts / 'child'), self.base)
         self.eventually(lambda: self.calls_made()[:1], 'The Muse turn did not start.')
 
         # Admission while the turn is live: the row is stored, unhandled, and
-        # starts no new native conversation.
-        self.coord('message', 'g1', 'root', 'root', 'guidance', 'Live correction body.')
+        # starts no new native conversation. Reports flow upward to the
+        # recorded parent, which is the supported route into this session.
+        self.coord('report', 'g1', 'child', 'Live correction body.')
         self.assertEqual(len(self.calls_made()), 1)
         self.assertIsNone(json.loads(self.coord('delivery', 'g1'))['receipt'])
         self.assertEqual(self.carried_inputs('g1'), [])
