@@ -24,17 +24,14 @@ from custody_fixture import CustodyFixture
 
 
 class AttemptCustodyEnvelope(CustodyFixture):
-    def test_missing_session_is_a_typed_null_envelope(self):
+    def test_missing_session_matches_base_no_match_behavior(self):
+        # A projection with no rows emits empty output, which the CLI
+        # reports exactly like the base read: no match, nonzero exit.
         self.ensure_no_owner()
         done = self.cli_raw('attempt-custody', 'observer-seat')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        payload = json.loads(done.stdout)
-        self.assertEqual(payload['schema'], 'baton.attempt-observation.v1')
-        self.assertIsNone(payload['recordedExecution'])
-        self.assertEqual(payload['errors'][0]['stage'], 'snapshot')
-        self.assertEqual(payload['errors'][0]['code'], 2)
-        self.assertIn('No recorded execution for this session.',
-                      payload['errors'][0]['text'])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, '')
+        self.assertIn('No matching session or message', done.stderr)
 
     def test_absent_directory_reports_uncertainty_beside_the_snapshot(self):
         self.ensure_no_owner()
@@ -59,8 +56,9 @@ class AttemptCustodyEnvelope(CustodyFixture):
         self.assertIn('directory', self.error_stages(payload))
         for item in payload['errors']:
             self.assertIn(item['domain'], ('errno', 'sqlite'))
-        self.assertEqual(payload['binding']['links']['birthToSession'],
-                         'unavailable')
+        self.assertEqual(
+            payload['binding']['admission']['links']['birthToSession'],
+            'unavailable')
         # An answering owner never existed here; absence stays absence.
         self.assertEqual(payload['custody']['ownerQuery'], 'absent')
         self.assertEqual(payload['custody']['job'], 'unknown')
@@ -122,14 +120,14 @@ class AttemptCustodyEnvelope(CustodyFixture):
         self.hold()
         payload = self.envelope()
         binding = payload['binding']
+        guard = binding['admission']['sessionGuard']
         for value in (binding['database']['device'], binding['database']['inode'],
                       binding['directory']['device'], binding['directory']['inode'],
                       binding['admission']['checksum'],
-                      binding['sessionGuard']['inode'],
-                      binding['sessionGuard']['recordedInode']):
+                      guard['inode'], guard['recordedInode']):
             self.assertIsInstance(value, str)
             self.assertTrue(value.isdigit(), value)
-        self.assertEqual(binding['sessionGuard']['comparison'], 'matched')
+        self.assertEqual(guard['comparison'], 'matched')
         birth = payload['nativeGeneration']['savedBirth']
         self.assertIsInstance(birth['pid'], str)
         self.assertTrue(birth['pid'].isdigit())
@@ -285,7 +283,7 @@ class ScopedAttemptView(CustodyFixture):
                 self.assertEqual(entry['pending'], entry['receipt'] is None)
         worker = next(item for item in payload['players']
                       if item['id'] == 'worker')
-        self.assertEqual(worker['execution']['attempt'], 'same-attempt')
+        self.assertEqual(worker['execution']['id'], 'same-attempt')
         self.assertEqual(worker['execution']['observation']['schema'],
                          'baton.attempt-observation.v1')
         for entry in worker['execution']['observation']['recordedExecution'][
@@ -321,9 +319,18 @@ class ScopedAttemptView(CustodyFixture):
     def test_child_reading_parent_is_denied_without_probing(self):
         before = self.snapshot()
         refused = self.cli_raw('attempt-custody-scope', 'worker', 'parent')
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn('admission refused', refused.stderr)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, '')
+        self.assertIn('scope_admission_denied', refused.stderr)
         self.assertEqual(self.snapshot(), before)
+
+    def test_dangling_parent_reader_is_denied(self):
+        with self.connect() as db:
+            db.execute("UPDATE sessions SET parent='ghost' WHERE id='worker'")
+        refused = self.cli_raw('attempt-custody-scope', 'ghost', 'worker')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, '')
+        self.assertIn('scope_admission_denied', refused.stderr)
 
     def test_sibling_unknown_and_outside_actor_are_denied(self):
         before = self.snapshot()
@@ -331,8 +338,9 @@ class ScopedAttemptView(CustodyFixture):
                      ('worker', 'ghost'), ('worker', 'worker', 'worker2')):
             with self.subTest(args=args):
                 refused = self.cli_raw('attempt-custody-scope', *args)
-                self.assertEqual(refused.returncode, 2)
-                self.assertIn('admission refused', refused.stderr)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, '')
+                self.assertIn('scope_admission_denied', refused.stderr)
         self.assertEqual(self.snapshot(), before)
 
     def test_reparented_subject_loses_admission(self):
@@ -340,8 +348,9 @@ class ScopedAttemptView(CustodyFixture):
         with self.connect() as db:
             db.execute("UPDATE sessions SET parent='idle' WHERE id='worker'")
         refused = self.cli_raw('attempt-custody-scope', 'parent', 'worker')
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn('admission refused', refused.stderr)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, '')
+        self.assertIn('scope_admission_denied', refused.stderr)
 
     def test_disappeared_subject_is_excluded_from_fresh_admission(self):
         with self.connect() as db:
@@ -355,13 +364,21 @@ class ScopedAttemptView(CustodyFixture):
                  'req-1')
         self.cli('message', 'conf-1', 'parent', 'worker', 'completion-confirmed',
                  'req-1')
+        self.cli('message', 'task-w2', 'parent', 'worker2', 'task',
+                 'held work')
         self.cli('stop', 'worker2', 'stop-1', 'fixture halt')
         payload = self.view('parent', 'parent')
         by_id = {item['id']: item for item in payload['players']}
         self.assertTrue(by_id['worker']['taskCompletion']['confirmed'])
         self.assertFalse(by_id['worker']['taskCompletion']['open'])
         self.assertFalse(by_id['worker2']['taskCompletion']['open'])
+        # A stopped session owes nothing: the unacknowledged task message
+        # is not pending and the count excludes it, even with no receipt.
         self.assertEqual(by_id['worker2']['input']['pending'], 0)
+        held = next(entry for entry in by_id['worker2']['input']['messages']
+                    if entry['id'] == 'task-w2')
+        self.assertIsNone(held['receipt'])
+        self.assertFalse(held['pending'])
 
     def test_collection_preserves_decimal_identities(self):
         _child, _directory = self.hold()

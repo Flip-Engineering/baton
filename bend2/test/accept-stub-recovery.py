@@ -1,131 +1,187 @@
-"""Same-conversation stub-receiver recovery (issue #712).
+"""Same-conversation scratch recovery without a provider (issue #712).
 
-Authored for remote admission against the built candidate binary. The
-stub receiver is the recorded native queue: a Codex-harness session with
-a recorded native identity and no spawned endpoint, so resume delivers
-owed input into the same native conversation without invoking any
-provider. No production state is touched.
-
-The flow proves recovery continuity, not just preservation counts: owed
-input reaches the recorded conversation through resume, an explicit stop
-blocks that delivery until --lift-stop continues it, completion request
-and confirmation move taskCompletion while native end alone does not,
-and full stdout/stderr stay attributed to the original attempt. The
-recorder-failure class covers the semantic-671 incident shape from
-guidance196: a native that ended with full spools but no persisted
-terminal receipt stays unknown with its task open.
+A stub provider adapter cannot pass receiver admission: the endpoint must
+resolve through the configured model series registry, so no fixture script
+can stand in for a provider and resume through a fake native identity
+would invoke the real Codex wake path. These tests instead exercise the
+real provider-free recovery surface: a retained native that consumes its
+initial payload, coordinator input and receipt preservation, same-identity
+configure, parent wake claims, completion request and confirmation,
+explicit stops with lift, stream attribution through settlement, the
+provider-failure recovery message gate, and the honest endpoint refusal
+when no receiver endpoint is recorded. No provider is invoked anywhere in
+this file.
 """
 
 import unittest
 
-from custody_fixture import CustodyFixture, ROOT
-
-# The fixture native prints these literally: its source escapes the
-# backslash, so the spool holds ASCII backslash-u sequences, not Ω/漢.
-STDOUT_MARK = 'native stdout \\u03a9'
-STDERR_MARK = 'native stderr \\u6f22'
+from custody_fixture import CustodyFixture, EXIT_NATIVE, EXIT_ZERO_NATIVE
 
 
-class StubReceiverRecovery(CustodyFixture):
-    """Owed input resumes through the recorded native queue."""
-
+class InputConsumptionAndPreservation(CustodyFixture):
     def setUp(self):
         super().setUp()
         self.ensure_no_owner()
-        self.cli('join', 'coder', 'parent', 'codex', 'fixture-model', 'high',
-                 str(ROOT))
-        self.cli('bind', 'coder', 'native-coder', 'codex', 'fixture-model',
-                 'high')
-        self.cli('message', 'task-1', 'parent', 'coder', 'task', 'do the work')
-        self.cli('message', 'task-2', 'parent', 'coder', 'task', 'second job')
-        self.row(session='coder', attempt='coder-attempt')
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.cli('message', 'task-2', 'parent', 'worker', 'task', 'second job')
+        self.row()
 
-    def native_identity(self):
-        with self.connect() as db:
-            return db.execute("SELECT native FROM sessions WHERE id='coder'") \
-                .fetchone()[0]
-
-    def test_resume_delivers_oldest_owed_to_same_conversation(self):
+    def test_pending_inputs_survive_passive_reads_unchanged(self):
         before = self.snapshot()
-        resumed = self.cli('resume', 'coder')
-        self.assertEqual(resumed['session'], 'coder')
-        self.assertEqual(resumed['message'], 'task-1')
-        self.assertEqual(resumed['delivery']['body'], 'do the work')
-        self.assertEqual(resumed['delivery']['receipt'], None)
-        # Queueing is not acknowledgement: the input stays owed and the
-        # native conversation identity is unchanged.
-        self.assertEqual(self.native_identity(), 'native-coder')
-        inbox = self.cli('inbox', 'coder')
-        self.assertEqual([item['id'] for item in inbox], ['task-1', 'task-2'])
+        self.cli('attempt-custody', 'worker')
+        self.cli('session', 'worker')
+        self.cli('players')
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.cli('input', 'task-1')['message']['body'],
                          'do the work')
-        # Passive reads bracket the resume without touching the record.
-        self.cli('attempt-custody', 'coder')
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.cli('delivery', 'task-2')['body'], 'second job')
 
-    def test_ack_then_resume_continues_with_next_owed(self):
-        self.cli('ack', 'task-1', 'coder', 'handled-by-coder')
-        resumed = self.cli('resume', 'coder')
-        self.assertEqual(resumed['message'], 'task-2')
+    def test_ack_round_trip_keeps_bodies_and_receipts(self):
+        self.cli('ack', 'task-1', 'worker', 'handled-by-worker')
         self.assertEqual(self.cli('input', 'task-1')['message']['receipt'],
-                         'handled-by-coder')
-        self.assertEqual(self.native_identity(), 'native-coder')
+                         'handled-by-worker')
+        self.assertEqual(self.cli('input', 'task-1')['message']['body'],
+                         'do the work')
+        inbox = self.cli('inbox', 'worker')
+        self.assertEqual([item['id'] for item in inbox], ['task-2'])
 
-    def test_stop_blocks_resume_until_lift_continues(self):
-        self.cli('stop', 'coder', 'stop-1', 'fixture halt')
-        refused = self.cli_raw('resume', 'coder')
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn('terminally stopped', refused.stderr)
-        self.assertIn('--lift-stop', refused.stderr)
-        # The refusal preserves the owed input for the same conversation.
-        self.assertEqual([item['id'] for item in self.cli('inbox', 'coder')],
-                         ['task-1', 'task-2'])
-        lifted = self.cli('resume', 'coder', '--lift-stop')
-        self.assertEqual(lifted['message'], 'task-1')
-        self.assertEqual(lifted['delivery']['body'], 'do the work')
+
+class SameIdentityConfigure(CustodyFixture):
+    def test_configure_keeps_native_route_and_pending(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.row()
+        before_native = self.native_of('worker')
+        self.cli('configure', 'worker', 'omp', 'fixture-model', 'high',
+                 'configured-cmd', 'configured-log', 'omp', 'fixture-model',
+                 'high')
+        self.assertEqual(self.native_of('worker'), before_native)
+        self.assertEqual(self.native_of('worker'), 'original-native-uuid')
+        self.assertEqual(self.cli('input', 'task-1')['message']['body'],
+                         'do the work')
+        claims = self.wake_claims()
+        self.assertTrue(any(owner == 'parent' for _, owner, _ in claims))
+
+    def native_of(self, session):
         with self.connect() as db:
-            stops = db.execute('SELECT count(*) FROM session_stops WHERE '
-                               'session=?', ('coder',)).fetchone()[0]
-        self.assertEqual(stops, 0)
-        self.assertEqual(self.native_identity(), 'native-coder')
+            return db.execute('SELECT native FROM sessions WHERE id=?',
+                              (session,)).fetchone()[0]
+
+    def wake_claims(self):
+        with self.connect() as db:
+            return db.execute(
+                'SELECT session, owner, generation FROM wake_claims').fetchall()
+
+
+class CompletionAndStop(CustodyFixture):
+    def setUp(self):
+        super().setUp()
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.row()
 
     def test_completion_request_and_confirmation_move_task_state(self):
-        self.cli('message', 'req-1', 'coder', 'parent', 'completion-request',
+        self.cli('message', 'req-1', 'worker', 'parent', 'completion-request',
                  'req-1')
-        requested = self.cli('attempt-custody', 'coder')['recordedExecution'][
+        requested = self.cli('attempt-custody', 'worker')['recordedExecution'][
             'taskCompletion']
         self.assertEqual(requested['requestId'], 'req-1')
         self.assertFalse(requested['confirmed'])
         self.assertTrue(requested['open'])
-        self.cli('message', 'conf-1', 'parent', 'coder', 'completion-confirmed',
+        self.cli('message', 'conf-1', 'parent', 'worker', 'completion-confirmed',
                  'req-1')
-        confirmed = self.cli('attempt-custody', 'coder')['recordedExecution'][
+        confirmed = self.cli('attempt-custody', 'worker')['recordedExecution'][
             'taskCompletion']
         self.assertEqual(confirmed['requestId'], 'req-1')
         self.assertTrue(confirmed['confirmed'])
         self.assertFalse(confirmed['open'])
-        self.assertEqual(confirmed['assignmentId'], 'task-2')
+        self.assertEqual(confirmed['assignmentId'], 'task-1')
+
+    def test_stop_blocks_resume_until_lift_then_attempts_delivery(self):
+        self.cli('stop', 'worker', 'stop-1', 'fixture halt')
+        stopped = self.cli('session', 'worker')['execution']
+        self.assertEqual(stopped['recordedExecution']['sessionState']['stop']
+                         ['id'], 'stop-1')
+        refused = self.cli_raw('resume', 'worker')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('terminally stopped', refused.stderr)
+        self.assertEqual([item['id'] for item in self.cli('inbox', 'worker')],
+                         ['task-1'])
+        # Lifting the stop continues the same conversation: the resume now
+        # reaches delivery, which refuses honestly because no receiver
+        # endpoint is recorded. The refusal changes, the stop clears, and
+        # the owed input is still there.
+        lifted = self.cli_raw('resume', 'worker', '--lift-stop')
+        self.assertEqual(lifted.returncode, 2)
+        self.assertNotIn('terminally stopped', lifted.stderr)
+        with self.connect() as db:
+            stops = db.execute('SELECT count(*) FROM session_stops WHERE '
+                               'session=?', ('worker',)).fetchone()[0]
+        self.assertEqual(stops, 0)
+        self.assertEqual([item['id'] for item in self.cli('inbox', 'worker')],
+                         ['task-1'])
+
+    def test_stop_clears_the_wake_claim(self):
+        self.cli('configure', 'worker', 'omp', 'fixture-model', 'high',
+                 'configured-cmd', 'configured-log', 'omp', 'fixture-model',
+                 'high')
+        with self.connect() as db:
+            claimed = db.execute('SELECT count(*) FROM wake_claims WHERE '
+                                 'session=?', ('worker',)).fetchone()[0]
+        self.assertGreater(claimed, 0)
+        self.cli('stop', 'worker', 'stop-1', 'fixture halt')
+        with self.connect() as db:
+            cleared = db.execute('SELECT count(*) FROM wake_claims WHERE '
+                                 'session=?', ('worker',)).fetchone()[0]
+        self.assertEqual(cleared, 0)
+
+
+class EndpointRefusal(CustodyFixture):
+    def test_owed_input_without_endpoint_refuses_instead_of_inventing(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.row()
+        refused = self.cli_raw('resume', 'worker')
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn('endpoint', refused.stderr)
+        self.assertEqual([item['id'] for item in self.cli('inbox', 'worker')],
+                         ['task-1'])
+
+
+class RecoveryMessageGate(CustodyFixture):
+    def test_provider_failure_queues_a_recovery_message(self):
+        # A settled record with a failed provider attempt and no owed input
+        # engages the real recovery gate: the next resume inserts the
+        # recovery message first, then refuses delivery for the endpointless
+        # session instead of launching anything.
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        self.cli('ack', 'task-1', 'worker', 'handled')
+        child, directory = self.hold(source=EXIT_NATIVE)
+        self.wait_settled_status(directory)
+        with self.connect() as db:
+            db.execute("UPDATE executions SET phase='exited', status='exit 13' "
+                       'WHERE session=?', ('worker',))
+        refused = self.cli_raw('resume', 'worker')
+        self.assertEqual(refused.returncode, 2)
+        with self.connect() as db:
+            recovery = db.execute(
+                "SELECT id, body FROM messages WHERE recipient=? AND kind=? "
+                'ORDER BY seq DESC LIMIT 1', ('worker', 'recovery')).fetchone()
+        self.assertIsNotNone(recovery)
+        self.assertIn('task-1', recovery[1])
+        self.assertIn('handled', recovery[1])
+        self.assertEqual(self.cli('input', 'task-1')['message']['receipt'],
+                         'handled')
 
 
 class LiveStreamAttribution(CustodyFixture):
-    """Full stdout/stderr stay with the original attempt through its end."""
-
-    def test_exit_attributes_complete_streams_and_keeps_task_open(self):
+    def test_clean_exit_attributes_complete_streams_and_keeps_task_open(self):
         self.ensure_no_owner()
         self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
-        child, directory = self.hold()
-        self.wait_spool_text(STDOUT_MARK, directory)
-        child.stdin.write('hello\n')
-        child.stdin.flush()
-        self.wait_spool_text('echo:hello', directory)
-        before = (directory / 'stdout').read_bytes()
-        self.assertIn(STDOUT_MARK.encode(), before)
-        child.stdin.write('exit\n')
-        child.stdin.flush()
-        # The instance-test holder stays alive; only the native ends here.
-        self.wait_native_dead(self.birth_pid(directory))
-        settled = self.wait_settled_status(directory)
-        self.assertGreater(settled.stat().st_size, 0)
+        _child, directory = self.hold(source=EXIT_ZERO_NATIVE)
+        self.wait_spool_text('native stdout \u03a9', directory)
+        self.wait_settled_status(directory)
         payload = self.envelope()
         self.assertEqual(payload['nativeGeneration']['state'], 'ended')
         retained = payload['retainedStatus']
@@ -133,75 +189,110 @@ class LiveStreamAttribution(CustodyFixture):
         self.assertEqual(retained['exitCode'], 0)
         self.assertIsNone(retained['signal'])
         spool = (directory / 'stdout').read_bytes()
-        self.assertIn(b'echo:hello', spool)
-        self.assertIn(STDERR_MARK.encode(),
-                      (directory / 'stderr').read_bytes())
-        # A bare exit writes the receipt but issues no owner release, so
-        # drain stays unknown beside the witnessed pending release.
+        self.assertIn('first:hello'.encode(), spool)
+        self.assertIn('native stdout \u03a9'.encode(), spool)
+        self.assertIn('native stderr \u6f22'.encode(),
+                      (directory / 'native.stderr').read_bytes())
         self.assertEqual(payload['custody']['release'], 'pending')
         self.assertEqual(payload['custody']['drain'], 'unknown')
         task = payload['recordedExecution']['taskCompletion']
         self.assertTrue(task['open'])
         self.assertFalse(task['confirmed'])
 
+    def test_signal_death_keeps_spool_and_task_open(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        _child, directory = self.hold()
+        self.wait_spool_text('native stdout \u03a9', directory)
+        pid = self.birth_pid(directory)
+        self.kill_native(pid, directory=directory)
+        payload = self.envelope()
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        retained = payload['retainedStatus']
+        self.assertTrue(retained['known'])
+        self.assertEqual(retained['signal'], 15)
+        spool = (directory / 'stdout').read_bytes()
+        self.assertIn('echo:hello'.encode(), spool)
+        self.assertIn('native stdout \u03a9'.encode(), spool)
+        task = payload['recordedExecution']['taskCompletion']
+        self.assertTrue(task['open'])
+
     def test_explicit_stop_survives_beside_a_living_native(self):
         self.ensure_no_owner()
         child, directory = self.hold()
-        self.wait_spool_text(STDOUT_MARK, directory)
-        self.cli('stop', 'worker', 'stop-1', 'fixture halt')
+        self.wait_spool_text('native stdout \u03a9', directory)
+        # A plain stop records the stop with its attempt and directory but
+        # submits no signal, so the held native keeps running untouched.
+        stopped = self.cli('stop', 'worker', 'stop-1', 'fixture halt')
+        self.assertEqual(stopped['stopId'], 'stop-1')
+        self.assertEqual(stopped['attempt'], 'same-attempt')
+        self.assertEqual(stopped['stoppedInputs'], 1)
         payload = self.envelope()
         self.assertEqual(payload['recordedExecution']['sessionState']['stop']
                          ['id'], 'stop-1')
-        # Recording a stop is passive: the held native keeps running.
         self.assertIsNone(child.poll())
         self.assertEqual(payload['nativeGeneration']['state'], 'alive')
 
 
-class RecorderFailureWithoutTerminalReceipt(CustodyFixture):
-    """Guidance196 shape: ended native, full spools, no terminal receipt.
+class RecorderShapes(CustodyFixture):
+    """Receipt loss after persistence versus a receipt never persisted.
 
-    The recorder persisted no status record (ENOSPC on the session-log
-    flush path), so no wait value exists to decode. The envelope must keep
-    the native end, the complete streams, the open task and the unchanged
-    recording without guessing an exit or a completion.
+    Deleting a persisted status file tests receipt loss. Killing the owner
+    (and its in-process keeper) before the native settles tests the
+    recorder-never-persisted shape: nothing can ever write the receipt, so
+    the envelope must stay unknown with the task open. The two setups are
+    different cases with different names, not one incident claim.
     """
 
-    def end_natively_without_receipt(self, session='worker'):
+    def end_alone_without_keeper(self, session='worker'):
         self.ensure_no_owner()
         self.cli('message', 'task-1', 'parent', session, 'task', 'do the work')
         child, directory = self.hold(session=session)
-        self.wait_spool_text(STDOUT_MARK, directory)
-        child.stdin.write('exit\n')
-        child.stdin.flush()
-        self.wait_native_dead(self.birth_pid(directory))
-        self.wait_settled_status(directory)
-        # The hold answers through an owner that retains the keeper wait
-        # status in memory; stopping it leaves the lost file as the only
-        # receipt source, which is the incident shape under test.
+        self.wait_spool_text('native stdout \u03a9', directory)
+        # Stopping the owner also stops its in-process keeper: from here no
+        # receipt can ever be persisted for this attempt.
         self.ensure_no_owner()
-        (directory / 'status').unlink()
+        # The orphaned native sees EOF on the keeper-held stdin and exits
+        # on its own; init reaps it without recording anything.
+        self.wait_native_dead(self.birth_pid(directory))
         return directory
 
-    def test_missing_terminal_receipt_stays_unknown_with_task_open(self):
-        directory = self.end_natively_without_receipt()
+    def test_missing_receipt_with_dead_keeper_stays_unknown(self):
+        directory = self.end_alone_without_keeper()
+        self.assertFalse((directory / 'status').exists())
         payload = self.envelope()
         self.assertEqual(payload['nativeGeneration']['state'], 'ended')
         retained = payload['retainedStatus']
         self.assertFalse(retained['known'])
         self.assertIsNone(retained.get('exitCode'))
         self.assertIsNone(retained.get('signal'))
+        self.assertEqual(retained['outcome'], 'absent')
         task = payload['recordedExecution']['taskCompletion']
         self.assertTrue(task['open'])
         self.assertFalse(task['confirmed'])
         self.assertEqual(payload['recordedExecution']['phase'], 'running')
         spool = (directory / 'stdout').read_bytes()
         self.assertGreater(len(spool), 0)
-        self.assertIn(STDOUT_MARK.encode(), spool)
+        self.assertIn('native stdout \u03a9'.encode(), spool)
         self.assertEqual(self.cli('input', 'task-1')['message']['body'],
                          'do the work')
 
+    def test_receipt_loss_after_persist_is_not_a_completion(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        _child, directory = self.hold(source=EXIT_ZERO_NATIVE)
+        self.wait_settled_status(directory)
+        self.assertTrue(self.envelope()['retainedStatus']['known'])
+        self.ensure_no_owner()
+        (directory / 'status').unlink()
+        payload = self.envelope()
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        self.assertFalse(payload['retainedStatus']['known'])
+        self.assertTrue(payload['recordedExecution']['taskCompletion']['open'])
+        self.assertEqual(payload['recordedExecution']['phase'], 'running')
+
     def test_empty_terminal_record_is_not_an_exit(self):
-        directory = self.end_natively_without_receipt()
+        directory = self.end_alone_without_keeper()
         (directory / 'status').write_bytes(b'')
         payload = self.envelope()
         self.assertFalse(payload['retainedStatus']['known'])

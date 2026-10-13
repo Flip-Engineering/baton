@@ -12,12 +12,17 @@ process. No production state is touched.
 
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from custody_fixture import CustodyFixture
+from custody_fixture import CustodyFixture, EXE
 
 
 class CustodyObservation(CustodyFixture):
@@ -192,67 +197,89 @@ class BaseComparison(CustodyFixture):
     """Target-versus-candidate compatibility for non-observed surfaces.
 
     pending, inbox, delivery and input carry no observation envelope; their
-    JSON must be byte-identical between the base binary and the candidate.
-    Observed surfaces intentionally differ (envelope added, inputs carried
-    as metadata) and are pinned by the contract tests, not by identity.
+    JSON must be identical between the base binary and the candidate. The
+    base gate is required, not skipped: compatibility cannot be claimed
+    without the base binary. Observed surfaces intentionally differ
+    (envelope added, inputs carried as metadata) and are pinned by the
+    contract tests, not by identity.
     """
 
     def base_cli(self, *args):
         base = os.environ.get('BATON2_BASE_EXE', '')
-        if not base or not Path(base).exists():
-            self.skipTest('base binary not built (BATON2_BASE_EXE unset)')
+        self.assertTrue(base and Path(base).exists(),
+                        'base binary not built (BATON2_BASE_EXE unset)')
         done = subprocess.run([base, str(self.db), *map(str, args)],
                               capture_output=True, text=True, env=self.env)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return json.loads(done.stdout) if done.stdout.strip() else None
+        return done
 
     def test_non_observed_reads_match_base(self):
         self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
         for command in (('pending',), ('inbox', 'worker'),
                         ('delivery', 'task-1'), ('input', 'task-1')):
             with self.subTest(command=command):
-                self.assertEqual(self.cli(*command), self.base_cli(*command))
+                candidate = self.cli_raw(*command)
+                base = self.base_cli(*command)
+                self.assertEqual(candidate.returncode, base.returncode)
+                if candidate.stdout.strip() or base.stdout.strip():
+                    self.assertEqual(json.loads(candidate.stdout),
+                                     json.loads(base.stdout))
+                else:
+                    self.assertEqual(candidate.stdout, base.stdout)
+
+    def test_missing_session_matches_base(self):
+        self.ensure_no_owner()
+        candidate = self.cli_raw('session', 'ghost')
+        base = self.base_cli('session', 'ghost')
+        self.assertNotEqual(candidate.returncode, 0)
+        self.assertEqual(candidate.returncode, base.returncode)
+        self.assertEqual(candidate.stdout, base.stdout)
 
     def test_observed_surfaces_differ_only_by_contract(self):
         self.ensure_no_owner()
         self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
         self.row()
         candidate = self.cli('session', 'worker')
-        base = self.base_cli('session', 'worker')
+        base = json.loads(self.base_cli('session', 'worker').stdout)
+        # The base named read has no execution object at all: every base
+        # field must survive unchanged beside the added observation.
+        self.assertNotIn('execution', base)
+        for key, value in base.items():
+            self.assertEqual(candidate[key], value, key)
         self.assertIn('observation', candidate['execution'])
-        self.assertNotIn('observation', base['execution'])
-        for key in ('attempt', 'mode', 'phase', 'status', 'directory',
-                    'recordedPhase', 'recordedStatus'):
-            self.assertEqual(candidate['execution'][key],
-                             base['execution'][key], key)
         named_inputs = candidate['execution']['observation'][
             'recordedExecution']['inputs']
         self.assertEqual(named_inputs[0]['body'], 'do the work')
-        collection = next(item for item in self.cli('players')
-                          if item['id'] == 'worker')
-        collection_inputs = collection['execution']['observation'][
-            'recordedExecution']['inputs']
+        candidate_players = self.cli('players')
+        base_players = json.loads(self.base_cli('players').stdout)
+        for base_item in base_players:
+            if base_item['id'] != 'worker':
+                continue
+            candidate_item = next(item for item in candidate_players
+                                  if item['id'] == 'worker')
+            for key in ('attempt', 'mode', 'phase', 'status'):
+                self.assertEqual(candidate_item['execution'][key],
+                                 base_item['execution'][key], key)
+        collection_inputs = next(item for item in candidate_players
+                                 if item['id'] == 'worker')['execution'][
+                                     'observation']['recordedExecution']['inputs']
         self.assertTrue(collection_inputs)
         for entry in collection_inputs:
             self.assertNotIn('body', entry)
 
 
 class AdversarialBinding(CustodyFixture):
-    def test_nul_recorded_text_is_a_typed_snapshot_error(self):
+    def test_nul_recorded_text_fails_the_command(self):
         self.ensure_no_owner()
         self.row()
         with self.connect() as db:
             db.execute('UPDATE executions SET directory=? WHERE session=?',
                        ('bad\0dir', 'worker'))
         done = self.cli_raw('attempt-custody', 'worker')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        payload = json.loads(done.stdout)
-        self.assertIsNone(payload['recordedExecution'])
-        self.assertEqual(payload['errors'][0]['stage'], 'snapshot')
-        self.assertEqual(payload['errors'][0]['domain'], 'sqlite')
-        self.assertIn('NUL', payload['errors'][0]['text'])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, '')
+        self.assertIn('NUL', done.stderr)
 
-    def test_invalid_utf8_recorded_text_is_refused(self):
+    def test_invalid_utf8_recorded_text_fails_the_command(self):
         self.ensure_no_owner()
         self.row()
         with self.connect() as db:
@@ -260,10 +287,9 @@ class AdversarialBinding(CustodyFixture):
                        (b'bad\xff\xfedir'.decode('utf-8', 'surrogateescape')
                         .encode('utf-8', 'surrogateescape'), 'worker'))
         done = self.cli_raw('attempt-custody', 'worker')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        payload = json.loads(done.stdout)
-        self.assertIsNone(payload['recordedExecution'])
-        self.assertIn('UTF-8', payload['errors'][0]['text'])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, '')
+        self.assertIn('UTF-8', done.stderr)
 
     def test_replaced_database_reads_current_rows(self):
         self.ensure_no_owner()
@@ -280,13 +306,14 @@ class AdversarialBinding(CustodyFixture):
     def test_removed_guard_unbinds_without_mismatch(self):
         _child, directory = self.hold()
         before = self.envelope()
-        self.assertEqual(before['binding']['sessionGuard']['comparison'],
-                         'matched')
-        guard = self.owner_ipc_dir() / ('.lock-' + 'worker'.encode().hex())
-        guard.unlink()
+        self.assertEqual(
+            before['binding']['admission']['sessionGuard']['comparison'],
+            'matched')
+        self.owner_guard_path().unlink()
         payload = self.envelope()
-        self.assertEqual(payload['binding']['sessionGuard']['comparison'],
-                         'unavailable')
+        self.assertEqual(
+            payload['binding']['admission']['sessionGuard']['comparison'],
+            'unavailable')
         self.assertEqual(payload['binding']['admission']['comparison'],
                          'mismatched')
         self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
@@ -310,6 +337,262 @@ class AdversarialBinding(CustodyFixture):
         payload = self.envelope()
         self.assertIn('manifest', self.error_stages(payload))
         self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+
+
+class EncodingAndLock(CustodyFixture):
+    def test_utf16_database_is_refused(self):
+        # A database file whose encoding is not UTF-8 fails the read
+        # with a typed refusal, never a converted partial observation.
+        # The file is rebuilt from a dump so the refusal is tested on a
+        # fully populated database, not an empty one.
+        with self.connect() as db:
+            dump = '\n'.join(db.iterdump())
+        self.db.unlink()
+        holder = sqlite3.connect(str(self.db))
+        holder.execute("PRAGMA encoding='UTF-16'")
+        holder.executescript(dump)
+        holder.close()
+        self.row()
+        done = self.cli_raw('attempt-custody-scope', 'parent', 'parent')
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, '')
+        self.assertIn('UTF-8', done.stderr)
+
+    def test_transient_exclusive_lock_waits_then_reads(self):
+        # Lock contention waits like the ordinary read path instead of
+        # failing: the busy handler retries while another connection holds
+        # an exclusive lock, then reads the current state wholesale.
+        self.ensure_no_owner()
+        self.row()
+        holder = sqlite3.connect(str(self.db), timeout=30,
+                                 isolation_level=None)
+        holder.execute('BEGIN EXCLUSIVE')
+        holder.execute("UPDATE sessions SET harness=harness WHERE id='parent'")
+        timer = threading.Timer(2.0, holder.commit)
+        timer.start()
+        try:
+            start = time.time()
+            done = subprocess.run(
+                [str(EXE), str(self.db), 'attempt-custody', 'worker'],
+                capture_output=True, text=True, env=self.env, timeout=120)
+            elapsed = time.time() - start
+        finally:
+            timer.cancel()
+            holder.close()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertGreaterEqual(elapsed, 1.5)
+        payload = json.loads(done.stdout)
+        self.assertEqual(payload['recordedExecution']['phase'], 'running')
+
+
+class ReplacementAndReuse(CustodyFixture):
+    def run_raw(self, *args, timeout=120):
+        return subprocess.run([str(EXE), str(self.db), *map(str, args)],
+                              capture_output=True, text=True, env=self.env,
+                              timeout=timeout)
+
+    def test_replaced_database_file_never_yields_partial_output(self):
+        # The observation opens the database once and reads it wholesale:
+        # swapping the file mid-flight yields the old or the new file,
+        # never a mix and never partial stdout.
+        self.ensure_no_owner()
+        self.row()
+        self.assertEqual(self.envelope()['recordedExecution']['phase'],
+                         'running')
+        copy = self.root / 'other.db'
+        shutil.copy(str(self.db), str(copy))
+        with sqlite3.connect(str(copy)) as db:
+            db.execute("UPDATE executions SET phase='exited' "
+                       'WHERE session=?', ('worker',))
+        holder = sqlite3.connect(str(self.db), timeout=30,
+                                 isolation_level=None)
+        holder.execute('BEGIN EXCLUSIVE')
+        holder.execute("UPDATE sessions SET harness=harness WHERE id='parent'")
+        proc = subprocess.Popen(
+            [str(EXE), str(self.db), 'attempt-custody', 'worker'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.env)
+        try:
+            time.sleep(1.0)
+            os.replace(str(copy), str(self.db))
+            holder.commit()
+            holder.close()
+            out, _ = proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        if proc.returncode == 0:
+            payload = json.loads(out)
+            self.assertEqual(payload['schema'], 'baton.attempt-observation.v1')
+            self.assertIn(payload['recordedExecution']['phase'],
+                          ('running', 'exited'))
+        else:
+            self.assertEqual(out, '')
+        follow = self.envelope()
+        self.assertEqual(follow['recordedExecution']['phase'], 'exited')
+
+    def test_concurrent_reparent_fails_shut_or_reads_uniformly(self):
+        # A reparent that lands while a collection is unblocked either
+        # reads uniformly (before or after) or fails the whole command:
+        # a half-admitted scope is never disclosed.
+        self.register('worker2')
+        self.register('grandchild', parent='worker')
+        with self.connect() as db:
+            db.execute("INSERT INTO sessions(id,harness) VALUES('stray','omp')")
+        self.row()
+        holder = sqlite3.connect(str(self.db), timeout=30,
+                                 isolation_level=None)
+        holder.execute('BEGIN EXCLUSIVE')
+        holder.execute("UPDATE sessions SET harness=harness WHERE id='parent'")
+        proc = subprocess.Popen(
+            [str(EXE), str(self.db), 'attempt-custody-scope', 'parent',
+             'parent'],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.env)
+        try:
+            time.sleep(1.0)
+            holder.commit()
+            holder.close()
+            with self.connect() as db:
+                db.execute("UPDATE sessions SET parent='stray' "
+                           "WHERE id='grandchild'")
+            out, err = proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        if proc.returncode == 0:
+            payload = json.loads(out)
+            self.assertEqual(payload['schema'],
+                             'baton.attempt-observation-view.v1')
+            ids = {item['id'] for item in payload['players']}
+            self.assertIn('worker', ids)
+            self.assertNotIn('stray', ids)
+            for item in payload['players']:
+                self.assertIn('taskCompletion', item)
+                if item['execution'] is not None:
+                    self.assertEqual(
+                        item['execution']['observation']['schema'],
+                        'baton.attempt-observation.v1')
+        else:
+            self.assertEqual(out, '')
+            self.assertIn('scope_admission_denied', err)
+        follow = self.cli('attempt-custody-scope', 'parent', 'parent')
+        ids = {item['id'] for item in follow['players']}
+        self.assertNotIn('grandchild', ids)
+        self.assertNotIn('stray', ids)
+
+    def test_no_execution_session_reused_by_new_row(self):
+        self.register('spare')
+        first = self.cli('attempt-custody-scope', 'parent', 'parent')
+        spare = next(item for item in first['players'] if item['id'] == 'spare')
+        self.assertIsNone(spare['execution'])
+        self.row(session='spare', attempt='spare-attempt')
+        second = self.cli('attempt-custody-scope', 'parent', 'parent')
+        reused = next(item for item in second['players']
+                      if item['id'] == 'spare')
+        self.assertEqual(reused['execution']['id'], 'spare-attempt')
+        self.assertEqual(reused['execution']['observation']['schema'],
+                         'baton.attempt-observation.v1')
+        self.assertEqual(
+            reused['execution']['observation']['recordedExecution']['session'],
+            'spare')
+
+
+class SpecialText(CustodyFixture):
+    def test_control_unicode_and_quoted_bodies_round_trip(self):
+        self.ensure_no_owner()
+        body = ('tab\tnewline\nquote"backslash\\c0\x01\x02unicode '
+                'Ω 漢 semicolon;equals=')
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', body)
+        self.row()
+        detail = self.envelope()['recordedExecution']['inputs'][0]
+        self.assertEqual(detail['body'], body)
+        collection = next(item for item in self.cli('players')
+                          if item['id'] == 'worker')
+        meta = collection['execution']['observation']['recordedExecution'][
+            'inputs'][0]
+        self.assertNotIn('body', meta)
+        self.assertEqual(meta['bodyBytes'], len(body.encode('utf-8')))
+        raw = subprocess.run([str(EXE), str(self.db), 'players'],
+                               capture_output=True, text=True, env=self.env)
+        self.assertEqual(raw.returncode, 0, raw.stderr)
+        seen = next(item for item in json.loads(raw.stdout)
+                    if item['id'] == 'worker')
+        self.assertNotIn('body', seen['execution']['observation'][
+            'recordedExecution']['inputs'][0])
+
+
+class WorkloadScale(CustodyFixture):
+    def test_representative_collection_and_detail_workload(self):
+        # Twenty sessions with fifteen 2KB messages each plus one 1MB
+        # body: collection stays metadata-only at every nesting level
+        # while selected detail returns every body byte-exact.
+        self.ensure_no_owner()
+        bodies = {}
+        with self.connect() as db:
+            sessions = [('load-%02d' % i, 'native-load-%02d' % i)
+                        for i in range(20)]
+            db.executemany(
+                "INSERT INTO sessions(id,parent,harness,model,effort,native) "
+                "VALUES(?,'parent','omp','m','high',?)", sessions)
+            messages = []
+            for i in range(20):
+                sid = 'load-%02d' % i
+                for j in range(15):
+                    body = 'load-%02d-msg-%02d:' % (i, j) + 'x' * 2048
+                    bodies['msg-%02d-%02d' % (i, j)] = body
+                    if j % 2 == 0:
+                        sender, recipient = 'parent', sid
+                    else:
+                        sender, recipient = sid, 'parent'
+                    receipt = ('ack-%02d-%02d' % (i, j)
+                               if j % 4 == 0 else None)
+                    messages.append(('msg-%02d-%02d' % (i, j), sender,
+                                     recipient, 'task', body, receipt))
+            big = 'B' * 2**20
+            bodies['big-1'] = big
+            messages.append(('big-1', 'parent', 'worker', 'task', big, None))
+            db.executemany(
+                "INSERT INTO messages(id,sender,recipient,kind,body,receipt) "
+                'VALUES(?,?,?,?,?,?)', messages)
+            for i in range(5):
+                db.execute(
+                    'INSERT INTO executions(session,id,mode,directory,phase,'
+                    'status) VALUES(?,?,?,?,?,?)',
+                    ('load-%02d' % i, 'load-attempt-%02d' % i, 'retained',
+                     str(self.directory), 'running', ''))
+        raw = subprocess.run(
+            [str(EXE), str(self.db), 'attempt-custody-scope', 'parent',
+             'parent'],
+            capture_output=True, text=True, env=self.env, timeout=120)
+        self.assertEqual(raw.returncode, 0, raw.stderr)
+        self.assertNotIn('"body"', raw.stdout)
+        payload = json.loads(raw.stdout)
+        self.assertEqual(payload['mode'], 'collection')
+        ids = [item['id'] for item in payload['players']]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(len(ids), 22)
+        load00 = next(item for item in payload['players']
+                      if item['id'] == 'load-00')
+        self.assertEqual(load00['input']['pending'], 4)
+        self.assertEqual(len(load00['input']['messages']), 8)
+        for entry in load00['input']['messages']:
+            self.assertEqual(entry['pending'], entry['receipt'] is None)
+        detail = self.cli('attempt-custody-scope', 'parent', 'load-00',
+                          'load-00')
+        entries = {entry['id']: entry
+                   for entry in detail['players'][0]['input']['messages']}
+        self.assertEqual(set(entries), {'msg-00-%02d' % j for j in range(15)
+                                        if j % 2 == 0})
+        for mid, entry in entries.items():
+            self.assertEqual(entry['body'], bodies[mid])
+        worker = self.cli('attempt-custody-scope', 'parent', 'worker',
+                          'worker')
+        big_entry = next(entry for entry in
+                         worker['players'][0]['input']['messages']
+                         if entry['id'] == 'big-1')
+        self.assertEqual(big_entry['body'], bodies['big-1'])
+        self.assertEqual(worker['players'][0]['input']['pending'], 1)
 
 
 if __name__ == '__main__':

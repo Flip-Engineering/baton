@@ -3,15 +3,21 @@
 Authored for remote admission against the built candidate binary. Live
 cases admit real retained natives through instance-test hold and drive
 them with signals; grammar cases isolate the file decoder with no owner
-running. Every case asserts the recorded execution row stays unchanged.
+running. Crafted-directory cases build byte-valid admission, manifest,
+lifecycle, birth and pid records without a keeper, so authority, pid
+binding, artifact and substitution semantics are deterministic. Every
+case asserts the recorded execution row stays unchanged.
 
-The zombie half of the acceptance set is covered through the keeper's
-real reap: a killed native is reaped by its keeper, so the observer must
-report the validated retained generation ended, never process-table
-existence as live work. PID reuse is covered by swapping two live
-births: each observation must report its saved generation ended.
+Unreaped zombies are covered with fixture-owned zombies whose kernel
+birth stamps come from /proc (Linux only): the observer must report the
+validated retained generation ended, never process-table existence as
+live work. The keeper-reaped path is covered separately through real
+holds. PID reuse is covered by swapping two live births and by a live
+process with substituted stamps: each observation must report its saved
+generation ended.
 """
 
+import hashlib
 import os
 import select
 import signal
@@ -185,10 +191,10 @@ class LiveNative(CustodyFixture):
 
     def test_cross_attempt_birth_copy_is_detected_as_unbound(self):
         # Copying another live attempt's whole birth tuple points the record
-        # at that other live process, so kernel sampling agrees with it. No
-        # retained witness binds a birth file to its session, and the
-        # envelope reports that link unavailable instead of laundering the
-        # substitution into a qualified generation.
+        # at that other live process, so kernel sampling agrees with it. The
+        # keeper-recorded pid still names the admitted invocation, so the
+        # substitution withholds the accepted generation and the terminal
+        # receipt instead of laundering into a qualified claim.
         self.register('worker2')
         _first, first_dir = self.hold(session='worker', attempt='first',
                                       name='retained-first')
@@ -199,10 +205,15 @@ class LiveNative(CustodyFixture):
         try:
             first_birth.write_bytes((second_dir / 'native.birth').read_bytes())
             payload = self.envelope('worker')
+            native = payload['nativeGeneration']
+            self.assertEqual(native['sampledState'], 'alive')
+            self.assertEqual(native['state'], 'unknown')
+            self.assertIn('birth', self.error_stages(payload))
             self.assertEqual(
-                payload['nativeGeneration']['sampledState'], 'alive')
-            self.assertEqual(
-                payload['binding']['links']['birthToSession'], 'unavailable')
+                payload['binding']['admission']['links']['birthToSession'],
+                'unavailable')
+            self.assertFalse(payload['retainedStatus']['known'])
+            self.assertEqual(payload['retainedStatus']['outcome'], 'absent')
         finally:
             first_birth.write_bytes(saved_first)
         self.assertEqual(self.envelope('worker')['nativeGeneration']['state'],
@@ -326,8 +337,9 @@ class OwnerMatrix(CustodyFixture):
         self.assertEqual(native['state'], 'unknown')
         self.assertEqual(payload['binding']['admission']['comparison'],
                          'mismatched')
-        self.assertEqual(payload['binding']['sessionGuard']['comparison'],
-                         'unavailable')
+        self.assertEqual(
+            payload['binding']['admission']['sessionGuard']['comparison'],
+            'unavailable')
         self.assertEqual(payload['custody']['ownerQuery'], 'absent')
         self.assertEqual(payload['custody']['keeperLiveness'], 'unknown')
 
@@ -371,7 +383,7 @@ class StatusGrammar(CustodyFixture):
 
     def test_nul_bytes_are_preserved_as_hex(self):
         status = self.file_case(b'0\x00\n')
-        self.assertEqual(status['fileBytesHex'], '300a00')
+        self.assertEqual(status['fileBytesHex'], '30000a')
 
     @unittest.skipIf(os.geteuid() == 0, 'unreadable files stay readable for root')
     def test_unreadable_status_is_unreadable(self):
@@ -386,6 +398,122 @@ class StatusGrammar(CustodyFixture):
         status = self.envelope()['retainedStatus']
         self.assertFalse(status['known'])
         self.assertEqual(status['outcome'], 'unreadable')
+
+
+class CraftedAuthority(CustodyFixture):
+    """Lifecycle authority, pid binding, artifact and substitution cases.
+
+    Each test crafts byte-valid retained records around a real fixture
+    process, so the only varying fact is the one under test. A sleeper
+    stays alive for the whole test; a zombie is already dead but
+    unreaped. Both keep true kernel birth stamps from /proc.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.ensure_no_owner()
+
+    def test_live_sleeper_with_latched_lifecycle_is_alive(self):
+        self.register('craft1')
+        _child, pid, first, second = self.sleeper_native()
+        directory = self.craft_retained_dir('craft1', pid, first, second,
+                                            name='craft-alive')
+        self.row(session='craft1', attempt='craft-attempt', directory=directory)
+        payload = self.envelope('craft1')
+        self.assertEqual(payload['nativeGeneration']['state'], 'alive')
+        self.assertTrue(payload['binding']['admission']['checksum'].isdigit())
+
+    def test_cancelled_lifecycle_withholds_acceptance(self):
+        self.register('craft1')
+        self.register('craft2')
+        _child, pid, first, second = self.sleeper_native()
+        live = self.craft_retained_dir('craft1', pid, first, second,
+                                       name='craft-control')
+        self.row(session='craft1', attempt='craft-attempt', directory=live)
+        cancelled = self.craft_retained_dir(
+            'craft2', pid, first, second, name='craft-cancelled', latched=0,
+            cancelled=1)
+        self.row(session='craft2', attempt='craft-attempt', directory=cancelled)
+        self.assertEqual(self.envelope('craft1')['nativeGeneration']['state'],
+                         'alive')
+        payload = self.envelope('craft2')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertNotIn('lifecycle', self.error_stages(payload))
+
+    def test_unlatched_lifecycle_with_birth_withholds_acceptance(self):
+        self.register('craft1')
+        _child, pid, first, second = self.sleeper_native()
+        directory = self.craft_retained_dir('craft1', pid, first, second,
+                                            name='craft-unlatched', latched=0)
+        self.row(session='craft1', attempt='craft-attempt', directory=directory)
+        payload = self.envelope('craft1')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+
+    def test_unlatched_lifecycle_without_birth_is_not_started(self):
+        self.register('craft1')
+        _child, pid, first, second = self.sleeper_native()
+        directory = self.craft_retained_dir('craft1', pid, first, second,
+                                            name='craft-unstarted', latched=0)
+        (directory / 'native.birth').unlink()
+        (directory / 'native.pid').unlink()
+        self.row(session='craft1', attempt='craft-attempt', directory=directory)
+        payload = self.envelope('craft1')
+        self.assertEqual(payload['nativeGeneration']['state'], 'not-started')
+
+    def test_same_pid_different_birth_is_ended(self):
+        self.register('craft1')
+        _child, pid, first, second = self.sleeper_native()
+        directory = self.craft_retained_dir(
+            'craft1', pid, first ^ 0xFFFFFFFF, second, name='craft-reused')
+        self.row(session='craft1', attempt='craft-attempt', directory=directory)
+        payload = self.envelope('craft1')
+        native = payload['nativeGeneration']
+        self.assertEqual(native['state'], 'ended')
+        self.assertEqual(native['comparison'], 'mismatched')
+        self.assertEqual(native['readiness'], 'saved-generation-ended')
+        self.assertFalse(payload['retainedStatus']['known'])
+
+    def test_substituted_status_with_absent_owner_is_unqualified(self):
+        self.register('craft1')
+        _child, pid, first, second = self.zombie_native()
+        directory = self.craft_retained_dir('craft1', pid, first, second,
+                                            name='craft-substituted')
+        self.row(session='craft1', attempt='craft-attempt', directory=directory)
+        status = directory / 'status'
+        status.write_bytes(b'0\n')
+        os.chmod(status, 0o400)
+        payload = self.envelope('craft1')
+        retained = payload['retainedStatus']
+        # A syntactically valid read-only file beside a silent owner stays
+        # an unqualified outcome: mode alone never proves the keeper wrote
+        # these bytes for this native.
+        self.assertFalse(retained['known'])
+        self.assertEqual(retained['outcome'], 'unqualified')
+        self.assertEqual(retained['fileBytesHex'], '300a')
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+
+    def test_rp2_regular_artifact_binds_but_symlink_is_refused(self):
+        self.register('craft1')
+        self.register('craft2')
+        _child, pid, first, second = self.sleeper_native()
+        digest = hashlib.sha256(b'artifact bytes').digest()
+        regular = self.craft_retained_dir(
+            'craft1', pid, first, second, name='craft-rp2',
+            manifest_kind='rp2', artifact=(b'artifact.bin', digest))
+        self.row(session='craft1', attempt='craft-attempt', directory=regular)
+        self.assertEqual(self.envelope('craft1')['nativeGeneration']['state'],
+                         'alive')
+        linked = self.craft_retained_dir(
+            'craft2', pid, first, second, name='craft-symlink',
+            manifest_kind='rp2', artifact=(b'artifact.bin', digest))
+        target = linked / 'artifact-target'
+        (linked / 'artifact.bin').unlink()
+        target.write_bytes(b'artifact bytes')
+        (linked / 'artifact.bin').symlink_to(target.name)
+        self.row(session='craft2', attempt='craft-attempt', directory=linked)
+        payload = self.envelope('craft2')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertIn('manifest', self.error_stages(payload))
 
 
 if __name__ == '__main__':

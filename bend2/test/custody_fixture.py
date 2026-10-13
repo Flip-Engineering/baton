@@ -38,6 +38,24 @@ EXIT_NATIVE = ('import sys\n'
                'print("first:"+line.strip(),flush=True)\n'
                'sys.exit(13)\n')
 
+# A native that consumes one input line, reports complete streams, and exits
+# cleanly on its own: settlement needs no later stdin write, which the
+# instance-test holder never forwards to the native.
+EXIT_ZERO_NATIVE = ('import sys\n'
+                    'line=sys.stdin.readline()\n'
+                    'print("first:"+line.strip(),flush=True)\n'
+                    'print("native stdout \\u03a9",flush=True)\n'
+                    'print("native stderr \\u6f22",file=sys.stderr,flush=True)\n'
+                    'sys.exit(0)\n')
+
+
+def fnv1a64(data):
+    digest = 0xcbf29ce484222325
+    for byte in data:
+        digest ^= byte
+        digest = (digest * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return digest
+
 
 def require_binaries(test):
     # Qualification must establish the exact built executables first: a
@@ -172,11 +190,15 @@ class CustodyFixture(unittest.TestCase):
                 payload = next(item for item in payload if item['id'] == 'worker')
             yield command, payload['execution']
 
-    def hold(self, session='worker', attempt='same-attempt', source=None, name='retained'):
+    def hold(self, session='worker', attempt='same-attempt', source=None, name='retained',
+             payload='hello\n'):
         """Admit a real retained native and return its instance-test child.
 
         The child prints admitted once custody exists, then holds its stdin
-        gate open until the test closes or kills it.
+        gate open until the test closes or kills it. The native only ever
+        receives the initial payload: later holder-stdin writes are not
+        forwarded, so settlement must come from the payload, a signal, or
+        the owner's death.
         """
         source = source or ECHO_NATIVE
         script = self.root / ('native-%s.py' % session)
@@ -184,7 +206,7 @@ class CustodyFixture(unittest.TestCase):
         directory = self.root / name
         self.row(session=session, attempt=attempt, directory=directory)
         child = subprocess.Popen([str(INSTANCE), 'hold', str(self.db), session,
-                                  str(directory), str(self.root), 'hello\n',
+                                  str(directory), str(self.root), payload,
                                   sys.executable, str(script)], env=self.env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True)
@@ -271,6 +293,110 @@ class CustodyFixture(unittest.TestCase):
         self.wait_native_dead(pid)
         return self.wait_file('status', directory)
 
+    def cli_db(self, db, *args):
+        done = subprocess.run([str(EXE), str(db), *map(str, args)],
+                              capture_output=True, text=True, env=self.env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout) if done.stdout.strip() else None
+
+    def zombie_native(self):
+        """Spawn a real child that exits at once and stays unreaped.
+
+        The child is owned by the test process, so it remains a zombie
+        until cleanup reaps it. Birth stamps come from /proc, which is
+        why this helper is Linux-only.
+        """
+        if sys.platform != 'linux':
+            self.skipTest('unreaped-zombie birth needs /proc stat')
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        self.children.append(child)
+        pid = child.pid
+        with open('/proc/%d/stat' % pid) as handle:
+            starttime = int(handle.read().split()[21])
+        with open('/proc/stat') as handle:
+            btime = next(int(line.split()[1]) for line in handle
+                         if line.startswith('btime'))
+        for _ in range(200):
+            with open('/proc/%d/stat' % pid) as handle:
+                if handle.read().split()[2] == 'Z':
+                    break
+            time.sleep(0.01)
+        with open('/proc/%d/stat' % pid) as handle:
+            self.assertEqual(handle.read().split()[2], 'Z')
+        return child, pid, starttime, btime
+
+    def sleeper_native(self, seconds=120):
+        """Spawn a real long-lived child with known kernel birth stamps."""
+        if sys.platform != 'linux':
+            self.skipTest('kernel birth stamps need /proc stat')
+        child = subprocess.Popen(
+            [sys.executable, '-c',
+             'import time;time.sleep(%d)' % seconds])
+        self.addCleanup(self.reap_only, child)
+        pid = child.pid
+        with open('/proc/%d/stat' % pid) as handle:
+            starttime = int(handle.read().split()[21])
+        with open('/proc/stat') as handle:
+            btime = next(int(line.split()[1]) for line in handle
+                         if line.startswith('btime'))
+        return child, pid, starttime, btime
+
+    def reap_only(self, child):
+        try:
+            child.kill()
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def craft_retained_dir(self, session, pid, first, second, name='crafted',
+                           latched=1, cancelled=0, manifest_kind='rp1',
+                           artifact=None):
+        """Build a fully valid retained directory without a keeper.
+
+        Admission, manifest, lifecycle, birth and pid records are
+        byte-valid, so observation binds them exactly like keeper-written
+        state. The directory is intentionally NOT added to the fixture's
+        process-group cleanup: its natives are owned by the test or already
+        dead. Returns the directory path.
+        """
+        directory = self.root / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'native.pid').write_text('%d\n' % pid)
+        (directory / 'native.birth').write_bytes(
+            struct.pack('=i4xQQ', pid, first, second))
+        canonical = os.path.realpath(str(directory)).encode()
+        db_stat = self.db.stat()
+        dir_stat = directory.stat()
+        record = struct.pack('=8sIIQQQQQQQ', b'BATONAD1', 1, 0,
+                             db_stat.st_dev, db_stat.st_ino, 0, 0,
+                             dir_stat.st_dev, dir_stat.st_ino, len(canonical))
+        record += struct.pack('=Q', fnv1a64(record + canonical))
+        (directory / 'admission').write_bytes(record + canonical)
+        fields = [b'/bin/crafted\x00', b'inputs\x00', b'outputs\x00',
+                  b'\x00binary-ok\x00', b'argv0\x00', b'env0\x00']
+        if manifest_kind == 'rp2':
+            self.assertIsNotNone(artifact)
+            name_bytes, digest = artifact
+            # The name field carries no trailing NUL: the canonical grammar
+            # requires strlen to equal the declared length exactly.
+            fields += [name_bytes, digest]
+        lengths = b''.join(struct.pack('=Q', len(field)) for field in fields)
+        if manifest_kind == 'rp1':
+            header = b'BATONRP1' + lengths[:48] + struct.pack('=II', 0, 0)
+        else:
+            header = b'BATONRP2' + lengths + struct.pack('=II', 0, 0)
+            (directory / name_bytes.decode()).write_bytes(b'artifact bytes')
+        (directory / 'manifest').write_bytes(header + b''.join(fields))
+        life = struct.pack('=8sIIIIII32s32s32s', b'BATONLC1', 1, 0, latched,
+                           cancelled, 1, 0, b'\x00' * 32, b'\x00' * 32,
+                           b'\x00' * 32)
+        (directory / 'lifecycle').write_bytes(
+            life + struct.pack('=Q', fnv1a64(life)))
+        return directory
+
     def owner_ipc_dir(self):
         # The fixture exports XDG_RUNTIME_DIR, which the binaries prefer, so
         # the owner namespace is deterministic without probing fallbacks.
@@ -280,6 +406,12 @@ class CustodyFixture(unittest.TestCase):
         info = self.db.stat()
         return (self.owner_ipc_dir() /
                 ('owner-%x-%x.record' % (info.st_dev, info.st_ino)))
+
+    def owner_guard_path(self, session='worker'):
+        info = self.db.stat()
+        return (self.owner_ipc_dir() /
+                ('owner-%x-%x.lock-%s' % (info.st_dev, info.st_ino,
+                                          session.encode().hex())))
 
     def owner_pid(self):
         raw = self.owner_record_path().read_bytes()

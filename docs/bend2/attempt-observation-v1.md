@@ -9,20 +9,31 @@ never overwritten; task completion stays with the recorded task facts.
 
 ## Reads and visibility scope
 
-Reader/subject scope is admitted in SQL before any physical observation:
-the subject equals the reader or records the reader as its direct
-parent. A detail actor must sit inside the subject subtree. A denied read
-fails with status 2 and an admission refusal on stderr without opening
-the subject. The supported scoped entrypoints are:
+Only the `attempt-custody-scope` forms take a reader/subject scope. The
+reader must be a registered session, and the subject must equal the
+reader or record the reader as its direct parent. A detail actor must
+sit inside the subject subtree. Admission is decided inside the same
+read-only connection that runs the physical producer: the snapshot
+selection embeds the admission predicate, so a denied scope captures no
+rows and runs no probes, and the view projection rechecks admission,
+membership and exact admitted-set equality in-connection before
+disclosing anything. A denied or changed scope fails the command
+nonzero with empty stdout and a `scope_admission_denied` refusal on
+stderr; no captured bodies or observations leak. The supported scoped
+entrypoints are:
 
-- `baton2 DATABASE attempt-custody SESSION [--pretty]` prints the
-  envelope directly with complete input bodies and receipts.
 - `baton2 DATABASE attempt-custody-scope READER SUBJECT` returns the
   collection view: the subject plus all transitive descendants sorted by
   session id, each with input metadata only.
 - `baton2 DATABASE attempt-custody-scope READER SUBJECT ACTOR` returns
   the detail view: exactly the actor, with complete input bodies and
   receipts.
+
+These unscoped named reads carry the same envelope but take no
+reader/subject admission:
+
+- `baton2 DATABASE attempt-custody SESSION [--pretty]` prints the
+  envelope directly with complete input bodies and receipts.
 - `baton2 DATABASE session SESSION` and `baton2 DATABASE player SESSION`
   carry `execution.observation` with the same envelope and complete
   input bodies.
@@ -40,10 +51,14 @@ the existing pending-input predicate) and `messages` ordered by
 sequence: `id`, `sender`, `recipient`, `kind`, `receipt` and boolean
 `pending` in collection, plus the exact complete `body` in detail. The
 same body rule applies inside `execution.observation.recordedExecution.
-inputs`: metadata in collection, complete bodies in detail. Admission,
-membership and the admitted-set count are rechecked after the probe and
-before disclosure; scope loss fails with status 2 instead of leaking a
-stale view.
+inputs`: metadata in collection, complete bodies in detail. The
+per-message `pending` boolean and the `pending` count share one owed
+predicate: unacknowledged and, for execution-input kinds, not stopped.
+Admission, membership and exact admitted-set equality are rechecked in
+the projection after the probe and before disclosure; scope loss fails
+the command nonzero instead of leaking a stale view. A captured row the
+projection no longer covers fails shut rather than appending a second
+document.
 
 `players`, `orchestra` and `status` (and their `--pretty` forms) are
 unscoped collection reads, not scoped collection APIs: they select
@@ -67,12 +82,13 @@ The UI performs no independent PID or status-file sampling.
   `selection_meta`, `scope`, `read_command` and `read` build the
   sixteen-column snapshot selection and the projection. Named Session and
   PlayerRead selections narrow by session; Players excludes operators;
-  Orchestra and Status select displayed rows. `read_view` admits the
-  reader for the subject, resolves the transitive subtree to a quoted id
-  set, observes it through the one producer (metadata for collection,
-  complete bodies for the single detail actor), then rechecks admission,
-  membership and the admitted-set count before returning the
-  `baton.attempt-observation-view.v1` object.
+  Orchestra and Status select displayed rows. `read_view` resolves the
+  subject transitive subtree to a quoted id set under the same admission
+  predicate, observes it through the one producer (metadata for
+  collection, complete bodies for the single detail actor), then the
+  projection rechecks admission, membership and exact admitted-set
+  equality in-connection; denial calls the producer-owned
+  `scope_admission_denied` SQL function, which fails the statement.
 - `bend2/src/coordinator/commands.bend`: `execution_object` attaches
   `observation` beside the stored execution fields; `sql_observed` serves
   the observed Session, PlayerRead, Players, Orchestra and Status shapes.
@@ -92,8 +108,10 @@ or `unavailable`; unavailable values are null.
 
 - `recordedExecution`: the stored row (`session`, `nativeConversation`,
   `attempt`, `mode`, `directory`, `phase`, `status`, `taskCompletion`,
-  `sessionState`, `inputs`), or null with a snapshot error when the session
-  has no recorded execution.
+  `sessionState`, `inputs`). A named read with no rows emits empty output
+  and the CLI reports no match (the base behavior); a tuple that arrives
+  after the snapshot is captured is reported separately with a null
+  record and a snapshot error, never with a guess.
 - `binding`: `database` and `directory` physical identity; `admission`
   schema, checksum and `sessionGuard` (current guard device/inode against
   the recorded admitting guard inode); `manifestDigest` and
@@ -114,20 +132,22 @@ or `unavailable`; unavailable values are null.
   identities, `keeperLiveness` (answering registered custody, else unknown),
   `controlFile`, `observer`, `observerReadiness`, `release` (the witnessed
   owner-release fact: `complete`, `pending`, `unknown`), `drain` with
-  `drainSource` (`native-generation` while the bound native lives,
-  `owner-release-protocol` after a released end, else `unknown`),
-  `ownerStatusUnavailable` (boolean when the job is bound,
+  `drainSource` (`pending` with `native-generation` while the bound
+  native generation lives, else `unknown`; release alone never proves
+  stream drain), `ownerStatusUnavailable` (boolean when the job is bound,
   null otherwise; the owner's explicit unobtainable-receipt signal),
   `spoolBytes`, `ownerSpoolBytes`, and `checkpointOffset` null with
   `checkpointQualification` `unavailable`.
 - `retainedStatus`: `known` with `outcome` (`known`, `conflicting`,
-  `malformed`, `absent`, `unreadable`, `unqualified`), `source` (`file`,
-  `owner`, `file-and-owner`), decoded `rawWait`, `exitCode`, `signal` and
+  `malformed`, `absent`, `unreadable`, `unqualified`), `source`
+  (`file-and-owner`, `owner`), decoded `rawWait`, `exitCode`, `signal` and
   `coreDumped`, `fileBytesHex` with `fileRawWait` and `ownerRawWait`, and
-  `generationBinding`. A syntactically valid stable file counts as known
-  only beside a fully bound generation, a keeper-written `0400` mode and
-  no owner conflict. Ended natives without a qualified receipt stay
-  unknown; a status file beside a live native conflicts.
+  `generationBinding`. `known` always needs the answering registered
+  owner to retain the same wait value: a syntactically valid stable file
+  counts only beside a fully bound generation, a keeper-written `0400`
+  mode, owner agreement and no conflict, while owner memory alone counts
+  when no file qualifies it. Ended natives without a qualified receipt
+  stay unknown; a status file beside a live native conflicts.
 - `errors`: one object per failed stage (`snapshot`, `binding`, `birth`,
   `lifetime`, `owner`, `keeper`, `status`, `final-row`, `database-final`,
   `directory-final`, `binding-final`, `owner-final`, plus per-file stages)
@@ -167,3 +187,11 @@ predicate, not the attempt id alone, keys every per-row envelope.
   SQLite open is refused through held-descriptor, path and `HAS_MOVED`
   comparison; remote evidence must still confirm that comparison on the
   qualified macOS and Linux SQLite builds.
+- Kernel-birth cases (sleeper, unreaped zombie, PID reuse) read `/proc`
+  and skip elsewhere: macOS lifetime qualification needs its own runner.
+- Scale evidence rests on a 22-session synthetic workload with 2KB
+  bodies and one 1MB body; the reported large real-state crash is an
+  attributed regression case with unproven cause, not a reproduced gate.
+- Allocation-failure propagation is source-reviewed at every builder
+  boundary but has no scratch injection harness; only the busy, encoding
+  and malformed-input refusals are authored as tests.
