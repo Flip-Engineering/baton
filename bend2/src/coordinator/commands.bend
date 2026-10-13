@@ -144,8 +144,26 @@ def log_schema() -> String:
 def wake_claim_schema() -> String:
   "CREATE TABLE IF NOT EXISTS wake_claims (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), state TEXT NOT NULL DEFAULT 'claimed', owner TEXT NOT NULL DEFAULT '', generation INTEGER NOT NULL DEFAULT 0);"
 
+# Session incarnation witness. SQLite rowids are reused after deletion, so a
+# deleted and recreated session can compare equal on every visible field.
+# Every session insert mints a fresh monotonic number through this trigger;
+# deletion keeps its tombstone row (nothing deletes from this table), so
+# recreation mints a strictly larger number and never compares equal.
+# A separate table keeps existing databases upgrade-safe: every commit
+# runs schema(), so the witness self-creates on first commit after
+# upgrade, and the backfill below mints witnesses for sessions that
+# predate the trigger exactly once (conflicts mean another commit won).
+# Readers still tolerate absence (a session with no witness row falls back
+# to the weaker rowid-plus-tuple comparison, documented at the observation
+# contract).
+def session_incarnation_schema() -> String:
+  "CREATE TABLE IF NOT EXISTS session_incarnations(session TEXT PRIMARY KEY NOT NULL, incarnation INTEGER NOT NULL);"
+  ++ "CREATE TRIGGER IF NOT EXISTS session_incarnation_insert AFTER INSERT ON sessions BEGIN INSERT INTO session_incarnations(session,incarnation) VALUES(new.id,(SELECT coalesce(max(incarnation),0)+1 FROM session_incarnations)) ON CONFLICT(session) DO UPDATE SET incarnation=(SELECT coalesce(max(incarnation),0)+1 FROM session_incarnations); END;"
+  ++ "INSERT INTO session_incarnations(session,incarnation) SELECT s.id,(SELECT coalesce(max(incarnation),0) FROM session_incarnations)+(SELECT count(*) FROM sessions s2 WHERE s2.rowid<=s.rowid) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM session_incarnations WHERE session=s.id) ON CONFLICT(session) DO NOTHING;"
+
 def schema() -> String:
   wake_claim_schema()
+  ++ session_incarnation_schema()
   ++ "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY NOT NULL, parent TEXT REFERENCES sessions(id), harness TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', native TEXT NOT NULL DEFAULT '', observed_harness TEXT NOT NULL DEFAULT '', observed_model TEXT NOT NULL DEFAULT '', observed_effort TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '');"
   ++ "CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, sender TEXT NOT NULL REFERENCES sessions(id), recipient TEXT NOT NULL REFERENCES sessions(id), kind TEXT NOT NULL, body TEXT NOT NULL, receipt TEXT);"
   ++ "CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id), worker TEXT NOT NULL REFERENCES sessions(id), event TEXT NOT NULL);"

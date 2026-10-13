@@ -40,6 +40,31 @@ EXIT_NATIVE = ('import sys\n'
                'print("first:"+line.strip(),flush=True)\n'
                'sys.exit(13)\n')
 
+# A living native that closes its own stdout/stderr early and keeps
+# running: drain evidence must stay unknown (never inferred pending or
+# complete from the leader being alive), while the native stays observed
+# alive with its sampled facts intact.
+CLOSES_STREAMS_NATIVE = ('import sys,time\n'
+                         'print("before close",flush=True)\n'
+                         'sys.stdout.close()\n'
+                         'sys.stderr.close()\n'
+                         'time.sleep(120)\n')
+
+# A leader that exits while a forked descendant keeps the inherited
+# stdout open: the keeper reaps the leader and persists a genuine wait
+# receipt, but drain must stay unknown (never complete) until real EOF
+# evidence exists. The descendant writes a trailer so the retained
+# output proves whose bytes survived.
+DESCENDANT_STREAM_NATIVE = ('import os,sys,time\n'
+                            'print("leader out",flush=True)\n'
+                            'sys.stdout.flush()\n'
+                            'child=os.fork()\n'
+                            'if child==0:\n'
+                            ' time.sleep(30)\n'
+                            ' print("descendant trailer",flush=True)\n'
+                            ' os._exit(0)\n'
+                            'sys.exit(0)\n')
+
 # A native that consumes one input line, reports complete streams, and exits
 # cleanly on its own: settlement needs no later stdin write, which the
 # instance-test holder never forwards to the native.
@@ -73,40 +98,93 @@ STUCK_NATIVE = ('import sys,time\n'
 RUNAWAY_NATIVE = ('import time\n'
                   'time.sleep(120)\n')
 
-# A provider-free scratch receiver: the coordinator spawns this script as the
-# session native through the recorded receiver endpoint (delivery runs the
-# endpoint argv, which re-enters `receive`, which adopts or launches the
-# native with the owed body on stdin). The script consumes owed
-# task/guidance/recovery messages through the public inbox/delivery/ack
-# surface, sends one completion request to its recorded parent, and exits
-# cleanly. No provider, network, or fake wake path is involved: input
-# consumption, receipts, streams and settlement are all real. The script
-# reads its sidecar JSON through its own path, so it needs no inherited
-# environment beyond the coordinator on PATH-adjacent execution.
-RECEIVER_NATIVE = ('import json,os,subprocess,sys\n'
-                   'side=os.path.splitext(os.path.abspath(sys.argv[0]))[0]+".json"\n'
+# A provider-free scratch receiver: the coordinator spawns this script
+# through the recorded receiver endpoint. Delivery appends the message id
+# to the endpoint argv, so the script parses its real invocation arguments
+# (database before the receive marker, its session after it, the delivered
+# message id last) instead of trusting recorded strings: the originating
+# session, database and message are bound by the actual spawn. The script
+# consumes owed task/guidance/recovery messages through the public
+# inbox/delivery/ack surface, sends one completion request to its recorded
+# parent (skipped when one is already open, so repeat deliveries stay
+# idempotent), appends every run to a persistent conversation log beside
+# its sidecar, and exits cleanly. No provider, network, or fake wake path
+# is involved: input consumption, receipts, streams and settlement are
+# all real. The sidecar carries only the coordinator binary path, which
+# cannot be derived from argv.
+RECEIVER_NATIVE = (                   'import json,os,subprocess,sys\n'
+                   'argv=list(sys.argv)\n'
+                   'side=os.path.splitext(os.path.abspath(argv[0]))[0]+\".json\"\n'
                    'config=json.load(open(side))\n'
-                   'db=config["db"]\n'
-                   'exe=config["exe"]\n'
-                   'me=config["session"]\n'
-                   'parent=config["parent"]\n'
+                   'exe=config[\"exe\"]\n'
+                   'parent=config[\"parent\"]\n'
+                   'marker=argv.index(\"receive\") if \"receive\" in argv else -1\n'
+                   'db=argv[marker-1] if marker>0 else config[\"db\"]\n'
+                   'me=argv[marker+1] if marker>0 and len(argv)>marker+1 else config[\"session\"]\n'
+                   'mid=argv[marker+7] if marker>0 and len(argv)>marker+7 else \"\"\n'
+                   'clog=os.path.splitext(os.path.abspath(argv[0]))[0]+\".conversation.jsonl\"\n'
                    'def run(*args):\n'
                    ' completed=subprocess.run([exe,db]+list(args),capture_output=True,text=True,timeout=60)\n'
                    ' completed.check_returncode()\n'
                    ' return completed.stdout\n'
-                   'delay=config.get("settle_delay",0)\n'
-                   ' if delay:__import__("time").sleep(delay)\n'
-                   'inbox=json.loads(run("inbox",me))\n'
-                   'consumed=0\n'
+                   'def note(record):\n'
+                   ' handle=open(clog,\"a\")\n'
+                   ' handle.write(json.dumps(record)+\"\\n\")\n'
+                   ' handle.close()\n'
+                   'delay=config.get(\"settle_delay\",0)\n'
+                   'if delay:__import__(\"time\").sleep(delay)\n'
+                   'note({\"mode\":\"delivery\" if mid else \"initial\",\"session\":me,\"message\":mid,\"argv\":argv})\n'
+                   'consumed=[]\n'
+                   'if mid:\n'
+                   ' body=json.loads(run(\"delivery\",mid))[\"body\"]\n'
+                   ' run(\"ack\",mid,me,\"handled-by-\"+me)\n'
+                   ' print(\"consumed:\"+mid+\":\"+body,flush=True)\n'
+                   ' consumed.append(mid)\n'
+                   'inbox=json.loads(run(\"inbox\",me))\n'
                    'for item in inbox:\n'
-                   ' if item["receipt"] is not None:continue\n'
-                   ' if item["kind"] not in ("task","guidance","recovery"):continue\n'
-                   ' body=json.loads(run("delivery",item["id"]))["body"]\n'
-                   ' run("ack",item["id"],me,"handled-by-"+me)\n'
-                   ' print("consumed:"+item["id"]+":"+body,flush=True)\n'
-                   ' consumed+=1\n'
-                   'run("message","req-"+me,me,parent,"completion-request","work done")\n'
-                   'print("receiver done:"+str(consumed),flush=True)\n')
+                   ' if item[\"receipt\"] is not None:continue\n'
+                   ' if item[\"kind\"] not in (\"task\",\"guidance\",\"recovery\"):continue\n'
+                   ' body=json.loads(run(\"delivery\",item[\"id\"]))[\"body\"]\n'
+                   ' run(\"ack\",item[\"id\"],me,\"handled-by-\"+me)\n'
+                   ' print(\"consumed:\"+item[\"id\"]+\":\"+body,flush=True)\n'
+                   ' consumed.append(item[\"id\"])\n'
+                   'outbox=json.loads(run(\"outbox\",me))\n'
+                   'open_request=[item for item in outbox if item[\"kind\"]==\"completion-request\" and item[\"recipient\"]==parent and item[\"receipt\"] is None]\n'
+                   'requested=False\n'
+                   'if not open_request:\n'
+                   ' run(\"message\",\"req-\"+me,me,parent,\"completion-request\",\"work done\")\n'
+                   ' requested=True\n'
+                   'note({\"mode\":\"settled\",\"session\":me,\"consumed\":consumed,\"requested\":requested})\n'
+                   'print(\"receiver done:\"+str(len(consumed)),flush=True)\n')
+
+# A physical scratch parent handler: the coordinator spawns this script
+# through the parent's recorded receiver endpoint when the worker's
+# completion request arrives. The script reads the complete delivered
+# body (never a filtered projection), acknowledges it with a decision
+# receipt, and appends the decision to the parent log, so the test
+# observes a real parent read/ACK/decision instead of the provider App
+# admission path. No provider or network call is involved.
+PARENT_NATIVE = (                 'import json,os,subprocess,sys\n'
+                 'argv=list(sys.argv)\n'
+                 'side=os.path.splitext(os.path.abspath(argv[0]))[0]+\".json\"\n'
+                 'config=json.load(open(side))\n'
+                 'exe=config[\"exe\"]\n'
+                 'marker=argv.index(\"receive\") if \"receive\" in argv else -1\n'
+                 'db=argv[marker-1] if marker>0 else config[\"db\"]\n'
+                 'me=argv[marker+1] if marker>0 and len(argv)>marker+1 else config[\"session\"]\n'
+                 'mid=argv[marker+7] if marker>0 and len(argv)>marker+7 else \"\"\n'
+                 'plog=os.path.splitext(os.path.abspath(argv[0]))[0]+\".decisions.jsonl\"\n'
+                 'def run(*args):\n'
+                 ' completed=subprocess.run([exe,db]+list(args),capture_output=True,text=True,timeout=60)\n'
+                 ' completed.check_returncode()\n'
+                 ' return completed.stdout\n'
+                 'if not mid:raise SystemExit(\"parent handler needs a delivered message id\")\n'
+                 'detail=json.loads(run(\"delivery\",mid))\n'
+                 'run(\"ack\",mid,me,\"decided-by-\"+me)\n'
+                 'handle=open(plog,\"a\")\n'
+                 'handle.write(json.dumps({\"session\":me,\"message\":mid,\"kind\":detail[\"kind\"],\"body\":detail[\"body\"],\"receipt\":\"decided-by-\"+me})+\"\\n\")\n'
+                 'handle.close()\n'
+                 'print(\"parent decided:\"+mid+\":\"+detail[\"body\"],flush=True)\n')
 
 RECEIVER_TIMEOUT = 120
 
@@ -176,7 +254,13 @@ class CustodyFixture(unittest.TestCase):
             return None
         raw = record.read_bytes()
         pid = struct.unpack_from('=i', raw, 32)[0] if len(raw) == 144 else None
-        if pid:
+        # The record is mutable shared state: the pid is signalled only
+        # when it is provably test-owned (a currently live tracked child,
+        # whose pid cannot have been reused, or a live pid whose command
+        # line still names a coordinator binary), never on assumption
+        # that the bytes name test-owned work.
+        if pid and (self.live_child_pid(pid)
+                    or self.owned_coordinator_pid(pid)):
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -187,6 +271,30 @@ class CustodyFixture(unittest.TestCase):
         if record.exists():
             record.unlink()
         return pid
+
+    def live_child_pid(self, pid):
+        # A currently live tracked child is provably ours: the open
+        # handle pins the process, so its pid cannot name anyone else.
+        for child in self.children:
+            try:
+                if child.pid == pid and child.poll() is None:
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    @staticmethod
+    def owned_coordinator_pid(pid):
+        # True only for a live pid whose command line names a coordinator
+        # binary. Without /proc the pid is not provably ours, so it is
+        # left alone rather than signalled on assumption.
+        try:
+            with open('/proc/%d/cmdline' % pid, 'rb') as handle:
+                cmdline = handle.read().decode('utf-8', 'replace')
+        except OSError:
+            return False
+        return bool(cmdline) and ('baton2' in cmdline
+                                  or 'instance-test' in cmdline)
 
     def wait_socket_closed(self, timeout=20):
         for _ in range(int(timeout / 0.05)):
@@ -313,6 +421,33 @@ class CustodyFixture(unittest.TestCase):
         log = self.root / ('receiver-%s.log' % session)
         self.cli('receiver', session, str(script), str(log))
         return script, log
+
+    def install_parent_receiver(self, session='parent'):
+        # A physical parent handler behind the parent's recorded endpoint:
+        # completion requests (and any other owed parent input) run the
+        # handler through normal endpoint delivery, so the test observes a
+        # real full-body read, recipient ACK and recorded decision instead
+        # of the provider App admission path.
+        script = self.root / ('parent-%s.py' % session)
+        script.write_text('#!/usr/bin/env python3\n' + PARENT_NATIVE)
+        script.chmod(0o755)
+        (self.root / ('parent-%s.json' % session)).write_text(
+            json.dumps({'db': str(self.db), 'exe': str(EXE),
+                        'session': session}))
+        self.env['HOME'] = str(self.root)
+        log = self.root / ('parent-%s.log' % session)
+        self.cli('receiver', session, str(script), str(log))
+        return script, log
+
+    def conversation_log(self, session='worker'):
+        path = self.root / ('receiver-%s.conversation.jsonl' % session)
+        return [json.loads(line) for line in
+                path.read_text().splitlines() if line.strip()]
+
+    def parent_decisions(self, session='parent'):
+        path = self.root / ('parent-%s.decisions.jsonl' % session)
+        return [json.loads(line) for line in
+                path.read_text().splitlines() if line.strip()]
 
     def run_cli_async(self, *args, timeout=180):
         # Run a CLI command in a background thread and return its box plus
@@ -704,15 +839,9 @@ class CustodyFixture(unittest.TestCase):
             return
         if len(raw) == 144:
             pid = struct.unpack_from('=i', raw, 32)[0]
-            # The record is mutable scratch state: on Linux only signal a
-            # live pid whose command line still names a coordinator
-            # binary; without /proc the pid is signalled directly.
-            try:
-                with open('/proc/%d/cmdline' % pid, 'rb') as handle:
-                    cmdline = handle.read().decode('utf-8', 'replace')
-            except OSError:
-                cmdline = ''
-            if not cmdline or 'baton2' in cmdline or 'instance-test' in cmdline:
+            # The record is mutable scratch state: signal the pid only
+            # when its command line still names a coordinator binary.
+            if self.owned_coordinator_pid(pid):
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:

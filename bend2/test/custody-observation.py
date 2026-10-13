@@ -133,12 +133,12 @@ class CustodyObservation(CustodyFixture):
         observation = operators['op-seat']['execution']['observation']
         self.assertEqual(observation['schema'], 'baton.attempt-observation.v1')
         self.assertEqual(observation['recordedExecution']['session'], 'op-seat')
-        # A named player read of an operator admits no rows: the typed null
-        # envelope reports the refusal instead of another session's facts.
+        # A named player read of an operator admits no rows: the ordinary
+        # no-match contract (nonzero, empty stdout) holds instead of
+        # another session's facts or a synthetic record.
         done = self.cli_raw('player', 'op-seat')
-        self.assertEqual(done.returncode, 0, done.stderr)
-        payload = json.loads(done.stdout)
-        self.assertIsNone(payload['recordedExecution'])
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(done.stdout, '')
 
     def test_quoted_attempt_id_round_trips_on_surfaces(self):
         self.ensure_no_owner()
@@ -395,18 +395,22 @@ class ReplacementAndReuse(CustodyFixture):
                               timeout=timeout)
 
     def test_replaced_database_file_never_yields_partial_output(self):
-        # The observation opens the database once and reads it wholesale:
-        # swapping the file mid-flight yields the old or the new file,
-        # never a mix and never partial stdout.
+        # The observation binds the exact opened database file: swapping
+        # the path mid-flight either reads the uniformly old file or fails
+        # the whole command when the final binding check sees the
+        # replacement. Old rows are never mixed with new rows.
         self.ensure_no_owner()
         self.row()
         self.assertEqual(self.envelope()['recordedExecution']['phase'],
                          'running')
+        old_stat = os.stat(str(self.db))
         copy = self.root / 'other.db'
         shutil.copy(str(self.db), str(copy))
         with sqlite3.connect(str(copy)) as db:
             db.execute("UPDATE executions SET phase='exited' "
                        'WHERE session=?', ('worker',))
+        new_stat = os.stat(str(copy))
+        self.assertNotEqual(old_stat.st_ino, new_stat.st_ino)
         holder = sqlite3.connect(str(self.db), timeout=30,
                                  isolation_level=None)
         holder.execute('BEGIN EXCLUSIVE')
@@ -426,12 +430,18 @@ class ReplacementAndReuse(CustodyFixture):
         if done.returncode == 0:
             payload = json.loads(done.stdout)
             self.assertEqual(payload['schema'], 'baton.attempt-observation.v1')
-            self.assertIn(payload['recordedExecution']['phase'],
-                          ('running', 'exited'))
+            # Success means the read stayed on the uniformly old file: the
+            # reported database inode is the pre-replacement one and every
+            # projected fact comes from it.
+            self.assertEqual(payload['recordedExecution']['phase'], 'running')
+            self.assertEqual(int(payload['binding']['database']['inode']),
+                             old_stat.st_ino)
         else:
             self.assertEqual(done.stdout, '')
         follow = self.envelope()
         self.assertEqual(follow['recordedExecution']['phase'], 'exited')
+        self.assertEqual(int(follow['binding']['database']['inode']),
+                         os.stat(str(self.db)).st_ino)
 
     def test_concurrent_reparent_fails_shut_or_reads_uniformly(self):
         # A reparent that lands while a collection is unblocked either
@@ -475,6 +485,14 @@ class ReplacementAndReuse(CustodyFixture):
                     self.assertEqual(
                         item['execution']['observation']['schema'],
                         'baton.attempt-observation.v1')
+            # Uniform capture: a disclosed grandchild is visible only with
+            # the parent the admitted scope binds. A grandchild shown
+            # beside the stray parent (or with no parent fact at all)
+            # would prove a half-admitted scope was disclosed.
+            if 'grandchild' in ids:
+                grandchild = next(item for item in payload['players']
+                                  if item['id'] == 'grandchild')
+                self.assertEqual(grandchild['parent'], 'worker')
         else:
             self.assertEqual(out, '')
             self.assertIn('scope_admission_denied', err)
@@ -498,6 +516,69 @@ class ReplacementAndReuse(CustodyFixture):
         self.assertEqual(
             reused['execution']['observation']['recordedExecution']['session'],
             'spare')
+
+    def test_session_replaced_mid_collection_reads_uniformly(self):
+        # Deleting and recreating a no-execution session while a
+        # collection is blocked either discloses the uniformly old view
+        # (no execution) or the uniformly new one: the admitted session
+        # incarnation check never lets a recreated row wear the old
+        # capture's authority.
+        self.register('spare')
+        before = self.cli('attempt-custody-scope', 'parent', 'parent')
+        self.assertIsNone(next(item for item in before['players']
+                               if item['id'] == 'spare')['execution'])
+        holder = sqlite3.connect(str(self.db), timeout=30,
+                                 isolation_level=None)
+        holder.execute('BEGIN EXCLUSIVE')
+        holder.execute("UPDATE sessions SET harness=harness WHERE id='parent'")
+        box, thread = self.run_cli_async('attempt-custody-scope', 'parent',
+                                         'parent')
+        try:
+            time.sleep(1.0)
+            holder.commit()
+            holder.close()
+            with self.connect() as db:
+                db.execute("DELETE FROM sessions WHERE id='spare'")
+                db.execute("INSERT INTO sessions(id,parent,harness,model,"
+                           "effort,native,endpoint,workspace,branch,base) "
+                           "VALUES('spare','parent','omp','fixture-model',"
+                           "'high','native-spare','','','','')")
+                db.execute("INSERT INTO executions(session,id,mode,directory,"
+                           "phase,status) VALUES('spare','spare-attempt',"
+                           "'retained',?, 'running','')",
+                           (str(self.root / 'retained-spare'),))
+            thread.join(timeout=150)
+        finally:
+            if thread.is_alive():
+                self.fail('blocked read never returned after lock release')
+        self.assertNotIn('error', box, str(box.get('error')))
+        done = box.get('done')
+        self.assertIsNotNone(done, str(box.get('error')))
+        if done.returncode == 0:
+            payload = json.loads(done.stdout)
+            self.assertEqual(payload['schema'],
+                             'baton.attempt-observation-view.v1')
+            reused = next(item for item in payload['players']
+                          if item['id'] == 'spare')
+            # Old view (no execution, failing the incarnation recheck
+            # would refuse instead) or new view (execution bound to the
+            # recreated row): never the old session facts beside the new
+            # execution row.
+            if reused['execution'] is None:
+                self.assertEqual(
+                    {item['id'] for item in payload['players']},
+                    {item['id'] for item in before['players']})
+            else:
+                self.assertEqual(reused['execution']['id'], 'spare-attempt')
+                self.assertEqual(reused['execution']['observation']
+                                 ['recordedExecution']['session'], 'spare')
+        else:
+            self.assertEqual(done.stdout, '')
+            self.assertIn('scope_admission_denied', done.stderr)
+        follow = self.cli('attempt-custody-scope', 'parent', 'parent')
+        reused = next(item for item in follow['players']
+                      if item['id'] == 'spare')
+        self.assertEqual(reused['execution']['id'], 'spare-attempt')
 
 
 class SpecialText(CustodyFixture):
@@ -526,9 +607,12 @@ class SpecialText(CustodyFixture):
 
 class WorkloadScale(CustodyFixture):
     def test_representative_collection_and_detail_workload(self):
-        # Twenty sessions with fifteen 2KB messages each plus one 1MB
-        # body: collection stays metadata-only at every nesting level
-        # while selected detail returns every body byte-exact.
+        # Twenty sessions with fifteen 2KB messages each plus two 1MB
+        # bodies (one to a no-execution actor, one to an execution-backed
+        # actor): collection stays metadata-only at every nesting level
+        # while selected detail returns every body byte-exact. Every
+        # execution-backed row carries a physical observation envelope,
+        # so the probe fan-out runs over the whole workload.
         self.ensure_no_owner()
         bodies = {}
         with self.connect() as db:
@@ -554,10 +638,14 @@ class WorkloadScale(CustodyFixture):
             big = 'B' * 2**20
             bodies['big-1'] = big
             messages.append(('big-1', 'parent', 'worker', 'task', big, None))
+            big2 = 'C' * 2**20
+            bodies['big-2'] = big2
+            messages.append(('big-2', 'parent', 'load-01', 'task', big2,
+                             None))
             db.executemany(
                 "INSERT INTO messages(id,sender,recipient,kind,body,receipt) "
                 'VALUES(?,?,?,?,?,?)', messages)
-            for i in range(5):
+            for i in range(20):
                 db.execute(
                     'INSERT INTO executions(session,id,mode,directory,phase,'
                     'status) VALUES(?,?,?,?,?,?)',
@@ -566,7 +654,7 @@ class WorkloadScale(CustodyFixture):
         raw = subprocess.run(
             [str(EXE), str(self.db), 'attempt-custody-scope', 'parent',
              'parent'],
-            capture_output=True, text=True, env=self.env, timeout=120)
+            capture_output=True, text=True, env=self.env, timeout=180)
         self.assertEqual(raw.returncode, 0, raw.stderr)
         self.assertNotIn('"body"', raw.stdout)
         payload = json.loads(raw.stdout)
@@ -580,6 +668,11 @@ class WorkloadScale(CustodyFixture):
         self.assertEqual(len(load00['input']['messages']), 8)
         for entry in load00['input']['messages']:
             self.assertEqual(entry['pending'], entry['receipt'] is None)
+        for item in payload['players']:
+            if item['execution'] is not None:
+                self.assertEqual(
+                    item['execution']['observation']['schema'],
+                    'baton.attempt-observation.v1')
         detail = self.cli('attempt-custody-scope', 'parent', 'load-00',
                           'load-00')
         entries = {entry['id']: entry
@@ -588,6 +681,13 @@ class WorkloadScale(CustodyFixture):
                                         if j % 2 == 0})
         for mid, entry in entries.items():
             self.assertEqual(entry['body'], bodies[mid])
+        backed = self.cli('attempt-custody-scope', 'parent', 'load-01',
+                          'load-01')
+        backed_entry = next(entry for entry in
+                            backed['players'][0]['input']['messages']
+                            if entry['id'] == 'big-2')
+        self.assertEqual(backed_entry['body'], bodies['big-2'])
+        self.assertIsNotNone(backed['players'][0]['execution'])
         worker = self.cli('attempt-custody-scope', 'parent', 'worker',
                           'worker')
         big_entry = next(entry for entry in

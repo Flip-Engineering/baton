@@ -7,21 +7,27 @@ provider-free scratch receiver (a plain script recorded through the
 `receiver` command with a scratch HOME, so no series registry is
 involved) and exercise the genuine recovery surface: resume inserts the
 provider-failure recovery message, delivers it through the recorded
-endpoint, the coordinator spawns the script as the session native in the
-same conversation, the script consumes the owed input through the public
-inbox/delivery/ack surface, sends a completion request to the recorded
-parent, and settles with full streams. Coordinator input and receipt
-preservation, same-identity configure, parent wake, completion request
-and confirmation, explicit stops with lift, stream attribution through
-settlement, and the honest endpoint refusal when no receiver endpoint is
-recorded are all covered. No provider is invoked anywhere in this file.
+endpoint, the coordinator spawns the script with the real delivery argv
+(database, receive marker, session, delivered message id), the script
+consumes the owed input through the public inbox/delivery/ack surface,
+sends a completion request to the recorded parent, records every run in a
+persistent conversation log, and settles with full streams. A physical
+scratch parent handler behind its own recorded endpoint reads the
+complete request body, acknowledges it with a decision receipt, and
+records the decision, so parent handling never enters the provider App
+admission path. Coordinator input and receipt preservation, same-identity
+configure, parent wake, completion request and confirmation, explicit
+stops with lift, stream attribution through settlement, and the honest
+endpoint refusal when no receiver endpoint is recorded are all covered.
+No provider is invoked anywhere in this file.
 """
 
 import unittest
 from pathlib import Path
 
 from custody_fixture import (CustodyFixture, EXIT_NATIVE, EXIT_ZERO_NATIVE,
-                             RECEIVER_TIMEOUT)
+                             CLOSES_STREAMS_NATIVE,
+                             DESCENDANT_STREAM_NATIVE, RECEIVER_TIMEOUT)
 
 
 class InputConsumptionAndPreservation(CustodyFixture):
@@ -181,7 +187,7 @@ class ScratchReceiverRecovery(CustodyFixture):
 
     def test_resume_recovers_through_the_recorded_receiver(self):
         before = self.cli('attempt-custody', 'worker')['recordedExecution'][
-            'id']
+            'attempt']
         done = self.cli('resume', 'worker', timeout=RECEIVER_TIMEOUT)
         self.assertEqual(done['session'], 'worker')
         # The recovery message reached the same conversation and was
@@ -224,11 +230,24 @@ class ScratchReceiverRecovery(CustodyFixture):
         self.assertEqual(task['requestId'], 'req-worker')
         self.assertFalse(task['confirmed'])
         self.assertTrue(task['open'])
-        self.assertNotEqual(payload['recordedExecution']['id'], before)
+        self.assertNotEqual(payload['recordedExecution']['attempt'], before)
         # The recovered attempt is a different retained directory from the
         # failed first native: same conversation, new invocation.
         self.assertNotEqual(str(self.attempt_directory(payload)),
                             str(self.first))
+        # The receiver ran in the original scratch conversation: its
+        # persistent log binds the actual spawn argv (database, session and
+        # delivered message) to the consumed recovery id.
+        runs = self.conversation_log('worker')
+        deliveries = [run for run in runs
+                      if run.get('mode') == 'delivery'
+                      and run.get('session') == 'worker'
+                      and run.get('message') == recovery[0]]
+        self.assertTrue(deliveries, runs)
+        settled = [run for run in runs
+                   if run.get('mode') == 'settled'
+                   and recovery[0] in run.get('consumed', [])]
+        self.assertTrue(settled, runs)
 
     def test_completion_confirmation_closes_the_recovered_task(self):
         self.cli('resume', 'worker', timeout=RECEIVER_TIMEOUT)
@@ -254,6 +273,55 @@ class ScratchReceiverRecovery(CustodyFixture):
 
     def attempt_directory(self, payload):
         return Path(payload['recordedExecution']['directory'])
+
+
+class ParentDecision(CustodyFixture):
+    """A physical scratch parent behind a recorded receiver endpoint.
+
+    The aide's completion request is delivered to the boss through the
+    boss's own endpoint: the handler reads the complete delivered body,
+    acknowledges it with a decision receipt, and records the decision.
+    Every assertion names a real row, receipt or log fact; the provider
+    App admission path is never entered because both sessions carry real
+    endpoints.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.ensure_no_owner()
+        self.register('boss')
+        self.register('aide', parent='boss')
+        self.install_receiver('aide', 'boss')
+        self.install_parent_receiver('boss')
+        self.cli('message', 'task-9', 'boss', 'aide', 'task', 'aide work')
+
+    def test_completion_request_reaches_a_real_parent_handler(self):
+        done = self.cli('resume', 'aide', timeout=RECEIVER_TIMEOUT)
+        self.assertEqual(done['session'], 'aide')
+        # The aide consumed its owed task through the public surface and
+        # asked the recorded boss for completion.
+        self.assertEqual(self.wait_receipt('task-9', 'aide'), 'handled-by-aide')
+        self.assertEqual(self.cli('input', 'req-aide')['message']['body'],
+                         'work done')
+        runs = self.conversation_log('aide')
+        self.assertTrue(
+            [run for run in runs
+             if run.get('mode') == 'delivery'
+             and run.get('session') == 'aide'
+             and run.get('message') == 'task-9'], runs)
+        # The boss handler read the complete request body, acknowledged
+        # it with a decision receipt, and recorded the decision.
+        boss_done = self.cli('resume', 'boss', timeout=RECEIVER_TIMEOUT)
+        self.assertEqual(boss_done['session'], 'boss')
+        self.assertEqual(self.wait_receipt('req-aide', 'boss'),
+                         'decided-by-boss')
+        decisions = self.parent_decisions('boss')
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0]['message'], 'req-aide')
+        self.assertEqual(decisions[0]['kind'], 'completion-request')
+        self.assertEqual(decisions[0]['body'], 'work done')
+        self.assertEqual(decisions[0]['receipt'], 'decided-by-boss')
+        self.assertEqual(self.cli('inbox', 'boss'), [])
 
 
 class RecoveryMessageGate(CustodyFixture):
@@ -312,6 +380,39 @@ class LiveStreamAttribution(CustodyFixture):
         self.assertTrue(task['open'])
         self.assertFalse(task['confirmed'])
 
+    def test_living_native_that_closes_streams_keeps_drain_unknown(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        _child, directory = self.hold(source=CLOSES_STREAMS_NATIVE)
+        self.wait_spool_text('before close', directory)
+        pid = self.birth_pid(directory)
+        self.wait_native_live(pid)
+        payload = self.envelope()
+        self.assertEqual(payload['nativeGeneration']['state'], 'alive')
+        # The leader closed its own streams while staying alive: no EOF
+        # witness exists, so drain stays unknown instead of inferring
+        # pending from aliveness.
+        self.assertEqual(payload['custody']['drain'], 'unknown')
+        spool = (directory / 'stdout').read_bytes()
+        self.assertIn(b'before close', spool)
+
+    def test_descendant_held_stream_keeps_drain_unknown_after_exit(self):
+        self.ensure_no_owner()
+        self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
+        _child, directory = self.hold(source=DESCENDANT_STREAM_NATIVE)
+        self.wait_settled_status(directory)
+        payload = self.envelope()
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        retained = payload['retainedStatus']
+        self.assertTrue(retained['known'])
+        self.assertEqual(retained['exitCode'], 0)
+        # The leader exited and the keeper persisted its genuine wait,
+        # but a forked descendant still holds the inherited stdout: drain
+        # must not report complete without EOF evidence.
+        self.assertEqual(payload['custody']['drain'], 'unknown')
+        spool = (directory / 'stdout').read_bytes()
+        self.assertIn(b'leader out', spool)
+
     def test_signal_death_keeps_spool_and_task_open(self):
         self.ensure_no_owner()
         self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
@@ -330,25 +431,33 @@ class LiveStreamAttribution(CustodyFixture):
         task = payload['recordedExecution']['taskCompletion']
         self.assertTrue(task['open'])
 
-    def test_explicit_stop_survives_beside_a_living_native(self):
+    def test_explicit_stop_terminates_native_and_retains_owed_input(self):
         self.ensure_no_owner()
         self.cli('message', 'task-1', 'parent', 'worker', 'task', 'do the work')
         child, directory = self.hold()
         self.wait_spool_text('native stdout \u03a9', directory)
-        # A plain stop records the stop with its attempt and directory but
-        # submits no signal (Stop.send_control skips signal 0), so the held
-        # native keeps running untouched while the owed input is retained.
+        # A plain stop records signal 15 and reconciles it through the
+        # keeper: the native dies with a genuine persisted wait receipt
+        # while the holder process itself survives, and the owed input
+        # stays retained under the stop.
+        pid = self.birth_pid(directory)
         stopped = self.cli('stop', 'worker', 'stop-1', 'fixture halt')
         self.assertEqual(stopped['stopId'], 'stop-1')
         self.assertEqual(stopped['attempt'], 'same-attempt')
         self.assertEqual(stopped['stoppedInputs'], 1)
+        self.wait_native_dead(pid)
+        self.wait_settled_status(directory)
         payload = self.envelope()
         self.assertEqual(payload['recordedExecution']['sessionState']['stop']
                          ['id'], 'stop-1')
         self.assertIsNone(child.poll())
-        self.assertEqual(payload['nativeGeneration']['state'], 'alive')
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        retained = payload['retainedStatus']
+        self.assertTrue(retained['known'])
+        self.assertEqual(retained['signal'], 15)
         self.assertEqual([item['id'] for item in self.cli('inbox', 'worker')],
                          ['task-1'])
+        self.assertTrue(payload['recordedExecution']['taskCompletion']['open'])
 
 
 class RecorderShapes(CustodyFixture):
@@ -378,7 +487,13 @@ class RecorderShapes(CustodyFixture):
         directory = self.end_alone_without_keeper()
         self.assertFalse((directory / 'status').exists())
         payload = self.envelope()
-        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        # No owner survives to witness the invocation, so the accepted
+        # generation stays unknown while the sampled kernel facts still
+        # report the ended native beside explicit unavailable links.
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['sampledState'], 'ended')
+        self.assertEqual(payload['retainedStatus']['generationBinding'],
+                         'unavailable')
         retained = payload['retainedStatus']
         self.assertFalse(retained['known'])
         self.assertIsNone(retained.get('exitCode'))
@@ -403,7 +518,8 @@ class RecorderShapes(CustodyFixture):
         self.ensure_no_owner()
         (directory / 'status').unlink()
         payload = self.envelope()
-        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['sampledState'], 'ended')
         self.assertFalse(payload['retainedStatus']['known'])
         self.assertTrue(payload['recordedExecution']['taskCompletion']['open'])
         self.assertEqual(payload['recordedExecution']['phase'], 'running')

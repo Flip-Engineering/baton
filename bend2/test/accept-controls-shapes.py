@@ -19,7 +19,17 @@ import unittest
 from pathlib import Path
 
 from custody_fixture import (ROOT, CustodyFixture, EXIT_ZERO_NATIVE,
-                             RUNAWAY_NATIVE, STUCK_NATIVE)
+                             RUNAWAY_NATIVE)
+
+
+# A native that outlives its keeper by a beat, then exits on its own: the
+# keeper-gone gate needs an ended-but-unreaped native with no terminal
+# record, so an infinite loop (never ended) or an instant exit (settled
+# before the keeper dies) cannot supply the shape.
+EXIT_AFTER_DELAY_NATIVE = ('import sys,time\n'
+                           'time.sleep(10)\n'
+                           'print("late exit",flush=True)\n'
+                           'sys.exit(3)\n')
 
 
 class ControlsShapes(CustodyFixture):
@@ -45,7 +55,11 @@ class ControlsShapes(CustodyFixture):
         self.craft_zombie_dir()
         payload = self.envelope('zombie')
         native = payload['nativeGeneration']
-        self.assertEqual(native['state'], 'ended')
+        # No owner survives to witness the invocation: the accepted
+        # generation stays unknown while the sampled facts still report
+        # the birth-verified zombie ended beside unavailable links.
+        self.assertEqual(native['state'], 'unknown')
+        self.assertEqual(native['sampledState'], 'ended')
         self.assertEqual(native['readiness'], 'exit-event')
         self.assertEqual(native['comparison'], 'matched')
         self.assertEqual(payload['custody']['ownerQuery'], 'absent')
@@ -66,7 +80,8 @@ class ControlsShapes(CustodyFixture):
         payload = self.envelope('zombie')
         self.assertEqual(payload['custody']['ownerQuery'], 'answered')
         self.assertEqual(payload['custody']['job'], 'missing')
-        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['sampledState'], 'ended')
         self.assertFalse(payload['retainedStatus']['known'])
         self.assertTrue(payload['recordedExecution']['taskCompletion']['open'])
 
@@ -91,7 +106,8 @@ class ControlsShapes(CustodyFixture):
         self.wait_native_dead(self.birth_pid(directory))
         self.assertFalse((directory / 'status').exists())
         payload = self.envelope()
-        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['sampledState'], 'ended')
         self.assertFalse(payload['retainedStatus']['known'])
         self.assertEqual(payload['retainedStatus']['outcome'], 'absent')
         task = payload['recordedExecution']['taskCompletion']
@@ -137,22 +153,44 @@ class StuckKeeperRecovery(CustodyFixture):
         self.register('stuck')
         self.cli('message', 'task-1', 'parent', 'stuck', 'task', 'do the work')
 
-    def sacrificial_observer(self):
-        # Adoption retires the selected observer pid, so it must name a
-        # test-owned sleeper, never the test itself: retiring the test
-        # would terminate the suite mid-case.
+    def dead_observer_pid(self):
+        # Probes and adoption take a selected observer pid. Every case
+        # names a verified-dead test sleeper: the gate re-verifies and
+        # retires nothing, so no live process is ever signalled for a
+        # test, and the test itself is never named.
         sleeper = subprocess.Popen(
             [sys.executable, '-c', 'import time;time.sleep(120)'])
-        self.children.append(sleeper)
-        return sleeper
+        pid = sleeper.pid
+        sleeper.terminate()
+        sleeper.wait(timeout=30)
+        return pid
+
+    def wait_pid_zombie(self, pid, timeout=30):
+        # An unreaped zombie still answers kill(pid, 0) but its /proc stat
+        # state is Z. Linux-only: only /proc exposes the state directly,
+        # and only a subreaper keeps the orphan unreaped deterministically.
+        for _ in range(int(timeout / 0.05)):
+            try:
+                with open('/proc/%d/stat' % pid) as handle:
+                    state = handle.read().rsplit(')', 1)[-1].split()
+                if state and state[0] == 'Z':
+                    return
+            except OSError:
+                pass
+            time.sleep(0.05)
+        self.fail('native PID %d never became an unreaped zombie' % pid)
 
     def receive_turn(self, source, name):
         # Launch source as the stuck session's native through direct
         # receive and return the background box, thread and retained
         # directory once the birth record exists. The CLI blocks for the
         # whole turn, so callers join the thread when the turn should end.
+        # The keeper spawns the path directly, so it carries a real
+        # interpreter line and executable bit: without them the turn can
+        # never reach its birth barrier.
         path = self.root / ('stuck-%s.py' % name)
-        path.write_text(source)
+        path.write_text('#!/usr/bin/env python3\n' + source)
+        path.chmod(0o755)
         log = self.root / ('stuck-%s.log' % name)
         box, thread = self.run_cli_async(
             'receive', 'stuck', str(path), 'fixture-model', 'high',
@@ -191,11 +229,10 @@ class StuckKeeperRecovery(CustodyFixture):
     def test_recover_stuck_refuses_a_running_native(self):
         box, thread, directory = self.receive_turn(RUNAWAY_NATIVE, 'runaway')
         try:
-            sleeper = self.sacrificial_observer()
             refused = self.cli_raw('recover-stuck', 'stuck',
-                                   str(sleeper.pid))
+                                   str(self.dead_observer_pid()))
             self.assertNotEqual(refused.returncode, 0)
-            self.assertIn('still running', refused.stderr)
+            self.assertIn('still runs', refused.stderr)
             self.assertFalse((directory / 'status').exists())
             self.assertFalse((directory / 'unknown-ending').exists())
         finally:
@@ -210,39 +247,42 @@ class StuckKeeperRecovery(CustodyFixture):
         self.assertNotIn('error', box, str(box.get('error')))
         self.assertEqual(box['done'].returncode, 0, box['done'].stderr)
         self.wait_settled_status(directory)
-        sleeper = self.sacrificial_observer()
-        refused = self.cli_raw('recover-stuck', 'stuck', str(sleeper.pid))
+        refused = self.cli_raw('recover-stuck', 'stuck',
+                               str(self.dead_observer_pid()))
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('recover-observer', refused.stderr)
         self.assertFalse((directory / 'unknown-ending').exists())
 
     def test_recover_stuck_refuses_without_a_retained_attempt(self):
-        sleeper = self.sacrificial_observer()
-        refused = self.cli_raw('recover-stuck', 'stuck', str(sleeper.pid))
+        refused = self.cli_raw('recover-stuck', 'stuck',
+                               str(self.dead_observer_pid()))
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('no unfinished retained receive attempt', refused.stderr)
 
     def test_keeper_gone_adopts_with_unknown_ending(self):
-        # Genuine Controls shape: the keeper dies mid-turn, the native is
-        # left as an unreaped zombie child of the subreaper test, and no
-        # terminal record exists. recover-stuck adopts it, records the
-        # unknown ending, and keeps the owed input. Linux-only: only a
-        # subreaper keeps the orphan unreaped deterministically.
+        # Genuine Controls shape: the keeper dies mid-turn, the native
+        # exits on its own afterwards and stays an unreaped zombie child
+        # of the subreaper test, and no terminal record exists.
+        # recover-stuck adopts it, records the unknown ending, and keeps
+        # the owed input. Linux-only: only a subreaper keeps the orphan
+        # unreaped deterministically, and zombie state reads /proc.
         self.subreaper()
-        box, thread, directory = self.receive_turn(STUCK_NATIVE, 'stuck')
+        box, thread, directory = self.receive_turn(EXIT_AFTER_DELAY_NATIVE,
+                                                   'stuck')
         keeper = self.wait_owner()
         os.kill(keeper, signal.SIGKILL)
         self.wait_socket_closed()
         thread.join(timeout=120)
         native = self.birth_pid(directory)
-        self.wait_pid_dead(native)
+        self.wait_pid_zombie(native)
         self.assertFalse((directory / 'status').exists())
         self.assertFalse((directory / 'result').exists())
         self.addCleanup(self.reap_pid, native)
         before = [item['id'] for item in self.cli('inbox', 'stuck')]
         self.assertEqual(before, ['task-1'])
-        sleeper = self.sacrificial_observer()
-        done = self.cli_raw('recover-stuck', 'stuck', str(sleeper.pid),
+        # The observer names the dead keeper itself: verified gone, so the
+        # gate adopts without retiring any live process.
+        done = self.cli_raw('recover-stuck', 'stuck', str(keeper),
                             timeout=180)
         self.assertEqual(done.returncode, 0, done.stderr)
         # The stuck attempt keeps its unknown ending explicitly: the
@@ -261,6 +301,14 @@ class StuckKeeperRecovery(CustodyFixture):
         self.assertEqual(task['assignmentId'], 'task-1')
         self.assertTrue(task['open'])
         self.assertFalse(task['confirmed'])
+        # Passive observation now consumes the marker: no serving owner
+        # exists, so acceptance stays withheld, but the unknown ending is
+        # explicit evidence instead of mere absence.
+        adopted = self.envelope('stuck')
+        self.assertEqual(adopted['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(adopted['nativeGeneration']['sampledState'], 'ended')
+        self.assertFalse(adopted['retainedStatus']['known'])
+        self.assertEqual(adopted['retainedStatus']['outcome'], 'unknown-ending')
 
 
 if __name__ == '__main__':

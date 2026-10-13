@@ -422,7 +422,7 @@ static void br_manifest_free(BrManifest *manifest) {
 static int br_manifest_read(const char *directory,BrManifest *manifest) {
   char *path=br_path(directory,"manifest");
   if(!path) return ENOMEM;
-  int fd=open(path,O_RDONLY|O_CLOEXEC);free(path);
+  int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK);free(path);
   if(fd<0) return errno;
   int error=br_read_all(fd,manifest->header.magic,8);
   int count=0;
@@ -461,8 +461,10 @@ static int br_manifest_read(const char *directory,BrManifest *manifest) {
   return error;
 }
 static int br_read_file(const char *directory,const char *name,void *bytes,size_t length) {
+  /* O_NONBLOCK keeps a substituted FIFO from hanging the open; the sized
+     read below still refuses short or unreadable content. */
   char *path=br_path(directory,name);
-  int fd=path?open(path,O_RDONLY|O_CLOEXEC):-1;
+  int fd=path?open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK):-1;
   free(path);if(fd<0)return errno;
   int error=br_read_all(fd,bytes,length);struct stat info;
   if(!error && (fstat(fd,&info) || info.st_size!=(off_t)length))error=EINVAL;
@@ -1050,7 +1052,12 @@ static void br_disconnected(BrKeeper *keeper) {
   if(!keeper->finishing && keeper->native_pid) br_recover(keeper);
 }
 static int br_native_exited(BrKeeper *keeper) {
-  if(!keeper->ready || !keeper->native_waiting || !keeper->native_pid)return 0;
+  if(!keeper->ready || !keeper->native_pid)return 0;
+  /* One recorded child wait serves both producers: a manual reap already
+     retained the genuine status in keeper memory, so a queued normal exit
+     event for the same child reconciles instead of waiting twice. */
+  if(keeper->exited)return 0;
+  if(!keeper->native_waiting)return 0;
   pid_t reaped;int status;
   do {reaped=waitpid(keeper->native_pid,&status,0);}while(reaped<0 && errno==EINTR);
   if(reaped<0)return errno;
@@ -2055,15 +2062,21 @@ typedef struct {
   int32_t birth_pid;
   uint32_t birth_set;
   uint64_t birth_first,birth_second;
+  /* Provenance of the witness: 0 when the keeper recorded the birth of the
+     child it spawned itself, 1 when a monitor-only keeper echoes the
+     retained birth it kernel-checked at adoption. */
+  uint32_t birth_monitor;
 } BrOwnerBirthState;
 static void br_owner_birth_state(BrOwner *owner,BrKeeper *keeper,BrOwnerBirthState *state) {
   br_owner_state(owner,keeper,&state->base);
   state->birth_pid=0;state->birth_set=0;state->birth_first=0;state->birth_second=0;
+  state->birth_monitor=0;
   if(keeper && keeper->birth_set) {
     state->birth_pid=keeper->birth.pid;
     state->birth_set=1;
     state->birth_first=keeper->birth.first;
     state->birth_second=keeper->birth.second;
+    state->birth_monitor=keeper->monitor_only?1:0;
   }
 }
 /* The committed-change cursor is durable across owner incarnations, so a
@@ -2272,22 +2285,28 @@ static int br_owner_command(BrOwner *owner,BrOwnerControl *control,BrInstanceFra
     int status=0;
     pid_t reaped=-1;
     if(!error && held->native_pid<=0)error=held->exited?0:ENODATA;
-    if(!error) {
+    /* A previous reap that already retained the genuine wait in keeper
+       memory retries persistence instead of waiting again: the child is
+       gone and waitpid cannot produce its receipt twice. */
+    if(!error && !held->exited) {
       do {reaped=waitpid(held->native_pid,&status,WNOHANG);}while(reaped<0 && errno==EINTR);
       if(reaped<0) {
         if(errno==ECHILD)error=held->exited?0:ENODATA;
         else error=errno;
       }
     }
-    if(!error && reaped==0)error=EBUSY;
-    if(!error && reaped>0) {
-      char text[64];int n=snprintf(text,sizeof(text),"%d\n",status);
+    if(!error && !held->exited && reaped==0)error=EBUSY;
+    if(!error) {
+      if(!held->exited) {
+        /* The genuine wait is retained in keeper memory before any fallible
+           persistence: a status-write failure (for example ENOSPC) must not
+           discard the reaped numeric receipt, and retry reuses it. */
+        held->status=status;held->exited=1;held->native_waiting=0;
+      }
+      char text[64];int n=snprintf(text,sizeof(text),"%d\n",held->status);
       error=br_file(held->directory,"status",text,(size_t)n,1);
       if(error==EEXIST)error=EBUSY;
-      if(!error) {
-        held->status=status;held->exited=1;held->native_waiting=0;
-        error=br_send(held,(BrFrame){.op=BR_EXIT,.value=status},NULL);
-      }
+      if(!error)error=br_send(held,(BrFrame){.op=BR_EXIT,.value=held->status},NULL);
     }
     if(error)return br_owner_reply(control,(BrInstanceFrame){.op=BI_REPLY,.owner=owner->token,
       .epoch=owner->epoch,.error=error},NULL);
@@ -4980,15 +4999,19 @@ static int baton_observer_completed(BatonSessionLock *call) {
 static int baton_observer_retire(BatonSessionLock *call) {
   int ended=0,life=br_process_lifetime((pid_t)call->observer,&ended);
   if(life<0 && !ended)return errno;
+  /* A supplied observer that no longer exists needs no retirement: adoption
+     proceeds without signalling an arbitrary pid. A running supplied pid is
+     retired only under the operator's explicit selection of this recovery. */
+  if(life<0)return 0;
   int error=0;
   if(kill((pid_t)call->observer,SIGTERM) && errno!=ESRCH)error=errno;
   if(!error && kill((pid_t)call->observer,SIGCONT) && errno!=ESRCH)error=errno;
-  if(!error && life>=0) {
+  if(!error) {
     struct pollfd observed={life,POLLIN,0};
     int ready;do {ready=poll(&observed,1,-1);}while(ready<0 && errno==EINTR);
     if(ready<0)error=errno;
   }
-  if(life>=0)close(life);
+  close(life);
   return error;
 }
 
@@ -5026,7 +5049,11 @@ static int br_owner_reap_stuck(const char *database,const char *directory,const 
   error=br_read_all(socket,state,sizeof(*state));
   close(socket);
   if(error)return error;
+  /* The state payload must belong to this reply frame: owner, epoch,
+     attempt and job generation cross-check against the frame that carried
+     them, so a mismatched generation refuses instead of adopting. */
   if(state->owner!=record.token || state->epoch!=record.epoch || !state->attempt ||
+     state->generation!=reply->generation ||
      state->observing>1 || state->status_known>1)return ESTALE;
   return 0;
 }
@@ -5080,7 +5107,10 @@ static int baton_observer_stuck(BatonSessionLock *call) {
         }
         call->keeper=2;return 0;
       }
-      if(error==ENOENT || error==ECONNREFUSED) {
+      /* EAGAIN means the owner vanished mid-reap: re-probe rather than
+         trusting the stale verdict, exactly like a refused reap
+         connection. A keeper that still serves keeps the attempt. */
+      if(error==ENOENT || error==ECONNREFUSED || error==EAGAIN) {
         int retry=socket(AF_UNIX,SOCK_STREAM,0);
         if(retry<0)return errno;
         if(!connect(retry,(struct sockaddr *)&address,sizeof(address))) {
@@ -5129,13 +5159,18 @@ static int baton_observer_stuck(BatonSessionLock *call) {
   int ready;do {ready=poll(&watched,1,0);}while(ready<0 && errno==EINTR);
   if(ready<0) {int held=errno;close(life);return held;}
   close(life);
-  if(!ready || !(watched.revents&(POLLIN|POLLERR|POLLHUP))) {
+  /* Only a readable exit event proves the end: a bare error poll is a
+     failed probe, not a native exit witness, and an unreadable watch
+     keeps the attempt retained rather than adopting a running native. */
+  if(!ready || !(watched.revents&POLLIN)) {
+    if(ready && (watched.revents&(POLLERR|POLLNVAL)))return EIO;
     call->detail="The native is still running; recovery must wait for its end.";
     return EBUSY;
   }
   return 0;
 }
 
+static int baton_observer_adopt(BatonSessionLock *call);
 static int baton_observer_recover(BatonSessionLock *call) {
   int error=baton_observer_completed(call);
   if(error)return error;
@@ -5148,12 +5183,48 @@ static int baton_observer_recover(BatonSessionLock *call) {
    retained birth persisted a genuine terminal record, so that shape adopts
    through normal observer recovery, which requires the record, and writes
    no unknown-ending marker. */
+/* A pre-existing unknown-ending marker must be a regular file carrying
+   exactly the unknown bytes this gate writes. A directory, symlink, FIFO
+   or foreign payload refuses instead of adopting behind another handoff. */
+static int br_marker_check(const char *directory) {
+  char *path=br_path(directory,"unknown-ending");
+  if(!path)return ENOMEM;
+  int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+  int error=fd<0?errno:0;
+  struct stat info;
+  if(!error && fstat(fd,&info))error=errno;
+  if(!error && (!S_ISREG(info.st_mode) || info.st_size!=8))error=EINVAL;
+  char text[8];
+  if(!error)error=br_read_all(fd,text,sizeof(text));
+  if(!error && memcmp(text,"unknown\n",8))error=EINVAL;
+  if(fd>=0)close(fd);
+  free(path);
+  return error;
+}
 static int baton_observer_stuck_recover(BatonSessionLock *call) {
   int error=baton_observer_stuck(call);
   if(error)return error;
   if(call->keeper==2)return baton_observer_recover(call);
-  if((error=br_file(call->directory,"unknown-ending","unknown\n",8,1)) &&
-     error!=EEXIST)return error;
+  /* Exclusive session custody is acquired before the marker write and the
+     adoption; the earlier probes ran without holding it. Admission (with
+     the current held guard), birth and terminal absence are rechecked at
+     handoff under the held lock, so a change between probe and adoption
+     refuses instead of adopting stale verdicts. Attempts whose admission
+     states no session guard cannot bind this handoff and stay retained. */
+  int held;do {held=flock(call->handle,LOCK_EX);}while(held<0 && errno==EINTR);
+  if(held<0)return errno;
+  if((error=br_admission_verify(call->directory,call->database,call->handle)))return error;
+  BrBirth saved,current;
+  if((error=br_read_file(call->directory,"native.birth",&saved,sizeof(saved))))return error;
+  if((error=br_birth(saved.pid,&current)))return error==ESRCH?ENODATA:error;
+  if(!br_same_birth(saved,current))return ESTALE;
+  if(br_exists(call->directory,"status") || br_exists(call->directory,"result")) {
+    call->detail="A retained terminal record appeared during recovery; use recover-observer.";
+    return EBUSY;
+  }
+  error=br_file(call->directory,"unknown-ending","unknown\n",8,1);
+  if(error==EEXIST)error=br_marker_check(call->directory);
+  if(error)return error;
   return baton_observer_adopt(call);
 }
 
@@ -5161,9 +5232,7 @@ static int baton_observer_adopt(BatonSessionLock *call) {
   call->attempt.database=call->database;
   call->attempt.directory=call->directory;
   call->attempt.lock=(u32)call->handle;
-  call->attempt.database=call->database;
-  call->attempt.directory=call->directory;
-  call->attempt.lock=(u32)call->handle;
+  int error=0;
   if(call->keeper) {
     error=br_instance_attach_observer(&call->attempt,call->observer);
     if(error==EBUSY) {

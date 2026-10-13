@@ -165,7 +165,12 @@ def Instance.admit(database: String, directory: String, argv: String, cwd: Strin
 # selection captures admitted session identities in the same snapshot
 # transaction before any physical probe; the projection validates them
 # through baton_session_check. Ordinary reads pass an empty session
-# selection. Each host stage produces typed JSON facts; lifecycle evidence
-# never passes through text parsing.
-def Instance.observe(database: String, selection: String, sessions: String, projection: String) -> IO(Result<&1,&1,U32 & String,String>):
+# selection. The legacy session selection carries the same predicate
+# without the incarnation witness for databases created before it; the
+# host uses it only when the witness table is absent. The recheck pair
+# recomputes exactly the captured column list for one session at final
+# validation; both selection builders share one column list so capture
+# and recheck stay byte-identical. Each host stage produces typed JSON
+# facts; lifecycle evidence never passes through text parsing.
+def Instance.observe(database: String, selection: String, sessions: String, legacy_sessions: String, recheck: String, legacy_recheck: String, projection: String) -> IO(Result<&1,&1,U32 & String,String>):
   import "./process-spawn.c"

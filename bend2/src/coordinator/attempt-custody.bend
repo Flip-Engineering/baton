@@ -37,19 +37,23 @@ def scope(command: C.Command) -> String:
     case other: "0"
 
 # Ordinary reads carry no reader/subject admission: the session capture is
-# empty and the projection never invokes the session check.
+# empty and the projection never invokes the session check. The column
+# shape still matches the admitted capture so the host column check holds.
 def no_session_capture() -> String:
-  "SELECT 0 AS rowid,'' AS id,NULL AS parent,'' AS harness,'' AS model,'' AS effort,'' AS native WHERE 0;"
+  "SELECT 0 AS rowid,'' AS id,NULL AS parent,'' AS harness,'' AS model,'' AS effort,'' AS native,'' AS endpoint,'' AS workspace,'' AS branch,'' AS base,'{}' AS task,'[]' AS messages,NULL AS incarnation WHERE 0;"
+
+def no_session_capture_legacy() -> String:
+  "SELECT 0 AS rowid,'' AS id,NULL AS parent,'' AS harness,'' AS model,'' AS effort,'' AS native,'' AS endpoint,'' AS workspace,'' AS branch,'' AS base,'{}' AS task,'[]' AS messages WHERE 0;"
 
 def read_command(+db: String, +command: C.Command) -> IO(String):
   match command:
     case C.AttemptCustody{session}: IO.try(String,read(db,session))
-    case C.Session{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.Session{id})),no_session_capture(),C.sql_observed(command,"")))
-    case C.PlayerRead{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.PlayerRead{id})),no_session_capture(),C.sql_observed(command,"")))
-    case other: IO.try(String,Host.Instance.observe(db,selection_meta(scope(other)),no_session_capture(),C.sql_observed(other,"")))
+    case C.Session{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.Session{id})),no_session_capture(),no_session_capture_legacy(),session_recheck(),session_recheck_legacy(),C.sql_observed(command,"")))
+    case C.PlayerRead{id}: IO.try(String,Host.Instance.observe(db,selection(scope(C.PlayerRead{id})),no_session_capture(),no_session_capture_legacy(),session_recheck(),session_recheck_legacy(),C.sql_observed(command,"")))
+    case other: IO.try(String,Host.Instance.observe(db,selection_meta(scope(other)),no_session_capture(),no_session_capture_legacy(),session_recheck(),session_recheck_legacy(),C.sql_observed(other,"")))
 
 def read(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,String>):
-  Host.Instance.observe(db,selection("s.id=" ++ C.q(session)),no_session_capture(),"SELECT baton_observation(s.id,e.id) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ";")
+  Host.Instance.observe(db,selection("s.id=" ++ C.q(session)),no_session_capture(),no_session_capture_legacy(),session_recheck(),session_recheck_legacy(),"SELECT baton_observation(s.id,e.id) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ";")
 
 # The selected scoped view admits the reader for the subject on the same
 # read-only connection the physical producer uses. The reader is a
@@ -87,14 +91,49 @@ def scope_ids_sql(+reader: String, +subject: String) -> String:
 def view_selection(+reader: String, +subject: String, +actor: String, detail: Bool) -> String:
   scope_disclosed_cte(subject,actor) ++ " " ++ selection_where(scope_admission(reader,subject) ++ " AND s.id IN (SELECT id FROM disclosed) AND " ++ scope_membership(actor),detail)
 
-# The admitted session capture runs in the snapshot transaction: every
-# disclosed session plus the reader, with the rowid incarnation witness and
-# route identity. Task, message and other activity facts stay
-# live-rendered; only identity is fenced, so normal concurrent activity
-# never fails the read while deletion, recreation, reparenting or route
-# changes refuse the whole command.
+# The admitted session capture runs in the single observation transaction:
+# every admitted session (the disclosed set plus the ancestors scope
+# authority derives from) plus the reader, with the complete per-player
+# facts the projection discloses: route identity, workspace placement,
+# canonical taskCompletion, and input message metadata without bodies.
+# Bodies stay projection-read; the single read snapshot makes them
+# byte-identical to capture time, while the captured body lengths detect
+# any replacement. The incarnation witness is minted by the
+# session_incarnation trigger (with a schema backfill for pre-witness
+# sessions) and survives deletion as a tombstone, so a deleted and
+# recreated witnessed session never compares equal; a session with no
+# witness row predates both and falls back to the weaker rowid-plus-tuple
+# comparison. Sessions without executions are captured the same way.
+# Capture, probes and projection share one read snapshot under the held
+# transaction, so no probe or body the projection discloses postdates the
+# capture; deletion, recreation, reparenting, route, task or input changes
+# refuse the whole command at the final check.
+def session_capture_where(+reader: String) -> String:
+  "s.id IN (SELECT id FROM admitted) OR s.id=" ++ C.q(reader)
+
+def session_capture_messages() -> String:
+  "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('seq',m.seq,'id',m.id,'sender',m.sender,'kind',m.kind,'receipt',m.receipt,'bodyBytes',length(CAST(m.body AS BLOB)),'pending',CASE WHEN m.receipt IS NULL AND NOT (" ++ C.stopped_session_sql("s.id") ++ " AND " ++ C.execution_input_sql("m.kind") ++ ") THEN 1 ELSE 0 END) AS item FROM messages m WHERE m.recipient=s.id ORDER BY m.seq))"
+
+def session_capture_columns() -> String:
+  "s.rowid,s.id,s.parent,s.harness,s.model,s.effort,s.native,s.endpoint,s.workspace,s.branch,s.base," ++ C.task_state_sql("s.id") ++ "," ++ session_capture_messages() ++ ",i.incarnation"
+
+def session_capture_columns_legacy() -> String:
+  "s.rowid,s.id,s.parent,s.harness,s.model,s.effort,s.native,s.endpoint,s.workspace,s.branch,s.base," ++ C.task_state_sql("s.id") ++ "," ++ session_capture_messages()
+
 def session_capture(+reader: String, +subject: String, +actor: String) -> String:
-  scope_disclosed_cte(subject,actor) ++ " SELECT s.rowid,s.id,s.parent,s.harness,s.model,s.effort,s.native FROM sessions s WHERE (" ++ scope_admission(reader,subject) ++ " AND s.id IN (SELECT id FROM disclosed)) OR s.id=" ++ C.q(reader) ++ ";"
+  scope_disclosed_cte(subject,actor) ++ " SELECT " ++ session_capture_columns() ++ " FROM sessions s LEFT JOIN session_incarnations i ON i.session=s.id WHERE " ++ session_capture_where(reader) ++ ";"
+
+def session_capture_legacy(+reader: String, +subject: String, +actor: String) -> String:
+  scope_disclosed_cte(subject,actor) ++ " SELECT " ++ session_capture_columns_legacy() ++ " FROM sessions s WHERE " ++ session_capture_where(reader) ++ ";"
+
+# The final session recheck recomputes exactly the captured column list for
+# one session; the host binds the session id as parameter 1. Sharing the
+# column builders with the capture keeps the two byte-identical.
+def session_recheck() -> String:
+  "SELECT " ++ session_capture_columns() ++ " FROM sessions s LEFT JOIN session_incarnations i ON i.session=s.id WHERE s.id=?1;"
+
+def session_recheck_legacy() -> String:
+  "SELECT " ++ session_capture_columns_legacy() ++ " FROM sessions s WHERE s.id=?1;"
 
 def view_message_item(detail: Bool) -> String:
   "json_object('id',m.id,'sender',m.sender,'recipient',m.recipient,'kind',m.kind,'receipt',m.receipt,'pending',json(CASE WHEN m.receipt IS NULL AND NOT (" ++ C.stopped_session_sql("s.id") ++ " AND " ++ C.execution_input_sql("m.kind") ++ ") THEN 'true' ELSE 'false' END)" ++ Bool.pick(String,detail,",'body',m.body","") ++ ")"
@@ -109,7 +148,7 @@ def view_object(+reader: String, +subject: String, detail: Bool) -> String:
   "json_object('schema','baton.attempt-observation-view.v1','reader'," ++ C.q(reader) ++ ",'subject'," ++ C.q(subject) ++ ",'mode'," ++ C.q(Bool.pick(String,detail,"detail","collection")) ++ ",'players',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ view_player_item(detail) ++ " AS item FROM sessions s WHERE s.id IN (SELECT id FROM disclosed) ORDER BY s.id)))"
 
 def sessions_stable(+reader: String) -> String:
-  "(SELECT count(*) FROM (SELECT id FROM disclosed WHERE baton_session_check(id)!=1))=0 AND baton_session_check(" ++ C.q(reader) ++ ")=1"
+  "(SELECT count(*) FROM (SELECT id FROM admitted WHERE baton_session_check(id)!=1))=0 AND baton_session_check(" ++ C.q(reader) ++ ")=1"
 
 def view_projection(+reader: String, +subject: String, +actor: String, detail: Bool, ids_json: String) -> String:
   scope_disclosed_cte(subject,actor) ++ " SELECT CASE WHEN NOT(" ++ scope_admission(reader,subject) ++ " AND " ++ scope_membership(actor) ++ " AND " ++ scope_set_equal(ids_json) ++ " AND " ++ sessions_stable(reader) ++ ") THEN scope_admission_denied() ELSE " ++ view_object(reader,subject,detail) ++ " END;"
@@ -119,4 +158,4 @@ def read_view(+db: String, +reader: String, +subject: String, +actor: String) ->
     detail : Bool <- IO.pure(Bool,Bool.not(String.is_empty(actor)))
     ids : String <- IO.try(String,DB.Sql.read(db,Bool.pick(String,detail,"SELECT json_array(" ++ C.q(actor) ++ ");",scope_ids_sql(reader,subject))))
     +kept = Tx.trim_nl(ids)
-    Host.Instance.observe(db,view_selection(reader,subject,actor,detail),session_capture(reader,subject,actor),view_projection(reader,subject,actor,detail,kept))
+    Host.Instance.observe(db,view_selection(reader,subject,actor,detail),session_capture(reader,subject,actor),session_capture_legacy(reader,subject,actor),session_recheck(),session_recheck_legacy(),view_projection(reader,subject,actor,detail,kept))

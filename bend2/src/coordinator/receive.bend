@@ -874,11 +874,20 @@ def recover_observer(+db: String, +session: String, observer: String) -> IO(Resu
     canonical : String <- IO.try(String,Lock.SessionLock.canonical(db))
     recover_observer_pid(canonical,session,U32.read(observer))
 
+# A stuck recovery names its exact invocation before the host acts: the
+# recorded database spelling, session, execution id, directory, receiver
+# route and native must all match the current rows, and the session must
+# not be stopped. The host re-verifies admission, birth and terminal
+# absence under the exclusive session lock at handoff; the id and cursor
+# reconcile again downstream before any input is consumed.
 def recover_stuck_arguments(+db: String, +session: String, +directory: String, observer: U32, args: List<&2,String>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match args:
     case executable <> flag <> saved_db <> saved_session <> id <> cursor <> +cmd <> model <> effort <> cwd <> +log <> harness <> saved_directory <> native <> Nil{}:
       do IO<Result<&1,&1,U32 & String,Unit>>:
-        valid : Unit <- Stop.error_result("Recorded native recovery arguments differ from the current session; retain the attempt and inspect its manifest.",Bool.and(String.eq(flag,"--recover-receive"),Bool.and(String.eq(session,saved_session),String.eq(directory,saved_directory))))
+        current_id : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT id FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='retained'),'');"))
+        current_route : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN (SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(harness) ++ " AND (SELECT model FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(model) ++ " AND (SELECT effort FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(effort) ++ " AND (SELECT native FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(native) ++ " THEN '1' ELSE '0' END;"))
+        live : Bool <- Stop.stopped(db,session)
+        valid : Unit <- Stop.error_result("Recorded native recovery arguments differ from the current session; retain the attempt and inspect its manifest.",Bool.and(String.eq(flag,"--recover-receive"),Bool.and(String.eq(session,saved_session),Bool.and(String.eq(directory,saved_directory),Bool.and(String.eq(saved_db,db),Bool.and(String.eq(Tx.trim_nl(current_id),id),Bool.and(String.eq(Tx.trim_nl(current_route),"1"),Bool.not(live))))))))
         acquired : U32 & U32 <- IO.try(U32 & U32,Lock.SessionLock.recover_stuck(db,session,directory,observer))
         recover_observer_acquired(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,acquired)
     case other: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(2,"Recorded native recovery arguments are invalid; retain the attempt and inspect its manifest.")})

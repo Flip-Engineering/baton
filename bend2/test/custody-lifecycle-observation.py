@@ -9,12 +9,13 @@ binding, artifact and substitution semantics are deterministic. Every
 case asserts the recorded execution row stays unchanged.
 
 Unreaped zombies are covered with fixture-owned zombies whose kernel
-birth stamps come from /proc (Linux only): the observer must report the
-validated retained generation ended, never process-table existence as
-live work. The keeper-reaped path is covered separately through real
-holds. PID reuse is covered by swapping two live births and by a live
-process with substituted stamps: each observation must report its saved
-generation ended.
+birth stamps come from /proc (Linux only): the sampled facts must report
+the validated retained generation ended, never process-table existence as
+live work, while the accepted generation stays unknown without an
+owner-held invocation witness. The keeper-reaped path is covered
+separately through real holds. PID reuse is covered by swapping two live
+births and by a live process with substituted stamps: each observation
+must sample its saved generation ended and withhold acceptance.
 """
 
 import hashlib
@@ -182,7 +183,8 @@ class LiveNative(CustodyFixture):
         try:
             birth.write_bytes(reused)
             state = self.envelope()['nativeGeneration']
-            self.assertEqual(state['state'], 'ended')
+            self.assertEqual(state['state'], 'unknown')
+            self.assertEqual(state['sampledState'], 'ended')
             self.assertEqual(state['readiness'], 'saved-generation-ended')
             self.assertEqual(state['comparison'], 'mismatched')
         finally:
@@ -289,9 +291,12 @@ class OwnerMatrix(CustodyFixture):
         self.assertNotEqual(custody['ownerToken'], old_token)
         self.assertIsNone(custody['jobAttempt'])
         # The orphaned native sees EOF on its keeper-held stdin and exits with
-        # no keeper left to record a receipt: ended, but status stays absent
-        # rather than becoming a fabricated exit.
-        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        # no keeper left to record a receipt: the new owner answers but has
+        # no job for this directory, so no invocation witness exists. The
+        # sampled facts still report the ended native while acceptance and
+        # status stay withheld rather than becoming a fabricated exit.
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['sampledState'], 'ended')
         self.assertFalse(payload['retainedStatus']['known'])
         self.assertEqual(payload['retainedStatus']['outcome'], 'absent')
         second = self.envelope('worker2')
@@ -413,14 +418,18 @@ class CraftedAuthority(CustodyFixture):
         super().setUp()
         self.ensure_no_owner()
 
-    def test_live_sleeper_with_latched_lifecycle_is_alive(self):
+    def test_live_sleeper_with_latched_lifecycle_is_sampled_alive(self):
         self.register('craft1')
         _child, pid, first, second = self.sleeper_native()
         directory = self.craft_retained_dir('craft1', pid, first, second,
                                             name='craft-alive')
         self.row(session='craft1', attempt='craft-attempt', directory=directory)
         payload = self.envelope('craft1')
-        self.assertEqual(payload['nativeGeneration']['state'], 'alive')
+        # No keeper serves this crafted directory, so no invocation
+        # witness exists: the accepted generation stays unknown while the
+        # sampled kernel facts still report the live generation.
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['sampledState'], 'alive')
         self.assertTrue(payload['binding']['admission']['checksum'].isdigit())
 
     def test_cancelled_lifecycle_withholds_acceptance(self):
@@ -434,8 +443,10 @@ class CraftedAuthority(CustodyFixture):
             'craft2', pid, first, second, name='craft-cancelled', latched=0,
             cancelled=1)
         self.row(session='craft2', attempt='craft-attempt', directory=cancelled)
+        self.assertEqual(self.envelope('craft1')['nativeGeneration']
+                         ['sampledState'], 'alive')
         self.assertEqual(self.envelope('craft1')['nativeGeneration']['state'],
-                         'alive')
+                         'unknown')
         payload = self.envelope('craft2')
         self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
         self.assertNotIn('lifecycle', self.error_stages(payload))
@@ -468,7 +479,8 @@ class CraftedAuthority(CustodyFixture):
         self.row(session='craft1', attempt='craft-attempt', directory=directory)
         payload = self.envelope('craft1')
         native = payload['nativeGeneration']
-        self.assertEqual(native['state'], 'ended')
+        self.assertEqual(native['state'], 'unknown')
+        self.assertEqual(native['sampledState'], 'ended')
         self.assertEqual(native['comparison'], 'mismatched')
         self.assertEqual(native['readiness'], 'saved-generation-ended')
         self.assertFalse(payload['retainedStatus']['known'])
@@ -490,7 +502,8 @@ class CraftedAuthority(CustodyFixture):
         self.assertFalse(retained['known'])
         self.assertEqual(retained['outcome'], 'unqualified')
         self.assertEqual(retained['fileBytesHex'], '300a')
-        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
+        self.assertEqual(payload['nativeGeneration']['state'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['sampledState'], 'ended')
 
     def test_rp2_regular_artifact_binds_but_symlink_is_refused(self):
         self.register('craft1')
@@ -501,8 +514,10 @@ class CraftedAuthority(CustodyFixture):
             'craft1', pid, first, second, name='craft-rp2',
             manifest_kind='rp2', artifact=(b'artifact.bin', digest))
         self.row(session='craft1', attempt='craft-attempt', directory=regular)
+        self.assertEqual(self.envelope('craft1')['nativeGeneration']
+                         ['sampledState'], 'alive')
         self.assertEqual(self.envelope('craft1')['nativeGeneration']['state'],
-                         'alive')
+                         'unknown')
         linked = self.craft_retained_dir(
             'craft2', pid, first, second, name='craft-symlink',
             manifest_kind='rp2', artifact=(b'artifact.bin', digest))

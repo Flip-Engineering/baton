@@ -205,7 +205,12 @@ class SameConversationPreservation(CustodyFixture):
 
     def test_message_ack_round_trip_after_passive_reads(self):
         self.read_everywhere()
-        self.cli('message', 'task-2', 'parent', 'worker', 'task', 'more work')
+        # New execution input to the stopped worker is refused instead of
+        # queued: the stop disposition owns the session until lifted.
+        refused = self.cli_raw('message', 'task-2', 'parent', 'worker',
+                               'task', 'more work')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('session-stopped', refused.stdout + refused.stderr)
         self.cli('ack', 'task-1', 'worker', 'handled')
         with self.connect() as db:
             first = db.execute("SELECT receipt FROM messages WHERE id='task-1'").fetchone()[0]
@@ -213,7 +218,7 @@ class SameConversationPreservation(CustodyFixture):
                                  'recipient=? AND receipt IS NULL',
                                  ('worker',)).fetchone()[0]
         self.assertEqual(first, 'handled')
-        self.assertEqual(pending, 1)
+        self.assertEqual(pending, 0)
         self.read_everywhere()
         with self.connect() as db:
             kept = db.execute("SELECT receipt FROM messages WHERE id='task-1'").fetchone()[0]

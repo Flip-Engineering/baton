@@ -143,7 +143,10 @@ or `unavailable`; unavailable values are null.
 - `custody`: `ownerQuery` (`answered`, `absent`, `malformed`, `failed`),
   `job` (`registered`, `missing`, `unknown`; an answering owner with no
   registered job stays answered plus missing), owner and job incarnation
-  identities, `keeperLiveness` (answering registered custody, else unknown),
+  identities, `ownerBirthSource` (`spawn` when the answering keeper
+  recorded the birth at spawn, `monitor` when it re-read the birth from
+  retained files on recovery, null when the owner sent no birth witness),
+  `keeperLiveness` (answering registered custody, else unknown),
   `controlFile`, `observer`, `observerReadiness`, `release` (the witnessed
   owner-release fact: `complete`, `pending`, `unknown`), `drain` with
   `drainSource` (always `unknown` with a null source: no retained witness
@@ -205,6 +208,15 @@ only the envelope is tuple-keyed.
   path is covered by a deterministic subreaper test (Linux-only):
   killing the keeper mid-turn leaves the native as the test's unreaped
   zombie, and recover-stuck adopts it with the unknown-ending marker.
+- No stream-EOF witness exists: drain stays unknown because neither the
+  owner release protocol nor leader exit proves stdout/stderr EOF, and no
+  retained record tracks spool completion or descendant-held streams.
+  `ownerStatusUnavailable` is projected but has no reachable trigger:
+  monitor adoption needs a fixed lifecycle expectation, no caller sets
+  the admission identity it derives from, and no public command sends
+  `BI_RECOVER`, so owner-restart monitor recovery always refuses at the
+  expectation check. Both need new writer/reader witness work, not
+  reader-only changes.
 - The owner's explicit status-unavailable bit is pinned by contract tests
   in its default state; setting the bit needs a monitor-only recovery
   observer, which has no lightweight scratch reproduction.
