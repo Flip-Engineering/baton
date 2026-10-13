@@ -808,6 +808,21 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(len(replay_attempts), 1)
         self.assertEqual(replay_attempts[0]['hostResult'], 'returned')
 
+    def test_historical_generic_report_replay_stops_after_host_attempt(self):
+        self.call('connect', 'root', 'root-native', '["/usr/bin/true"]')
+        body = 'Historical report has a retained endpoint attempt.'
+        self.call('message', 'generic-historical-report', 'worker', 'root', 'report', body)
+        with sqlite3.connect(self.db) as db:
+            before = db.execute("SELECT count(*) FROM turn_notification_attempts "
+                                "WHERE report_id='generic-historical-report' AND route<>''").fetchone()[0]
+        self.assertEqual(before, 1)
+        self.call('message', 'generic-historical-report', 'worker', 'root', 'report', body,
+                  success=False)
+        with sqlite3.connect(self.db) as db:
+            after = db.execute("SELECT count(*) FROM turn_notification_attempts "
+                               "WHERE report_id='generic-historical-report' AND route<>''").fetchone()[0]
+        self.assertEqual(after, 1)
+
     def test_inspection_replay_returns_first_report_after_attempt_facts_change(self):
         from receive import install_public_queue_codex
         install_public_queue_codex(self, self.temp.name)
@@ -819,7 +834,9 @@ class Coordinator(unittest.TestCase):
         selected = self.call('queue-attempt', 'changed-inspection')
         token = selected['claim']['token']
         first = self.call('queue-transfer', 'changed-inspection', token)
-        self.call('ack', first['id'], 'root', 'First inspection received.')
+        self.assertEqual(first['recipient'], 'operator')
+        original_recipient = first['recipient']
+        self.call('ack', first['id'], original_recipient, 'First inspection received.')
         with sqlite3.connect(self.db) as db:
             db.execute("UPDATE turn_notification_attempts SET cause='Later retained host detail' "
                        "WHERE report_id='changed-inspection' AND route LIKE 'codex-inbox:%'")
@@ -827,7 +844,7 @@ class Coordinator(unittest.TestCase):
         wrong_recipient = self.call('queue-transfer', 'changed-inspection', token, success=False)
         self.assertIn('queue-transfer-refused', wrong_recipient.stderr)
         with sqlite3.connect(self.db) as db:
-            db.execute("UPDATE messages SET recipient='operator' WHERE id=?", (first['id'],))
+            db.execute("UPDATE messages SET recipient=? WHERE id=?", (original_recipient, first['id']))
         replay = self.call('queue-transfer', 'changed-inspection', token)
         self.assertEqual(replay['id'], first['id'])
         self.assertEqual(replay['body'], first['body'])

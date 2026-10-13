@@ -56,12 +56,19 @@ def completed_at(+log: String, saved: String, run: Result<&1,&1,U32 & String,Str
 # The selected endpoint and its completed host result belong to this one
 # retained attempt. Classification and recipient acknowledgement remain separate.
 def route_start_sql(+id: String, +argv: String, canonical: Bool) -> String:
-  "INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report'" ++ Bool.pick(String,canonical," AND m.receipt IS NULL","") ++ " AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'');SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;"
+  "INSERT INTO turn_notification_attempts(report_id,recipient,stage,code,cause,route) SELECT m.id,m.recipient,'endpoint-started',2,'Awaiting the selected endpoint result.'," ++ C.q(argv) ++ " FROM messages m WHERE m.id=" ++ C.q(id) ++ " AND m.kind='report'" ++ Bool.pick(String,canonical," AND m.receipt IS NULL","") ++ " AND NOT EXISTS(SELECT 1 FROM turn_notification_attempts a WHERE a.report_id=m.id AND a.route<>'' AND NOT (a.stage='endpoint-refused' AND a.host_result LIKE 'endpoint-not-started:%'));SELECT CASE WHEN changes()=1 THEN CAST(last_insert_rowid() AS TEXT) ELSE '' END;"
 
 def host_result(run: Result<&1,&1,U32 & String,String>) -> String:
-  match run:
-    case Done{output}: "returned"
-    case Fail{(code,detail)}: "unclassified-host-result " ++ U32.show(code) ++ ": " ++ detail
+  match Tx.run_res(run):
+    case T.RRun{T.SExit{0},output}: "returned"
+    case T.RRun{T.SExit{code},output}: "endpoint-returned:exit " ++ U32.show(code)
+    case T.RRun{T.SSignal{signal},output}: "endpoint-returned:signal " ++ U32.show(signal)
+    case T.RSpawn{detail}: "endpoint-not-started: " ++ detail
+
+def host_started(run: Result<&1,&1,U32 & String,String>) -> Bool:
+  match Tx.run_res(run):
+    case T.RRun{status,output}: True{}
+    case T.RSpawn{detail}: False{}
 
 def route_finished_sql(+attempt: String, +log: String, +host: String, started: Bool, result: Result<&1,&1,U32 & String,String>) -> String:
   match result:
@@ -86,6 +93,14 @@ def route_finished(+db: String, attempt: String, log: String, host: String, star
         case Fail{(code,cause)}: IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,code,cause ++ " Selected endpoint disposition: " ++ host))
         case Done{row}: Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(row,"1\n"),IO.pure(Result<&1,&1,U32 & String,String>,result),IO.pure(Result<&1,&1,U32 & String,String>,route_record_failure(result,1,"The selected notification attempt changed before settlement.")))
 
+def launch_host(db: String, id: String, saved: String, selected: String, attempt: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    +log : String <- IO.pure(String,Bool.pick(String,String.is_empty(attempt),db ++ ".root.log",db ++ ".notification-" ++ attempt ++ ".log"))
+    +run : Result<&1,&1,U32 & String,String> <- Process.Process.run(selected,".")
+    +host : String <- IO.pure(String,host_result(run))
+    result : Result<&1,&1,U32 & String,String> <- completed_at(log,saved,run)
+    route_finished(db,attempt,log,host,host_started(run),result)
+
 def launch(db: String, id: String, saved: String, argv: String, canonical: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     +selected : String <- IO.pure(String,argv ++ Tx.enc_argv(Con{id,Nil{}}))
@@ -93,19 +108,18 @@ def launch(db: String, id: String, saved: String, argv: String, canonical: Bool)
     match started:
       case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
       case Done{row}:
-        match Bool.and(canonical,String.is_empty(Tx.trim_nl(row))):
+        +attempt : String <- IO.pure(String,Tx.trim_nl(row))
+        match String.is_empty(attempt):
+          case False{}: launch_host(db,id,saved,selected,attempt)
           case True{}: do IO<Result<&1,&1,U32 & String,String>>:
-            handled : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NOT NULL) THEN 1 ELSE 0 END;")
-            match handled:
+            disposition : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report' AND receipt IS NOT NULL) THEN 'handled' WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND kind='report') THEN 'pending-report' ELSE 'other-message' END;")
+            match disposition:
               case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
-              case Done{state}: IO.pure(Result<&1,&1,U32 & String,String>,Bool.pick(Result<&1,&1,U32 & String,String>,String.eq(state,"1\n"),Done{saved},Fail{(2,"Canonical report " ++ id ++ " has no new selected notification attempt. Inspect the retained attempt and receipt before any further endpoint admission.")}))
-          case False{}: do IO<Result<&1,&1,U32 & String,String>>:
-            +attempt : String <- IO.pure(String,Tx.trim_nl(row))
-            +log : String <- IO.pure(String,Bool.pick(String,String.is_empty(attempt),db ++ ".root.log",db ++ ".notification-" ++ attempt ++ ".log"))
-            +run : Result<&1,&1,U32 & String,String> <- Process.Process.run(selected,".")
-            +host : String <- IO.pure(String,host_result(run))
-            result : Result<&1,&1,U32 & String,String> <- completed_at(log,saved,run)
-            route_finished(db,attempt,log,host,True{},result)
+              case Done{state}:
+                match Tx.trim_nl(state):
+                  case "handled": IO.pure(Result<&1,&1,U32 & String,String>,Done{saved})
+                  case "pending-report": IO.pure(Result<&1,&1,U32 & String,String>,Fail{(2,"Report " ++ id ++ " has a retained host attempt and no recipient receipt. Inspect the selected attempt before any further endpoint admission.")})
+                  case other: launch_host(db,id,saved,selected,attempt)
 
 # A stopped recipient retains its original message and receipt. Its parent gets
 # one ordinary report naming the retained input and work.
