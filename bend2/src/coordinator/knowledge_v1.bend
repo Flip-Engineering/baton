@@ -37,8 +37,17 @@ def eval_schema_sql() -> String:
 def eval_request_id(+record_id: String, +dest_kind: String, +dest: String, +trigger: String) -> String:
   "'eval:v1:' || length(" ++ record_id ++ ") || ':' || " ++ record_id ++ " || ':' || " ++ dest_kind ++ " || ':' || length(" ++ dest ++ ") || ':' || " ++ dest ++ " || ':' || " ++ trigger
 
+# Coordinate-aware migration: a same-coordinate request row in any id
+# format suppresses a duplicate framed insert. Column comparison is
+# format-blind, so c516 raw rows match without parsing ambiguous raw ids.
+# The framed id for this event is excluded, so fresh replays stay idempotent
+# through ON CONFLICT DO NOTHING.
+def eval_coordinate_reused(+table: String, +record: String, +kind: String, +dest: String, +trigger: String, +framed: String) -> String:
+  "EXISTS(SELECT 1 FROM knowledge_evaluations WHERE record_table=" ++ table ++ " AND record_id=" ++ record ++ " AND destination_kind=" ++ kind ++ " AND destination=" ++ dest ++ " AND trigger=" ++ trigger ++ " AND id<>" ++ framed ++ ")"
+
 def eval_insert(+record_table: String, +record_id: String, +dest_kind: String, +dest: String, +trigger: String, +requester: String, +gate: String) -> String:
-  "INSERT INTO knowledge_evaluations(id,record_table,record_id,destination_kind,destination,trigger,requested_by,decision,rationale,decided_by) SELECT " ++ eval_request_id(record_id,dest_kind,dest,trigger) ++ "," ++ record_table ++ "," ++ record_id ++ "," ++ dest_kind ++ "," ++ dest ++ "," ++ trigger ++ "," ++ requester ++ ",NULL,NULL,NULL WHERE " ++ gate ++ " ON CONFLICT(id) DO NOTHING;"
+  +framed = eval_request_id(record_id,dest_kind,dest,trigger)
+  "INSERT INTO knowledge_evaluations(id,record_table,record_id,destination_kind,destination,trigger,requested_by,decision,rationale,decided_by) SELECT " ++ framed ++ "," ++ record_table ++ "," ++ record_id ++ "," ++ dest_kind ++ "," ++ dest ++ "," ++ trigger ++ "," ++ requester ++ ",NULL,NULL,NULL WHERE " ++ gate ++ " AND NOT (" ++ eval_coordinate_reused(record_table,record_id,dest_kind,dest,trigger,framed) ++ ") ON CONFLICT(id) DO NOTHING;"
 
 # Provisional DDL kept structurally aligned with the authoritative lane A
 # tables; lane A owns the DDL and this builder is removed at integration.
@@ -229,17 +238,38 @@ def node_eval_request(+node: String) -> String:
   eval_insert(C.q("knowledge_v1"),"json_extract(" ++ j ++ ",'$.id')",C.q("session"),"json_extract(" ++ j ++ ",'$.author')",C.q("authored"),"json_extract(" ++ j ++ ",'$.author')",node_stored(node))
 
 # Authored-availability notice for nodes: a distinct deterministic
-# evaluation-event notice addressed to the author destination. The shared
-# record notice keeps its original finding/author body and receipt, so a
-# legacy-first twin retains its notice while the new request still opens
-# its own owed event.
-def node_eval_notice_id(+node: String) -> String:
+# evaluation-event notice keyed by the framed request id, which embeds the
+# full coordinate, so a record id shared with a promotion or edge id never
+# shares a notice. The shared record notice keeps its original
+# finding/author body and receipt. A same-coordinate raw request row
+# suppresses the new notice and retains the legacy linkage.
+def node_eval_request_id(+node: String) -> String:
   +j = C.q(node)
-  "json_extract(" ++ j ++ ",'$.id') || ':eval-notice'"
+  eval_request_id("json_extract(" ++ j ++ ",'$.id')",C.q("session"),"json_extract(" ++ j ++ ",'$.author')",C.q("authored"))
+
+def node_eval_notice_id(+node: String) -> String:
+  node_eval_request_id(node) ++ " || ':eval-notice'"
 
 def node_eval_notice(+node: String) -> String:
   +j = C.q(node)
-  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ node_eval_notice_id(node) ++ ",json_extract(" ++ j ++ ",'$.author'),(SELECT id FROM sessions WHERE id=json_extract(" ++ j ++ ",'$.author')),'question',json_object('evaluationRequest'," ++ eval_request_id("json_extract(" ++ j ++ ",'$.id')",C.q("session"),"json_extract(" ++ j ++ ",'$.author')",C.q("authored")) ++ ",'recordId',json_extract(" ++ j ++ ",'$.id'),'destinationKind','session','destination',json_extract(" ++ j ++ ",'$.author'),'requestedBy',json_extract(" ++ j ++ ",'$.author'),'trigger','authored') WHERE " ++ node_stored(node) ++ " ON CONFLICT(id) DO NOTHING;"
+  +id = "json_extract(" ++ j ++ ",'$.id')"
+  +author = "json_extract(" ++ j ++ ",'$.author')"
+  +fire = node_stored(node) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_v1"),id,C.q("session"),author,C.q("authored"),node_eval_request_id(node)) ++ ")"
+  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ node_eval_notice_id(node) ++ "," ++ author ++ ",(SELECT id FROM sessions WHERE id=" ++ author ++ "),'question',json_object('evaluationRequest'," ++ node_eval_request_id(node) ++ ",'recordId'," ++ id ++ ",'destinationKind','session','destination'," ++ author ++ ",'requestedBy'," ++ author ++ ",'trigger','authored') WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
+
+# Verify-before-deliver: the stored row at a fresh eval notice id must carry
+# this event (sender, recipient, kind and request binding). A foreign
+# occupant refuses truthfully with eval-notice-occupied instead of reporting
+# linked delivery of an unrelated message. The request row stays committed
+# and foreign rows and receipts are untouched.
+def eval_notice_occupied(+nid: String, +sender: String, +recipient: String, +req: String, +event: String) -> String:
+  "SELECT json_object('error','eval-notice-occupied','id'," ++ nid ++ ",'stored',json_object('sender',sender,'recipient',recipient,'kind',kind),'condition','This evaluation notice identity is already stored with different content.','next','Read delivery ID for the stored message and retain it; retry the new input under a different ID.') FROM messages WHERE id=" ++ nid ++ " AND " ++ event ++ " AND NOT (sender=" ++ sender ++ " AND recipient=" ++ recipient ++ " AND kind='question' AND json_extract(body,'$.evaluationRequest')=" ++ req ++ ");"
+
+def node_eval_occupied(+node: String) -> String:
+  +j = C.q(node)
+  +author = "json_extract(" ++ j ++ ",'$.author')"
+  +fire = node_stored(node) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_v1"),"json_extract(" ++ j ++ ",'$.id')",C.q("session"),author,C.q("authored"),node_eval_request_id(node)) ++ ")"
+  eval_notice_occupied(node_eval_notice_id(node),author,"(SELECT id FROM sessions WHERE id=" ++ author ++ ")",node_eval_request_id(node),fire)
 
 def node_notice(+node: String) -> String:
   +j = C.q(node)
@@ -249,9 +279,10 @@ def node_notice(+node: String) -> String:
   +parent = "(SELECT parent FROM sessions WHERE id=" ++ author ++ ")"
   +body = "json_object('finding'," ++ id ++ ",'author'," ++ author ++ ")"
   +same = "EXISTS(SELECT 1 FROM knowledge_v1 WHERE id=" ++ id ++ " AND " ++ node_same(node) ++ ")"
+  +legacy = "EXISTS(SELECT 1 FROM messages WHERE id=" ++ nid ++ " AND sender=" ++ author ++ " AND recipient=" ++ parent ++ " AND kind='question' AND json_extract(body,'$.finding')=" ++ id ++ " AND json_extract(body,'$.author')=" ++ author ++ ")"
   "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ nid ++ "," ++ author ++ "," ++ parent ++ ",'question'," ++ body ++ " WHERE " ++ same ++ " AND " ++ parent ++ " IS NOT NULL"
   ++ " ON CONFLICT(id) DO NOTHING;"
-  ++ "SELECT json_object('error','knowledge-notice-conflict','id'," ++ nid ++ ",'stored',json_object('sender',sender,'recipient',recipient,'kind',kind),'condition','This knowledge identity is already stored with different content.','next','Read knowledge and retain the stored record, then retry the new input under a different ID.') FROM messages WHERE id=" ++ nid ++ " AND " ++ parent ++ " IS NOT NULL AND " ++ same ++ " AND NOT (sender=" ++ author ++ " AND recipient=" ++ parent ++ " AND kind='question' AND body=" ++ body ++ ");"
+  ++ "SELECT json_object('error','knowledge-notice-conflict','id'," ++ nid ++ ",'stored',json_object('sender',sender,'recipient',recipient,'kind',kind),'condition','This knowledge identity is already stored with different content.','next','Read knowledge and retain the stored record, then retry the new input under a different ID.') FROM messages WHERE id=" ++ nid ++ " AND " ++ parent ++ " IS NOT NULL AND " ++ same ++ " AND NOT (sender=" ++ author ++ " AND recipient=" ++ parent ++ " AND kind='question' AND body=" ++ body ++ ") AND NOT (" ++ legacy ++ ");"
 
 def node_errors(+node: String) -> String:
   +j = C.q(node)
@@ -298,7 +329,7 @@ def node_answer(+node: String) -> String:
   "SELECT " ++ node_envelope("n") ++ " FROM knowledge_v1 n WHERE n.id=" ++ id ++ ";"
 
 def node_statements(+node: String) -> String:
-  node_insert(node) ++ node_eval_request(node) ++ node_eval_notice(node) ++ node_notice(node) ++ node_errors(node) ++ node_answer(node)
+  node_insert(node) ++ node_eval_request(node) ++ node_eval_notice(node) ++ node_eval_occupied(node) ++ node_notice(node) ++ node_errors(node) ++ node_answer(node)
 
 def edge_kind_of(+edge: String) -> String:
   "json_extract(" ++ C.q(edge) ++ ",'$.kind')"
@@ -445,13 +476,25 @@ def edge_eval_request(+edge: String) -> String:
 # the evaluation request prompts its author destination directly through an
 # ordinary question message, and normal inbox recovery surfaces undelivered
 # review.
-def edge_eval_notice_id(+edge: String) -> String:
+def edge_eval_request_id(+edge: String) -> String:
   +j = C.q(edge)
-  "json_extract(" ++ j ++ ",'$.id') || ':eval-notice'"
+  eval_request_id("json_extract(" ++ j ++ ",'$.id')",C.q("session"),"json_extract(" ++ j ++ ",'$.author')",C.q("authored"))
+
+def edge_eval_notice_id(+edge: String) -> String:
+  edge_eval_request_id(edge) ++ " || ':eval-notice'"
 
 def edge_eval_notice(+edge: String) -> String:
   +j = C.q(edge)
-  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ edge_eval_notice_id(edge) ++ ",json_extract(" ++ j ++ ",'$.author'),(SELECT id FROM sessions WHERE id=json_extract(" ++ j ++ ",'$.author')),'question',json_object('evaluationRequest'," ++ eval_request_id("json_extract(" ++ j ++ ",'$.id')",C.q("session"),"json_extract(" ++ j ++ ",'$.author')",C.q("authored")) ++ ",'recordId',json_extract(" ++ j ++ ",'$.id'),'destinationKind','session','destination',json_extract(" ++ j ++ ",'$.author'),'requestedBy',json_extract(" ++ j ++ ",'$.author'),'trigger','authored') WHERE " ++ edge_stored(edge) ++ " ON CONFLICT(id) DO NOTHING;"
+  +id = "json_extract(" ++ j ++ ",'$.id')"
+  +author = "json_extract(" ++ j ++ ",'$.author')"
+  +fire = edge_stored(edge) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_edges_v1"),id,C.q("session"),author,C.q("authored"),edge_eval_request_id(edge)) ++ ")"
+  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ edge_eval_notice_id(edge) ++ "," ++ author ++ ",(SELECT id FROM sessions WHERE id=" ++ author ++ "),'question',json_object('evaluationRequest'," ++ edge_eval_request_id(edge) ++ ",'recordId'," ++ id ++ ",'destinationKind','session','destination'," ++ author ++ ",'requestedBy'," ++ author ++ ",'trigger','authored') WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
+
+def edge_eval_occupied(+edge: String) -> String:
+  +j = C.q(edge)
+  +author = "json_extract(" ++ j ++ ",'$.author')"
+  +fire = edge_stored(edge) ++ " AND NOT (" ++ eval_coordinate_reused(C.q("knowledge_edges_v1"),"json_extract(" ++ j ++ ",'$.id')",C.q("session"),author,C.q("authored"),edge_eval_request_id(edge)) ++ ")"
+  eval_notice_occupied(edge_eval_notice_id(edge),author,"(SELECT id FROM sessions WHERE id=" ++ author ++ ")",edge_eval_request_id(edge),fire)
 
 def edge_answer(+edge: String) -> String:
   +j = C.q(edge)
@@ -473,7 +516,7 @@ def edge_errors(+edge: String) -> String:
   ++ v1_error("v1-edge-id-conflict","'id'," ++ id ++ ",'stored',(SELECT json_object('id',id,'author',author,'kind',kind) FROM knowledge_v1 WHERE id=" ++ id ++ "),'condition','This identity is already stored as a v1 node. Node and edge identities share one namespace.','next','Retain the stored record, then retry the new input under a different ID.'","EXISTS(SELECT 1 FROM knowledge_v1 WHERE id=" ++ id ++ ")")
 
 def edge_statements(+edge: String) -> String:
-  edge_insert(edge) ++ edge_eval_request(edge) ++ edge_eval_notice(edge) ++ edge_errors(edge) ++ edge_answer(edge)
+  edge_insert(edge) ++ edge_eval_request(edge) ++ edge_eval_notice(edge) ++ edge_eval_occupied(edge) ++ edge_errors(edge) ++ edge_answer(edge)
 
 # Holdings for v1 rows mirror the legacy holdings: author membership or an
 # explicit promotion of the row id. Session, group and universal holdings

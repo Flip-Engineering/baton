@@ -398,22 +398,35 @@ def v1_promotion_stored(+id: String, +promoter: String, +source_kind: String, +s
 # addressed to the promotion destination in the same transaction. The
 # request id names no promotion id, so the first promotion opens the
 # request and re-promotion, redelivery and twin hits keep it.
+def v1_handoff_eval_table(+finding: String) -> String:
+  "(SELECT CASE WHEN EXISTS(SELECT 1 FROM knowledge_v1 WHERE id=" ++ C.q(finding) ++ ") THEN 'knowledge_v1' ELSE 'knowledge_edges_v1' END)"
+
 def v1_promote_eval_request(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
-  +table = "(SELECT CASE WHEN EXISTS(SELECT 1 FROM knowledge_v1 WHERE id=" ++ C.q(finding) ++ ") THEN 'knowledge_v1' ELSE 'knowledge_edges_v1' END)"
-  V1.eval_insert(table,C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"),C.q(promoter),v1_promotion_stored(id,promoter,source_kind,source,destination_kind,destination,finding))
+  V1.eval_insert(v1_handoff_eval_table(finding),C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"),C.q(promoter),v1_promotion_stored(id,promoter,source_kind,source,destination_kind,destination,finding))
 
 # Handoff evaluation-event notice: a distinct deterministic notice keyed by
-# the promotion id carrying the handoff request linkage, so a legacy-first
-# promotion twin retains its original notice while the new request still
-# opens its own owed event. Only the first promotion for a record and
-# destination opens the event; re-promotion and redelivery add nothing.
-def promotion_eval_notice_id(+id: String) -> String:
-  id ++ ":eval-notice"
+# the framed handoff request id, which embeds the full coordinate, so a
+# promotion id shared with a record or edge id never shares a notice. Only
+# the first promotion for a record and destination opens the event;
+# re-promotion and redelivery add nothing. A same-coordinate raw request row
+# suppresses the new notice and retains the legacy linkage.
+def promotion_eval_request_id(+finding: String, +destination_kind: String, +destination: String) -> String:
+  V1.eval_request_id(C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"))
+
+def promotion_eval_notice_id(+finding: String, +destination_kind: String, +destination: String) -> String:
+  promotion_eval_request_id(finding,destination_kind,destination) ++ " || ':eval-notice'"
 
 def v1_handoff_eval_notice(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
   +owner = promotion_owner(destination_kind,destination)
   +first = "NOT EXISTS(SELECT 1 FROM knowledge_promotions_v1 WHERE record_id=" ++ C.q(finding) ++ " AND destination_kind=" ++ C.q(destination_kind) ++ " AND destination=" ++ C.q(destination) ++ " AND id<>" ++ C.q(id) ++ ")"
-  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(promotion_eval_notice_id(id)) ++ "," ++ C.q(promoter) ++ "," ++ owner ++ ",'question',json_object('evaluationRequest'," ++ V1.eval_request_id(C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff")) ++ ",'recordId'," ++ C.q(finding) ++ ",'destinationKind'," ++ C.q(destination_kind) ++ ",'destination'," ++ C.q(destination) ++ ",'requestedBy'," ++ C.q(promoter) ++ ",'trigger','handoff') WHERE " ++ v1_promotion_stored(id,promoter,source_kind,source,destination_kind,destination,finding) ++ " AND " ++ first ++ " ON CONFLICT(id) DO NOTHING;"
+  +fire = v1_promotion_stored(id,promoter,source_kind,source,destination_kind,destination,finding) ++ " AND " ++ first ++ " AND NOT (" ++ V1.eval_coordinate_reused(v1_handoff_eval_table(finding),C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"),promotion_eval_request_id(finding,destination_kind,destination)) ++ ")"
+  "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ promotion_eval_notice_id(finding,destination_kind,destination) ++ "," ++ C.q(promoter) ++ "," ++ owner ++ ",'question',json_object('evaluationRequest'," ++ promotion_eval_request_id(finding,destination_kind,destination) ++ ",'recordId'," ++ C.q(finding) ++ ",'destinationKind'," ++ C.q(destination_kind) ++ ",'destination'," ++ C.q(destination) ++ ",'requestedBy'," ++ C.q(promoter) ++ ",'trigger','handoff') WHERE " ++ fire ++ " ON CONFLICT(id) DO NOTHING;"
+
+def v1_handoff_eval_occupied(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
+  +owner = promotion_owner(destination_kind,destination)
+  +first = "NOT EXISTS(SELECT 1 FROM knowledge_promotions_v1 WHERE record_id=" ++ C.q(finding) ++ " AND destination_kind=" ++ C.q(destination_kind) ++ " AND destination=" ++ C.q(destination) ++ " AND id<>" ++ C.q(id) ++ ")"
+  +fire = v1_promotion_stored(id,promoter,source_kind,source,destination_kind,destination,finding) ++ " AND " ++ first ++ " AND NOT (" ++ V1.eval_coordinate_reused(v1_handoff_eval_table(finding),C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"),promotion_eval_request_id(finding,destination_kind,destination)) ++ ")"
+  V1.eval_notice_occupied(promotion_eval_notice_id(finding,destination_kind,destination),C.q(promoter),owner,promotion_eval_request_id(finding,destination_kind,destination),fire)
 
 def v1_promotion_notice_body() -> String:
   "json_object('promotion',p.id,'recordId',p.record_id,'author',p.author,'source',p.source,'destination',p.destination,'promotedBy',p.promoted_by,'sourceKind',p.source_kind,'destinationKind',p.destination_kind,'evaluationRequestId'," ++ V1.eval_request_id("p.record_id","p.destination_kind","p.destination",C.q("handoff")) ++ ")"
@@ -421,16 +434,28 @@ def v1_promotion_notice_body() -> String:
 def v1_promotion_notice_stored_body(+id: String) -> String:
   "(SELECT " ++ v1_promotion_notice_body() ++ " FROM knowledge_promotions_v1 p WHERE p.id=" ++ C.q(id) ++ ")"
 
+# A c516-era promotion notice retains its raw request linkage: replay keeps
+# the stored row and raises no conflict for the recomputed framed body.
+def v1_promotion_legacy_notice(+id: String, +promoter: String, +destination_kind: String, +destination: String, +finding: String) -> String:
+  "EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(promotion_notice_id(id)) ++ " AND sender=" ++ C.q(promoter) ++ " AND recipient=" ++ promotion_owner(destination_kind,destination) ++ " AND kind='question' AND json_extract(body,'$.evaluationRequestId')='eval:v1:' || " ++ C.q(finding) ++ " || ':' || " ++ C.q(destination_kind) ++ " || ':' || " ++ C.q(destination) ++ " || ':handoff')"
+
+# The answer names the retained request: the oldest same-coordinate row,
+# raw or framed. Historical ids are never replaced and no decision is
+# invented; the row is read, not synthesized.
+def v1_promotion_request_retained(+finding: String, +destination_kind: String, +destination: String) -> String:
+  "(SELECT e.id FROM knowledge_evaluations e WHERE e.record_id=" ++ C.q(finding) ++ " AND e.destination_kind=" ++ C.q(destination_kind) ++ " AND e.destination=" ++ C.q(destination) ++ " AND e.trigger='handoff' ORDER BY e.rowid LIMIT 1)"
+
 def v1_promotion_notice_statement(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
   +coordinates = v1_promotion_coordinates(id,promoter,source_kind,source,destination_kind,destination,finding)
   +owner = promotion_owner(destination_kind,destination)
   +twin = "EXISTS(SELECT 1 FROM knowledge_promotions p WHERE p.id=" ++ C.q(id) ++ " AND p.finding=" ++ C.q(finding) ++ " AND p.source_kind=" ++ C.q(source_kind) ++ " AND p.source=" ++ C.q(source) ++ " AND p.destination_kind=" ++ C.q(destination_kind) ++ " AND p.destination=" ++ C.q(destination) ++ " AND p.promoted_by=" ++ C.q(promoter) ++ ")"
+  +legacy = v1_promotion_legacy_notice(id,promoter,destination_kind,destination,finding)
   "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(promotion_notice_id(id)) ++ ",p.promoted_by," ++ owner ++ ",'question'," ++ v1_promotion_notice_body() ++ " FROM knowledge_promotions_v1 p WHERE " ++ coordinates
   ++ " ON CONFLICT(id) DO NOTHING;"
-  ++ knowledge_conflict_sql("promotion-notice-conflict","messages",C.q(promotion_notice_id(id)),"EXISTS(SELECT 1 FROM knowledge_promotions_v1 WHERE " ++ coordinates ++ ") AND NOT (" ++ twin ++ ")","sender=" ++ C.q(promoter) ++ " AND recipient=" ++ owner ++ " AND kind='question' AND body=" ++ v1_promotion_notice_stored_body(id),"'sender',sender,'recipient',recipient")
+  ++ knowledge_conflict_sql("promotion-notice-conflict","messages",C.q(promotion_notice_id(id)),"EXISTS(SELECT 1 FROM knowledge_promotions_v1 WHERE " ++ coordinates ++ ") AND NOT (" ++ twin ++ ") AND NOT (" ++ legacy ++ ")","sender=" ++ C.q(promoter) ++ " AND recipient=" ++ owner ++ " AND kind='question' AND body=" ++ v1_promotion_notice_stored_body(id),"'sender',sender,'recipient',recipient")
 
 def v1_promotion_answer(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
-  "SELECT json_object('schemaVersion',1,'id',id,'recordId',record_id,'author',author,'source',source,'destination',destination,'promotedBy',promoted_by,'sourceKind',source_kind,'destinationKind',destination_kind,'evaluationRequestId'," ++ V1.eval_request_id("record_id","destination_kind","destination",C.q("handoff")) ++ ") FROM knowledge_promotions_v1 WHERE " ++ v1_promotion_coordinates(id,promoter,source_kind,source,destination_kind,destination,finding) ++ ";"
+  "SELECT json_object('schemaVersion',1,'id',id,'recordId',record_id,'author',author,'source',source,'destination',destination,'promotedBy',promoted_by,'sourceKind',source_kind,'destinationKind',destination_kind,'evaluationRequestId'," ++ v1_promotion_request_retained(finding,destination_kind,destination) ++ ") FROM knowledge_promotions_v1 WHERE " ++ v1_promotion_coordinates(id,promoter,source_kind,source,destination_kind,destination,finding) ++ ";"
 
 def promotion_answer(id: String, promoter: String, source_kind: String, source: String, destination_kind: String, destination: String, finding: String) -> String:
   "SELECT json_patch(json_object('id',id,'finding',finding,'author',author,'source',source,'destination',destination,'promotedBy',promoted_by)," ++ endpoint_fields("",True{}) ++ ") FROM knowledge_promotions WHERE " ++ promotion_coordinates(id,promoter,source_kind,source,destination_kind,destination,finding) ++ ";"
@@ -478,9 +503,11 @@ def eval_explicit_statements(+record_id: String, +dest_kind: String, +dest: Stri
   +table = "(SELECT CASE WHEN EXISTS(SELECT 1 FROM knowledge_v1 WHERE id=" ++ C.q(record_id) ++ ") THEN 'knowledge_v1' ELSE 'knowledge_edges_v1' END)"
   +gate = eval_explicit_record(record_id) ++ " AND " ++ eval_endpoint_exists(dest_kind,dest) ++ " AND " ++ eval_explicit_requester(requester)
   +owner = promotion_owner(dest_kind,dest)
-  +nid = eval_explicit_id(record_id,dest_kind,dest) ++ " || ':notice'"
+  +nid = eval_explicit_id(record_id,dest_kind,dest) ++ " || ':eval-notice'"
+  +fresh = "coalesce((" ++ gate ++ "),0) AND NOT (" ++ V1.eval_coordinate_reused(table,C.q(record_id),C.q(dest_kind),C.q(dest),C.q("explicit"),eval_explicit_id(record_id,dest_kind,dest)) ++ ")"
   V1.eval_insert(table,C.q(record_id),C.q(dest_kind),C.q(dest),C.q("explicit"),C.q(requester),"coalesce((" ++ gate ++ "),0)")
-  ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ nid ++ "," ++ C.q(requester) ++ "," ++ owner ++ ",'question'," ++ eval_notice_body() ++ " FROM knowledge_evaluations e WHERE e.id=" ++ eval_explicit_id(record_id,dest_kind,dest) ++ " ON CONFLICT(id) DO NOTHING;"
+  ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ nid ++ "," ++ C.q(requester) ++ "," ++ owner ++ ",'question'," ++ eval_notice_body() ++ " FROM knowledge_evaluations e WHERE e.id=" ++ eval_explicit_id(record_id,dest_kind,dest) ++ " AND " ++ fresh ++ " ON CONFLICT(id) DO NOTHING;"
+  ++ V1.eval_notice_occupied(nid,C.q(requester),owner,eval_explicit_id(record_id,dest_kind,dest),fresh)
   ++ eval_explicit_errors(record_id,dest_kind,dest,requester)
   ++ eval_answer_row(eval_explicit_id(record_id,dest_kind,dest),"")
 
@@ -508,7 +535,7 @@ def promotion_notice_statement(+id: String, +promoter: String, +source_kind: Str
 
 def promote_statements(+id: String, +promoter: String, +source_kind: String, +source: String, +destination_kind: String, +destination: String, +finding: String) -> String:
   promotion_statement(id,promoter,source_kind,source,destination_kind,destination,finding) ++ promotion_notice_statement(id,promoter,source_kind,source,destination_kind,destination,finding) ++ promotion_answer(id,promoter,source_kind,source,destination_kind,destination,finding)
-  ++ v1_promotion_statement(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_promote_eval_request(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_handoff_eval_notice(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_promotion_notice_statement(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_promotion_answer(id,promoter,source_kind,source,destination_kind,destination,finding)
+  ++ v1_promotion_statement(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_promote_eval_request(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_handoff_eval_notice(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_handoff_eval_occupied(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_promotion_notice_statement(id,promoter,source_kind,source,destination_kind,destination,finding) ++ v1_promotion_answer(id,promoter,source_kind,source,destination_kind,destination,finding)
 
 # A committed record whose notice could not be delivered refuses with the retry
 # path; the write itself stands.
@@ -528,6 +555,17 @@ def deliver_eval_message(db: String, nid: String, saved: String) -> IO(Result<&1
   match saved:
     case SNil{}: IO.pure(Result<&1,&1,U32 & String,String>,Done{SNil{}})
     case SCon{h,t}: Delivery.deliver(db,nid,"1",SCon{h,t})
+
+# Effective eval notice for delivery: the framed notice when this call
+# opened it, otherwise the retained legacy linkage. Delivery never invents
+# ids; both arms name rows the transaction retained.
+def v1_authored_effective_nid(+table: String, +payload: String, +legacy: String) -> String:
+  +framed = V1.eval_request_id("json_extract(" ++ C.q(payload) ++ ",'$.id')",C.q("session"),"json_extract(" ++ C.q(payload) ++ ",'$.author')",C.q("authored"))
+  "CASE WHEN " ++ V1.eval_coordinate_reused(C.q(table),"json_extract(" ++ C.q(payload) ++ ",'$.id')",C.q("session"),"json_extract(" ++ C.q(payload) ++ ",'$.author')",C.q("authored"),framed) ++ " THEN " ++ legacy ++ " ELSE " ++ framed ++ " || ':eval-notice' END"
+
+def v1_handoff_effective_nid(+id: String, +finding: String, +destination_kind: String, +destination: String) -> String:
+  +framed = promotion_eval_request_id(finding,destination_kind,destination)
+  "CASE WHEN " ++ V1.eval_coordinate_reused(v1_handoff_eval_table(finding),C.q(finding),C.q(destination_kind),C.q(destination),C.q("handoff"),framed) ++ " THEN " ++ C.q(promotion_notice_id(id)) ++ " ELSE " ++ framed ++ " || ':eval-notice' END"
 
 # Record: one transaction writes the finding and the notice, the notice is then
 # delivered as an ordinary message, and the answer is the stored finding.
@@ -576,7 +614,8 @@ def record_v1(+db: String, +node: String) -> IO(Unit):
     +saved : String <- IO.try(String,Store.transact_sql(db,commit_v1_sql(V1.node_statements(node))))
     Bool.pick(IO(Unit),Store.refused(saved),IO.die(Unit,2,saved),do IO<Unit>:
       first : Result<&1,&1,U32 & String,String> <- deliver_record(db,Tx.trim_nl(raw),saved)
-      second : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,Tx.trim_nl(raw) ++ ":eval-notice",saved)
+      +nidsql : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ v1_authored_effective_nid("knowledge_v1",node,"json_extract(" ++ C.q(node) ++ ",'$.id') || ':notice'") ++ ";"))
+      second : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,Tx.trim_nl(nidsql),saved)
       answered_both(first,second))
 
 # Edges mirror the record path: one transaction writes the row, its
@@ -584,10 +623,10 @@ def record_v1(+db: String, +node: String) -> IO(Unit):
 # an ordinary message, and the answer is the stored envelope.
 def relate_v1(+db: String, +edge: String) -> IO(Unit):
   do IO<Unit>:
-    +raw : String <- IO.try(String,DB.Sql.read(db,"SELECT json_extract(" ++ C.q(edge) ++ ",'$.id');"))
     +saved : String <- IO.try(String,Store.transact_sql(db,commit_v1_sql(V1.edge_statements(edge))))
     Bool.pick(IO(Unit),Store.refused(saved),IO.die(Unit,2,saved),do IO<Unit>:
-      delivery : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,Tx.trim_nl(raw) ++ ":eval-notice",saved)
+      +nidsql : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ v1_authored_effective_nid("knowledge_edges_v1",edge,"'eval:v1:' || json_extract(" ++ C.q(edge) ++ ",'$.id') || ':session:' || json_extract(" ++ C.q(edge) ++ ",'$.author') || ':authored:notice'") ++ ";"))
+      delivery : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,Tx.trim_nl(nidsql),saved)
       answered(delivery))
 
 # Read: the shared findings as a JSON array. An unregistered reader receives the
@@ -624,12 +663,13 @@ def deliver_promotion(db: String, id: String, saved: String) -> IO(Result<&1,&1,
     case SNil{}: IO.pure(Result<&1,&1,U32 & String,String>,Done{SNil{}})
     case SCon{h,t}: Delivery.deliver(db,promotion_notice_id(id),"1",SCon{h,t})
 
-def promote_scoped(+db: String, +id: String, promoter: String, source_kind: String, source: String, destination_kind: String, destination: String, finding: String) -> IO(Unit):
+def promote_scoped(+db: String, +id: String, promoter: String, source_kind: String, source: String, +destination_kind: String, +destination: String, +finding: String) -> IO(Unit):
   do IO<Unit>:
     +saved : String <- IO.try(String,Store.transact_sql(db,commit_v1_sql(promote_statements(id,promoter,source_kind,source,destination_kind,destination,finding))))
     Bool.pick(IO(Unit),Store.refused(saved),IO.die(Unit,2,saved),do IO<Unit>:
       first : Result<&1,&1,U32 & String,String> <- deliver_promotion(db,id,saved)
-      second : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,promotion_eval_notice_id(id),saved)
+      +nidsql : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ v1_handoff_effective_nid(id,finding,destination_kind,destination) ++ ";"))
+      second : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,Tx.trim_nl(nidsql),saved)
       answered_both(first,second))
 
 def promote(db: String, id: String, promoter: String, source: String, destination: String, finding: String) -> IO(Unit):
@@ -641,7 +681,7 @@ def request_evaluation(+db: String, +record_id: String, +dest_kind: String, +des
   do IO<Unit>:
     +saved : String <- IO.try(String,Store.transact_sql(db,commit_v1_sql(eval_explicit_statements(record_id,dest_kind,dest,requester))))
     Bool.pick(IO(Unit),Store.refused(saved),IO.die(Unit,2,saved),do IO<Unit>:
-      raw : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ eval_explicit_id(record_id,dest_kind,dest) ++ " || ':notice';"))
+      raw : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ eval_explicit_id(record_id,dest_kind,dest) ++ " || ':eval-notice';"))
       delivery : Result<&1,&1,U32 & String,String> <- deliver_eval_message(db,Tx.trim_nl(raw),saved)
       answered(delivery))
 

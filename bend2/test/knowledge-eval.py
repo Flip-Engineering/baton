@@ -5,10 +5,14 @@ request addressed to its author; the first promotion of a v1 record opens
 one handoff request addressed to the promotion destination. Requests commit
 in the same transaction as their triggering write, carry deterministic ids,
 and never reopen on byte-equal replay, redelivery, re-promotion or twin
-hits. Refused writes open nothing. Every call below is its own process.
+hits. Refused writes open nothing. Eval notices are keyed by the framed
+request id, verified before linked delivery, and suppressed with the request
+when a same-coordinate raw (c516-era) request row retains the legacy
+linkage. Every call below is its own process.
 """
 import json
 import pathlib
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -57,6 +61,19 @@ def req(record_id, destination, trigger='authored', kind='session'):
             f'{len(destination)}:{destination}:{trigger}')
 
 
+def enotice(record_id, destination, trigger='authored', kind='session'):
+    # Mirrors the framed-request-keyed eval notice identity: one notice per
+    # evaluation event, disjoint across records, edges and promotions.
+    return req(record_id, destination, trigger, kind) + ':eval-notice'
+
+
+def raw_req(record_id, destination, trigger='authored', kind='session'):
+    # The superseded c516 raw colon-joined identity. Seeded rows below use
+    # it to simulate a c516-authored database at the SQL level; no c516
+    # binary is involved.
+    return f'eval:v1:{record_id}:{kind}:{destination}:{trigger}'
+
+
 class KnowledgeEval(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
@@ -101,11 +118,33 @@ class KnowledgeEval(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
 
-    def record(self, payload):
-        return self.call('record-v1', json.dumps(payload))
+    def record(self, payload, success=True):
+        return self.call('record-v1', json.dumps(payload), success=success)
 
-    def relate(self, payload):
-        return self.call('relate-v1', json.dumps(payload))
+    def relate(self, payload, success=True):
+        return self.call('relate-v1', json.dumps(payload), success=success)
+
+    def delivery_or_none(self, ident):
+        # The delivery verb prints one row or nothing; a missing id is an
+        # empty success, so absence checks read stdout directly.
+        p = subprocess.run([str(EXE), str(self.db), 'delivery', ident],
+                           text=True, capture_output=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = p.stdout.strip()
+        return json.loads(out) if out else None
+
+    def seed(self, table, columns, rows):
+        # SQL-level seeding for c516-era states no current verb can author.
+        # Column values are bound, never interpolated.
+        placeholders = ', '.join(['?'] * len(columns))
+        con = sqlite3.connect(str(self.db))
+        try:
+            con.executemany(
+                f'INSERT INTO {table} ({", ".join(columns)})'
+                f' VALUES ({placeholders})', rows)
+            con.commit()
+        finally:
+            con.close()
 
     def detail(self, ident):
         rows = self.call('knowledge-scope', 'root', 'all', '', '--id', ident)
@@ -128,7 +167,7 @@ class KnowledgeEval(unittest.TestCase):
             'decidedBy': None,
         }])
         self.assertEqual(self.evaluations('ev-q1'), answer['evaluations'])
-        owed = self.call('delivery', 'ev-q1:eval-notice')
+        owed = self.call('delivery', enotice('ev-q1', 'grand'))
         self.assertEqual(owed['recipient'], 'grand')
         self.assertEqual(json.loads(owed['body'])['evaluationRequest'],
                          req('ev-q1', 'grand'))
@@ -153,8 +192,8 @@ class KnowledgeEval(unittest.TestCase):
                          [req('a:group:b', 'grand'), first])
         self.assertEqual([row['requestId'] for row in self.evaluations('a')],
                          [req('a', 'grand'), second])
-        for ident, pid in ((first, 'kg1a'), (second, 'kg1b')):
-            owed = self.call('delivery', pid + ':eval-notice')
+        for ident in (first, second):
+            owed = self.call('delivery', ident + ':eval-notice')
             self.assertEqual(owed['recipient'], 'grand')
             self.assertEqual(json.loads(owed['body'])['evaluationRequest'], ident)
             self.assertIsNone(owed['receipt'])
@@ -176,7 +215,7 @@ class KnowledgeEval(unittest.TestCase):
                          (stored['sender'], stored['recipient'], stored['kind'],
                           json.loads(stored['body'])))
         self.assertEqual(again['receipt'], stored['receipt'])
-        owed = self.call('delivery', 'twin-1:eval-notice')
+        owed = self.call('delivery', enotice('twin-1', 'grand'))
         self.assertEqual(owed['recipient'], 'grand')
         self.assertEqual(json.loads(owed['body'])['evaluationRequest'],
                          req('twin-1', 'grand'))
@@ -196,7 +235,7 @@ class KnowledgeEval(unittest.TestCase):
         self.assertEqual(again['receipt'], 'Reviewed legacy twin.')
         self.assertEqual(json.loads(again['body']),
                          {'finding': 'twin-2', 'author': 'grand'})
-        owed = self.call('delivery', 'twin-2:eval-notice')
+        owed = self.call('delivery', enotice('twin-2', 'grand'))
         self.assertEqual(json.loads(owed['body'])['evaluationRequest'],
                          req('twin-2', 'grand'))
         self.assertIsNone(owed['receipt'])
@@ -211,7 +250,7 @@ class KnowledgeEval(unittest.TestCase):
         self.assertIn('grand', refused.stderr)
         self.assertEqual(self.evaluations('ev-clash'), before)
         self.assertEqual(self.detail('ev-clash')['author'], 'grand')
-        kept = self.call('delivery', 'ev-clash:eval-notice')
+        kept = self.call('delivery', enotice('ev-clash', 'grand'))
         self.assertEqual(kept['recipient'], 'grand')
         self.assertEqual(json.loads(kept['body'])['evaluationRequest'],
                          req('ev-clash', 'grand'))
@@ -232,7 +271,7 @@ class KnowledgeEval(unittest.TestCase):
         self.assertIn('v1-edge-id-conflict', refused.stderr)
         self.assertIn('grand', refused.stderr)
         self.assertEqual(self.evaluations('ev-ce'), before)
-        kept = self.call('delivery', 'ev-ce:eval-notice')
+        kept = self.call('delivery', enotice('ev-ce', 'grand'))
         self.assertEqual(kept['recipient'], 'grand')
         self.assertEqual(json.loads(kept['body'])['evaluationRequest'],
                          req('ev-ce', 'grand'))
@@ -259,7 +298,7 @@ class KnowledgeEval(unittest.TestCase):
         self.assertEqual(notice['recipient'], 'sibling')
         self.assertEqual(json.loads(notice['body'])['evaluationRequestId'],
                          req('ev-h1', 'sibling', 'handoff'))
-        owed = self.call('delivery', 'ev-hp1:eval-notice')
+        owed = self.call('delivery', enotice('ev-h1', 'sibling', 'handoff'))
         self.assertEqual(owed['recipient'], 'sibling')
         self.assertEqual(json.loads(owed['body'])['evaluationRequest'],
                          req('ev-h1', 'sibling', 'handoff'))
@@ -320,7 +359,7 @@ class KnowledgeEval(unittest.TestCase):
         self.relate(edge('grand', 'ev-ne', 'supports',
                          ('ev-ns', 'evidence'), ('ev-nd', 'claim'),
                          details={'bearing': 'test bearing'}))
-        notice = self.call('delivery', 'ev-ne:eval-notice')
+        notice = self.call('delivery', enotice('ev-ne', 'grand'))
         self.assertEqual(notice['recipient'], 'grand')
         body = json.loads(notice['body'])
         self.assertEqual(body['evaluationRequest'], req('ev-ne', 'grand'))
@@ -356,3 +395,185 @@ class KnowledgeEval(unittest.TestCase):
                        details={})
         refused = self.call('relate-v1', json.dumps(payload), success=False)
         self.assertIn('v1-edge-shape', refused.stderr)
+
+    def raw_evaluation_row(self, table, record_id, destination, requester,
+                           trigger='authored'):
+        return (raw_req(record_id, destination, trigger), table, record_id,
+                'session', destination, trigger, requester, None, None, None)
+
+    def test_upgrade_replay_reuses_raw_request_and_keeps_notice(self):
+        # A c516-authored database holds a raw request id, a raw-body node
+        # notice and no framed rows. Replay retains every historical id and
+        # opens no duplicate request or notice.
+        raw = raw_req('up-n1', 'grand')
+        body = {'finding': 'up-n1', 'author': 'grand',
+                'evaluationRequestId': raw,
+                'evaluationDestinationKind': 'session',
+                'evaluationDestination': 'grand'}
+        self.seed('knowledge_evaluations',
+                  ['id', 'record_table', 'record_id', 'destination_kind',
+                   'destination', 'trigger', 'requested_by', 'decision',
+                   'rationale', 'decided_by'],
+                  [self.raw_evaluation_row('knowledge_v1', 'up-n1', 'grand', 'grand')])
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body'],
+                  [('up-n1:notice', 'grand', 'worker', 'question',
+                    json.dumps(body))])
+        answer = self.record(node('grand', 'up-n1', 'question'))
+        self.assertEqual([row['requestId'] for row in answer['evaluations']],
+                         [raw])
+        self.assertEqual(self.evaluations('up-n1'), answer['evaluations'])
+        stored = self.call('delivery', 'up-n1:notice')
+        self.assertEqual(json.loads(stored['body']), body)
+        self.assertIsNone(self.delivery_or_none(enotice('up-n1', 'grand')))
+        self.record(node('grand', 'up-n1', 'question'))
+        self.assertEqual([row['requestId'] for row in self.evaluations('up-n1')],
+                         [raw])
+
+    def test_upgrade_edge_notice_is_retained(self):
+        self.record(node('grand', 'up-es', 'evidence'))
+        self.record(node('grand', 'up-ed', 'claim'))
+        raw = raw_req('up-e1', 'grand')
+        body = {'evaluationRequest': raw, 'recordId': 'up-e1',
+                'destinationKind': 'session', 'destination': 'grand',
+                'requestedBy': 'grand', 'trigger': 'authored'}
+        self.seed('knowledge_evaluations',
+                  ['id', 'record_table', 'record_id', 'destination_kind',
+                   'destination', 'trigger', 'requested_by', 'decision',
+                   'rationale', 'decided_by'],
+                  [self.raw_evaluation_row('knowledge_edges_v1', 'up-e1',
+                                            'grand', 'grand')])
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body'],
+                  [(raw + ':notice', 'grand', 'grand', 'question',
+                    json.dumps(body))])
+        answer = self.relate(edge('grand', 'up-e1', 'supports',
+                                  ('up-es', 'evidence'), ('up-ed', 'claim'),
+                                  details={'bearing': 'test bearing'}))
+        self.assertEqual([row['requestId'] for row in answer['evaluations']],
+                         [raw])
+        kept = self.call('delivery', raw + ':notice')
+        self.assertEqual((kept['recipient'], json.loads(kept['body'])),
+                         ('grand', body))
+        self.assertIsNone(self.delivery_or_none(enotice('up-e1', 'grand')))
+
+    def test_upgrade_promotion_body_is_retained(self):
+        self.record(node('grand', 'up-p1', 'question'))
+        raw = raw_req('up-p1', 'sibling', 'handoff')
+        body = {'promotion': 'up-pp1', 'recordId': 'up-p1', 'author': 'grand',
+                'source': 'grand', 'destination': 'sibling',
+                'promotedBy': 'sibling', 'sourceKind': 'session',
+                'destinationKind': 'session', 'evaluationRequestId': raw}
+        self.seed('knowledge_promotions_v1',
+                  ['id', 'record_id', 'author', 'source_kind', 'source',
+                   'destination_kind', 'destination', 'promoted_by'],
+                  [('up-pp1', 'up-p1', 'grand', 'session', 'grand',
+                    'session', 'sibling', 'sibling')])
+        self.seed('knowledge_evaluations',
+                  ['id', 'record_table', 'record_id', 'destination_kind',
+                   'destination', 'trigger', 'requested_by', 'decision',
+                   'rationale', 'decided_by'],
+                  [(raw, 'knowledge_v1', 'up-p1', 'session', 'sibling',
+                    'handoff', 'sibling', None, None, None)])
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body'],
+                  [('up-pp1:promotion-notice', 'sibling', 'sibling',
+                    'question', json.dumps(body))])
+        answers = self.call_rows('promote', 'up-pp1', 'sibling', 'grand',
+                                 'sibling', 'up-p1')
+        v1 = [row for row in answers if 'recordId' in row][0]
+        self.assertEqual(v1['evaluationRequestId'], raw)
+        notice = self.call('delivery', 'up-pp1:promotion-notice')
+        self.assertEqual(json.loads(notice['body'])['evaluationRequestId'],
+                         raw)
+        held = [row for row in self.evaluations('up-p1')
+                if row['trigger'] == 'handoff']
+        self.assertEqual([row['requestId'] for row in held], [raw])
+        self.assertIsNone(
+            self.delivery_or_none(enotice('up-p1', 'sibling', 'handoff')))
+
+    def test_record_promotion_id_collision_record_first(self):
+        # A v1 record id and a v1 promotion id are independent table keys
+        # that may share one raw value. The framed requests differ, so the
+        # two events carry disjoint notices with exact linkage.
+        self.record(node('sibling', 'clash-x', 'question'))
+        self.call_rows('promote', 'clash-x', 'grand', 'sibling', 'grand',
+                       'clash-x')
+        first = req('clash-x', 'sibling')
+        second = req('clash-x', 'grand', 'handoff')
+        self.assertNotEqual(first, second)
+        self.assertEqual([row['requestId']
+                          for row in self.evaluations('clash-x')],
+                         [first, second])
+        owed = self.call('delivery', first + ':eval-notice')
+        self.assertEqual(owed['recipient'], 'sibling')
+        self.assertEqual(json.loads(owed['body'])['evaluationRequest'], first)
+        handed = self.call('delivery', second + ':eval-notice')
+        self.assertEqual(handed['recipient'], 'grand')
+        self.assertEqual(json.loads(handed['body'])['evaluationRequest'],
+                         second)
+
+    def test_record_promotion_id_collision_promotion_first(self):
+        self.record(node('grand', 'cf-base', 'question'))
+        self.call_rows('promote', 'cf-p', 'sibling', 'grand', 'sibling',
+                       'cf-base')
+        self.record(node('grand', 'cf-p', 'question'))
+        authored = req('cf-p', 'grand')
+        handoff = req('cf-base', 'sibling', 'handoff')
+        self.assertNotEqual(authored + ':eval-notice',
+                            handoff + ':eval-notice')
+        self.assertEqual([row['requestId']
+                          for row in self.evaluations('cf-p')],
+                         [authored])
+        owed = self.call('delivery', authored + ':eval-notice')
+        self.assertEqual(owed['recipient'], 'grand')
+        self.assertEqual(json.loads(owed['body'])['evaluationRequest'],
+                         authored)
+        handed = self.call('delivery', handoff + ':eval-notice')
+        self.assertEqual(handed['recipient'], 'sibling')
+        self.assertEqual(json.loads(handed['body'])['evaluationRequest'],
+                         handoff)
+
+    def test_occupied_notice_id_refuses_after_commit(self):
+        # An unrelated ordinary message already holds the framed notice id.
+        # The call refuses truthfully with eval-notice-occupied while the
+        # committed request row stands; the foreign row is untouched.
+        nid = enotice('occ-1', 'grand')
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body'],
+                  [(nid, 'sibling', 'sibling', 'question',
+                    json.dumps({'foreign': True}))])
+        refused = self.record(node('grand', 'occ-1', 'question'),
+                              success=False)
+        self.assertIn('eval-notice-occupied', refused.stderr)
+        held = self.evaluations('occ-1')
+        self.assertEqual([row['requestId'] for row in held],
+                         [req('occ-1', 'grand')])
+        foreign = self.call('delivery', nid)
+        self.assertEqual((foreign['sender'], foreign['recipient'],
+                          json.loads(foreign['body'])),
+                         ('sibling', 'sibling', {'foreign': True}))
+        self.assertIsNone(foreign['receipt'])
+
+    def test_upgrade_receipt_survives_replay(self):
+        raw = raw_req('up-r1', 'grand')
+        body = {'finding': 'up-r1', 'author': 'grand',
+                'evaluationRequestId': raw,
+                'evaluationDestinationKind': 'session',
+                'evaluationDestination': 'grand'}
+        self.seed('knowledge_evaluations',
+                  ['id', 'record_table', 'record_id', 'destination_kind',
+                   'destination', 'trigger', 'requested_by', 'decision',
+                   'rationale', 'decided_by'],
+                  [self.raw_evaluation_row('knowledge_v1', 'up-r1',
+                                            'grand', 'grand')])
+        self.seed('messages', ['id', 'sender', 'recipient', 'kind', 'body'],
+                  [('up-r1:notice', 'grand', 'worker', 'question',
+                    json.dumps(body))])
+        self.call('ack', 'up-r1:notice', 'worker', 'Reviewed receipt.')
+        answer = self.record(node('grand', 'up-r1', 'question'))
+        self.assertEqual([row['requestId'] for row in answer['evaluations']],
+                         [raw])
+        self.assertIsNone(answer['evaluations'][0]['decidedBy'])
+        stored = self.call('delivery', 'up-r1:notice')
+        self.assertEqual(stored['receipt'], 'Reviewed receipt.')
+        self.assertEqual(json.loads(stored['body']), body)
+        self.record(node('grand', 'up-r1', 'question'))
+        again = self.call('delivery', 'up-r1:notice')
+        self.assertEqual(again['receipt'], 'Reviewed receipt.')
