@@ -266,7 +266,7 @@ def turn_report_pending(+db: String, +id: String, saved: String) -> IO(Result<&1
       normal_turn_report(db,id,"1",saved),
       stopped_delivery(db,id,notification => normal_turn_report(db,notification,"1",saved),Bool.or(String.eq(kind,"report"),String.eq(kind,"question"))))
 
-def turn_report_handled_sql(id: String) -> String:
+def turn_report_handled_sql(+id: String) -> String:
   "SELECT CASE WHEN EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND receipt IS NOT NULL) OR EXISTS(SELECT 1 FROM messages WHERE id='stopped-input:' || lower(hex(" ++ C.q(id) ++ ")) AND receipt IS NOT NULL) THEN 1 ELSE 0 END;"
 
 def turn_report(+db: String, +id: String, saved: String) -> IO(Result<&1,&1,U32 & String,String>):
