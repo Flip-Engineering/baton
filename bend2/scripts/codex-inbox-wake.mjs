@@ -520,8 +520,44 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
   const attemptedInputs = new Map();
   const reportedUncertain = new Set();
   const historyFailures = [];
+  const pendingFailureNotices = new Set();
+  const failureNoticeFailures = [];
   const historyCause = () => new Error('Managed Codex turn history has unnotified outcomes: ' +
     JSON.stringify(historyFailures.map(error => String(error.stack || error))));
+  const ownFailureNotice = error => {
+    let operation;
+    operation = notifyFailure(error).catch(noticeError => {
+      failureNoticeFailures.push(noticeError);
+      record({ type: 'codexInboxFailureNoticeRefused', session, threadId,
+        cause: String(noticeError.stack || noticeError) });
+    }).finally(() => pendingFailureNotices.delete(operation));
+    pendingFailureNotices.add(operation);
+  };
+  const settleFailureNotices = async () => {
+    while (pendingFailureNotices.size) await Promise.all([...pendingFailureNotices]);
+    if (failureNoticeFailures.length) {
+      const causes = failureNoticeFailures.map(error => String(error.stack || error));
+      const error = new Error('Managed Codex failure notifications were refused: ' + JSON.stringify(causes),
+        { cause: failureNoticeFailures[0] });
+      error.causes = [...failureNoticeFailures];
+      throw error;
+    }
+  };
+  const settleKnownAdmission = async (turn, reportId) => {
+    const matching = [...attemptedInputs].filter(([, attempted]) =>
+      attempted.status === 'admitted' && attempted.turnId === turn.id);
+    for (const [key, attempted] of matching)
+      attemptedInputs.set(key, { ...attempted, status: 'settled' });
+    const after = await readCommittedInbox(inbox, events, session, threadId);
+    for (const [key, attempted] of matching) {
+      const stillOwed = after.inputIds.some(id => attempted.ids.includes(id));
+      if (!stillOwed || turn.status === 'completed' || recoverableTurn(turn)) {
+        attemptedInputs.delete(key);
+        if (stillOwed) record({ type: 'codexInboxSettledInputStillOwed', session, threadId,
+          turnId: turn.id, messageIds: attempted.ids, reportId });
+      }
+    }
+  };
   const admitOwed = async row => {
     const key = row.inputKey;
     const overlapping = [...attemptedInputs.values()].find(attempted =>
@@ -582,12 +618,6 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         record({ type: 'codexInboxTurnSettled', session, threadId, turnId: event.params.turn.id,
           status: event.params.turn.status, ...(event.params.turn.error ? { error: event.params.turn.error } : {}) });
         if (['completed', 'failed', 'interrupted'].includes(event.params.turn.status)) {
-          const matching = [...attemptedInputs].filter(([, attempted]) =>
-            attempted.status === 'admitted' && attempted.turnId === event.params.turn.id);
-          for (const [key, attempted] of attemptedInputs) {
-            if (attempted.status === 'admitted' && attempted.turnId === event.params.turn.id)
-              attemptedInputs.set(key, { ...attempted, status: 'settled' });
-          }
           const reportId = 'codex-managed:' + session + ':' + event.params.turn.id;
           try { await retainTurn(event.params.turn.id); }
           catch (error) {
@@ -595,15 +625,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
             record({ type: 'codexInboxTerminalNotificationRefused', session, threadId,
               turnId: event.params.turn.id, reportId, cause: String(error.stack || error) });
           }
-          const after = await readCommittedInbox(inbox, events, session, threadId);
-          for (const [key, attempted] of matching) {
-            const stillOwed = after.inputIds.some(id => attempted.ids.includes(id));
-            if (!stillOwed || event.params.turn.status === 'completed' || recoverableTurn(event.params.turn)) {
-              attemptedInputs.delete(key);
-              if (stillOwed) record({ type: 'codexInboxSettledInputStillOwed', session, threadId,
-                turnId: event.params.turn.id, messageIds: attempted.ids, reportId });
-            }
-          }
+          await settleKnownAdmission(event.params.turn, reportId);
           if (event.params.turn.status !== 'completed' && !recoverableTurn(event.params.turn)) {
             record({ type: 'codexInboxTurnRetained', session, threadId, turn: event.params.turn,
               reportId });
@@ -612,6 +634,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
       }
       if (row.stopped || (!row.pendingCount && !await unconfirmedTask(row))) {
         record({ type: 'codexInboxReleased', session, threadId, stopped: Boolean(row.stopped), pendingCount: row.pendingCount });
+        await settleFailureNotices();
         if (historyFailures.length) throw historyCause();
         return;
       }
@@ -626,9 +649,10 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         if (event.initial && (latest?.status === 'interrupted' ||
           (latest?.status === 'failed' && !recoverableTurn(latest)))) {
           record({ type: 'codexInboxTurnRetained', session, threadId, turn: latest });
-          await notifyFailure(new Error('Managed Codex retained terminal requires coordinator decision before pending input admission: ' +
+          ownFailureNotice(new Error('Managed Codex retained historical terminal requires coordinator review: ' +
             JSON.stringify({ session, threadId, turnId: latest.id, status: latest.status, messageIds: row.inputIds })));
-        } else if (!attemptedInputs.has(row.inputKey)) {
+        }
+        if (!attemptedInputs.has(row.inputKey)) {
           row = await readCommittedInbox(inbox, events, session, threadId);
           if (!row.stopped && row.pendingCount) {
             try { await admitOwed(row); }
@@ -660,13 +684,7 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
     }
   } catch (error) {
     failure = historyFailures.length ? new Error(String(error.stack || error) + '\n' + historyCause().message, { cause: error }) : error;
-    try { if (error !== notificationFailure) await notifyFailure(failure); }
-    catch (reportError) {
-      record({ type: 'codexInboxNoticeFailureReportRefused', session, threadId,
-        cause: String(reportError.stack || reportError) });
-      failure = new Error(String(failure.stack || failure) +
-        '\nParent/operator failure notification also failed: ' + String(reportError.stack || reportError));
-    }
+    if (error !== notificationFailure) ownFailureNotice(failure);
     try {
       for (;;) {
         const owed = await readCommittedInbox(inbox, events, session, threadId);
@@ -699,15 +717,17 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         const next = await events.next();
         if (next.error) throw next.error;
         if (next.method === 'turn/completed') {
-          const turnId = next.params?.turn?.id;
-          if (turnId) {
-            try { await retainTurn(turnId); }
+          const turn = next.params?.turn;
+          if (turn?.id && ['completed', 'failed', 'interrupted'].includes(turn.status)) {
+            const reportId = 'codex-managed:' + session + ':' + turn.id;
+            try { await retainTurn(turn.id); }
             catch (terminalError) {
               record({ type: 'codexInboxTerminalNotificationRefusedAfterNoticeFailure',
-                session, threadId, turnId, cause: String(terminalError.stack || terminalError) });
+                session, threadId, turnId: turn.id, cause: String(terminalError.stack || terminalError) });
               failure = new Error(String(failure.stack || failure) +
                 '\nTerminal notification also failed: ' + String(terminalError.stack || terminalError));
             }
+            await settleKnownAdmission(turn, reportId);
           }
         }
       }
@@ -716,6 +736,11 @@ async function follow(proxy, executable, database, session, threadId, inbox) {
         session, threadId, cause: String(continuationError.stack || continuationError) });
       failure = new Error(String(failure.stack || failure) +
         '\nOwed input continuation also failed: ' + String(continuationError.stack || continuationError));
+    }
+    try { await settleFailureNotices(); }
+    catch (noticeError) {
+      failure = new Error(String(failure.stack || failure) +
+        '\nFailure notification also failed: ' + String(noticeError.stack || noticeError));
     }
     throw failure;
   } finally {
