@@ -22,6 +22,8 @@ endpoint refusal when no receiver endpoint is recorded are all covered.
 No provider is invoked anywhere in this file.
 """
 
+import os
+import sys
 import unittest
 from pathlib import Path
 
@@ -387,6 +389,12 @@ class LiveStreamAttribution(CustodyFixture):
         self.wait_spool_text('before close', directory)
         pid = self.birth_pid(directory)
         self.wait_native_live(pid)
+        if sys.platform.startswith('linux'):
+            # Physical closure evidence, not the script's word for it:
+            # fds 1 and 2 are gone from the living native's table.
+            for fd in ('1', '2'):
+                with self.assertRaises(FileNotFoundError):
+                    os.readlink('/proc/%d/fd/%s' % (pid, fd))
         payload = self.envelope()
         self.assertEqual(payload['nativeGeneration']['state'], 'alive')
         # The leader closed its own streams while staying alive: no EOF
@@ -412,6 +420,13 @@ class LiveStreamAttribution(CustodyFixture):
         self.assertEqual(payload['custody']['drain'], 'unknown')
         spool = (directory / 'stdout').read_bytes()
         self.assertIn(b'leader out', spool)
+        # Trailer barrier: the descendant writes after the proven leader
+        # death above, so these bytes prove post-exit collection through
+        # the heir linger instead of end-of-output at leader exit.
+        self.wait_spool_text('descendant trailer', directory, timeout=25)
+        payload = self.envelope()
+        self.assertEqual(payload['custody']['drain'], 'unknown')
+        self.assertEqual(payload['nativeGeneration']['state'], 'ended')
 
     def test_signal_death_keeps_spool_and_task_open(self):
         self.ensure_no_owner()

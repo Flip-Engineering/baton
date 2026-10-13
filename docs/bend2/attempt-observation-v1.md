@@ -111,6 +111,23 @@ attempt retained. Nothing is invented and no lock is unlinked.
 - `bend2/src/host/instance.bend`: `Instance.observe` declares the effect.
 - `bend2/src/host/custody-read.c` (included by `process-spawn.c`): the `bo_*`
   probe, final validation and envelope projection.
+- `receive ... recover-stuck SESSION OBSERVER_PID`
+  (`bend2/src/coordinator/receive.bend` `recover_stuck`, host
+  `baton_observer_stuck` in `process-spawn.c`): the stuck-attempt recovery
+  entrypoint. Saved invocation facts (database, session, current execution
+  id, harness/model/effort, native, configured endpoint, workspace, stop)
+  are compared against the current row before any host effect; the keeper
+  path compares its retained birth triple with the spawn-held birth and
+  reaps only its own recorded child (`BI_REAP`, genuine wait retained in
+  keeper memory before status persistence). Keeper-gone adoption acquires
+  the session guard first, rechecks admission/birth/terminal absence, then
+  writes the unknown-ending marker and adopts. Public output is the
+  ordinary observation/settlement result through `IO.try`, not a dedicated
+  recovery-success JSON object: an admitted exit, the saved phase, or an
+  unknown-ending marker proves neither same-native continuation, input
+  ACK, upstream handling nor task completion; those need the actual public
+  gates (input consumption, parent read/receipt, matching
+  completion-request/confirmation).
 
 ## Envelope `baton.attempt-observation.v1`
 
@@ -145,13 +162,16 @@ or `unavailable`; unavailable values are null.
   registered job stays answered plus missing), owner and job incarnation
   identities, `ownerBirthSource` (`spawn` when the answering keeper
   recorded the birth at spawn, `monitor` when it re-read the birth from
-  retained files on recovery, null when the owner sent no birth witness),
+  retained files on recovery, `legacy` for the previous-protocol wide
+  reply shape, null when the owner sent no birth witness; only `spawn`
+  qualifies accepted generation),
   `keeperLiveness` (answering registered custody, else unknown),
   `controlFile`, `observer`, `observerReadiness`, `release` (the witnessed
   owner-release fact: `complete`, `pending`, `unknown`), `drain` with
-  `drainSource` (always `unknown` with a null source: no retained witness
-  supplies stream EOF, so neither a living native nor owner release proves
-  drain), `ownerStatusUnavailable` (boolean when the job is bound,
+  `drainSource` (always `unknown` with a null source: neither a living
+  native nor owner release proves stream EOF; the reader-side heir
+  witness retains collection but is not an EOF fact),
+  `ownerStatusUnavailable` (boolean when the job is bound,
   null otherwise; the owner's explicit unobtainable-receipt signal),
   `spoolBytes`, `ownerSpoolBytes`, and `checkpointOffset` null with
   `checkpointQualification` `unavailable`.
@@ -193,14 +213,22 @@ snapshot: a changed row keeps its captured record with the typed error
 beside unavailable groups. The outer player fields (current
 execution id, mode, directory, phase and status beside the envelope)
 are the live selection and can differ from a stale captured envelope;
-only the envelope is tuple-keyed.
+only the envelope is tuple-keyed. Every captured session is
+re-verified before the probe loop, and the final projection rechecks
+admission, membership, the exact disclosed set and each session
+incarnation. That bounds the authority window; it does not make the
+snapshot current: on WAL databases a writer can commit between the last
+check and disclosure, and that residual window stays a remote-gate
+limit. Body-length equality detects replacement but does not prove
+arbitrary replacement bytes.
 
 ## Residual gaps
 
 - A keeper that stays alive without reaping its native has no
   deterministic scratch trigger: a live keeper reaps on its own waiter
-  events, and freezing it would hang the owner exchange, which has no
-  timeout. The keeper-present reap path (`BI_REAP`: the owner reaps only
+  events, and the stuck/observation owner exchanges carry a 30s socket
+  timeout, so a frozen keeper refuses with a timeout instead of hanging
+  recovery forever. The keeper-present reap path (`BI_REAP`: the owner reaps only
   the keeper's own recorded child under the retained birth triple and
   persists the genuine waitpid status) is covered by refusal tests
   (running native, settled attempt, missing job); its success path needs
@@ -211,12 +239,28 @@ only the envelope is tuple-keyed.
 - No stream-EOF witness exists: drain stays unknown because neither the
   owner release protocol nor leader exit proves stdout/stderr EOF, and no
   retained record tracks spool completion or descendant-held streams.
-  `ownerStatusUnavailable` is projected but has no reachable trigger:
-  monitor adoption needs a fixed lifecycle expectation, no caller sets
-  the admission identity it derives from, and no public command sends
-  `BI_RECOVER`, so owner-restart monitor recovery always refuses at the
-  expectation check. Both need new writer/reader witness work, not
-  reader-only changes.
+  Collection is retained separately from drain: on Linux, an empty spool
+  pread after the leader's wait is end-of-output only when no living
+  descendant of the reaped native still holds the spool file open (a
+  bounded /proc descendant-fd scan); while a holder lives, the blocking
+  reader lingers in bounded 200ms rounds and the awake reader re-polls
+  on a bounded timeout, so a descendant trailer is collected instead of
+  cut off. The linger expires into the established empty behavior, a
+  double-fork escapee is invisible to the scan, and non-Linux platforms
+  keep the exited-empty behavior: all three stay documented remote-gate
+  limits, not EOF facts.
+  `ownerStatusUnavailable` is projected but has no scratch trigger: the
+  managed context path (`--recover-context-query` through
+  `Context.Native.recover_managed_query` to `BI_RECOVER`, with bootstrap
+  identity built by the managed writer) is source-reachable but needs a
+  fixed lifecycle expectation no scratch caller sets, so owner-restart
+  monitor recovery refuses at the expectation check outside the managed
+  lane. A monitor-adopted birth is reported as `ownerBirthSource`
+  `monitor` (a previous-protocol wide reply as `legacy`); both are useful
+  independent witnesses, but only a spawn-held birth qualifies accepted
+  generation. Accepted generation also needs the final owner recheck to
+  agree: a changed or lost owner/job between probe and projection
+  withholds acceptance.
 - The owner's explicit status-unavailable bit is pinned by contract tests
   in its default state; setting the bit needs a monitor-only recovery
   observer, which has no lightweight scratch reproduction.
@@ -241,3 +285,10 @@ only the envelope is tuple-keyed.
 - Allocation-failure propagation is source-reviewed at every builder
   boundary but has no scratch injection harness; only the busy, encoding
   and malformed-input refusals are authored as tests.
+- Replacement/reparent/DB-swap tests mutate between two separate reads
+  with locks and sleeps, not with an event barrier proving the mutation
+  landed between admission, capture, probe and projection of one command:
+  deterministic single-command race discrimination stays an open remote
+  gate, as does live serving-keeper `BI_REAP` success and original busy
+  legacy-keeper recovery (the old-owner path still refuses; only the
+  refusal shape is source-pinned).

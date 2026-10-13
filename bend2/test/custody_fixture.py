@@ -53,14 +53,17 @@ CLOSES_STREAMS_NATIVE = ('import sys,time\n'
 # A leader that exits while a forked descendant keeps the inherited
 # stdout open: the keeper reaps the leader and persists a genuine wait
 # receipt, but drain must stay unknown (never complete) until real EOF
-# evidence exists. The descendant writes a trailer so the retained
-# output proves whose bytes survived.
+# evidence exists. The descendant writes a trailer after a short sleep
+# so the test can barrier on bytes provably written after leader death;
+# the delay fits well inside the reader's bounded heir linger (200ms
+# rounds, 150 rounds), so a live collection path observes the trailer
+# instead of declaring end-of-output at leader exit.
 DESCENDANT_STREAM_NATIVE = ('import os,sys,time\n'
                             'print("leader out",flush=True)\n'
                             'sys.stdout.flush()\n'
                             'child=os.fork()\n'
                             'if child==0:\n'
-                            ' time.sleep(30)\n'
+                            ' time.sleep(3)\n'
                             ' print("descendant trailer",flush=True)\n'
                             ' os._exit(0)\n'
                             'sys.exit(0)\n')
@@ -497,6 +500,35 @@ class CustodyFixture(unittest.TestCase):
             time.sleep(0.1)
         self.fail('pid %d never reached zombie state' % pid)
 
+    def wait_native_live(self, pid, timeout=20):
+        # A living native is signalable and not a zombie: kill(pid, 0)
+        # also succeeds for zombies, so the ps state must exclude Z, and
+        # absence fails instead of passing as live. This proves liveness
+        # of the sampled pid within seconds of the hold; full PID-reuse
+        # discrimination (same pid, different birth) belongs to the
+        # lifecycle PID-reuse case, not this barrier.
+        for _ in range(int(timeout / 0.1)):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                self.fail('pid %d absent before liveness observed' % pid)
+            except PermissionError:
+                pass
+            try:
+                done = subprocess.run(['ps', '-p', str(pid), '-o', 'state='],
+                                      capture_output=True, text=True,
+                                      timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                done = None
+            if done is not None and done.returncode == 0 \
+                    and done.stdout.strip():
+                if 'Z' not in done.stdout:
+                    return
+                time.sleep(0.1)
+                continue
+            time.sleep(0.1)
+        self.fail('pid %d never observed living' % pid)
+
     def wait_receipt(self, message, recipient, timeout=30):
         for _ in range(int(timeout / 0.1)):
             with self.connect() as db:
@@ -778,18 +810,11 @@ class CustodyFixture(unittest.TestCase):
             pass
         return None
 
-    def proc_comm(self, pid):
-        try:
-            done = subprocess.run(['ps', '-p', str(pid), '-o', 'comm='],
-                                  capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
-            return ''
-        return done.stdout.strip().split('/')[-1]
-
     def kill_group_qualified(self, directory):
         # Kill a native process group only when its pid still names the
         # recorded birth. A reused pid must never be signalled. Without
-        # /proc (macOS) the command name gates instead of the birth stamp.
+        # /proc (macOS) only a live tracked child is signalled; any other
+        # unprovable ownership is retained, never killed on a name match.
         pidfile = directory / 'native.pid'
         birthfile = directory / 'native.birth'
         if not pidfile.exists():
@@ -798,21 +823,26 @@ class CustodyFixture(unittest.TestCase):
             pgid = int(pidfile.read_text().strip().split()[0])
         except (ValueError, OSError):
             return
-        if birthfile.exists():
+        # A group kill is allowed only for a provably test-owned process:
+        # a live tracked child (open handle pins the pid) or a birth
+        # triple matching the kernel start stamp. Name-based fallbacks
+        # never authorize a signal; unknown ownership is retained, not
+        # killed.
+        if self.live_child_pid(pgid):
+            pass
+        elif not birthfile.exists():
+            return
+        else:
             try:
                 pid, first, second = struct.unpack('=i4xQQ',
                                                    birthfile.read_bytes())
             except (struct.error, OSError):
                 return
-            if pid == pgid:
-                stamp = self.proc_start(pid)
-                if stamp is not None:
-                    if (first, second) != (stamp[0], stamp[1]):
-                        return
-                elif self.proc_comm(pid) not in (
-                        'sleep', 'python', 'python3',
-                        os.path.basename(sys.executable)):
-                    return
+            if pid != pgid:
+                return
+            stamp = self.proc_start(pid)
+            if stamp is None or (first, second) != (stamp[0], stamp[1]):
+                return
         try:
             os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, ValueError, OSError):

@@ -174,6 +174,14 @@ pipes:
 
 #include <pthread.h>
 #include <poll.h>
+#include <sys/time.h>
+#include <sqlite3.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -218,6 +226,10 @@ typedef struct { int32_t pid; uint64_t first,second; } BrBirth;
 typedef struct BatonRetained {
   int socket,spool,error,exited,status,input_closed;
   int guard,watch,life,orphan,unknown,released,acknowledged,observer_only;
+  /* Set while a living descendant still holds the spool open after leader
+     exit: the awake poll re-scans on a bounded timeout instead of hanging
+     on a version change that a descendant append never produces. */
+  int spool_heirs;
   char *directory,*database;
   uint64_t version,serial,reply_serial,owner_attempt,owner_incarnation,owner_epoch;
   int reply_error;
@@ -403,12 +415,21 @@ static int br_file(const char *directory,const char *name,const void *data,size_
   char *path=br_path(directory,name);
   if(!path) return ENOMEM;
   int fd=open(path,O_WRONLY|O_CREAT|O_CLOEXEC|(exclusive?O_EXCL:O_APPEND),0600);
-  free(path);
-  if(fd<0) return errno;
+  if(fd<0) {int error=errno;free(path);return error;}
   int error=br_write_all(fd,data,length);
   if(!error && fsync(fd)) error=errno;
   if(!error && exclusive && fchmod(fd,0400)) error=errno;
-  close(fd);
+  if(!error) {
+    if(close(fd))error=errno;
+  } else {
+    /* A partial file this call created must not block retry with a stale
+       EBUSY: O_EXCL proves this open created it, so only then unlink.
+       A pre-existing receipt (EEXIST above) is never removed here. */
+    int saved=error;close(fd);
+    if(exclusive)unlink(path);
+    error=saved;
+  }
+  free(path);
   return error;
 }
 static void br_note(BrKeeper *keeper,const char *name,int error) {
@@ -422,8 +443,13 @@ static void br_manifest_free(BrManifest *manifest) {
 static int br_manifest_read(const char *directory,BrManifest *manifest) {
   char *path=br_path(directory,"manifest");
   if(!path) return ENOMEM;
-  int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK);free(path);
+  /* O_NOFOLLOW plus a regular-file check before any read: a substituted
+     symlink or FIFO is refused, never followed or blocked on. */
+  int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);free(path);
   if(fd<0) return errno;
+  struct stat opened;
+  if(fstat(fd,&opened)){int error=errno;close(fd);return error;}
+  if(!S_ISREG(opened.st_mode)){close(fd);return EINVAL;}
   int error=br_read_all(fd,manifest->header.magic,8);
   int count=0;
   if(!error) {
@@ -461,11 +487,16 @@ static int br_manifest_read(const char *directory,BrManifest *manifest) {
   return error;
 }
 static int br_read_file(const char *directory,const char *name,void *bytes,size_t length) {
-  /* O_NONBLOCK keeps a substituted FIFO from hanging the open; the sized
-     read below still refuses short or unreadable content. */
+  /* O_NONBLOCK keeps a substituted FIFO from hanging the open, O_NOFOLLOW
+     refuses a substituted symlink, and the regular-file check below refuses
+     anything else before the sized read; short or unreadable content is
+     still refused after it. */
   char *path=br_path(directory,name);
-  int fd=path?open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK):-1;
+  int fd=path?open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW):-1;
   free(path);if(fd<0)return errno;
+  struct stat opened;
+  if(fstat(fd,&opened)){int error=errno;close(fd);return error;}
+  if(!S_ISREG(opened.st_mode)){close(fd);return EINVAL;}
   int error=br_read_all(fd,bytes,length);struct stat info;
   if(!error && (fstat(fd,&info) || info.st_size!=(off_t)length))error=EINVAL;
   close(fd);return error;
@@ -784,10 +815,102 @@ static int br_request(BatonRetained *retained,uint32_t op,const char *data,size_
   pthread_mutex_unlock(&retained->command);
   return error;
 }
+/* Descendant-held stream witness (Linux): after the leader's wait is
+   obtained, an empty spool pread is end-of-output only when no living
+   descendant of the reaped child still holds the spool file open. Spool
+   fds are CLOEXEC and spawn closes the rest, so only the leader and its
+   descendants can hold one: walk /proc for living descendants of root and
+   test their open fds against the spool device/inode. Returns 1 when a
+   holder exists, 0 when none does, and -1 when the scan is unavailable
+   (non-Linux, unreadable /proc, bounded-map overflow, allocation loss);
+   callers keep the established exited-empty behavior on -1. A double-fork
+   daemon that escapes the process tree before this scan is the documented
+   residual: a reparented orphan whose ancestry no longer leads to root is
+   invisible here. A recycled root pid cannot false-positive: holding the
+   spool requires fd inheritance, which only the leader's tree has. */
+static int br_spool_heirs(dev_t dev,ino_t ino,pid_t root) {
+#ifdef __linux__
+  if(root<=1)return -1;
+  typedef struct {int pid,ppid;} BrProcLink;
+  BrProcLink *links=NULL;size_t count=0,capacity=0;
+  int capped=0;
+  DIR *procs=opendir("/proc");
+  if(!procs)return -1;
+  struct dirent *entry;
+  while((entry=readdir(procs))!=NULL) {
+    char *end=NULL;long pid=strtol(entry->d_name,&end,10);
+    if(end==entry->d_name || *end || pid<=0 || pid>INT_MAX)continue;
+    char stat_path[48];
+    snprintf(stat_path,sizeof(stat_path),"/proc/%ld/stat",pid);
+    FILE *stat_file=fopen(stat_path,"r");
+    if(!stat_file)continue;
+    char line[512];int ppid=-1;
+    if(fgets(line,sizeof(line),stat_file)) {
+      char *paren=strrchr(line,')');
+      if(paren && sscanf(paren+1," %*c %d",&ppid)==1) {
+        if(count==capacity) {
+          size_t next=capacity?capacity*2:256;
+          if(next>16384){capped=1;fclose(stat_file);break;}
+          BrProcLink *grown=realloc(links,next*sizeof(*grown));
+          if(!grown){capped=1;fclose(stat_file);break;}
+          links=grown;capacity=next;
+        }
+        if(count<capacity){links[count].pid=(int)pid;links[count].ppid=ppid;count++;}
+      }
+    }
+    fclose(stat_file);
+  }
+  closedir(procs);
+  if(capped){free(links);return -1;}
+  /* Living descendants of root by ppid closure. The dead root itself is
+     excluded: only its living tree can still write. */
+  int *heirs=malloc((count+1)*sizeof(int));
+  if(!heirs){free(links);return -1;}
+  size_t nheirs=0;heirs[nheirs++]=(int)root;
+  int grew=1;
+  while(grew) {
+    grew=0;
+    for(size_t i=0;i<count;i++) {
+      int known=0;
+      for(size_t j=0;j<nheirs;j++)if(heirs[j]==links[i].ppid){known=1;break;}
+      if(!known)continue;
+      int seen=0;
+      for(size_t j=0;j<nheirs;j++)if(heirs[j]==links[i].pid){seen=1;break;}
+      if(!seen && nheirs<=count){heirs[nheirs++]=links[i].pid;grew=1;}
+    }
+  }
+  free(links);
+  int found=0;
+  for(size_t h=1;h<nheirs && !found;h++) {
+    char dir[64];
+    snprintf(dir,sizeof(dir),"/proc/%d/fd",heirs[h]);
+    DIR *fds=opendir(dir);
+    if(!fds)continue;
+    struct dirent *fd;
+    while((fd=readdir(fds))!=NULL) {
+      if(fd->d_name[0]=='.')continue;
+      char link[96];
+      snprintf(link,sizeof(link),"/proc/%d/fd/%s",heirs[h],fd->d_name);
+      struct stat target;
+      if(stat(link,&target))continue;
+      if(target.st_dev==dev && target.st_ino==ino){found=1;break;}
+    }
+    closedir(fds);
+  }
+  free(heirs);
+  return found;
+#else
+  (void)dev;(void)ino;(void)root;
+  return -1;
+#endif
+}
 static void br_read_line(BatonProcessCall *call) {
   BatonRetained *retained=call->child->retained;
   pthread_mutex_lock(&retained->reader);
   size_t capacity=0;
+  /* Bounded linger while a descendant still holds the spool: at most this
+     many 200ms rounds before end-of-output is declared anyway. */
+  int linger=0;
   for(;;) {
     pthread_mutex_lock(&retained->state);
     uint64_t version=retained->version;int exited=retained->exited;
@@ -815,6 +938,28 @@ static void br_read_line(BatonProcessCall *call) {
     }
     pthread_mutex_lock(&retained->state);
     if(retained->error) call->error=retained->error;
+    else if(exited && call->length==0 && linger<150) {
+      /* The leader is reaped but the spool is momentarily empty: only
+         declare end-of-output when no living descendant still holds the
+         spool open. A descendant trailer arriving during the linger is
+         collected by the next pread; the linger expires into the
+         established empty behavior. */
+      struct stat spool_st;
+      pid_t root=call->child->pid;
+      int heirs=root>0 && fstat(retained->spool,&spool_st)==0 ?
+        br_spool_heirs(spool_st.st_dev,spool_st.st_ino,root) : -1;
+      if(heirs>0) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME,&until);
+        until.tv_nsec+=200*1000000;
+        if(until.tv_nsec>=1000000000){until.tv_sec++;until.tv_nsec-=1000000000;}
+        linger++;
+        pthread_cond_timedwait(&retained->changed,&retained->state,&until);
+        pthread_mutex_unlock(&retained->state);
+        continue;
+      }
+      call->eof=1;
+    }
     else if(exited) call->eof=call->length==0;
     else if(!retained->exited) {
       while(version==retained->version && !retained->exited && !retained->error)
@@ -1518,7 +1663,16 @@ static int br_attempt_ready(BrKeeper *keeper,struct pollfd *fds,BrControl **clie
     BrWake event;
     if((error=br_read_all(keeper->wake[0],&event,sizeof(event))))return error;
     if(event.kind=='N') {
-      if(event.status<0)return ECHILD;
+      if(event.status<0) {
+        /* One recorded child wait serves both producers: a manual reap may
+           have consumed the child before this waiter ran, so a failed
+           waiter event reconciles against the already retained genuine
+           wait instead of failing the attempt. Without a retained wait
+           (including the monitor-only exit, which records no numeric
+           receipt) this stays a real waiter failure. */
+        if(keeper->exited && !keeper->status_unavailable)return 0;
+        return ECHILD;
+      }
       keeper->native_waiting=1;
       if((error=br_native_exited(keeper)))return error;
     } else if(event.kind=='R') {
@@ -2028,8 +2182,11 @@ static int br_status_fd(int fd,int *value) {
 static int br_status_file(const char *directory,int *value) {
   char *path=br_path(directory,"status");
   if(!path)return ENOMEM;
-  int fd=open(path,O_RDONLY|O_CLOEXEC);free(path);
+  int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);free(path);
   if(fd<0)return errno;
+  struct stat opened;
+  if(fstat(fd,&opened)){int error=errno;close(fd);return error;}
+  if(!S_ISREG(opened.st_mode)){close(fd);return EINVAL;}
   int error=br_status_fd(fd,value);close(fd);return error;
 }
 static void br_owner_state(BrOwner *owner,BrKeeper *keeper,BrOwnerState *state) {
@@ -2270,7 +2427,10 @@ static int br_owner_command(BrOwner *owner,BrOwnerControl *control,BrInstanceFra
     if(path_length+1+sizeof(BrReapRequest)!=(size_t)frame.length)
       return br_owner_reply(control,(BrInstanceFrame){.op=BI_REPLY,.owner=owner->token,
         .epoch=owner->epoch,.error=EPROTO},NULL);
-    const BrReapRequest *request=(const BrReapRequest *)(payload+path_length+1);
+    /* The birth triple follows a variable-length pathname, so its offset
+       need not satisfy the struct alignment: copy through a local. */
+    BrReapRequest request={0};
+    memcpy(&request,payload+path_length+1,sizeof(request));
     char *resolved=realpath(payload,NULL);
     int error=resolved?0:errno;
     BrKeeper *held=NULL;
@@ -2279,9 +2439,21 @@ static int br_owner_command(BrOwner *owner,BrOwnerControl *control,BrInstanceFra
       if(!held)error=ENOENT;
       free(resolved);
     }
-    if(!error && (br_exists(held->directory,"status") || br_exists(held->directory,"result")))error=EBUSY;
-    if(!error && (!held->birth_set || held->birth.pid!=request->pid ||
-        held->birth.first!=request->first || held->birth.second!=request->second))error=ESTALE;
+    if(!error && br_exists(held->directory,"result"))error=EBUSY;
+    /* A previous reap by this keeper that retained the genuine wait but
+       failed to send its reply retries against the persisted receipt: when
+       the existing bytes strictly parse to the retained wait, the retry
+       reconciles without consuming a second wait. Any other pre-existing
+       receipt (another writer, corrupt bytes, no retained wait here) still
+       refuses, as does a settled result above. */
+    int reconciled=0;
+    if(!error && br_exists(held->directory,"status")) {
+      int existing=0;
+      if(held->exited && !br_status_file(held->directory,&existing) && existing==held->status)reconciled=1;
+      else error=EBUSY;
+    }
+    if(!error && (!held->birth_set || held->birth.pid!=request.pid ||
+        held->birth.first!=request.first || held->birth.second!=request.second))error=ESTALE;
     int status=0;
     pid_t reaped=-1;
     if(!error && held->native_pid<=0)error=held->exited?0:ENODATA;
@@ -2303,9 +2475,11 @@ static int br_owner_command(BrOwner *owner,BrOwnerControl *control,BrInstanceFra
            discard the reaped numeric receipt, and retry reuses it. */
         held->status=status;held->exited=1;held->native_waiting=0;
       }
-      char text[64];int n=snprintf(text,sizeof(text),"%d\n",held->status);
-      error=br_file(held->directory,"status",text,(size_t)n,1);
-      if(error==EEXIST)error=EBUSY;
+      if(!reconciled) {
+        char text[64];int n=snprintf(text,sizeof(text),"%d\n",held->status);
+        error=br_file(held->directory,"status",text,(size_t)n,1);
+        if(error==EEXIST)error=EBUSY;
+      }
       if(!error)error=br_send(held,(BrFrame){.op=BR_EXIT,.value=held->status},NULL);
     }
     if(error)return br_owner_reply(control,(BrInstanceFrame){.op=BI_REPLY,.owner=owner->token,
@@ -2862,7 +3036,12 @@ static int br_admission_store(const char *directory,const char *database,int gua
 static int br_admission_verify(const char *directory,const char *database,int guard) {
   char *path=br_path(directory,"admission");
   if(!path)return ENOMEM;
-  int fd=open(path,O_RDONLY|O_CLOEXEC);
+  int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);
+  if(fd>=0) {
+    struct stat opened;
+    if(fstat(fd,&opened)){int error=errno;close(fd);free(path);return error;}
+    if(!S_ISREG(opened.st_mode)){close(fd);free(path);return EINVAL;}
+  }
   if(fd<0) {
     /* A directory with no admission record is not ours to write into, so the
        refusal is reported to the caller alone. */
@@ -2962,8 +3141,11 @@ static int br_lifecycle_store(const char *directory,const BrLifecycle *record) {
 static int br_lifecycle_read(const char *directory,BrLifecycle *record) {
   char *path=br_path(directory,"lifecycle");
   if(!path)return ENOMEM;
-  int fd=open(path,O_RDONLY|O_CLOEXEC);
+  int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);
   if(fd<0) {int error=errno;free(path);return error;}
+  struct stat opened;
+  if(fstat(fd,&opened)){int error=errno;close(fd);free(path);return error;}
+  if(!S_ISREG(opened.st_mode)){close(fd);free(path);return EINVAL;}
   int error=br_read_all(fd,record,sizeof(*record));
   struct stat info;
   if(error||fstat(fd,&info))error=EINVAL;
@@ -3490,6 +3672,19 @@ static int br_instance_connect(const char *database,int spawn,BrOwnerRecord *rec
   if(error && socket_fd>=0){close(socket_fd);socket_fd=-1;}
   *socket_out=socket_fd;
   return error;
+}
+/* Bounds one owner request/reply exchange: a wedged keeper must refuse
+   instead of hanging recovery or observation forever. Thirty seconds is
+   generous for a local socket RPC (all owner ops are non-blocking local
+   work); expiry surfaces as EAGAIN from the read/write loops, which the
+   stuck paths already treat as owner-vanished re-probe. Applied only to
+   the observation and stuck-recovery connectors, never to normal
+   operation or subscription sockets. */
+static int br_exchange_timeout(int socket_fd) {
+  struct timeval window={30,0};
+  if(setsockopt(socket_fd,SOL_SOCKET,SO_RCVTIMEO,&window,sizeof(window)))return errno;
+  if(setsockopt(socket_fd,SOL_SOCKET,SO_SNDTIMEO,&window,sizeof(window)))return errno;
+  return 0;
 }
 static int br_instance_exchange(int socket_fd,BrInstanceFrame frame,const char *payload,int rights,BrInstanceFrame *answer) {
   int error=0;
@@ -4154,7 +4349,7 @@ static void br_subscription_free(BatonRetained *retained) {
    exactly as found, so partial bytes survive notice-only returns and the
    next call re-scans from the same offset. Mirrors br_read_line byte
    handling but never blocks, so the caller can multiplex the wait. */
-static int br_spool_try_line(BatonRetained *retained,BatonProcessCall *call) {
+static int br_spool_try_line(BatonRetained *retained,BatonProcessCall *call,pid_t root) {
   size_t base=call->length;
   size_t staged=0;
   for(;;) {
@@ -4169,6 +4364,23 @@ static int br_spool_try_line(BatonRetained *retained,BatonProcessCall *call) {
     if(n==0) {
       pthread_mutex_lock(&retained->state);
       if(retained->error) call->error=retained->error;
+      else if(exited && call->length==0) {
+        /* Mirror br_read_line: a living descendant holding the spool open
+           defers end-of-output. Returning 0 leaves the staged offset
+           uncommitted and asks the awake loop to re-scan; the heirs flag
+           arms its bounded re-poll timeout. */
+        struct stat spool_st;
+        int heirs=root>0 && fstat(retained->spool,&spool_st)==0 ?
+          br_spool_heirs(spool_st.st_dev,spool_st.st_ino,root) : -1;
+        if(heirs>0) {
+          retained->spool_heirs=1;
+          pthread_mutex_unlock(&retained->state);
+          return 0;
+        }
+        retained->spool_heirs=0;
+        retained->offset+=(off_t)staged;
+        call->eof=1;
+      }
       else if(exited) {
         /* End of output commits the tail, even partial, mirroring
            br_read_line; an empty tail reads as end of output. */
@@ -4256,12 +4468,15 @@ static void br_read_awake(BatonProcessCall *call) {
     pthread_mutex_lock(&retained->state);
     uint64_t version=retained->version;
     pthread_mutex_unlock(&retained->state);
-    int line=br_spool_try_line(retained,call);
+    int line=br_spool_try_line(retained,call,child?child->pid:0);
     if(line!=0 || call->error || call->eof || noticed) {
       if(noticed && line==0) call->eof=1;
       if(!call->error) call->awake_alive=1;
       pthread_mutex_unlock(&retained->reader);return;
     }
+    /* A descendant trailer produces no version change, so an heir-held
+       spool re-polls on a bounded timeout instead of hanging in poll. */
+    int rewait=retained->spool_heirs?500:-1;
     int wake[2]={-1,-1};
     if(baton_pipe(wake)) {call->error=errno;pthread_mutex_unlock(&retained->reader);return;}
     pthread_mutex_lock(&retained->state);
@@ -4275,7 +4490,7 @@ static void br_read_awake(BatonProcessCall *call) {
     waits[0].fd=sub_socket;waits[0].events=POLLIN;waits[0].revents=0;
     waits[1].fd=wake[0];waits[1].events=POLLIN;waits[1].revents=0;
     int ready;
-    do { ready=poll(waits,2,-1); } while(ready<0 && errno==EINTR);
+    do { ready=poll(waits,2,rewait); } while(ready<0 && errno==EINTR);
     int sub_event=ready>0 && (waits[0].revents&(POLLIN|POLLHUP));
     int error=0;
     if(ready<0) error=errno;
@@ -4951,6 +5166,11 @@ static void __attribute__((constructor)) baton_process_signals(void){signal(SIGP
 #if defined(CID_SESSIONLOCK_CANONICAL) || defined(CID_SESSIONLOCK_TRY_ACQUIRE) || defined(CID_SESSIONLOCK_WAIT_ACQUIRE) || defined(CID_SESSIONLOCK_RELEASE) || defined(CID_SESSIONLOCK_EXECUTABLE) || defined(CID_SESSIONLOCK_RECOVER_OBSERVER) || defined(CID_SESSIONLOCK_RECOVER_STUCK)
 typedef struct {
   char *database, *session, *path, *directory;
+  /* Expected invoking values the Bend layer authorized: the host
+     re-verifies the current execution id, session route and stop state
+     against these before any probe effect and again under the held lock
+     at adoption, so Bend checks cannot go stale unnoticed. */
+  char *expected_id, *expected_harness, *expected_model, *expected_effort, *expected_native;
   const char *detail;
   int handle, error, kind, keeper;
   u32 observer;
@@ -4996,20 +5216,61 @@ static int baton_observer_completed(BatonSessionLock *call) {
   return error;
 }
 
-static int baton_observer_retire(BatonSessionLock *call) {
+/* Records the operator-selected observer incarnation for this attempt
+   directory: a later keeper-gone recovery may only retire the same birth,
+   never an unproven live PID. Best effort: a record-write failure leaves no
+   witness and later strict retirement refuses rather than signals. */
+static void br_observer_record(const char *directory,pid_t observer) {
+  BrBirth born;
+  if(br_birth(observer,&born))return;
+  br_file(directory,"observer.birth",&born,sizeof(born));
+}
+/* Reads the recorded observer incarnation: 0 with a valid record, ENOENT
+   when no observer was ever recorded here, or the underlying failure. */
+static int br_observer_recorded(const char *directory,BrBirth *recorded) {
+  return br_read_file(directory,"observer.birth",recorded,sizeof(*recorded));
+}
+static int baton_observer_retire(BatonSessionLock *call,int strict) {
   int ended=0,life=br_process_lifetime((pid_t)call->observer,&ended);
   if(life<0 && !ended)return errno;
   /* A supplied observer that no longer exists needs no retirement: adoption
-     proceeds without signalling an arbitrary pid. A running supplied pid is
-     retired only under the operator's explicit selection of this recovery. */
+     proceeds without signalling an arbitrary pid. */
   if(life<0)return 0;
+  if(strict) {
+    /* Keeper-gone adoption has no serving keeper corroborating the
+       selection, so a live PID is retired only when the recorded observer
+       incarnation names this exact birth. Otherwise adoption proceeds
+       without retirement, and the caller reports the refusal. */
+    BrBirth recorded,current;
+    int witnessed=!br_observer_recorded(call->directory,&recorded) &&
+      recorded.pid==(int32_t)call->observer &&
+      !br_birth((pid_t)call->observer,&current) &&
+      current.first==recorded.first && current.second==recorded.second;
+    if(!witnessed) {
+      close(life);
+      call->detail="No recorded observer incarnation names this live process for the attempt; retire it out-of-band and retry.";
+      return EPERM;
+    }
+  }
+  /* A running supplied pid is otherwise retired under the operator's
+     explicit selection of this recovery. */
   int error=0;
   if(kill((pid_t)call->observer,SIGTERM) && errno!=ESRCH)error=errno;
   if(!error && kill((pid_t)call->observer,SIGCONT) && errno!=ESRCH)error=errno;
   if(!error) {
-    struct pollfd observed={life,POLLIN,0};
-    int ready;do {ready=poll(&observed,1,-1);}while(ready<0 && errno==EINTR);
-    if(ready<0)error=errno;
+    /* Bounded: an observer that ignores SIGTERM must not hang recovery;
+       its survival refuses instead. */
+    int waited=0,ready=0;
+    while(!error && !ready && waited<50) {
+      struct pollfd observed={life,POLLIN,0};
+      do {ready=poll(&observed,1,100);}while(ready<0 && errno==EINTR);
+      if(ready<0)error=errno;
+      else waited++;
+    }
+    if(!error && !ready) {
+      error=ETIMEDOUT;
+      call->detail="The selected observer survived SIGTERM; retire it out-of-band and retry.";
+    }
   }
   close(life);
   return error;
@@ -5025,20 +5286,27 @@ static int br_owner_reap_stuck(const char *database,const char *directory,const 
   BrOwnerRecord record={0};
   int socket=-1;
   int error=br_instance_connect(database,0,&record,&socket);
-  if(error)return error;
+  if(!error)error=br_exchange_timeout(socket);
+  if(error){if(socket>=0)close(socket);return error;}
   size_t dir_length=strlen(directory)+1;
   size_t total=dir_length+sizeof(BrReapRequest);
   char *payload=malloc(total);
   if(!payload){close(socket);return ENOMEM;}
   memcpy(payload,directory,dir_length);
-  BrReapRequest *request=(BrReapRequest *)(payload+dir_length);
-  request->pid=saved->pid;request->first=saved->first;request->second=saved->second;
+  /* Same alignment reason as the owner side: fill a local, then copy. */
+  { BrReapRequest request={0};
+    request.pid=saved->pid;request.first=saved->first;request.second=saved->second;
+    memcpy(payload+dir_length,&request,sizeof(request)); }
   BrInstanceFrame reply={0};
   error=br_instance_exchange(socket,(BrInstanceFrame){.op=BI_REAP,.owner=record.token,
     .epoch=record.epoch,.length=total},payload,-1,&reply);
   free(payload);
   if(error){close(socket);return error==ENOENT||error==ECONNREFUSED?EAGAIN:error;}
   if(reply.op==BI_REPLY) {
+    /* Even error replies must carry this connection's owner identity;
+       otherwise a stale/cross-connection frame could be mistaken for
+       this attempt's refusal. */
+    if(reply.owner!=record.token || reply.epoch!=record.epoch){close(socket);return EPROTO;}
     error=reply.error;
     close(socket);
     if(error==ENOENT)return EAGAIN;
@@ -5049,13 +5317,65 @@ static int br_owner_reap_stuck(const char *database,const char *directory,const 
   error=br_read_all(socket,state,sizeof(*state));
   close(socket);
   if(error)return error;
-  /* The state payload must belong to this reply frame: owner, epoch,
-     attempt and job generation cross-check against the frame that carried
-     them, so a mismatched generation refuses instead of adopting. */
-  if(state->owner!=record.token || state->epoch!=record.epoch || !state->attempt ||
-     state->generation!=reply->generation ||
+  /* The state payload must belong to this reply frame: the frame's own
+     owner/epoch must name the connected record, and payload attempt and
+     job generation must equal the frame's, so a mismatched generation
+     refuses instead of adopting. */
+  if(reply.owner!=record.token || reply.epoch!=record.epoch ||
+     state->owner!=record.token || state->epoch!=record.epoch || !state->attempt ||
+     state->attempt!=reply.attempt || state->generation!=reply.generation ||
      state->observing>1 || state->status_known>1)return ESTALE;
   return 0;
+}
+/* Re-verifies the invoking execution identity the Bend layer authorized:
+   the current retained execution id, session route fields and stop state
+   must still equal the expected values passed with this recovery. Runs on
+   a fresh read-only connection with the canonical busy handler before any
+   probe effect and again under the held lock at adoption, so Bend checks
+   cannot go stale unnoticed. Mismatch refuses ESTALE with a detail naming
+   the changed fact; only a genuine query failure returns its own code. */
+static int br_stuck_busy(void *context,int count) {
+  (void)context;(void)count;
+  sqlite3_sleep(10);
+  return 1;
+}
+static int br_stuck_verify_invocation(BatonSessionLock *call) {
+  sqlite3 *db=NULL;
+  int error=sqlite3_open_v2(call->database,&db,SQLITE_OPEN_READONLY,NULL);
+  if(error){if(db)sqlite3_close(db);return error;}
+  sqlite3_busy_handler(db,br_stuck_busy,NULL);
+  static const char *sql="SELECT (SELECT id FROM executions WHERE session=?1 AND mode='retained'),"
+    "(SELECT harness FROM sessions WHERE id=?2),(SELECT model FROM sessions WHERE id=?2),"
+    "(SELECT effort FROM sessions WHERE id=?2),(SELECT native FROM sessions WHERE id=?2),"
+    "EXISTS(SELECT 1 FROM session_stops WHERE session=?2);";
+  sqlite3_stmt *stmt=NULL;
+  error=sqlite3_prepare_v2(db,sql,-1,&stmt,NULL);
+  if(!error)error=sqlite3_bind_text(stmt,1,call->session,-1,SQLITE_STATIC);
+  if(!error)error=sqlite3_bind_text(stmt,2,call->session,-1,SQLITE_STATIC);
+  if(!error)error=sqlite3_step(stmt);
+  if(!error) {
+    const char *want[5]={call->expected_id,call->expected_harness,call->expected_model,
+      call->expected_effort,call->expected_native};
+    for(int i=0;i<5 && !error;i++) {
+      const char *got=(const char *)sqlite3_column_text(stmt,i);
+      if(!got)got="";
+      if(strcmp(got,want[i])) {
+        call->detail="The current execution or session route changed during recovery; retain the attempt and inspect its manifest.";
+        error=ESTALE;
+      }
+    }
+    if(!error && sqlite3_column_int(stmt,5)) {
+      call->detail="The session stopped during recovery; retain the attempt.";
+      error=ESTALE;
+    }
+  } else if(error==SQLITE_DONE) {
+    call->detail="The invoking execution is no longer recorded; retain the attempt.";
+    error=ESTALE;
+  }
+  int ended=sqlite3_finalize(stmt);
+  if(!error)error=ended;
+  sqlite3_close(db);
+  return error;
 }
 /* Adoption for a stuck attempt: the keeper is gone, the native observably
    ended with a verified birth, and no terminal status or result was ever
@@ -5066,10 +5386,12 @@ static int br_owner_reap_stuck(const char *database,const char *directory,const 
    observer recovery with no unknown-ending marker. A live native, a refused
    reap, a present status/result, or a reaped native that can no longer be
    verified all refuse. */
+static int br_stuck_ended(BatonSessionLock *call,const BrBirth *saved);
 static int baton_observer_stuck(BatonSessionLock *call) {
   if(call->observer<=1 || call->observer>INT_MAX || call->observer==(u32)getpid())return EINVAL;
   int error=br_admission_verify(call->directory,call->database,-1);
   if(error)return error;
+  if((error=br_stuck_verify_invocation(call)))return error;
   if(br_exists(call->directory,"status") || br_exists(call->directory,"result")) {
     call->detail="A retained terminal record exists; use recover-observer.";
     return EBUSY;
@@ -5126,7 +5448,27 @@ static int baton_observer_stuck(BatonSessionLock *call) {
         if(error==EBUSY)call->detail="The native is still running under its keeper; recovery must wait for its end.";
         else if(error==ENODATA)call->detail="The native was reaped without a retained terminal receipt; retain the attempt.";
         else if(error==ESTALE)call->detail="The retained birth does not name this keeper's child; retain the attempt.";
-        else if(error==EINVAL)call->detail="The owner predates keeper reap support; recovery must wait for its release.";
+        else if(error==EINVAL) {
+          /* Old owner, unknown reap op. Distinguish three shapes instead
+             of one generic refusal. When that old keeper demonstrably
+             still holds the busy session guard with the retained native
+             ended but unreaped and no terminal record, this is the busy
+             legacy-keeper shape: only the old keeper (the zombie's
+             parent) can reap its child, so new source cannot recover it
+             while the keeper lives. A still-running native under the old
+             keeper refuses as running. Any other old-owner state keeps
+             the generic refusal. */
+          int ended_rc=br_stuck_ended(call,&saved);
+          int busy=0;
+          if(ended_rc==0 && call->handle>=0) {
+            int probe=flock(call->handle,LOCK_EX|LOCK_NB);
+            if(!probe)flock(call->handle,LOCK_UN);
+            else busy=(errno==EWOULDBLOCK || errno==EAGAIN);
+          }
+          if(ended_rc==0 && busy)call->detail="The old keeper still holds the busy session guard with its native ended but unreaped and no terminal record; only that keeper can reap its child. Retain the attempt until the keeper releases or exits.";
+          else if(ended_rc==EBUSY)call->detail="The native is still running under its old keeper, which predates keeper reap support; recovery must wait for its end.";
+          else call->detail="The owner predates keeper reap support; recovery must wait for its release.";
+        }
         else if(error==EAGAIN)call->detail="The keeper changed during recovery; retry the attempt.";
         return error;
       }
@@ -5136,25 +5478,26 @@ static int baton_observer_stuck(BatonSessionLock *call) {
     }
   }
   if(probe>=0)close(probe);
-  /* The birth file names this invocation; the kernel must still show the
-     same process, already exited. A reaped native is past verification. */
+  error=br_stuck_ended(call,&saved);
+  if(error==ENODATA)call->detail="The native was reaped without a retained terminal receipt; retain the attempt.";
+  else if(error==EBUSY)call->detail="The native is still running; recovery must wait for its end.";
+  return error;
+}
+/* Verifies the retained native observably ended: the birth file names this
+   invocation, the kernel must still show the same birth, and a readable
+   exit event must prove the end. ENODATA when the native was reaped past
+   verification, EBUSY when it is still running, ESTALE on birth mismatch,
+   EIO on a bare error poll (a failed probe, not an exit witness), or the
+   underlying failure. Details stay with the callers, which own the
+   refusal shapes. */
+static int br_stuck_ended(BatonSessionLock *call,const BrBirth *saved) {
   BrBirth current;
-  if((error=br_birth(saved.pid,&current))) {
-    if(error==ESRCH) {
-      call->detail="The native was reaped without a retained terminal receipt; retain the attempt.";
-      return ENODATA;
-    }
-    return error;
-  }
+  int error=br_birth(saved->pid,&current);
+  if(error==ESRCH)return ENODATA;
+  if(error)return error;
   if(!br_same_birth(saved,current))return ESTALE;
   int ended=0,life=br_lifetime(call->directory,&ended);
-  if(life<0) {
-    if(ended) {
-      call->detail="The native was reaped without a retained terminal receipt; retain the attempt.";
-      return ENODATA;
-    }
-    return errno?errno:EIO;
-  }
+  if(life<0)return ended?ENODATA:(errno?errno:EIO);
   struct pollfd watched={life,POLLIN,0};
   int ready;do {ready=poll(&watched,1,0);}while(ready<0 && errno==EINTR);
   if(ready<0) {int held=errno;close(life);return held;}
@@ -5164,7 +5507,6 @@ static int baton_observer_stuck(BatonSessionLock *call) {
      keeps the attempt retained rather than adopting a running native. */
   if(!ready || !(watched.revents&POLLIN)) {
     if(ready && (watched.revents&(POLLERR|POLLNVAL)))return EIO;
-    call->detail="The native is still running; recovery must wait for its end.";
     return EBUSY;
   }
   return 0;
@@ -5174,6 +5516,10 @@ static int baton_observer_adopt(BatonSessionLock *call);
 static int baton_observer_recover(BatonSessionLock *call) {
   int error=baton_observer_completed(call);
   if(error)return error;
+  /* The selected observer passed validation for this attempt: record its
+     incarnation so a later keeper-gone recovery can prove continuity
+     before retiring it. */
+  br_observer_record(call->directory,(pid_t)call->observer);
   return baton_observer_adopt(call);
 }
 
@@ -5214,6 +5560,10 @@ static int baton_observer_stuck_recover(BatonSessionLock *call) {
   int held;do {held=flock(call->handle,LOCK_EX);}while(held<0 && errno==EINTR);
   if(held<0)return errno;
   if((error=br_admission_verify(call->directory,call->database,call->handle)))return error;
+  /* The invoking identity is rechecked under the held lock: an execution,
+     route or stop change between the pre-probe verification and this
+     handoff refuses instead of adopting stale verdicts. */
+  if((error=br_stuck_verify_invocation(call)))return error;
   BrBirth saved,current;
   if((error=br_read_file(call->directory,"native.birth",&saved,sizeof(saved))))return error;
   if((error=br_birth(saved.pid,&current)))return error==ESRCH?ENODATA:error;
@@ -5237,9 +5587,9 @@ static int baton_observer_adopt(BatonSessionLock *call) {
     error=br_instance_attach_observer(&call->attempt,call->observer);
     if(error==EBUSY) {
       /* Older keepers use ordinary attachment after observer exit. */
-      error=baton_observer_retire(call);
+      error=baton_observer_retire(call,0);
       if(!error)error=br_instance_attach(&call->attempt);
-    } else if(!error)error=baton_observer_retire(call);
+    } else if(!error)error=baton_observer_retire(call,0);
     if(error==EBUSY)call->detail="Another observer holds the retained attempt; inspect its current receive.";
     if(!error) {
       int guard=call->attempt.child->retained->guard;
@@ -5251,7 +5601,9 @@ static int baton_observer_adopt(BatonSessionLock *call) {
       }
     } else if(error!=ENOENT && error!=ECONNREFUSED && error!=EPIPE && error!=ECONNRESET)return error;
   }
-  if(!call->attempt.child->retained && (error=baton_observer_retire(call)))return error;
+  /* Keeper-gone adoption has no serving keeper corroborating the supplied
+     observer, so retirement here is strict: only a recorded incarnation. */
+  if(!call->attempt.child->retained && (error=baton_observer_retire(call,1)))return error;
   int held;do {held=flock(call->handle,LOCK_EX);}while(held<0 && errno==EINTR);
   if(held<0)return errno;
   return call->attempt.child->retained?0:br_instance_attach_owned(&call->attempt);
@@ -5350,7 +5702,9 @@ static Term baton_session_lock_pack(Env e, IoWork *w) {
     }
   }
   Term result=call->error ? io_fail(e,call->error,call->detail) : io_done(e,value);
-  free(call->database);free(call->session);free(call->path);free(call->directory);free(call);
+  free(call->database);free(call->session);free(call->path);free(call->directory);
+  free(call->expected_id);free(call->expected_harness);free(call->expected_model);
+  free(call->expected_effort);free(call->expected_native);free(call);
   w->data=NULL;
   return result;
 }
@@ -5373,6 +5727,26 @@ static Term baton_session_lock_begin(Env e, Term *f, IoWork *w, int kind) {
       if(strlen(call->directory)!=length) {
         free(call->database);free(call->session);free(call->directory);free(call);
         return io_fail(e,EINVAL,"attempt directory contains NUL");
+      }
+    }
+    if(kind==7) {
+      /* Expected invocation values for pre-probe and at-adoption
+         re-verification; any NUL or allocation failure refuses. */
+      u64 l0=0,l1=0,l2=0,l3=0,l4=0;
+      call->expected_id=io_cstr(e,f[4],&l0);
+      call->expected_harness=io_cstr(e,f[5],&l1);
+      call->expected_model=io_cstr(e,f[6],&l2);
+      call->expected_effort=io_cstr(e,f[7],&l3);
+      call->expected_native=io_cstr(e,f[8],&l4);
+      if(!call->expected_id || !call->expected_harness || !call->expected_model ||
+         !call->expected_effort || !call->expected_native ||
+         strlen(call->expected_id)!=l0 || strlen(call->expected_harness)!=l1 ||
+         strlen(call->expected_model)!=l2 || strlen(call->expected_effort)!=l3 ||
+         strlen(call->expected_native)!=l4) {
+        free(call->expected_id);free(call->expected_harness);free(call->expected_model);
+        free(call->expected_effort);free(call->expected_native);
+        free(call->database);free(call->session);free(call->directory);free(call);
+        return io_fail(e,EINVAL,"expected invocation values are invalid");
       }
     }
   } else if(kind==4) {

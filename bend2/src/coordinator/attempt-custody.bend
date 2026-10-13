@@ -104,12 +104,18 @@ def view_selection(+reader: String, +subject: String, +actor: String, detail: Bo
 # recreated witnessed session never compares equal; a session with no
 # witness row predates both and falls back to the weaker rowid-plus-tuple
 # comparison. Sessions without executions are captured the same way.
+# The capture itself is admission-gated: a denied reader/subject/actor
+# captures no session rows, and the execution selection runs no probes.
 # Capture, probes and projection share one read snapshot under the held
 # transaction, so no probe or body the projection discloses postdates the
 # capture; deletion, recreation, reparenting, route, task or input changes
-# refuse the whole command at the final check.
-def session_capture_where(+reader: String) -> String:
-  "s.id IN (SELECT id FROM admitted) OR s.id=" ++ C.q(reader)
+# refuse the whole command at the final check. The host additionally
+# re-verifies every captured session before the probe loop. Snapshot
+# consistency is not current authorization: on WAL databases a concurrent
+# writer can commit between the pre-probe recheck and the final
+# disclosure, and that residual window is a documented remote-gate limit.
+def session_capture_where(+reader: String, +subject: String, +actor: String) -> String:
+  scope_admission(reader,subject) ++ " AND " ++ scope_membership(actor) ++ " AND (s.id IN (SELECT id FROM admitted) OR s.id=" ++ C.q(reader) ++ ")"
 
 def session_capture_messages() -> String:
   "(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('seq',m.seq,'id',m.id,'sender',m.sender,'kind',m.kind,'receipt',m.receipt,'bodyBytes',length(CAST(m.body AS BLOB)),'pending',CASE WHEN m.receipt IS NULL AND NOT (" ++ C.stopped_session_sql("s.id") ++ " AND " ++ C.execution_input_sql("m.kind") ++ ") THEN 1 ELSE 0 END) AS item FROM messages m WHERE m.recipient=s.id ORDER BY m.seq))"
@@ -121,10 +127,10 @@ def session_capture_columns_legacy() -> String:
   "s.rowid,s.id,s.parent,s.harness,s.model,s.effort,s.native,s.endpoint,s.workspace,s.branch,s.base," ++ C.task_state_sql("s.id") ++ "," ++ session_capture_messages()
 
 def session_capture(+reader: String, +subject: String, +actor: String) -> String:
-  scope_disclosed_cte(subject,actor) ++ " SELECT " ++ session_capture_columns() ++ " FROM sessions s LEFT JOIN session_incarnations i ON i.session=s.id WHERE " ++ session_capture_where(reader) ++ ";"
+  scope_disclosed_cte(subject,actor) ++ " SELECT " ++ session_capture_columns() ++ " FROM sessions s LEFT JOIN session_incarnations i ON i.session=s.id WHERE " ++ session_capture_where(reader,subject,actor) ++ ";"
 
 def session_capture_legacy(+reader: String, +subject: String, +actor: String) -> String:
-  scope_disclosed_cte(subject,actor) ++ " SELECT " ++ session_capture_columns_legacy() ++ " FROM sessions s WHERE " ++ session_capture_where(reader) ++ ";"
+  scope_disclosed_cte(subject,actor) ++ " SELECT " ++ session_capture_columns_legacy() ++ " FROM sessions s WHERE " ++ session_capture_where(reader,subject,actor) ++ ";"
 
 # The final session recheck recomputes exactly the captured column list for
 # one session; the host binds the session id as parameter 1. Sharing the

@@ -19,7 +19,7 @@ def SessionLock.recover_observer(database: String, session: String, directory: S
 # with a verified birth, and which never recorded a terminal status. The
 # numeric ending stays unavailable and the adoption records the unknown
 # ending; a live native, a serving keeper, or a present status refuses.
-def SessionLock.recover_stuck(database: String, session: String, directory: String, observer: U32) -> IO(Result<&1,&1,U32 & String,U32 & U32>):
+def SessionLock.recover_stuck(database: String, session: String, directory: String, observer: U32, id: String, harness: String, model: String, effort: String, native: String) -> IO(Result<&1,&1,U32 & String,U32 & U32>):
   import "./process-spawn.c"
 
 def SessionLock.executable() -> IO(Result<&1,&1,U32 & String,String>):

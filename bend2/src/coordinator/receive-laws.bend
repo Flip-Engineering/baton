@@ -240,7 +240,7 @@ def observed_dispatch(+db: String, +session: String, +id: String, +log: String, 
   do IO<Result<&1,&1,U32 & String,Unit>>:
     exited : Unit <- Turn.record_exit(db,session,id,log,outcome)
     closed : Bool <- Stop.stopped(db,session)
-    gone : Bool <- Turn.refusal(attempt ++ "/native", Bool.not(String.is_empty(native)), outcome)
+    gone : Bool <- Turn.refusal(attempt ++ "/native.stderr", Bool.not(String.is_empty(native)), outcome)
     Receive.complete_or_restart(db,session,id,log,attempt ++ "/native.stderr",cursor,native,cwd,handle,lock,outcome,deliveries,again,Bool.and(gone,Bool.not(closed)),superseded)
 
 law m17_the_observed_dispatch_is_the_refusal_it_read:
@@ -414,12 +414,13 @@ def surviving_attempt_recovery_preserves_its_guard(db,session,cmd,model,effort,c
 
 def completion_prepares_before_owner_release(+db: String, +session: String, +id: String, +log: String, stderr: String, +cursor: String, +handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: Unit -> IO(Result<&1,&1,U32 & String,Unit>), superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
+    failed : Bool <- Receive.outcome_failed(db,outcome)
+    transient : Bool <- Receive.transient_provider_error(db,outcome)
+    +pending_cursor : String <- IO.pure(String,Bool.pick(String,Bool.and(failed,Bool.not(Bool.and(transient,Receive.observation_clear(outcome)))),cursor,"0"))
     prepared : Unit <- Turn.prepare(db,session,id,log,stderr,outcome)
     observer_released : Unit <- Receive.release_observer(lock)
     native_released : Unit <- IO.try(Unit,P.ProcessChild.release(handle))
-    finished : Result<&1,&1,U32 & String,Unit> <- Receive.finish_pending(db,session,id,log,cursor,outcome,deliveries,again,u => Receive.ack_then_retire(handle),superseded)
-    woken : Result<&1,&1,U32 & String,Unit> <- Receive.wake_due(db,session,cursor,target => Receive.wake_launch(db,target))
-    IO.pure(Result<&1,&1,U32 & String,Unit>,Turn.combine(finished,woken))
+    Receive.wake_if_kept(db,session,pending_cursor,superseded,Receive.finish_pending(db,session,id,log,pending_cursor,outcome,deliveries,again,u => Receive.ack_then_retire(handle),superseded))
 
 law native_completion_is_committed_before_owner_release:
   for superseded: Bool

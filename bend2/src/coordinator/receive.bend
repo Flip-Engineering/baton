@@ -888,7 +888,7 @@ def recover_stuck_arguments(+db: String, +session: String, +directory: String, o
         current_route : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN (SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(harness) ++ " AND (SELECT model FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(model) ++ " AND (SELECT effort FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(effort) ++ " AND (SELECT native FROM sessions WHERE id=" ++ C.q(session) ++ ")=" ++ C.q(native) ++ " THEN '1' ELSE '0' END;"))
         live : Bool <- Stop.stopped(db,session)
         valid : Unit <- Stop.error_result("Recorded native recovery arguments differ from the current session; retain the attempt and inspect its manifest.",Bool.and(String.eq(flag,"--recover-receive"),Bool.and(String.eq(session,saved_session),Bool.and(String.eq(directory,saved_directory),Bool.and(String.eq(saved_db,db),Bool.and(String.eq(Tx.trim_nl(current_id),id),Bool.and(String.eq(Tx.trim_nl(current_route),"1"),Bool.not(live))))))))
-        acquired : U32 & U32 <- IO.try(U32 & U32,Lock.SessionLock.recover_stuck(db,session,directory,observer))
+        acquired : U32 & U32 <- IO.try(U32 & U32,Lock.SessionLock.recover_stuck(db,session,directory,observer,current_id,current_harness,current_model,current_effort,current_native))
         recover_observer_acquired(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,acquired)
     case other: IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{(2,"Recorded native recovery arguments are invalid; retain the attempt and inspect its manifest.")})
 

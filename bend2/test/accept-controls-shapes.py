@@ -232,7 +232,7 @@ class StuckKeeperRecovery(CustodyFixture):
             refused = self.cli_raw('recover-stuck', 'stuck',
                                    str(self.dead_observer_pid()))
             self.assertNotEqual(refused.returncode, 0)
-            self.assertIn('still runs', refused.stderr)
+            self.assertIn('still running', refused.stderr)
             self.assertFalse((directory / 'status').exists())
             self.assertFalse((directory / 'unknown-ending').exists())
         finally:

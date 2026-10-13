@@ -19,7 +19,7 @@ typedef struct BrObservation {
      owner speaks the birth-witness reply. Cross-checked against the retained
      birth file before any accepted generation. */
   BrBirth owner_birth;
-  int owner_birth_set,owner_birth_monitor;
+  int owner_birth_set,owner_birth_monitor,owner_birth_legacy;
   BrAdmission admission;
   int admission_error,admission_match,admission_tuple;
   struct stat guard_stat;
@@ -267,6 +267,10 @@ static int br_observation_connect_stat(const struct stat *dbstat,BrOwnerRecord *
   if(runtime && *runtime)paths[0]=br_path(runtime,"baton2");
   paths[1]=sqlite3_mprintf("/tmp/baton2-%u",(unsigned)geteuid());
   if(home && *home)paths[2]=br_path(home,".local/state/baton2");
+  /* An optional location that fails to allocate is skipped while a later
+     location can still connect; but when nothing connects, that allocation
+     loss must surface as ENOMEM rather than a misleading ENOENT. */
+  int oom=(runtime && *runtime && !paths[0]) || (home && *home && !paths[2]);
   char *key=br_owner_key((uint64_t)dbstat->st_dev,(uint64_t)dbstat->st_ino);
   int result=ENOENT;
   if(!paths[1] || !key)result=ENOMEM;
@@ -289,6 +293,7 @@ static int br_observation_connect_stat(const struct stat *dbstat,BrOwnerRecord *
     if(connect(fd,(struct sockaddr *)&address,sizeof(address))) {result=errno;close(fd);break;}
     *socket_out=fd;result=0;break;
   }
+  if(result!=0 && oom && result==ENOENT)result=ENOMEM;
   free(paths[0]);sqlite3_free(paths[1]);free(paths[2]);free(key);return result;
 }
 static int br_observation_connect(const char *database,BrOwnerRecord *record,int *socket_out) {
@@ -318,6 +323,7 @@ static int bo_guard_stat(const struct stat *dbstat,const char *session,struct st
   if(runtime && *runtime)paths[0]=br_path(runtime,"baton2");
   paths[1]=sqlite3_mprintf("/tmp/baton2-%u",(unsigned)geteuid());
   if(home && *home)paths[2]=br_path(home,".local/state/baton2");
+  int oom=(runtime && *runtime && !paths[0]) || (home && *home && !paths[2]);
   int result=ENOENT;
   if(paths[1]) for(int i=0;i<3;i++) {
     if(!paths[i])continue;
@@ -332,6 +338,7 @@ static int bo_guard_stat(const struct stat *dbstat,const char *session,struct st
     free(path);*found=1;result=0;break;
   }
   else result=ENOMEM;
+  if(result!=0 && oom && result==ENOENT)result=ENOMEM;
   free(paths[0]);sqlite3_free(paths[1]);free(paths[2]);free(suffix);free(key);
   return result;
 }
@@ -344,8 +351,8 @@ typedef struct {
   uint64_t birth_first,birth_second;
   uint32_t birth_monitor;
 } BoOwnerBirthState;
-static int bo_owner_parse(int socket,BrOwnerRecord *record,BrInstanceFrame *reply,BrOwnerState *state,BrBirth *birth,int *birth_set,int *birth_monitor,int *answered,int *registered) {
-  *birth_set=0;*birth_monitor=0;
+static int bo_owner_parse(int socket,BrOwnerRecord *record,BrInstanceFrame *reply,BrOwnerState *state,BrBirth *birth,int *birth_set,int *birth_monitor,int *birth_legacy,int *answered,int *registered) {
+  *birth_set=0;*birth_monitor=0;*birth_legacy=0;
   if(reply->owner!=record->token || reply->epoch!=record->epoch)return ESTALE;
   *answered=1;
   if(reply->op==BI_HELLO) {
@@ -364,6 +371,25 @@ static int bo_owner_parse(int socket,BrOwnerRecord *record,BrInstanceFrame *repl
       }
       *registered=1;return 0;
     }
+    /* A preceding owner sends the previous wide shape without the monitor
+       flag: admit it as its supported older witness with legacy provenance.
+       A legacy witness is never spawn evidence for acceptance, and its wait
+       is never silently dropped either. */
+    if(reply->length==sizeof(BoOwnerBirthState)-sizeof(uint32_t)) {
+      struct {BrOwnerState base;int32_t birth_pid;uint32_t birth_set;uint64_t birth_first,birth_second;} old;
+      int error=br_read_all(socket,&old,sizeof(old));
+      if(error)return error;
+      *state=old.base;
+      if(state->owner!=record->token || state->epoch!=record->epoch ||
+         state->attempt!=reply->attempt || state->generation!=reply->generation ||
+         !state->attempt || state->observing>1 || state->status_known>1 ||
+         old.birth_set>1)return EPROTO;
+      if(old.birth_set) {
+        birth->pid=old.birth_pid;birth->first=old.birth_first;birth->second=old.birth_second;
+        *birth_set=1;*birth_legacy=1;
+      }
+      *registered=1;return 0;
+    }
     if(reply->length!=sizeof(*state))return EPROTO;
     int error=br_read_all(socket,state,sizeof(*state));
     if(error)return error;
@@ -379,24 +405,31 @@ static int bo_owner_parse(int socket,BrOwnerRecord *record,BrInstanceFrame *repl
   }
   return EPROTO;
 }
-static int bo_owner_query(const struct stat *held,const char *directory,BrOwnerRecord *record,BrOwnerState *state,BrBirth *birth,int *birth_set,int *birth_monitor,int *answered,int *registered) {
-  *answered=0;*registered=0;*birth_set=0;*birth_monitor=0;
+static int bo_owner_query(const struct stat *held,const char *directory,BrOwnerRecord *record,BrOwnerState *state,BrBirth *birth,int *birth_set,int *birth_monitor,int *birth_legacy,int *answered,int *registered) {
+  *answered=0;*registered=0;*birth_set=0;*birth_monitor=0;*birth_legacy=0;
   int socket=-1;int error=br_observation_connect_stat(held,record,&socket);
-  if(error)return error;
+  if(!error)error=br_exchange_timeout(socket);
+  if(error){if(socket>=0)close(socket);return error;}
   /* Ask for the birth-witness reply first. An old owner answers EINVAL for
      the unknown op, and only then does the observer fall back to the base
      attach. ENOENT and every other answer is the real verdict. */
   BrInstanceFrame reply={0};
   error=br_instance_exchange(socket,(BrInstanceFrame){.op=BI_ATTACH2,.owner=record->token,
     .epoch=record->epoch,.length=strlen(directory)+1},directory,-1,&reply);
-  if(!error)error=bo_owner_parse(socket,record,&reply,state,birth,birth_set,birth_monitor,answered,registered);
+  if(!error)error=bo_owner_parse(socket,record,&reply,state,birth,birth_set,birth_monitor,birth_legacy,answered,registered);
   if(error==EINVAL) {
-    memset(&reply,0,sizeof(reply));*answered=0;*registered=0;*birth_set=0;*birth_monitor=0;
-    error=br_instance_exchange(socket,(BrInstanceFrame){.op=BI_ATTACH,.owner=record->token,
+    /* Owner-control replies are one-shot: the owner closes a non-subscribed
+       socket after its answer, so the fallback needs a fresh connection with
+       the incarnation rebound rather than the dying socket. */
+    close(socket);socket=-1;
+    memset(&reply,0,sizeof(reply));*answered=0;*registered=0;*birth_set=0;*birth_monitor=0;*birth_legacy=0;
+    error=br_observation_connect_stat(held,record,&socket);
+    if(!error)error=br_exchange_timeout(socket);
+    if(!error)error=br_instance_exchange(socket,(BrInstanceFrame){.op=BI_ATTACH,.owner=record->token,
       .epoch=record->epoch,.length=strlen(directory)+1},directory,-1,&reply);
-    if(!error)error=bo_owner_parse(socket,record,&reply,state,birth,birth_set,birth_monitor,answered,registered);
+    if(!error)error=bo_owner_parse(socket,record,&reply,state,birth,birth_set,birth_monitor,birth_legacy,answered,registered);
   }
-  close(socket);return error;
+  if(socket>=0)close(socket);return error;
 }
 static void bo_admission(BrObservationCall *call,BrObservation *row) {
   int fd=bo_open(row,"admission");
@@ -706,7 +739,7 @@ static void bo_probe(BrObservationCall *call,BrObservation *row) {
   fd=bo_open(row,"control");row->control_error=fd<0?errno:0;
   if(fd>=0){row->control_present=1;close(fd);}
   if(row->control_error && row->control_error!=ENOENT)bo_error(row,"control",row->control_error,NULL);
-  row->owner_error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&row->owner,&row->job,&row->owner_birth,&row->owner_birth_set,&row->owner_birth_monitor,&row->owner_answered,&row->job_registered);
+  row->owner_error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&row->owner,&row->job,&row->owner_birth,&row->owner_birth_set,&row->owner_birth_monitor,&row->owner_birth_legacy,&row->owner_answered,&row->job_registered);
   bo_error(row,"owner",row->owner_error,NULL);
   /* The keeper-recorded birth joins the retained birth file to this
      session's invocation: a substituted file (or a birth deleted after the
@@ -822,12 +855,13 @@ static void bo_finalize(BrObservationCall *call,BrObservation *row,int final_err
     row->admission_tuple==old_tuple && (old_error || !memcmp(&admission,&row->admission,sizeof(admission)));
   if(!same && !row->directory_error)bo_error(row,"directory-final",ESTALE,"directory path changed during observation");
   if(same && !row->files_final)bo_error(row,"binding-final",ESTALE,"retained identity changed during observation");
-  BrOwnerRecord owner={0};BrOwnerState job={0};BrBirth final_birth={0};int final_birth_set=0,final_birth_monitor=0;
+  BrOwnerRecord owner={0};BrOwnerState job={0};BrBirth final_birth={0};int final_birth_set=0,final_birth_monitor=0,final_birth_legacy=0;
   int answered=0,registered=0;
-  int error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&owner,&job,&final_birth,&final_birth_set,&final_birth_monitor,&answered,&registered);
+  int error=bo_owner_query(&call->database_stat,row->column[BO_DIRECTORY],&owner,&job,&final_birth,&final_birth_set,&final_birth_monitor,&final_birth_legacy,&answered,&registered);
   row->owner_final=error==row->owner_error && answered==row->owner_answered && registered==row->job_registered;
   if(answered)row->owner_final=row->owner_final && owner.token==row->owner.token && owner.epoch==row->owner.epoch;
   if(registered)row->owner_final=row->owner_final && final_birth_set==row->owner_birth_set && final_birth_monitor==row->owner_birth_monitor &&
+    final_birth_legacy==row->owner_birth_legacy &&
     (!final_birth_set || (final_birth.pid==row->owner_birth.pid && final_birth.first==row->owner_birth.first && final_birth.second==row->owner_birth.second));
   /* The final comparison covers the full answering state, not just identity:
      a changed terminal wait value, readiness, observer presence or release
@@ -837,6 +871,12 @@ static void bo_finalize(BrObservationCall *call,BrObservation *row,int final_err
     job.status==row->job.status && job.status_known==row->job.status_known && job.observing==row->job.observing &&
     job.reserved==row->job.reserved;
   if(!row->owner_final)bo_error(row,"owner-final",ESTALE,"owner or job incarnation changed during observation");
+  /* An allocation loss during final revalidation is a whole-call failure,
+     never a per-row mismatch: the rechecked bytes cannot be trusted, and a
+     later successful envelope must not mask the loss. The fatal scan after
+     the finalize loop refuses the command. */
+  if(manifest_error==ENOMEM || bootstrap_error==ENOMEM || lifecycle_error==ENOMEM ||
+     status_error==ENOMEM || row->admission_error==ENOMEM || error==ENOMEM)row->fatal=1;
   if(final_error)bo_error_sqlite(row,"final-row",final_error,final_text);
   else if(!row->final_row)bo_error(row,"final-row",ESTALE,"session or execution changed during observation");
   if(!call->database_match)bo_error(row,"database-final",ESTALE,"physical database binding changed during observation");
@@ -873,13 +913,17 @@ static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
   int authority_ok=!row->lifecycle.cancelled &&
     ((row->lifecycle.latched && row->lifecycle.observer_ready) || (!row->lifecycle.latched && row->birth_error==ENOENT));
   /* The invocation join needs the witness itself, not its vacuous absence:
-     a matching owner-held birth proves the sampled process is this job's
-     child. Without it the accepted generation and status claims are
-     withheld while sampled facts and genuine owner-held waits survive as
-     independent facts beside explicit unavailable links. An old or absent
-     owner can never supply the witness, so those attempts expose sampled
-     state, raw waits and uncertainty but no accepted generation. */
-  int invocation_bound=row->owner_birth_set && row->job_registered && !row->birth_error &&
+     a matching spawn-held owner birth proves the sampled process is this
+     job's child. A monitor-adopted birth re-reads retained files and is a
+     useful independent witness, but it is not spawn evidence; a legacy
+     wide reply is older-protocol evidence with the same limit. Either still
+     yields sampled facts and genuine owner-held waits as independent facts
+     beside explicit unavailable links, while the accepted generation and
+     status claims are withheld. An old or absent owner can never supply the
+     witness, so those attempts expose sampled state, raw waits and
+     uncertainty but no accepted generation. */
+  int invocation_bound=row->owner_birth_set && !row->owner_birth_monitor && !row->owner_birth_legacy &&
+    row->job_registered && !row->birth_error &&
     row->saved.pid==row->owner_birth.pid &&
     row->saved.first==row->owner_birth.first && row->saved.second==row->owner_birth.second;
   int birth_owner_ok=!row->owner_birth_set || !row->job_registered ||
@@ -892,7 +936,10 @@ static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
      absence claim, not an attribution of work to a process. Every
      positive generation claim still needs the witness. */
   int never_launched=!row->lifecycle.latched && row->birth_error==ENOENT && !row->job_registered;
-  int bound=structural && invocation_bound;
+  /* Accepted generation uses the final owner witness, not an earlier reply
+     beside a later contradiction: a changed or lost owner/job at the final
+     recheck withholds acceptance even when the probe-time birth matched. */
+  int bound=structural && invocation_bound && row->owner_final && !row->owner_error;
   int accepted=bound || (structural && never_launched);
   int owner_bound=bound && row->owner_final && !row->owner_error && row->job_registered;
   /* A status file the keeper wrote is exclusive-created read-only. Parsed
@@ -956,7 +1003,7 @@ static char *bo_envelope(BrObservationCall *call,BrObservation *row) {
   sqlite3_str_appendall(out,",\"ownerEpoch\":");if(row->owner_answered)bo_u64(out,row->owner.epoch);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"jobAttempt\":");if(row->job_registered)bo_u64(out,row->job.attempt);else sqlite3_str_appendall(out,"null");
   sqlite3_str_appendall(out,",\"jobGeneration\":");if(row->job_registered)bo_u64(out,row->job.generation);else sqlite3_str_appendall(out,"null");
-  sqlite3_str_appendall(out,",\"ownerBirthSource\":");if(bo_string(out,row->owner_birth_set?(row->owner_birth_monitor?"monitor":"spawn"):NULL))return bo_refuse(out);
+  sqlite3_str_appendall(out,",\"ownerBirthSource\":");if(bo_string(out,row->owner_birth_set?(row->owner_birth_legacy?"legacy":row->owner_birth_monitor?"monitor":"spawn"):NULL))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"keeperLiveness\":");if(bo_string(out,owner_bound?"answered":"unknown"))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"controlFile\":");if(bo_string(out,row->control_present?"present":row->control_error==ENOENT?"absent":"unavailable"))return bo_refuse(out);
   sqlite3_str_appendall(out,",\"observer\":");if(bo_string(out,owner_bound?(row->job.observing?"present":"absent"):"unknown"))return bo_refuse(out);
@@ -1198,22 +1245,15 @@ static int bo_same_text(const char *a,int alen,const char *b,int blen) {
   if(!a || !b)return a==b;
   return alen==blen && !memcmp(a,b,(size_t)alen);
 }
-/* Validates one projected session against its snapshot capture: the row must
-   still exist with the same incarnation and route identity. A deletion,
-   recreation, reparenting or route change fails the whole statement, so no
-   view is disclosed under a stale or replaced scope. The database binding is
-   rechecked here too, so a mid-projection replacement fails fast. */
-static void bo_session_check(sqlite3_context *context,int count,sqlite3_value **values) {
-  BrObservationCall *call=sqlite3_user_data(context);
-  if(count!=1){sqlite3_result_error(context,"session check needs a session id",-1);return;}
-  const char *id=(const char *)sqlite3_value_text(values[0]);
-  if(!id){sqlite3_result_error(context,"session check needs a session id",-1);return;}
-  BoSession *found=NULL;
-  for(BoSession *s=call->sessions;s;s=s->next) {
-    if(!strcmp(id,s->id)){if(found){sqlite3_result_error(context,"duplicate captured session",-1);return;}found=s;}
-  }
-  if(!found){sqlite3_result_error(context,"session left the admitted scope during observation",-1);return;}
-  if(!bo_database_current(call)){sqlite3_result_error(context,"physical database binding changed during observation",-1);return;}
+/* Re-validates one captured session against the current database state:
+   SQLITE_OK when the row still matches, ESTALE (errno domain) when the
+   session left the admitted scope, changed, or the database binding moved,
+   or the underlying prepare/bind/step/finalize failure otherwise. Shared by
+   the SQL session check and the pre-probe authority recheck, so both
+   enforce the same incarnation-plus-tuple comparison. */
+static int bo_session_verify_found(BrObservationCall *call,BoSession *found,int *is_sqlite) {
+  *is_sqlite=0;
+  if(!bo_database_current(call))return ESTALE;
   sqlite3_stmt *stmt=NULL;
   int code=bo_prepare(call->db,call->recheck_sql,&stmt);
   int legacy=0;
@@ -1221,7 +1261,7 @@ static void bo_session_check(sqlite3_context *context,int count,sqlite3_value **
     sqlite3_finalize(stmt);stmt=NULL;legacy=1;
     code=bo_prepare(call->db,call->legacy_recheck_sql,&stmt);
   }
-  if(code==SQLITE_OK)code=sqlite3_bind_text(stmt,1,id,-1,SQLITE_STATIC);
+  if(code==SQLITE_OK)code=sqlite3_bind_text(stmt,1,found->id,-1,SQLITE_STATIC);
   if(code==SQLITE_OK)code=sqlite3_step(stmt);
   int match=0;
   if(code==SQLITE_ROW) {
@@ -1249,15 +1289,43 @@ static void bo_session_check(sqlite3_context *context,int count,sqlite3_value **
       bo_same_text(field[9],size[9],found->base,found->size[9]) &&
       bo_same_text(field[10],size[10],found->task,found->size[10]) &&
       bo_same_text(field[11],size[11],found->messages,found->size[11]);
-  } else if(code!=SQLITE_DONE) {
-    const char *cause=(call->db && code!=SQLITE_NOMEM)?sqlite3_errmsg(call->db):"cannot recheck session identity";
-    sqlite3_finalize(stmt);sqlite3_result_error(context,cause,-1);return;
+    code=SQLITE_OK;
+  } else if(code==SQLITE_DONE) {
+    code=ESTALE;
   }
   /* A failed finalize owns the recheck: the compared row cannot be trusted. */
   int ended=sqlite3_finalize(stmt);
-  if(ended!=SQLITE_OK){sqlite3_result_error(context,(call->db && ended!=SQLITE_NOMEM)?sqlite3_errmsg(call->db):"cannot finish session identity recheck",-1);return;}
-  if(!match){sqlite3_result_error(context,"session identity changed during observation",-1);return;}
-  sqlite3_result_int(context,1);
+  if(code==SQLITE_OK) {
+    if(!match)return ESTALE;
+    if(ended!=SQLITE_OK){*is_sqlite=1;return ended;}
+    return SQLITE_OK;
+  }
+  if(code!=ESTALE)*is_sqlite=1;
+  return code;
+}
+/* Validates one projected session against its snapshot capture: the row must
+   still exist with the same incarnation and route identity. A deletion,
+   recreation, reparenting or route change fails the whole statement, so no
+   view is disclosed under a stale or replaced scope. The database binding is
+   rechecked here too, so a mid-projection replacement fails fast. Exact
+   prepare/bind/step/finalize codes travel with the refusal instead of a
+   generic SQL function error. */
+static void bo_session_check(sqlite3_context *context,int count,sqlite3_value **values) {
+  BrObservationCall *call=sqlite3_user_data(context);
+  if(count!=1){sqlite3_result_error(context,"session check needs a session id",-1);return;}
+  const char *id=(const char *)sqlite3_value_text(values[0]);
+  if(!id){sqlite3_result_error(context,"session check needs a session id",-1);return;}
+  BoSession *found=NULL;
+  for(BoSession *s=call->sessions;s;s=s->next) {
+    if(!strcmp(id,s->id)){if(found){sqlite3_result_error_code(context,SQLITE_CONSTRAINT);sqlite3_result_error(context,"duplicate captured session",-1);return;}found=s;}
+  }
+  if(!found){sqlite3_result_error_code(context,ESTALE);sqlite3_result_error(context,"session left the admitted scope during observation",-1);return;}
+  int is_sqlite=0;
+  int code=bo_session_verify_found(call,found,&is_sqlite);
+  if(code==SQLITE_OK){sqlite3_result_int(context,1);return;}
+  sqlite3_result_error_code(context,code);
+  if(code==ESTALE)sqlite3_result_error(context,"session identity changed during observation",-1);
+  else sqlite3_result_error(context,(call->db && code!=SQLITE_NOMEM)?sqlite3_errmsg(call->db):"cannot recheck session identity",-1);
 }
 /* The domain travels with the code: errno failures (stale captures, whole
    scope loss) must never be labeled SQLite, and SQLite failures must never
@@ -1332,17 +1400,37 @@ static void bo_call(IoWork *work) {
   if(code==SQLITE_OK)code=sqlite3_exec(call->db,"BEGIN",NULL,NULL,NULL);
   bo_stage(call,"snapshot");
   if(code==SQLITE_OK)code=bo_snapshot(call,0);
+  /* The stage advances only on success, so a snapshot prepare/step/finalize
+     failure keeps its true stage instead of the capture label below. */
   /* The admitted session capture shares the single observation transaction,
      which stays open across the physical probes and the final revalidation:
-     every statement sees one coherent snapshot, so no probe or capture
-     effect runs under a scope the capture did not admit, and no body the
-     projection discloses postdates the capture. Writers wait on the busy
-     handler instead; probes perform no database writes, so nothing can
-     deadlock against the held read transaction. */
-  bo_stage(call,"capture");
-  if(code==SQLITE_OK)code=bo_session_snapshot(call);
+     every statement sees one coherent snapshot, so no probe or body the
+     projection discloses postdates the capture. The busy handler makes our
+     own reads wait on briefly locked pages; it does not stop a WAL writer
+     from committing concurrently, but such commits stay invisible to this
+     snapshot. Snapshot consistency is therefore not current authorization:
+     the pre-probe recheck below and the final session checks bound the
+     authority window, while a commit landing strictly between the final
+     projection check and ROLLBACK remains a documented remote-gate limit.
+     Probes perform no database writes, so nothing can deadlock against the
+     held read transaction. */
+  if(code==SQLITE_OK && !call->error_set){bo_stage(call,"capture");code=bo_session_snapshot(call);}
   bo_fatal_scan(call);
-  if(code!=SQLITE_OK || call->error_set){sqlite3_exec(call->db,"ROLLBACK",NULL,NULL,NULL);if(!call->error_set)bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"cannot start observation snapshot");return;}
+  /* First-cause wins: a rollback failure beside an existing primary error is
+     dropped, but a rollback failure with no primary error fails the command
+     itself rather than vanishing. */
+  if(code!=SQLITE_OK || call->error_set){int rb=sqlite3_exec(call->db,"ROLLBACK",NULL,NULL,NULL);if(!call->error_set){if(rb!=SQLITE_OK)bo_fail(call,rb,1,"cannot rollback observation snapshot");else bo_fail(call,code,1,call->db?sqlite3_errmsg(call->db):"cannot start observation snapshot");}return;}
+  /* Fresh admitted authority before any physical owner/process/file effect:
+     every captured session must still match, or the whole command fails
+     with no probe having run under lost authority. */
+  bo_stage(call,"authorize");
+  for(BoSession *s=call->sessions;s && !call->error_set;s=s->next) {
+    int probe_sqlite=0;
+    int vcode=bo_session_verify_found(call,s,&probe_sqlite);
+    if(vcode==ESTALE)bo_fail(call,ESTALE,0,"admitted session changed before observation probes");
+    else if(vcode!=SQLITE_OK)bo_fail(call,vcode,probe_sqlite,NULL);
+  }
+  if(call->error_set){sqlite3_exec(call->db,"ROLLBACK",NULL,NULL,NULL);return;}
   bo_stage(call,"probe");
   for(BrObservation *row=call->rows;row;row=row->next)bo_probe(call,row);
   bo_fatal_scan(call);
@@ -1363,6 +1451,11 @@ static void bo_call(IoWork *work) {
   int close_code=sqlite3_exec(call->db,"ROLLBACK",NULL,NULL,NULL);
   if(code!=SQLITE_OK)bo_fail(call,code,output_sqlite,NULL);
   else if(close_code!=SQLITE_OK)bo_fail(call,close_code,1,call->db?sqlite3_errmsg(call->db):"cannot finish observation transaction");
+  /* The connection close is checked too: every statement is finalized above,
+     so a failure here is a real cleanup error, reported when nothing else
+     already failed the command. bo_free must not close again. */
+  int db_code=sqlite3_close(call->db);call->db=NULL;
+  if(!call->error && db_code!=SQLITE_OK)bo_fail(call,db_code,1,"cannot close observation connection");
 }
 static void bo_free(BrObservationCall *call) {
   while(call->rows) {
