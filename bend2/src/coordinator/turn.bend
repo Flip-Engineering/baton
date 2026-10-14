@@ -80,13 +80,13 @@ def append_store_error(previous: String, result: Result<&1,&1,U32 & String,Strin
     case Fail{error}: append_error(previous,error_text(error))
     case Done{value}: previous
 
-# The stored report and native outcome retain the failure or recovery note.
-# Its stdout copy is best effort and cannot interrupt native completion.
+# The report is committed before its control-output result is propagated.
+# Captured callers retain output errors while finishing their owned operations.
 def report(db: String, player: String, id: String, body: String) -> IO(Unit):
   do IO<Unit>:
     saved : String <- IO.try(String,Store.apply(db,C.Report{id,player,body}))
     written : Result<&1,&1,U32 & String,Unit> <- T.Text.control_output(saved)
-    IO.pure(Unit,Unit{})
+    IO.try(Unit,written)
 
 def diagnostic(db: String, player: String, id: String, text: String, +event: String, empty: Bool) -> IO(Unit):
   match empty:
@@ -160,9 +160,10 @@ def delivery_result(+error: String) -> Result<&1,&1,U32 & String,Unit>:
 def prepare_finished(+db: String, +player: String, +id: String, log: String, stderr: String, +error: String, +status: String, +event: String) -> IO(Unit):
   do IO<Unit>:
     result : String <- IO.try(String,DB.Sql.query(db,"SELECT count(*) FROM turns WHERE id=" ++ C.q(id) ++ ";"))
-    noted : Unit <- diagnostic(db,player,id,error,event,String.is_empty(error))
-    missing : Unit <- result_missing(db,player,id,log,stderr,status,String.eq(result,"1\n"))
-    exit_failure(db,player,id,status,String.eq(status,"exit 0"))
+    noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,diagnostic(db,player,id,error,event,String.is_empty(error)))
+    missing : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,result_missing(db,player,id,log,stderr,status,String.eq(result,"1\n")))
+    exited : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,exit_failure(db,player,id,status,String.eq(status,"exit 0")))
+    IO.pass(Unit,combine(noted,combine(missing,exited)))
 
 def prepare_player(db: String, player: String, id: String, log: String, stderr: String, error: String, status: String, event: String, early: Bool) -> IO(Unit):
   match early:
@@ -1291,8 +1292,17 @@ def refusal(+log: String, resumable: Bool, +outcome: Outcome) -> IO(Bool):
 # the state the workspace holds; the fresh turn records its own identity.
 def restart(+db: String, +player: String, +id: String, +log: String, +note: String, +harness: String, child: Result<&1,&1,U32 & String,U32>) -> IO(Outcome):
   do IO<Outcome>:
-    noted : Unit <- report(db,player,id ++ ":recovery","The recorded conversation could not be resumed; the turn restarted in a fresh conversation that names the workspace's current state.")
-    started(db,player,id,log,note,harness,child)
+    noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,report(db,player,id ++ ":recovery","The recorded conversation could not be resumed; the turn restarted in a fresh conversation that names the workspace's current state."))
+    observed : Result<&1,&1,U32 & String,Outcome> <- Store.capture(Outcome,started(db,player,id,log,note,harness,child))
+    match observed:
+      case Fail{(code,cause)}:
+        match noted:
+          case Done{unit}: IO.die(Outcome,code,cause)
+          case Fail{(notice_code,notice_cause)}: IO.die(Outcome,code,cause ++ "\nRecovery report control output failed (" ++ U32.show(notice_code) ++ "): " ++ notice_cause)
+      case Done{outcome}:
+        match noted:
+          case Done{unit}: IO.pure(Outcome,outcome)
+          case Fail{cause}: IO.pure(Outcome,with_direct_read_error(outcome,"Recovery report",cause))
 
 def supervise_gone(+db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +harness: String, +sessions: String, +prompt: String, +first: Outcome, gone: Bool) -> IO(Outcome):
   match gone:

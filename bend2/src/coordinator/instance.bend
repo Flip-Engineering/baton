@@ -288,7 +288,7 @@ def report_send(sent: Bool, +event: Event) -> IO(Event):
         case Done{unit}: IO.die(Event,1,"The event channel refused " ++ detail)
         case Fail{(code,cause)}: IO.die(Event,1,"The event channel refused " ++ detail ++ "; event-send diagnostic write failed (" ++ U32.show(code) ++ "): " ++ cause)
 
-def event_send_failed(+event: Event, code: U32, +cause: String) -> IO(Event):
+def event_send_failed(+event: Event, +code: U32, +cause: String) -> IO(Event):
   do IO<Event>:
     +detail = event_detail(event)
     logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Sending " ++ detail ++ " failed (" ++ U32.show(code) ++ "): " ++ cause ++ "\n"))
@@ -412,7 +412,7 @@ def fork_each(+db: String, +chan: Chan(Event), pairs: List<(String & String)>, f
       cursor_read : Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,String>> <- Store.capture(Result<&1,&1,U32 & String,String>,DB.Sql.query(db,owed_cursor_sql(session)))
       started : Result<&1,&1,U32 & String,String> <- IO.pure(Result<&1,&1,U32 & String,String>,cursor_result(cursor_read))
       match started:
-        case Fail{(code,cause)}: do IO<ForkResult>:
+        case Fail{(+code,+cause)}: do IO<ForkResult>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not read its owed-input cursor: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
           +recorded = append_write_failure(append_failure(failures,"Serve task " ++ session ++ " owed-input cursor read",code,cause),"Serve task " ++ session ++ " cursor diagnostic write",logged)
           reported_result : List<String> & List<Flight> <- failed_parent_report(db,chan,session,"cursor-unavailable",recorded,flying)
@@ -423,7 +423,7 @@ def fork_each(+db: String, +chan: Chan(Event), pairs: List<(String & String)>, f
         case Done{+cursor}: do IO<ForkResult>:
           task_start : Result<&1,&1,U32 & String,Chan(Result<&1,&1,U32 & String,Event>)> <- Store.capture(Chan(Result<&1,&1,U32 & String,Event>),IO.fork(Result<&1,&1,U32 & String,Event>,Store.capture(Event,serve_and_report(db, session, Tx.trim_nl(cursor), chan))))
           match task_start:
-            case Fail{(code,cause)}: do IO<ForkResult>:
+            case Fail{(+code,+cause)}: do IO<ForkResult>:
               logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not start: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
               +recorded = append_write_failure(append_failure(failures,"Serve task " ++ session ++ " fork",code,cause),"Serve task " ++ session ++ " fork diagnostic write",logged)
               reported_result : List<String> & List<Flight> <- failed_parent_report(db,chan,session,Tx.trim_nl(cursor),recorded,flying)
@@ -446,39 +446,61 @@ def refusal_route(+session: String, +harness: String, turn: Bool) -> String:
 def refusal_text(+session: String, +harness: String) -> String:
   refusal_route(session, harness, Bool.or(String.eq(harness, "muse"), String.eq(harness, "claude-code")))
 
-def refuse_emit(held: Maybe<U32>, +session: String, +harness: String, tail: List<Blocked>) -> IO(List<Blocked>):
-  match held:
-    case None{}: IO.pure(List<Blocked>, tail)
-    case Some{lock}: do IO<List<Blocked>>:
-      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(lock)
-      logged : Unit <- IO.write(refusal_text(session, harness))
-      IO.pure(List<Blocked>, tail)
+def append_all_failures(first: List<String>, second: List<String>) -> List<String>:
+  match first:
+    case Nil{}: second
+    case item <> rest: Con{item,append_all_failures(rest,second)}
 
-def refuse_loop(+canonical: String, pairs: List<(String & String)>, refused: List<Blocked>) -> IO(List<Blocked>):
+def refusal_blocks(pairs: List<(String & String)>, refused: List<Blocked>) -> List<Blocked>:
   match pairs:
-    case Nil{}: IO.pure(List<Blocked>, refused)
-    case (+session, +harness) <> rest: do IO<List<Blocked>>:
-      held : Maybe<U32> <- IO.try(Maybe<U32>, Lock.SessionLock.try_acquire(canonical, session))
-      tail : List<Blocked> <- refuse_loop(canonical, rest, Con{Blocked{session,"",""}, refused})
-      refuse_emit(held, session, harness, tail)
+    case Nil{}: refused
+    case (+session, harness) <> rest: refusal_blocks(rest, Con{Blocked{session,"",""}, refused})
 
-def refuse_each(+db: String, pairs: List<(String & String)>, refused: List<Blocked>) -> IO(List<Blocked>):
-  do IO<List<Blocked>>:
+def refuse_loop(+canonical: String, pairs: List<(String & String)>) -> IO(List<String>):
+  match pairs:
+    case Nil{}: IO.pure(List<String>, Nil{})
+    case (+session, +harness) <> rest: do IO<List<String>>:
+      acquired : Result<&1,&1,U32 & String,Maybe<U32>> <- Store.capture(Maybe<U32>,IO.try(Maybe<U32>,Lock.SessionLock.try_acquire(canonical,session)))
+      match acquired:
+        case Fail{(+code,+cause)}: do IO<List<String>>:
+          logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve refusal lock acquisition failed for " ++ session ++ " (" ++ refusal_text(session,harness) ++ "): " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
+          later : List<String> <- refuse_loop(canonical,rest)
+          recorded = append_write_failure(append_failure(later,"Refused session " ++ session ++ " (" ++ refusal_text(session,harness) ++ ") lock acquisition",code,cause),"Serve refusal acquisition diagnostic write for " ++ session,logged)
+          IO.pure(List<String>,recorded)
+        case Done{held}:
+          match held:
+            case None{}: refuse_loop(canonical,rest)
+            case Some{lock}: do IO<List<String>>:
+              tail_result : Result<&1,&1,U32 & String,List<String>> <- Store.capture(List<String>,refuse_loop(canonical,rest))
+              tail_failures = match tail_result:
+                case Fail{(+code,+cause)}: append_failure(Nil{},"Refusal traversal after " ++ session,code,cause)
+                case Done{tail}: tail
+              logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write(refusal_text(session,harness)))
+              diagnostic_failures = match logged:
+                case Fail{(+code,+cause)}: append_failure(tail_failures,"Session refusal diagnostic " ++ refusal_text(session,harness),code,cause)
+                case Done{unit}: tail_failures
+              released : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.try(Unit,Lock.SessionLock.release(lock)))
+              release_failures = append_write_failure(diagnostic_failures,"Refused session " ++ session ++ " (" ++ refusal_text(session,harness) ++ ") lock release",released)
+              IO.pure(List<String>,release_failures)
+
+def refuse_each(+db: String, +pairs: List<(String & String)>, refused: List<Blocked>) -> IO(List<Blocked> & List<String>):
+  do IO<List<Blocked> & List<String>>:
     canonical : String <- IO.try(String, Lock.SessionLock.canonical(db))
-    refuse_loop(canonical, pairs, refused)
+    failures : List<String> <- refuse_loop(canonical, pairs)
+    IO.pure(List<Blocked> & List<String>,(refusal_blocks(pairs,refused),failures))
 
 def fork_both(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, fresh_refuse: List<(String & String)>, flying: List<Flight>, +refused: List<Blocked>, failures: List<String>, again: List<String> -> List<Flight> -> List<Blocked> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     forked : ForkResult <- fork_each(db, chan, fresh_serve, flying, failures, refused)
     match forked:
       case ForkResult{flying_now,failures_now,+blocked_now}: do IO<Result<&1,&1,U32 & String,Unit>>:
-        refused_result : Result<&1,&1,U32 & String,List<Blocked>> <- Store.capture(List<Blocked>,refuse_each(db,fresh_refuse,blocked_now))
+        refused_result : Result<&1,&1,U32 & String,List<Blocked> & List<String>> <- Store.capture(List<Blocked> & List<String>,refuse_each(db,fresh_refuse,blocked_now))
         match refused_result:
-          case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+          case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
             logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve refusal inspection failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
             recorded = append_write_failure(append_failure(failures_now,"Serve refusal inspection",code,cause),"Serve refusal diagnostic write",logged)
             again(recorded,flying_now,blocked_now)
-          case Done{refused_now}: again(failures_now,flying_now,refused_now)
+          case Done{(refused_now,refusal_failures)}: again(append_all_failures(failures_now,refusal_failures),flying_now,refused_now)
 
 def fork_refusing(+db: String, +chan: Chan(Event), fresh_serve: List<(String & String)>, stripped_refuse: List<(String & String)> & List<Blocked>, flying: List<Flight>, failures: List<String>, again: List<String> -> List<Flight> -> List<Blocked> -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match stripped_refuse:
@@ -512,7 +534,7 @@ def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +se
       task_failures = append_write_failure(append_failure(failures,"Serve task " ++ session,code,cause),"Serve task " ++ session ++ " diagnostic write",logged)
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
-        case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        case Fail{(+read_code,+read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not inspect pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
           retained = append_write_failure(append_failure(task_failures,"Failed task pending-input snapshot",read_code,read_cause),"Failed task snapshot diagnostic write",noted)
           reported_result : List<String> & List<Flight> <- failed_parent_report(db,chan,session,startedSeq,retained,flying)
@@ -521,7 +543,7 @@ def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +se
         case Done{snapshot_now}: do IO<Result<&1,&1,U32 & String,Unit>>:
           latest : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"SELECT CASE WHEN " ++ owed_cursor_expr(session) ++ " > CAST(" ++ C.q(startedSeq) ++ " AS INTEGER) THEN 1 ELSE 0 END;")
           match latest:
-            case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+            case Fail{(+read_code,+read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
               noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not compare pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
               retained = append_write_failure(append_failure(task_failures,"Failed task owed-cursor comparison",read_code,read_cause),"Failed task cursor diagnostic write",noted)
               reported_result : List<String> & List<Flight> <- failed_parent_report(db,chan,session,startedSeq,retained,flying)
@@ -537,7 +559,7 @@ def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +se
     case Done{unit}: do IO<Result<&1,&1,U32 & String,Unit>>:
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
-        case Fail{(read_code,read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        case Fail{(+read_code,+read_cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           noted : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task " ++ session ++ " could not inspect pending input: " ++ U32.show(read_code) ++ ": " ++ read_cause ++ "\n"))
           retained = append_write_failure(append_failure(failures,"Completed task pending-input snapshot",read_code,read_cause),"Completed task snapshot diagnostic write",noted)
           again(retained,flying,refused)
@@ -546,20 +568,20 @@ def task_completed(+db: String, handle: U32, guard: U32, +chan: Chan(Event), +se
 def settled_task_failed(result: Result<&1,&1,U32 & String,Unit>) -> IO(List<String>):
   match result:
     case Done{unit}: IO.pure(List<String>,Nil{})
-    case Fail{(code,cause)}: do IO<List<String>>:
+    case Fail{(+code,+cause)}: do IO<List<String>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve task settled during coordinator close: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
       IO.pure(List<String>,append_write_failure(append_failure(Nil{},"Serve task settled during coordinator close",code,cause),"Serve task close diagnostic write",logged))
 
 def relay_result_failed(result: Result<&1,&1,U32 & String,Event>) -> IO(List<String>):
   match result:
     case Done{event}: IO.pure(List<String>,Nil{})
-    case Fail{(code,cause)}: do IO<List<String>>:
+    case Fail{(+code,+cause)}: do IO<List<String>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve completion relay failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
       IO.pure(List<String>,append_write_failure(append_failure(Nil{},"Serve completion relay",code,cause),"Serve relay diagnostic write",logged))
 
 def settled_relay_failed(result: Result<&1,&1,U32 & String,Result<&1,&1,U32 & String,Event>>) -> IO(List<String>):
   match result:
-    case Fail{(code,cause)}: do IO<List<String>>:
+    case Fail{(+code,+cause)}: do IO<List<String>>:
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve relay join failed: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
       IO.pure(List<String>,append_write_failure(append_failure(Nil{},"Serve relay join",code,cause),"Serve relay join diagnostic write",logged))
     case Done{inner}: relay_result_failed(inner)
@@ -571,11 +593,6 @@ def notice_event_failed(+cause: String, failures: List<String>) -> IO(List<Strin
       logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Coordinator " ++ cause ++ "\n"))
       recorded = append_failure(failures,"Coordinator notice",1,cause)
       IO.pure(List<String>,append_write_failure(recorded,"Coordinator notice diagnostic write",logged))
-
-def append_all_failures(first: List<String>, second: List<String>) -> List<String>:
-  match first:
-    case Nil{}: second
-    case item <> rest: Con{item,append_all_failures(rest,second)}
 
 def joined_event_failed(inner: Result<&1,&1,U32 & String,Event>) -> IO(List<String>):
   match inner:
@@ -686,7 +703,7 @@ def drain_flying(+handle: U32, +guard: U32, +chan: Chan(Event), flying: List<Fli
     case current <> rest: do IO<Result<&1,&1,U32 & String,Unit>>:
       observed : Result<&1,&1,U32 & String,Maybe<&1,Event>> <- Store.capture(Maybe<&1,Event>,Chan.recv(Event,chan))
       match observed:
-        case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The coordinator could not read its owned completion: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
           recorded = append_write_failure(append_failure(failures,"Coordinator completion read",code,cause),"Coordinator completion diagnostic write",logged)
           closed_failures : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Chan.close(Event,chan))
@@ -722,7 +739,7 @@ def on_event(+db: String, handle: U32, guard: U32, +chan: Chan(Event), event: Ev
     case Committed{}: do IO<Result<&1,&1,U32 & String,Unit>>:
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
-        case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve could not inspect committed input: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
           recorded = append_write_failure(append_failure(failures,"Committed-input snapshot",code,cause),"Committed-input snapshot diagnostic write",logged)
           again(recorded,flying,refused)
@@ -734,7 +751,7 @@ def on_event(+db: String, handle: U32, guard: U32, +chan: Chan(Event), event: Ev
       notice_failures : List<String> <- notice_event_failed(cause,failures)
       fresh : Result<&1,&1,U32 & String,List<(String & String)> & List<(String & String)>> <- Store.capture(List<(String & String)> & List<(String & String)>,snapshot(db))
       match fresh:
-        case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+        case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
           logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("Serve could not inspect changed input: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
           recorded = append_write_failure(append_failure(notice_failures,"Changed-input snapshot",code,cause),"Changed-input snapshot diagnostic write",logged)
           again(recorded,flying,refused)
@@ -763,7 +780,7 @@ def drive(+db: String, +handle: U32, +guard: U32, +chan: Chan(Event), failures: 
   do IO<Result<&1,&1,U32 & String,Unit>>:
     observed : Result<&1,&1,U32 & String,Maybe<&1,Event>> <- Store.capture(Maybe<&1,Event>,Chan.recv(Event,chan))
     match observed:
-      case Fail{(code,cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
+      case Fail{(+code,+cause)}: do IO<Result<&1,&1,U32 & String,Unit>>:
         logged : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,IO.write("The coordinator could not read an event: " ++ U32.show(code) ++ ": " ++ cause ++ "\n"))
         closed : Result<&1,&1,U32 & String,Unit> <- Store.capture(Unit,Chan.close(Event,chan))
         recorded = append_write_failure(append_write_failure(append_failure(failures,"Coordinator event read",code,cause),"Coordinator event-read diagnostic write",logged),"Coordinator event channel close",closed)
