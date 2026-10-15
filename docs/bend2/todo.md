@@ -4,6 +4,17 @@ The [open GitHub issues](https://github.com/Flip-Engineering/baton/issues?q=is%3
 retain findings, ownership and acceptance requirements. This page links current
 Baton follow-up work for contributors. Every open issue has a link on this page.
 
+- [#761: Move Codex inbox coordination decisions into Bend](https://github.com/Flip-Engineering/baton/issues/761).
+  Move database claims, native and stop checks, input selection, failure
+  retention, admission and continuation from `codex-inbox-wake.mjs` into Bend.
+  Preserve complete input, first receipts, terminal reporting and restart
+  recovery. Follow the [#539 operator correction](https://github.com/Flip-Engineering/baton/issues/539#issuecomment-5766719155)
+  and [#592](https://github.com/Flip-Engineering/baton/issues/592); carry the
+  real writer-contention regressions from
+  [#750](https://github.com/Flip-Engineering/baton/issues/750) and
+  [#760](https://github.com/Flip-Engineering/baton/issues/760). This work follows
+  the 2.0 release; coordinate with [#747](https://github.com/Flip-Engineering/baton/issues/747).
+
 - [#760: Resume managed Codex SQL retries after silent writer release](https://github.com/Flip-Engineering/baton/issues/760).
   Run `38792126033` retained the second endpointless App terminal while its
   follower awaited a database-change notice after SQLite BUSY. Raw wake metadata
