@@ -295,6 +295,9 @@ identities and selects the latest query owned by the current actor for its resul
 An explicit `--id ID` selects a retained query.
 `models`, `observed-usage` and `logs` select the current session, with an optional
 `--session SESSION`; `logs --level LEVEL` uses the native log configuration.
+`harness-inventory` reads the recorded configured harness routes with their
+observation limits and takes no session. It also reports per-session identities
+and operator account profiles.
 
 ## Results and compatibility
 

@@ -664,8 +664,8 @@ def parse_verb_only(+verb: String) -> Command:
     case "logs-storage": LogsStorage{}
     case "help": Help{}
     case "--help": Help{}
-    case "status": Status{}
     case "harness-inventory": HarnessInventory{}
+    case "status": Status{}
     case "workers": LegacySubordinates{}
     case "players": Players{}
     case "orchestra": Orchestra{}

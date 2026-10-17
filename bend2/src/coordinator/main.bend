@@ -153,7 +153,7 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
     case C.Models{session}:
       Usage.models(db,session)
     case C.HarnessInventory{}:
-      Subscription.inventory(db)
+      Usage.harness_inventory(db)
     case C.Logs{session,level}: do IO<Unit>:
       saved : String <- Logs.apply(db,session,level)
       log_answer(saved)

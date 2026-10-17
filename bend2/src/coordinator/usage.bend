@@ -13,6 +13,7 @@ import ../json/canonical.bend as J
 import ../harness/codex-player.bend as Codex
 import ../harness/omp-player.bend as Omp
 import ../harness/muse-player.bend as Muse
+import ./subscription-fallback.bend as Subscription
 
 # --- the recorded source ----------------------------------------------------
 
@@ -458,3 +459,39 @@ def models(+db: String, +session: String) -> IO(Unit):
     +cwd : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce(workspace,'') FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +command : String <- IO.try(String,DB.Sql.read(db,harness_command_sql(session)))
     models_command(db,session,Tx.trim_nl(harness),Tx.trim_nl(command),Tx.trim_nl(model),Tx.trim_nl(cwd))
+
+# --- the configured-harness inventory composer --------------------------------
+# One descriptive document: the routes aggregation over recorded sessions,
+# the per-session identities with account records, the operator-ordered
+# account profiles, the code-defined harness set, and the union limits.
+# Routes are recorded assignments, not live availability: live model
+# catalogs come from models --session and models --all. The read writes
+# nothing, probes nothing, and gates nothing.
+def harness_inventory_routes_sql() -> String:
+  "(SELECT coalesce(json_group_array(json_object('harness',harness,'model',model,'effort',effort,'sessions',n,'recordedCommand',recorded)),json('[]'))"
+  ++ " FROM (SELECT harness, model, effort, count(*) AS n, sum(CASE WHEN endpoint<>'' THEN 1 ELSE 0 END) AS recorded FROM sessions WHERE id<>'operator' GROUP BY harness, model, effort ORDER BY harness, model, effort))"
+
+def harness_inventory_limits() -> String:
+  "[\"Routes are recorded assignments, not live availability.\","
+  ++ "\"Model catalogs come from the models --session and models --all queries.\","
+  ++ "\"Account usability is unknown: no access or quota check is performed.\","
+  ++ "\"supportedHarnesses names the code-defined harness set, not the operator's configured options.\","
+  ++ "\"Sessions list recorded sessions only; the operator bookkeeping row is excluded.\","
+  ++ "\"hasRecordedCommand and hasWorkspace report presence only, never values.\","
+  ++ "\"Operator profile order is fallback preference; it states no availability.\","
+  ++ "\"A per-session profile names the account record last bound for that session; a missing record is null.\","
+  ++ "\"A Muse profile echo does not establish model existence.\","
+  ++ "\"No Artificial Analysis or Design Arena assessments are read here.\","
+  ++ "\"Quota, budget, catalog membership, freshness, and probe outcomes decide nothing in this read.\","
+  ++ "\"Harnesses and accounts with no recorded session or profile are not enumerated.\"]"
+
+def harness_inventory(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    routes : String <- IO.try(String,DB.Sql.read(db,harness_inventory_routes_sql()))
+    sessions : String <- Subscription.inventory_sessions_json(db)
+    profiles : String <- Subscription.inventory_profiles_json(db)
+    models_print(db,"{\"schema\":\"baton2-harness-inventory-v1\",\"routes\":" ++ Tx.trim_nl(routes)
+      ++ ",\"sessions\":" ++ sessions
+      ++ ",\"profiles\":" ++ profiles
+      ++ ",\"supportedHarnesses\":[\"codex\",\"omp\",\"muse\",\"claude-code\"]"
+      ++ ",\"limits\":" ++ harness_inventory_limits() ++ "}")
