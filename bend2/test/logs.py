@@ -757,10 +757,10 @@ while not pathlib.Path('resume-native').exists(): time.sleep(.01)
         self.assertEqual(json.loads(self.call('delivery', 'later-turn'))['body'], 'Complete answer λ')
 
     def test_unfinished_assistant_message_keeps_latest_update(self):
-        frames = [json.dumps({'type': 'message_start', 'messageId': 'unfinished-message',
-                             'message': {'id': 'unfinished-message', 'role': 'assistant', 'content': []}})]
-        frames.extend(json.dumps({'type': 'message_update', 'messageId': 'unfinished-message',
-                                  'message': {'id': 'unfinished-message', 'role': 'assistant',
+        frames = [json.dumps({'type': 'message_start',
+                             'message': {'role': 'assistant', 'responseId': 'unfinished-response', 'content': []}})]
+        frames.extend(json.dumps({'type': 'message_update',
+                                  'message': {'role': 'assistant', 'responseId': 'unfinished-response',
                                               'content': [{'type': 'text', 'text': 'partial answer %d' % i}]}})
                       for i in range(3))
         self.stream(frames + [self.terminal()])

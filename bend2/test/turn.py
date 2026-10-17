@@ -478,12 +478,18 @@ print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assi
         scenarios = {
             'false-success': {'type':'response','id':'baton:filter','command':'set_event_filter','success':False,
                               'error':'Unknown request type set_event_filter'},
+            'missing-id-refusal': {'type':'response','command':'set_event_filter','success':False,
+                                   'error':'Unknown request type set_event_filter'},
+            'unknown-command-no-id': {'type':'response','success':False,
+                                      'error':'Unknown request type set_event_filter'},
             'missing-events': {'type':'response','id':'baton:filter','command':'set_event_filter','success':True,
                                'data':{'messageUpdates':'delta'}},
             'restricted-events': {'type':'response','id':'baton:filter','command':'set_event_filter','success':True,
                                   'data':{'events':['message_end'],'messageUpdates':'delta'}},
         }
-        expected = {'false-success':'refused','missing-events':'unconfirmed','restricted-events':'unconfirmed'}
+        expected = {'false-success':'refused','missing-id-refusal':'refused',
+                    'unknown-command-no-id':'refused',
+                    'missing-events':'unconfirmed','restricted-events':'unconfirmed'}
         self.player.write_text('#!'+sys.executable+'\n'+'''import json,sys,pathlib
 request=json.loads(sys.stdin.readline())
 assert request['type']=='set_event_filter' and request['id']=='baton:filter' and request['messageUpdates']=='delta' and 'tool_execution_update' not in request['events'] and 'message_end' in request['events'],request
