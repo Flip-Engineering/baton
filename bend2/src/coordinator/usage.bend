@@ -459,3 +459,21 @@ def models(+db: String, +session: String) -> IO(Unit):
     +cwd : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce(workspace,'') FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +command : String <- IO.try(String,DB.Sql.read(db,harness_command_sql(session)))
     models_command(db,session,Tx.trim_nl(harness),Tx.trim_nl(command),Tx.trim_nl(model),Tx.trim_nl(effort),Tx.trim_nl(cwd))
+
+# --- the configured-harness inventory -----------------------------------------
+# A descriptive aggregation over the recorded sessions table. Routes are
+# recorded assignments, not live availability. Live model catalogs come from
+# the per-session models query; account usability is unknown because no
+# access or quota check is performed. The read writes nothing and probes
+# nothing.
+def harness_inventory_sql() -> String:
+  "SELECT json_object('schema','baton2-harness-inventory-v1',"
+  ++ "'routes',(SELECT coalesce(json_group_array(json_object('harness',harness,'model',model,'effort',effort,'sessions',n,'recordedCommand',recorded)),json('[]'))"
+  ++ " FROM (SELECT harness, model, effort, count(*) AS n, sum(CASE WHEN endpoint<>'' THEN 1 ELSE 0 END) AS recorded FROM sessions GROUP BY harness, model, effort ORDER BY harness, model, effort)),"
+  ++ "'supportedHarnesses',json('[\"codex\",\"omp\",\"muse\",\"claude-code\"]'),"
+  ++ "'limits',json('[\"Routes are recorded assignments, not live availability.\",\"Model catalogs come from the per-session models query.\",\"Account usability is unknown: no access or quota check is performed.\"]'));"
+
+def harness_inventory(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    answer : String <- IO.try(String,DB.Sql.read(db,harness_inventory_sql()))
+    models_print(db,answer)

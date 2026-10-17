@@ -63,6 +63,7 @@ type Command is Data:
   RemoteTip{repo: String, branch: String, remote: String}
   ObservedUsage{session: String}
   Models{session: String}
+  HarnessInventory{}
   Logs{session: String, level: String}
   LogsStorage{}
   LogsClean{session: String}
@@ -624,6 +625,7 @@ def sql(command: Command) -> String:
     case RemoteTip{repo,branch,remote}: ""
     case ObservedUsage{session}: ""
     case Models{session}: ""
+    case HarnessInventory{}: ""
     case Logs{session,level}: ""
     case LogsStorage{}: ""
     case LogsClean{session}: ""
@@ -658,6 +660,7 @@ def sql(command: Command) -> String:
 
 def parse_verb_only(+verb: String) -> Command:
   match verb:
+    case "harness-inventory": HarnessInventory{}
     case "context-engines": ContextEngines{""}
     case "logs-storage": LogsStorage{}
     case "help": Help{}

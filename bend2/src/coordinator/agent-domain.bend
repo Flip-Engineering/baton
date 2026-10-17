@@ -40,7 +40,7 @@ def member(+value: String, values: List<String>) -> Bool:
     case +head <> rest: Bool.or(String.eq(value,head),member(value,rest))
 
 def known(verb: String) -> Bool:
-  member(verb,Tx.split_spaces("session player players assignment completion-request completion-confirmed guide acknowledge status pending orchestra role ensemble ensemble-member section section-member attempt attempts outbox receiver configure resume stop force-stop recover-observer continue-task turn receive profile-bind connect bind report ask native-reply dispatch recruit join worktree land push remote-tip knowledge project context models observed-usage logs"))
+  member(verb,Tx.split_spaces("session player players assignment completion-request completion-confirmed guide acknowledge status pending orchestra role ensemble ensemble-member section section-member attempt attempts outbox receiver configure resume stop force-stop recover-observer continue-task turn receive profile-bind connect bind report ask native-reply dispatch recruit join worktree land push remote-tip knowledge project context models observed-usage harness-inventory logs"))
 
 def names_lookup(entries: List<NameSet>, +verb: String) -> List<String>:
   match entries:
@@ -107,6 +107,7 @@ def names(verb: String) -> List<String>:
     Names{"context-result","--id"},
     Names{"models","--session"},
     Names{"observed-usage","--session"},
+    Names{"harness-inventory",""},
     Names{"logs","--session --level"}
   ],verb)
 
@@ -314,5 +315,6 @@ def help(action: String) -> String:
     case "context": "context engines|install|query|result NAMED_ARGS\nUse help with the corresponding context action name.\n"
     case "models": "models [--session SESSION]\nRead observed model capability information for the selected session.\n"
     case "observed-usage": "observed-usage [--session SESSION]\nRead the selected session's actual usage observations.\n"
+    case "harness-inventory": "harness-inventory\nRead the recorded configured harness routes with their observation limits.\n"
     case "logs": "logs [--session SESSION] [--level LEVEL]\nInspect or configure existing native log capture through its ordinary operation.\n"
     case other: ""
