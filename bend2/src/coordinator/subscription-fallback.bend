@@ -855,12 +855,13 @@ def clear_when(clear: Bool, +db: String, +session: String) -> IO(Unit):
 def clear_incompatible_native(db: String, session: String, old_harness: String, new_harness: String) -> IO(Unit):
   clear_when(String.eq(old_harness,new_harness),db,session)
 
-# --- recorded harness/account inventory fragments (#792) -----------------------
+# --- recorded harness/account inventory (#792) --------------------------------
 #
-# The per-session identities and the operator-ordered account profiles the
-# harness-inventory composer joins into one descriptive answer. The reads
-# run no harness command, write nothing, and decide nothing: quota, budget,
-# catalog membership, freshness, and probe outcomes never gate admission,
+# A native session assembling a heterogeneous ensemble reads the recorded
+# harness/model/effort identities across sessions and the operator-ordered
+# account profiles in one descriptive answer. The read runs no harness
+# command, writes nothing, and decides nothing: quota, budget, catalog
+# membership, freshness, and probe outcomes never gate admission,
 # continuation, or validation. Missing records stay visible as null or
 # unknown with their cause.
 
@@ -945,16 +946,20 @@ def inventory_profiles(+db: String) -> IO(String):
     read : Result<&1,&1,U32 & String,String> <- Text.Text.read(list_path)
     IO.pure(String,inventory_profiles_result(read))
 
-# Fragments the harness-inventory composer in usage.bend joins into one
-# document: the sessions array and the profiles object. Limits live with
-# the composer beside the routes aggregation.
-def inventory_sessions_json(+db: String) -> IO(String):
-  do IO<String>:
-    rows : String <- IO.try(String,DB.Sql.read(db,inventory_rows_sql()))
-    sessions : String <- inventory_session_tail(db,Tx.split_lines(Tx.trim_nl(rows)))
-    IO.pure(String,"[" ++ sessions ++ "]")
+def inventory_limits() -> String:
+  "[\"Sessions list recorded sessions only; the operator bookkeeping row is excluded.\","
+  ++ "\"hasRecordedCommand and hasWorkspace report presence only, never values.\","
+  ++ "\"Operator profile order is fallback preference; it states no availability.\","
+  ++ "\"A per-session profile names the account record last bound for that session; a missing record is null.\","
+  ++ "\"A Muse profile echo does not establish model existence; read models --session for the single-profile observation.\","
+  ++ "\"No Artificial Analysis or Design Arena assessments are read here.\","
+  ++ "\"Quota, budget, catalog membership, freshness, and probe outcomes decide nothing in this read.\","
+  ++ "\"Harnesses and accounts with no recorded session or profile are not enumerated.\"]"
 
-def inventory_profiles_json(+db: String) -> IO(String):
-  do IO<String>:
+def inventory(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    rows : String <- IO.try(String,DB.Sql.read(db,inventory_rows_sql()))
+    observed : String <- IO.try(String,DB.Sql.read(db,"SELECT CAST(strftime('%s','now') AS INTEGER)*1000;"))
+    sessions : String <- inventory_session_tail(db,Tx.split_lines(Tx.trim_nl(rows)))
     profiles : String <- inventory_profiles(db)
-    IO.pure(String,profiles)
+    IO.print("{\"schema\":\"baton2-harness-inventory-v1\",\"observedAt\":" ++ Tx.trim_nl(observed) ++ ",\"sessions\":[" ++ sessions ++ "],\"profiles\":" ++ profiles ++ ",\"limits\":" ++ inventory_limits() ++ "}")
