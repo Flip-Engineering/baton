@@ -97,25 +97,44 @@ def focused_native_input(+db: String, +full: String) -> IO(Unit):
     args : List<String> <- NativeInput.input(db)
     focused_native_args(full,db,args)
 
+def dispatch_database(+db: String, args: List<String>) -> IO(Unit):
+  match args:
+    case "turn-text" <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +body <> +log <> +session <> Nil{}:
+      Turn.run_text(db,player,id,cmd,model,effort,cwd,body,log,session)
+    case +verb <> +session <> +cmd <> +model <> +effort <> +cwd <> +log <> +message <> Nil{}:
+      dispatch_receive(String.eq(verb,"receive"),db,session,cmd,model,effort,cwd,log,message)
+    case +verb <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +task <> +log <> +session <> Nil{}:
+      dispatch_turn(String.eq(verb,"turn"),db,player,id,cmd,model,effort,cwd,task,log,session)
+    case other: IO.die(Unit,2,"unsupported focused receive command")
+
+def dispatch_recover_tail(+db: String, +session: String, +id: String, +cursor: String,
+                          +cmd: String, +model: String, +effort: String, +cwd: String,
+                          +log: String, +harness: String, +directory: String, +native: String,
+                          tail: List<String>) -> IO(Unit):
+  match tail:
+    case Nil{}:
+      dispatch_recover(True{},db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,"")
+    case +inputs <> Nil{}:
+      dispatch_recover(True{},db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,inputs)
+    case other: IO.die(Unit,2,"unsupported focused receive command")
+
+def dispatch_recover_args(args: List<String>) -> IO(Unit):
+  match args:
+    case +db <> +session <> +id <> +cursor <> +cmd <> +model <> +effort <> +cwd <> +log <> +harness <> +directory <> +native <> tail:
+      dispatch_recover_tail(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,tail)
+    case other: IO.die(Unit,2,"unsupported focused receive command")
+
 def dispatch(args: List<String>) -> IO(Unit):
   match args:
+    case "--recover-receive" <> tail: dispatch_recover_args(tail)
     case +db <> "agent-native-input" <> +full <> Nil{}: focused_native_input(db,full)
-    case +db <> +verb <> +session <> +cmd <> +model <> +effort <> +cwd <> +log <> +message <> Nil{}:
-      dispatch_receive(String.eq(verb,"receive"),db,session,cmd,model,effort,cwd,log,message)
-    case +db <> "turn-text" <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +body <> +log <> +session <> Nil{}:
-      Turn.run_text(db,player,id,cmd,model,effort,cwd,body,log,session)
-    case +db <> +verb <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +task <> +log <> +session <> Nil{}:
-      dispatch_turn(String.eq(verb,"turn"),db,player,id,cmd,model,effort,cwd,task,log,session)
     case +flag <> +db <> Nil{}:
       dispatch_instance(String.eq(flag,"--instance-owner"),String.eq(flag,"--instance-shutdown"),db)
     case +flag <> +first <> +second <> Nil{}:
       dispatch_three(flag,first,second)
     case +first <> +second <> +session <> +observer <> Nil{}:
       dispatch_observer_argv(String.eq(first,"--recover-observer"),first,second,session,observer)
-    case +flag <> +db <> +session <> +id <> +cursor <> +cmd <> +model <> +effort <> +cwd <> +log <> +harness <> +directory <> +native <> Nil{}:
-      dispatch_recover(String.eq(flag,"--recover-receive"),db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,"")
-    case +flag <> +db <> +session <> +id <> +cursor <> +cmd <> +model <> +effort <> +cwd <> +log <> +harness <> +directory <> +native <> +inputs <> Nil{}:
-      dispatch_recover(String.eq(flag,"--recover-receive"),db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,inputs)
+    case +db <> rest: dispatch_database(db,rest)
     case other: IO.die(Unit,2,"unsupported focused receive command")
 
 def main() -> IO(Unit):
