@@ -258,11 +258,13 @@ if args[:1] in (['parent_endpoint'],['answering_parent']):
             with (home/'parent-answers.jsonl').open('a') as answered:
                 answered.write(json.dumps({'request':request,'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr})+'\n')
             if result.returncode: sys.exit(result.returncode)
-            subprocess.run([config['exe'],config['db'],'ack',message['id'],'root','parent-received'],check=True,stdout=subprocess.DEVNULL)
+            if config.get('ack_root',True):
+                subprocess.run([config['exe'],config['db'],'ack',message['id'],'root','parent-received'],check=True,stdout=subprocess.DEVNULL)
             (home/'parent-awaiting-delivery').write_text(str(os.getpid()))
             while not (home/'parent-report-delivered').exists(): time.sleep(.01)
             (home/'parent-question-complete').write_text('report received\n')
-        subprocess.run([config['exe'],config['db'],'ack',message['id'],'root','parent-received'],check=True,stdout=subprocess.DEVNULL)
+        if config.get('ack_root',True):
+            subprocess.run([config['exe'],config['db'],'ack',message['id'],'root','parent-received'],check=True,stdout=subprocess.DEVNULL)
         if args[0]=='answering_parent' and message['kind']=='report':
             (home/'parent-report-delivered').write_text(json.dumps(message))
         with (home/'parent-deliveries.jsonl').open('a') as delivered:
@@ -968,7 +970,7 @@ class Receive(unittest.TestCase):
         self.assertNotIn('R' * 1000, prompt)
         self.assertLess(len(prompt), 100_000,
                         'pending report bodies were expanded into the prompt')
-        self.action(native, body='First turn complete.', read=[])
+        self.action(native, body='First turn complete.', read=[], complete_task=False)
         self.assertEqual(native.readline(), b'')
         pending = [row['id'] for row in self.coord('inbox', 'parent')]
         self.assertIn('report-0', pending)
@@ -979,7 +981,7 @@ class Receive(unittest.TestCase):
 
         continuation, resumed = self.accept_child(observer, 'parent')
         self.assertIn('baton read report-0', resumed['prompt'])
-        self.action(continuation, body='Read one report.', read=['report-0'])
+        self.action(continuation, body='Read one report.', read=['report-0'], complete_task=False)
         self.assertEqual(continuation.readline(), b'')
         report0 = self.coord('delivery', 'report-0')
         self.assertEqual(report0['receipt'], 'native-reviewed')
@@ -996,7 +998,7 @@ class Receive(unittest.TestCase):
         last, final = self.accept_child(observer, 'parent')
         self.assertIn('baton read report-1', final['prompt'])
         self.action(last, body='Read the remaining reports.',
-                    read=[f'report-{index}' for index in range(1, 12)])
+                    read=[f'report-{index}' for index in range(1, 12)], complete_task=False)
         self.assertEqual(last.readline(), b'')
         self.finish(observer)
         self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
@@ -1153,7 +1155,13 @@ class Receive(unittest.TestCase):
                     self.assertEqual(self.coord('delivery', request)['receipt'], 'parent-received')
 
     def test_ready_request_preserves_new_input_reports_and_physical_failure(self):
+        config_path = self.directory / 'fixture.json'
+        config = json.loads(config_path.read_text())
+        config['ack_root'] = False
+        config_path.write_text(json.dumps(config))
         self.player()
+        self.coord('connect', 'root', 'native-root',
+                   json.dumps([str(self.fixture), 'parent_endpoint']))
         self.prepare_input('ready-input-task', 'parent', 'Complete this work.', kind='task')
         self.connect('parent')
         observer = self.spawn(*self.receive_args('parent'))
