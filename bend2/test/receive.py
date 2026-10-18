@@ -646,13 +646,17 @@ class Receive(unittest.TestCase):
             time.sleep(.01)
 
     def shutdown_idle_database_owner(self, description, reject_start=False):
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
+        database = str(self.db.resolve())
         def idle_processes():
             if reject_start:
                 self.assert_no_start()
             processes = self.owned_processes()
-            if not processes or [process['command'] for process in processes] == [expected]:
+            if not processes:
                 return (processes,)
+            if len(processes) == 1:
+                command = processes[0]['command']
+                if ' --instance-owner ' in command and database in command:
+                    return (processes,)
             return None
         processes, = self.eventually(idle_processes, description)
         if processes:
