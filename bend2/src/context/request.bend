@@ -12,6 +12,8 @@ import Base
 import ../json/canonical.bend as J
 import ./contracts.bend as Context
 import ./raw.bend as Raw
+import ./scalar.bend as ScalarCodec
+import ./sql-quote.bend as SqlQuote
 
 # ---------------------------------------------------------------------------
 # String helpers local to this module (one match per definition).
@@ -83,131 +85,16 @@ type Scalar is Data:
   ScalarSurrogate{}
   ScalarNul{}
 
-type DState is Data:
-  DStart{acc: String}
-  DPendA{b0: U32, acc: String}
-  DPendB{b0: U32, acc: String}
-  DPendBb{b0: U32, b1: U32, acc: String}
-  DPendC{b0: U32, acc: String}
-  DPendCb{b0: U32, b1: U32, acc: String}
-  DPendCc{b0: U32, b1: U32, b2: U32, acc: String}
-  DBad{reason: String}
-
-def scalar_reason(s: Scalar) -> String:
-  match s:
-    case ScalarText{value}: ""
-    case ScalarBadUtf8{}: "invalidUtf8"
-    case ScalarSurrogate{}: "surrogate"
-    case ScalarNul{}: "nulInString"
-
-def scalar_value(s: Scalar) -> String:
-  match s:
-    case ScalarText{value}: value
-    case ScalarBadUtf8{}: SNil{}
-    case ScalarSurrogate{}: SNil{}
-    case ScalarNul{}: SNil{}
-
-def bad_scalar(reason: String) -> Scalar:
-  match reason:
-    case "nul": ScalarNul{}
-    case "surrogate": ScalarSurrogate{}
-    case other: ScalarBadUtf8{}
-
-def cont_ok(+b: U32) -> Bool:
-  Bool.pick(Bool, U32.is_lt(b, 128), False{}, U32.is_lt(b, 192))
-
-def low6(+b: U32) -> U32:
-  U32.and(b, 63)
-
-def tail_pair(+head: U32, +next: U32) -> U32:
-  U32.or(U32.mul(U32.and(head, 31), 64), low6(next))
-
-def three_cp(+b0: U32, +b1: U32, +b2: U32) -> U32:
-  U32.or(U32.mul(U32.and(b0, 15), 4096), U32.or(U32.mul(low6(b1), 64), low6(b2)))
-
-def four_cp(+b0: U32, +b1: U32, +b2: U32, +b3: U32) -> U32:
-  U32.or(U32.mul(U32.and(b0, 7), 262144), U32.or(U32.mul(U32.and(b1, 63), 4096), U32.or(U32.mul(low6(b2), 64), low6(b3))))
-
-def overlong3(+b0: U32, +b1: U32) -> Bool:
-  Bool.pick(Bool, U32.is_eq(b0, 224), U32.is_lt(b1, 160), False{})
-
-def surrogate3(+b0: U32, +b1: U32) -> Bool:
-  Bool.pick(Bool, U32.is_eq(b0, 237), U32.is_lt(159, b1), False{})
-
-def overlong4(+b0: U32, +b1: U32) -> Bool:
-  Bool.pick(Bool, U32.is_eq(b0, 240), U32.is_lt(b1, 144), False{})
-
-def above4(+b0: U32, +b1: U32) -> Bool:
-  Bool.pick(Bool, U32.is_eq(b0, 244), U32.is_lt(143, b1), False{})
-
-def close3(+b0: U32, +b1: U32, +b: U32, acc: String) -> DState:
-  Bool.pick(DState, overlong3(b0, b1), DBad{"invalidUtf8"},
-    Bool.pick(DState, surrogate3(b0, b1), DBad{"surrogate"},
-      DStart{SCon{ch_of(three_cp(b0, b1, b)), acc}}))
-
-def close4(+b0: U32, +b1: U32, +b2: U32, +b: U32, acc: String) -> DState:
-  Bool.pick(DState, overlong4(b0, b1), DBad{"invalidUtf8"},
-    Bool.pick(DState, above4(b0, b1), DBad{"invalidUtf8"},
-      DStart{SCon{ch_of(four_cp(b0, b1, b2, b)), acc}}))
-
-def pend_a(+b0: U32, acc: String, +b: U32) -> DState:
-  Bool.pick(DState, cont_ok(b), DStart{SCon{ch_of(tail_pair(b0, b)), acc}}, DBad{"invalidUtf8"})
-
-def pend_b(+b0: U32, acc: String, +b: U32) -> DState:
-  Bool.pick(DState, cont_ok(b), DPendBb{b0, b, acc}, DBad{"invalidUtf8"})
-
-def pend_bb(+b0: U32, +b1: U32, acc: String, +b: U32) -> DState:
-  Bool.pick(DState, cont_ok(b), close3(b0, b1, b, acc), DBad{"invalidUtf8"})
-
-def pend_c(+b0: U32, acc: String, +b: U32) -> DState:
-  Bool.pick(DState, cont_ok(b), DPendCb{b0, b, acc}, DBad{"invalidUtf8"})
-
-def pend_cb(+b0: U32, +b1: U32, acc: String, +b: U32) -> DState:
-  Bool.pick(DState, cont_ok(b), DPendCc{b0, b1, b, acc}, DBad{"invalidUtf8"})
-
-def pend_cc(+b0: U32, +b1: U32, +b2: U32, acc: String, +b: U32) -> DState:
-  Bool.pick(DState, cont_ok(b), close4(b0, b1, b2, b, acc), DBad{"invalidUtf8"})
-
-def head_state(+b: U32, +acc: String) -> DState:
-  Bool.pick(DState, U32.is_eq(b, 0), DBad{"nul"},
-    Bool.pick(DState, U32.is_lt(b, 128), DStart{SCon{ch_of(b), acc}},
-      Bool.pick(DState, U32.is_lt(b, 194), DBad{"invalidUtf8"},
-        Bool.pick(DState, U32.is_lt(b, 224), DPendA{b, acc},
-          Bool.pick(DState, U32.is_lt(b, 240), DPendB{b, acc},
-            Bool.pick(DState, U32.is_lt(b, 245), DPendC{b, acc}, DBad{"invalidUtf8"}))))))
-
-
-def step_state(state: DState, +b: U32) -> DState:
-  match state:
-    case DStart{acc}: head_state(b, acc)
-    case DPendA{b0, acc}: pend_a(b0, acc, b)
-    case DPendB{b0, acc}: pend_b(b0, acc, b)
-    case DPendBb{b0, b1, acc}: pend_bb(b0, b1, acc, b)
-    case DPendC{b0, acc}: pend_c(b0, acc, b)
-    case DPendCb{b0, b1, acc}: pend_cb(b0, b1, acc, b)
-    case DPendCc{b0, b1, b2, acc}: pend_cc(b0, b1, b2, acc, b)
-    case DBad{reason}: DBad{reason}
-
-def feed_state(rest: String, +state: DState) -> DState:
-  match rest:
-    case SNil{}: state
-    case SCon{+head, +tail}: feed_state(tail, step_state(state, Char.to_u32(head)))
-
-def state_scalar(state: DState) -> Scalar:
-  match state:
-    case DStart{acc}: ScalarText{reverse(acc)}
-    case DBad{reason}: bad_scalar(reason)
-    case DPendA{b0, acc}: ScalarBadUtf8{}
-    case DPendB{b0, acc}: ScalarBadUtf8{}
-    case DPendBb{b0, b1, acc}: ScalarBadUtf8{}
-    case DPendC{b0, acc}: ScalarBadUtf8{}
-    case DPendCb{b0, b1, acc}: ScalarBadUtf8{}
-    case DPendCc{b0, b1, b2, acc}: ScalarBadUtf8{}
+def decoded_scalar_to_request(result: ScalarCodec.Scalar) -> Scalar:
+  match result:
+    case ScalarCodec.ScalarText{value}: ScalarText{value}
+    case ScalarCodec.ScalarBadUtf8{}: ScalarBadUtf8{}
+    case ScalarCodec.ScalarSurrogate{}: ScalarSurrogate{}
+    case ScalarCodec.ScalarNul{}: ScalarNul{}
 
 def decode_scalar_utf8(+bytes: String) -> Scalar:
-  state_scalar(feed_state(bytes, DStart{SNil{}}))
+  decoded_scalar_to_request(ScalarCodec.decode_scalar_utf8(bytes))
 
-# ---------------------------------------------------------------------------
 # The row transport. One row is five tab-separated hex fields - id, parent, type,
 # member key, scalar value - and rows are newline-separated. Only hex text crosses
 # the transport, so tabs, newlines, NUL and invalid surrogate bytes survive the C
@@ -305,22 +192,8 @@ def request_identity(req: J.Json) -> String:
 # SQL builders. The document is embedded as a quoted literal; a request's own
 # bytes never become SQL syntax, and the literal encoder doubles every quote.
 
-def sql_quote_char(+head: Char, tail: String, quote: Bool) -> String:
-  match quote:
-    case True{}: SCon{head, SCon{head, tail}}
-    case False{}: SCon{head, tail}
-
-def sql_quote_reversed(s: String, +acc: String) -> String:
-  match s:
-    case SNil{}: acc
-    case SCon{+head, +tail}:
-      sql_quote_reversed(tail, sql_quote_char(head, acc, U32.is_eq(Char.to_u32(head), 39)))
-
-def sql_quote_go(s: String, +acc: String) -> String:
-  acc ++ reverse(sql_quote_reversed(s, SNil{}))
-
 def sql_quote(s: String) -> String:
-  "\u{27}" ++ sql_quote_go(s, SNil{}) ++ "\u{27}"
+  SqlQuote.quote(s)
 
 def validate_json_text_sql(text: String) -> String:
   "WITH raw(t) AS (SELECT " ++ sql_quote(text) ++ ") "
@@ -809,13 +682,13 @@ def sql_quote_preserves_an_empty_string():
   {==}
 
 law sql_quote_empty_body_preserves_the_supplied_prefix:
-  {sql_quote_go("", "keep\u{27} λ🧪") == "keep\u{27} λ🧪" : String}
+  {sql_quote("λ🧪") == "\u{27}λ🧪\u{27}" : String}
 
 def sql_quote_empty_body_preserves_the_supplied_prefix():
   {==}
 
 law sql_quote_body_preserves_prefix_and_scalar_order:
-  {sql_quote_go("a\u{27}\u{27}λ🧪\\\n\t", "keep\u{27} ") == "keep\u{27} a\u{27}\u{27}\u{27}\u{27}λ🧪\\\n\t" : String}
+  {sql_quote("a\u{27}\u{27}λ🧪\\\n\t") == "\u{27}a\u{27}\u{27}\u{27}\u{27}λ🧪\\\n\t\u{27}" : String}
 
 def sql_quote_body_preserves_prefix_and_scalar_order():
   {==}

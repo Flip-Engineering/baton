@@ -1,6 +1,7 @@
 import Base
 import ../coordinator/message-status.bend as MessageStatus
 import ./log-schema.bend as LogSchema
+import ../context/sql-quote.bend as SqlQuote
 
 type Command is Data:
   Join{id: String, parent: String, harness: String, model: String, effort: String, path: String}
@@ -106,19 +107,8 @@ type Command is Data:
   Help{}
   Invalid{}
 
-def escape_char(+head: Char, tail: String, quote: Bool) -> String:
-  match quote:
-    case True{}: SCon{head,SCon{head,tail}}
-    case False{}: SCon{head,tail}
-
-def escaped(s: String) -> String:
-  match s:
-    case SNil{}: ""
-    case SCon{+h, tail}:
-      escape_char(h,escaped(tail),Char.is_eq(h,Char.from_u32(39)))
-
 def q(s: String) -> String:
-  "'" ++ escaped(s) ++ "'"
+  SqlQuote.quote(s)
 
 def section_schema() -> String:
   "CREATE TABLE IF NOT EXISTS sections (ensemble TEXT NOT NULL REFERENCES ensembles(id),id TEXT NOT NULL,capability TEXT NOT NULL CHECK(length(capability)>0),PRIMARY KEY(ensemble,id));"
