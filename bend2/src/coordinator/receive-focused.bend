@@ -4,16 +4,14 @@ import ../host/instance.bend as Custody
 import ../host/process.bend as P
 import ./control.bend as Control
 import ./turn.bend as Turn
-import ./native-input.bend as NativeInput
-import ../git/process.bend as GitProcess
-import ../git/text.bend as Tx
-import ../git/types.bend as T
 
+@unsafe
 def dispatch_receive(selected: Bool, +db: String, +session: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +message: String) -> IO(Unit):
   match selected:
     case True{}: IO.try(Unit,Receive.run(db,session,cmd,model,effort,cwd,log,message))
     case False{}: IO.die(Unit,2,"expected receive")
 
+@unsafe
 def dispatch_instance(owner: Bool, shutdown: Bool, +db: String) -> IO(Unit):
   match owner:
     case True{}: IO.try(Unit,Custody.Instance.owner(db))
@@ -22,88 +20,66 @@ def dispatch_instance(owner: Bool, shutdown: Bool, +db: String) -> IO(Unit):
         case True{}: IO.try(Unit,Custody.Instance.shutdown(db))
         case False{}: IO.die(Unit,2,"expected instance lifecycle command")
 
+@unsafe
 def dispatch_observer(selected: Bool, +db: String, +session: String, +observer: String) -> IO(Unit):
   match selected:
     case True{}: IO.try(Unit,Receive.recover_observer(db,session,observer))
     case False{}: IO.die(Unit,2,"expected recover observer")
 
+@unsafe
 def dispatch_observer_argv(flag_form: Bool, +first: String, +second: String, +session: String, +observer: String) -> IO(Unit):
   match flag_form:
     case True{}: dispatch_observer(True{},second,session,observer)
     case False{}: dispatch_observer(String.eq(second,"recover-observer"),first,session,observer)
 
+@unsafe
 def dispatch_recover(selected: Bool, +db: String, +session: String, +id: String, +cursor: String, +cmd: String, +model: String, +effort: String, +cwd: String, +log: String, +harness: String, +directory: String, +native: String, inputs: String) -> IO(Unit):
   match selected:
     case True{}: IO.try(Unit,Receive.recover(db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native))
     case False{}: IO.die(Unit,2,"expected recover receive")
 
+@unsafe
 def run_host_keeper(+directory: String, lock: Maybe<&2,U32>) -> IO(Unit):
   match lock:
     case Some{handle}: IO.try(Unit,P.ProcessChild.keeper(directory,handle))
     case None{}: IO.die(Unit,2,"invalid host process keeper lock")
 
+@unsafe
 def dispatch_host_keeper(selected: Bool, +directory: String, +lock: String) -> IO(Unit):
   match selected:
     case True{}: run_host_keeper(directory,U32.read(lock))
     case False{}: IO.die(Unit,2,"expected host process keeper")
 
+@unsafe
 def dispatch_message(selected: Bool, +db: String, +id: String) -> IO(Unit):
   match selected:
     case True{}: Control.deliver(db,id)
     case False{}: IO.die(Unit,2,"expected dispatch message")
 
+@unsafe
 def dispatch_three_route(host_keeper: Bool, message: Bool, +first: String, +second: String) -> IO(Unit):
   match host_keeper:
     case True{}: dispatch_host_keeper(True{},first,second)
     case False{}: dispatch_message(message,first,second)
 
+@unsafe
 def dispatch_three(flag: String, +first: String, +second: String) -> IO(Unit):
   match flag:
     case "--host-process-keeper": dispatch_host_keeper(True{},first,second)
     case "--dispatch-message": dispatch_message(True{},first,second)
     case other: IO.die(Unit,2,"unsupported focused receive command")
 
+@unsafe
 def dispatch_turn(selected: Bool, +db: String, +player: String, +id: String, +cmd: String, +model: String, +effort: String, +cwd: String, +task: String, +log: String, +session: String) -> IO(Unit):
   match selected:
     case True{}: Turn.run(db,player,id,cmd,model,effort,cwd,task,log,session)
     case False{}: IO.die(Unit,2,"expected turn")
 
-def focused_fallback_result(result: T.RunRes) -> IO(Unit):
-  match result:
-    case T.RRun{T.SExit{+code},out}: do IO<Unit>:
-      IO.write(out)
-      Bool.pick(IO(Unit),U32.is_eq(code,0),IO.pure(Unit,Unit{}),IO.die(Unit,code,"focused native action failed"))
-    case T.RRun{T.SSignal{num},out}: do IO<Unit>:
-      IO.write(out)
-      IO.die(Unit,U32.add(128,num),"focused native action ended by signal")
-    case T.RSpawn{detail}: IO.die(Unit,127,detail)
-
-def focused_native_args(+full: String, +db: String, args: List<String>) -> IO(Unit):
-  match args:
-    case "receive" <> +session <> +cmd <> +model <> +effort <> +cwd <> +log <> +message <> Nil{}:
-      dispatch_receive(True{},db,session,cmd,model,effort,cwd,log,message)
-    case "turn" <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +task <> +log <> +session <> Nil{}:
-      dispatch_turn(True{},db,player,id,cmd,model,effort,cwd,task,log,session)
-    case "turn-text" <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +body <> +log <> +session <> Nil{}:
-      Turn.run_text(db,player,id,cmd,model,effort,cwd,body,log,session)
-    case "recover-observer" <> +session <> +observer <> Nil{}:
-      dispatch_observer(True{},db,session,observer)
-    case other: do IO<Unit>:
-      result : Result<&1,&1,U32 & String,String> <- GitProcess.Process.run(Tx.enc_argv(Con{full,Con{db,other}}),".")
-      focused_fallback_result(Tx.run_res(result))
-
-def focused_native_input(+db: String, +full: String) -> IO(Unit):
-  do IO<Unit>:
-    args : List<String> <- NativeInput.input(db)
-    focused_native_args(full,db,args)
-
+@unsafe
 def dispatch(args: List<String>) -> IO(Unit):
   match args:
-    case +db <> "agent-native-input" <> +full <> Nil{}: focused_native_input(db,full)
     case +db <> +verb <> +session <> +cmd <> +model <> +effort <> +cwd <> +log <> +message <> Nil{}:
       dispatch_receive(String.eq(verb,"receive"),db,session,cmd,model,effort,cwd,log,message)
-    case +db <> "turn-text" <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +body <> +log <> +session <> Nil{}:
-      Turn.run_text(db,player,id,cmd,model,effort,cwd,body,log,session)
     case +db <> +verb <> +player <> +id <> +cmd <> +model <> +effort <> +cwd <> +task <> +log <> +session <> Nil{}:
       dispatch_turn(String.eq(verb,"turn"),db,player,id,cmd,model,effort,cwd,task,log,session)
     case +flag <> +db <> Nil{}:
@@ -118,6 +94,7 @@ def dispatch(args: List<String>) -> IO(Unit):
       dispatch_recover(String.eq(flag,"--recover-receive"),db,session,id,cursor,cmd,model,effort,cwd,log,harness,directory,native,inputs)
     case other: IO.die(Unit,2,"unsupported focused receive command")
 
+@unsafe
 def main() -> IO(Unit):
   do IO<Unit>:
     args : List<String> <- IO.args()
