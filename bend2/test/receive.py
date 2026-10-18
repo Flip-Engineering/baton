@@ -934,6 +934,35 @@ class Receive(unittest.TestCase):
         self.assertEqual(json.loads((self.directory / 'parent-report-delivered').read_text())['body'], body)
         self.assertTrue((self.directory / 'parent-question-complete').exists())
 
+    def test_large_pending_reports_are_referenced_not_expanded(self):
+        self.player()
+        self.prepare_input('task-836', 'parent', 'Complete the assignment.', kind='task')
+        body = 'R' * 200_000
+        with sqlite3.connect(self.db) as database:
+            for index in range(12):
+                database.execute(
+                    'INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)',
+                    (f'report-{index}', 'root', 'parent', 'report',
+                     body + f' marker-{index}'))
+        self.connect('parent')
+        observer = self.spawn(*self.receive_args('parent'))
+        native, started = self.accept('parent')
+        prompt = started['prompt']
+        self.assertIn('[id: report-0]', prompt)
+        self.assertIn('baton read report-0', prompt)
+        self.assertNotIn('marker-0', prompt)
+        self.assertNotIn('R' * 1000, prompt)
+        self.assertLess(len(prompt), 100_000,
+                        'pending report bodies were expanded into the prompt')
+        self.assertEqual(self.coord('delivery', 'report-0')['body'], body + ' marker-0')
+        self.action(native, body='Assignment complete.')
+        self.assertEqual(native.readline(), b'')
+        self.finish(observer)
+        self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
+                         ['Assignment complete.'])
+        self.assertIsNotNone(self.coord('delivery', 'report-0')['receipt'])
+        self.assertEqual(self.coord('inbox', 'parent'), [])
+
     def test_completed_attempt_acknowledged_while_continuation_live(self):
         self.player()
         self.prepare_input('first', 'parent', 'Complete the original input.', kind='task')
@@ -1099,7 +1128,7 @@ class Receive(unittest.TestCase):
         delivery = self.spawn('message', 'ready-input-review', 'root', 'parent', 'report', receipt)
         reviewed, incoming = self.accept_delivery(delivery, 'parent')
         self.assertIn('[id: ready-input-review]', incoming['prompt'])
-        self.assertIn(receipt, incoming['prompt'])
+        self.assertIn('baton read ready-input-review', incoming['prompt'])
         self.assertEqual(incoming['native'], started['native'])
         self.action(reviewed, body=text, complete_task=False)
         self.assertEqual(reviewed.readline(), b'')
@@ -1755,7 +1784,8 @@ class Receive(unittest.TestCase):
         self.assertIn('[id: second]', resumed['prompt'])
         self.assertIn('[id: third]', resumed['prompt'])
         self.assertNotIn('[id: first]', resumed['prompt'])
-        self.assertIn(original_body, notified['prompt'])
+        self.assertNotIn(original_body, notified['prompt'])
+        self.assertIn('baton read', notified['prompt'])
         evidence['parentNotified'] = True
         follow_up_body = 'Queued inputs completed after recovery: ' + harness
         self.action(continuation, body=follow_up_body)
@@ -1763,7 +1793,8 @@ class Receive(unittest.TestCase):
         self.action(parent)
         self.assertEqual(parent.readline(), b'')
         parent_again, next_notification = self.accept('root')
-        self.assertIn(follow_up_body, next_notification['prompt'])
+        self.assertNotIn(follow_up_body, next_notification['prompt'])
+        self.assertIn('baton read', next_notification['prompt'])
         self.action(parent_again)
         self.assertEqual(parent_again.readline(), b'')
         self.eventually(lambda: not self.coord('inbox', 'parent') and not self.coord('inbox', 'root'),
@@ -2085,7 +2116,7 @@ class Receive(unittest.TestCase):
             self.assertEqual(json.loads(pathlib.Path(resumed['resume']).read_text().splitlines()[0])['id'],
                              native_id)
         self.assertIn('[id: second]', resumed['prompt'])
-        self.assertIn('The exact queued input.', resumed['prompt'])
+        self.assertIn('baton read second', resumed['prompt'])
         self.assertNotIn('[id: first]', resumed['prompt'])
         pending_body = 'Pending result after keeper loss: ' + harness
         self.action(continuation, body=pending_body)
