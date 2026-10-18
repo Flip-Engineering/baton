@@ -480,12 +480,19 @@ while True:
         result=subprocess.run([config['exe'],config['db'],'promote',*action['promote']],capture_output=True,text=True)
         reply({'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
         continue
+    reference_inputs=re.findall(r'^Message \(report\) from [^\n]* \[id: ([^\]]+)\] retained [0-9]+ bytes; read the complete body with baton read \1\.$',prompt,re.M)
+    read_inputs=action.get('read',reference_inputs)
+    for ident in dict.fromkeys(read_inputs):
+        read=coordinator('read',ident)
+        with (home/'native-reads.jsonl').open('a') as reads:
+            reads.write(json.dumps({'id':ident,'read':read})+ '\n')
     if action.get('ack',True):
         handled_inputs=re.findall(r'^Message \([^\n]*\) from [^\n]* \[id: (.*?)\]:$',prompt,re.M)+steered_inputs
         if action.get('ack_inbox'):
             handled_inputs += [message['id'] for message in coordinator('inbox',session)]
         for ident in dict.fromkeys(handled_inputs):
             subprocess.run([config['exe'],config['db'],'ack',ident,session,'native-reviewed'],check=True,stdout=subprocess.DEVNULL)
+        coordinator('acknowledge','--receipt','native-reviewed')
     failure=action.get('fail',False)
     body=action.get('body','native review complete')
     if not failure and 'fail_status' not in action and action.get('complete_task',True):
@@ -952,20 +959,54 @@ class Receive(unittest.TestCase):
         observer = self.spawn(*self.receive_args('parent'))
         native, started = self.accept('parent')
         prompt = started['prompt']
-        self.assertIn('[id: report-0]', prompt)
+        self.assertIn('[id: task-836]', prompt)
+        self.assertIn('Complete the assignment.', prompt)
+        for index in range(12):
+            self.assertIn(f'[id: report-{index}]', prompt)
         self.assertIn('baton read report-0', prompt)
         self.assertNotIn('marker-0', prompt)
         self.assertNotIn('R' * 1000, prompt)
         self.assertLess(len(prompt), 100_000,
                         'pending report bodies were expanded into the prompt')
-        self.assertEqual(self.coord('delivery', 'report-0')['body'], body + ' marker-0')
-        self.action(native, body='Assignment complete.')
+        self.action(native, body='First turn complete.', read=[])
         self.assertEqual(native.readline(), b'')
+        pending = [row['id'] for row in self.coord('inbox', 'parent')]
+        self.assertIn('report-0', pending)
+        self.assertIn('report-1', pending)
+        self.assertNotIn('task-836', pending)
+        self.assertEqual(self.coord('delivery', 'task-836')['receipt'], 'native-reviewed')
+        self.assertIsNone(self.coord('delivery', 'report-0')['receipt'])
+
+        continuation, resumed = self.accept_child(observer, 'parent')
+        self.assertIn('baton read report-0', resumed['prompt'])
+        self.action(continuation, body='Read one report.', read=['report-0'])
+        self.assertEqual(continuation.readline(), b'')
+        report0 = self.coord('delivery', 'report-0')
+        self.assertEqual(report0['receipt'], 'native-reviewed')
+        self.assertEqual(report0['nativeInputStatus']['read'], 'recorded')
+        self.assertEqual(report0['nativeInputStatus']['handled'], 'recorded')
+        report1 = self.coord('delivery', 'report-1')
+        self.assertIsNone(report1['receipt'])
+        self.assertNotEqual(report1['nativeInputStatus']['handled'], 'recorded')
+        self.assertEqual(self.coord('delivery', 'report-0')['body'], body + ' marker-0')
+        reads = [json.loads(line) for line in
+                 (self.directory / 'native-reads.jsonl').read_text().splitlines()]
+        self.assertIn('marker-0', json.dumps(reads))
+
+        last, final = self.accept_child(observer, 'parent')
+        self.assertIn('baton read report-1', final['prompt'])
+        self.action(last, body='Read the remaining reports.',
+                    read=[f'report-{index}' for index in range(1, 12)])
+        self.assertEqual(last.readline(), b'')
         self.finish(observer)
         self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
-                         ['Assignment complete.'])
-        self.assertIsNotNone(self.coord('delivery', 'report-0')['receipt'])
+                         ['First turn complete.', 'Read one report.',
+                          'Read the remaining reports.'])
         self.assertEqual(self.coord('inbox', 'parent'), [])
+        report1 = self.coord('delivery', 'report-1')
+        self.assertEqual(report1['receipt'], 'native-reviewed')
+        self.assertEqual(report1['nativeInputStatus']['read'], 'recorded')
+        self.assertEqual(report1['nativeInputStatus']['handled'], 'recorded')
 
     def test_completed_attempt_acknowledged_while_continuation_live(self):
         self.player()
