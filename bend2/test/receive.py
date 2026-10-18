@@ -948,6 +948,12 @@ class Receive(unittest.TestCase):
         self.assertTrue((self.directory / 'parent-question-complete').exists())
 
     def test_large_pending_reports_are_referenced_not_expanded(self):
+        config_path = self.directory / 'fixture.json'
+        config = json.loads(config_path.read_text())
+        config['ack_root'] = False
+        config_path.write_text(json.dumps(config))
+        self.coord('connect', 'root', 'native-root',
+                   json.dumps([str(self.fixture), 'parent_endpoint']))
         self.player()
         self.prepare_input('task-836', 'parent', 'Complete the assignment.', kind='task')
         body = 'R' * 200_000
