@@ -27,7 +27,7 @@ def latest_query(+db: String, +owner: String) -> IO(String):
     value : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT id FROM semantic_queries WHERE owner=" ++ C.q(owner) ++ " ORDER BY rowid DESC LIMIT 1),'');"))
     IO.pure(String,Tx.trim_nl(value))
 
-def context_result(db: String, args: List<String>) -> IO(Unit):
+def context_result(+db: String, args: List<String>) -> IO(Unit):
   match args:
     case owner <> +query <> Nil{}:
       Bool.pick(IO(Unit),String.is_empty(query),
