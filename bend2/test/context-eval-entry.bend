@@ -29,7 +29,7 @@ def latest_query(+db: String, +owner: String) -> IO(String):
 
 def context_result(db: String, args: List<String>) -> IO(Unit):
   match args:
-    case owner <> query <> Nil{}:
+    case owner <> +query <> Nil{}:
       Bool.pick(IO(Unit),String.is_empty(query),
         do IO<Unit>:
           +latest : String <- latest_query(db,owner)
