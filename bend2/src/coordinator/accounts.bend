@@ -784,6 +784,159 @@ def handoff_label_io(+db: String, +session: String) -> IO(String):
     label : String <- label_for_bound(db,session,bound)
     IO.pure(String,label)
 
+# --- the operator's account order (#1059) --------------------------------------
+#
+# The recorded accounts of the session's harness, in the operator's order, are the
+# one fallback order whenever that harness has recorded accounts. A refusal moves
+# the seat to the first entry, scanned from the head of the order, that is not the
+# refused account, is launchable and is not held. Scanning from the head reaches the
+# listed accounts when the refused label is not a recorded account (observed
+# 2026-10-24: Riff seats bound by profile records to claude-credit-primary, which
+# the profile list did not contain, were reported exhausted with two Max accounts
+# listed). An Anthropic API-key account is not launchable while the
+# promotional-credit guard is false. The order states no availability; the usage
+# gate of each account does.
+def harness_accounts(accounts: List<&2,AccountRecord>, +harness: String) -> List<&2,AccountRecord>:
+  match accounts:
+    case Nil{}: Nil{}
+    case +account <> +rest: Bool.pick(List<&2,AccountRecord>,account_matches(harness,"",account),Con{account,harness_accounts(rest,harness)},harness_accounts(rest,harness))
+
+def accounts_count(accounts: List<&2,AccountRecord>) -> U32:
+  match accounts:
+    case Nil{}: 0
+    case account <> rest: U32.add(1,accounts_count(rest))
+
+def credit_route(+account: AccountRecord) -> Bool:
+  Bool.and(String.eq(account_provider(account),"anthropic"),Bool.and(String.eq(account_harness(account),"claude-code"),String.eq(account_funding(account),"api_key")))
+
+# The class and the stated detail of one account's usage gate.
+def gate_state(gate: UW.Gate) -> String & String:
+  match gate:
+    case UW.GateHeld{window,resets_at,source,receipt}: ("held","held: window " ++ window ++ ", provider reset " ++ resets_at ++ ", source " ++ source)
+    case UW.GateUnknown{window,source,receipt}: ("unknown","usage unknown: source " ++ source)
+    case UW.GateElapsed{window,resets_at,source,receipt}: ("open","open: window " ++ window ++ " reset " ++ resets_at ++ " has passed")
+    case UW.GateNone{}: ("open","open: no usage hold is recorded")
+
+def account_state(+db: String, +session: String, +refused: String, +cause: String, +account: AccountRecord) -> IO(String & String):
+  Bool.pick(IO(String & String),String.eq(account_id(account),refused),
+    IO.pure(String & String,("refused","refused: " ++ cause)),
+    Bool.pick(IO(String & String),credit_route(account),
+      IO.pure(String & String,("not-launchable","not launchable: promotional-credit guard is false")),
+      do IO<String & String>:
+        gate : UW.Gate <- UW.window_gate(db,session,account_id(account))
+        IO.pure(String & String,gate_state(gate))))
+
+type Scan is Data:
+  Found{account: AccountRecord, position: U32, states: String}
+  Missing{states: String}
+
+def states_joined(+states: String, +line: String) -> String:
+  Bool.pick(String,String.is_empty(states),line,states ++ "; " ++ line)
+
+def scan_decided(+db: String, +session: String, +refused: String, +cause: String, rest: List<&2,AccountRecord>, +position: U32, +states: String, +account: AccountRecord, state: String & String) -> IO(Scan):
+  (+kind,+detail)=state
+  +line = U32.show(position) ++ " " ++ account_id(account) ++ " " ++ detail
+  Bool.pick(IO(Scan),Bool.or(String.eq(kind,"open"),String.eq(kind,"unknown")),
+    IO.pure(Scan,Found{account,position,states_joined(states,line)}),
+    order_scan(db,session,refused,cause,rest,U32.add(position,1),states_joined(states,line)))
+
+def order_scan(+db: String, +session: String, +refused: String, +cause: String, accounts: List<&2,AccountRecord>, +position: U32, +states: String) -> IO(Scan):
+  match accounts:
+    case Nil{}: IO.pure(Scan,Missing{states})
+    case +account <> +rest: do IO<Scan>:
+      state : String & String <- account_state(db,session,refused,cause,account)
+      scan_decided(db,session,refused,cause,rest,position,states,account,state)
+
+# Each announcement goes to the seat's orchestrator and, under the same identity
+# with ':root' appended, to the root of the seat's parent chain when that root is
+# another session.
+def chain_root_sql(+seat: String) -> String:
+  "(WITH RECURSIVE up(id,parent) AS (SELECT id,parent FROM sessions WHERE id=" ++ seat ++ " UNION ALL SELECT s.id,s.parent FROM sessions s JOIN up ON s.id=up.parent) SELECT id FROM up WHERE parent IS NULL LIMIT 1)"
+
+def announce_sql(+id: String, +session: String, +body: String) -> String:
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(id) ++ ",s.id," ++ C.report_recipient("s.id") ++ ",'report'," ++ C.q(body) ++ " FROM sessions s WHERE s.id=" ++ C.q(session) ++ " AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL;"
+  ++ "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(id ++ ":root") ++ ",s.id," ++ chain_root_sql("s.id") ++ ",'report'," ++ C.q(body) ++ " FROM sessions s WHERE s.id=" ++ C.q(session) ++ " AND " ++ chain_root_sql("s.id") ++ " IS NOT NULL AND " ++ chain_root_sql("s.id") ++ "<>s.id AND " ++ chain_root_sql("s.id") ++ "<>coalesce(" ++ C.report_recipient("s.id") ++ ",'');"
+
+def announce(+db: String, +id: String, +session: String, +body: String) -> IO(Unit):
+  do IO<Unit>:
+    noted : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,announce_sql(id,session,body))
+    IO.pure(Unit,Unit{})
+
+def from_text(+label: String) -> String:
+  Bool.pick(String,String.is_empty(label),"(no recorded account)",label)
+
+def move_body(+session: String, +harness: String, +from: String, +to: String, +position: U32, +total: U32, +states: String) -> String:
+  "account move: seat " ++ session ++ " (" ++ harness ++ ") moved from " ++ from_text(from) ++ " to " ++ to ++ ", entry " ++ U32.show(position) ++ " of " ++ U32.show(total) ++ " in the operator order. Entry states: " ++ states ++ ". Owed input resumes on " ++ to ++ "."
+
+def hold_body(+session: String, +harness: String, +states: String) -> String:
+  "account order held: seat " ++ session ++ " (" ++ harness ++ ") has no available account in the operator order. Entry states: " ++ states ++ ". Owed input stays queued. A usage read that opens any listed account resumes the seat on it."
+
+# The store in force before the move: the bound account's own store, or the profile
+# record's store for a seat bound by a profile record.
+def store_in_force(+db: String, +session: String, +harness: String, bound: Maybe<&2,AccountRecord>) -> IO(String):
+  match bound:
+    case Some{+account}: IO.pure(String,account_secret_ref(account))
+    case None{}: do IO<String>:
+      +path : String <- IO.try(String,DB.Sql.query(db,Subs.profile_record_sql(db,session)))
+      recorded : String <- file_text(Tx.trim_nl(path))
+      IO.pure(String,Subs.record_source(harness,Subs.last_line(Tx.split_lines(recorded))))
+
+def move_appended(+db: String, +session: String, +id: String, +body: String, appended: Result<&1,&1,U32 & String,Unit>) -> IO(Bool):
+  match appended:
+    case Done{unit}: do IO<Bool>:
+      noted : Unit <- announce(db,id ++ ":account-move",session,body)
+      IO.pure(Bool,True{})
+    case Fail{(code,detail)}: do IO<Bool>:
+      noted : Unit <- Subs.report_body(db,session,id,"account-append-failed","account record append failed: " ++ U32.show(code) ++ ": " ++ detail ++ "; the provider cause stands and no account was advanced.")
+      IO.pure(Bool,False{})
+
+def move_recorded(+db: String, +session: String, +id: String, +account: AccountRecord, +body: String, prepared: Bool) -> IO(Bool):
+  match prepared:
+    case False{}: IO.pure(Bool,False{})
+    case True{}: do IO<Bool>:
+      path : String <- account_sidecar(db,session)
+      appended : Result<&1,&1,U32 & String,Unit> <- Text.Text.append(Tx.trim_nl(path),account_id(account) ++ "\n")
+      move_appended(db,session,id,body,appended)
+
+# The native history is prepared for the next store before the account record names
+# it, so a failed preparation leaves the account unadvanced with its own report. A
+# session with no native conversation has no history to carry.
+def move_to(+db: String, +session: String, +id: String, +harness: String, +from: String, +from_store: String, +native: String, cmd: String, cwd: String, +account: AccountRecord, +position: U32, +total: U32, +states: String) -> IO(Bool):
+  do IO<Bool>:
+    prepared : Bool <- Bool.pick(IO(Bool),Bool.or(String.is_empty(native),String.eq(from_store,account_secret_ref(account))),IO.pure(Bool,True{}),Subs.prepare_history(db,session,id,harness,from_store,cmd,cwd,native,Some{Subs.Pr{harness,account_id(account),account_secret_ref(account)}}))
+    move_recorded(db,session,id,account,move_body(session,harness,from,account_id(account),position,total,states),prepared)
+
+def order_decided(+db: String, +session: String, +id: String, +harness: String, +from: String, +from_store: String, native: String, cmd: String, cwd: String, +total: U32, scan: Scan) -> IO(Bool):
+  match scan:
+    case Found{+account,+position,+states}: move_to(db,session,id,harness,from,from_store,native,cmd,cwd,account,position,total,states)
+    case Missing{+states}: do IO<Bool>:
+      +base : String <- Subs.refusal_report_base(db,session,id)
+      noted : Unit <- announce(db,base ++ ":account-hold",session,hold_body(session,harness,states))
+      IO.pure(Bool,False{})
+
+def advance_in_order(+db: String, +session: String, +id: String, +harness: String, +from: String, native: String, cmd: String, cwd: String, +cause: String, bound: Maybe<&2,AccountRecord>, +ordered: List<&2,AccountRecord>) -> IO(Bool):
+  do IO<Bool>:
+    +from_store : String <- store_in_force(db,session,harness,bound)
+    scan : Scan <- order_scan(db,session,from,cause,ordered,1,"")
+    order_decided(db,session,id,harness,from,from_store,native,cmd,cwd,accounts_count(ordered),scan)
+
+def ordered_accounts(+db: String, +harness: String) -> IO(List<&2,AccountRecord>):
+  do IO<List<&2,AccountRecord>>:
+    rows : String <- IO.try(String,DB.Sql.read(db,account_row_sql()))
+    IO.pure(List<&2,AccountRecord>,harness_accounts(account_lines(Tx.split_lines(rows),Nil{}),harness))
+
+def accounts_empty(accounts: List<&2,AccountRecord>) -> Bool:
+  match accounts:
+    case Nil{}: True{}
+    case account <> rest: False{}
+
+# A harness with recorded accounts follows their order. A harness without recorded
+# accounts keeps the operator profile list.
+def handoff_ordered(+db: String, +session: String, +id: String, +event: String, +native: String, +cmd: String, +cwd: String, +cause: String, +harness: String, +label: String, +bound: Maybe<&2,AccountRecord>, +ordered: List<&2,AccountRecord>) -> IO(Bool):
+  Bool.pick(IO(Bool),Bool.or(String.is_empty(cause),accounts_empty(ordered)),
+    handoff_decided(db,session,id,event,native,cmd,cwd,cause,harness,bound),
+    advance_in_order(db,session,id,harness,label,native,cmd,cwd,cause,bound,ordered))
+
 # Provider-reported exhaustion advances the account in force when a binding
 # put one in force, and the operator's profile list otherwise. The usage-window
 # observation is recorded before any advance, under the refused account label,
@@ -798,7 +951,8 @@ def handoff(+db: String, +session: String, +id: String, +event: String, native: 
     +bound : Maybe<&2,AccountRecord> <- bound_account(db,session,harness)
     +label : String <- label_for_bound(db,session,bound)
     recorded : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),UW.record_cause(db,session,id,label,cause))
-    advanced : Bool <- handoff_decided(db,session,id,event,native,cmd,cwd,cause,harness,bound)
+    +ordered : List<&2,AccountRecord> <- ordered_accounts(db,harness)
+    advanced : Bool <- handoff_ordered(db,session,id,event,native,cmd,cwd,cause,harness,label,bound,ordered)
     +next_label : String <- handoff_label_io(db,session)
     gate : UW.Gate <- UW.window_gate(db,session,next_label)
     held : Bool <- IO.pure(Bool,Bool.and(Bool.not(String.is_empty(cause)),gate_held(gate)))
