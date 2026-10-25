@@ -1,5 +1,6 @@
 import Base
 import ../src/coordinator/accounts.bend as A
+import ../src/coordinator/usage-windows.bend as UW
 
 # Focused native account command entry. It imports the real account module and
 # exposes the account, handoff, current-account and attempt operations without
@@ -8,6 +9,7 @@ import ../src/coordinator/accounts.bend as A
 #   account-credits-entry DB handoff SESSION ID EVENT
 #   account-credits-entry DB current SESSION HARNESS
 #   account-credits-entry DB attempt SESSION HARNESS ATTEMPT PREDECESSOR
+#   account-credits-entry DB usage-decision PROVIDER ACCOUNT (held, unknown or none from the recorded reads)
 
 def gate_head(head: Maybe<&1,String>) -> IO(Unit):
   match head:
@@ -23,6 +25,12 @@ def gate_decided(binding: Maybe<List<String>>, +refusal: String) -> IO(Unit):
   match binding:
     case None{}: IO.print("refused " ++ refusal)
     case Some{values}: gate_head(List.head(&1,String,values))
+
+def usage_decided(gate: UW.Gate) -> IO(Unit):
+  match gate:
+    case UW.GateHeld{window,resets_at,source,receipt}: IO.print("held")
+    case UW.GateUnknown{source,reason,receipt}: IO.print("unknown")
+    case UW.GateNone{}: IO.print("none")
 
 def current_decided(account: Maybe<&2,A.AccountRecord>) -> IO(Unit):
   match account:
@@ -123,6 +131,10 @@ def dispatch(arguments: List<String>) -> IO(Unit):
       do IO<Unit>:
         +account : Maybe<&2,A.AccountRecord> <- A.current_account(db,session,harness)
         current_decided(account)
+    case +db <> "usage-decision" <> +provider <> +account <> Nil{}:
+      do IO<Unit>:
+        gate : UW.Gate <- UW.decide(db,provider,account,"")
+        usage_decided(gate)
     case +db <> "attempt" <> +session <> +harness <> +attempt <> +predecessor <> Nil{}:
       do IO<Unit>:
         +account : Maybe<&2,A.AccountRecord> <- A.current_account(db,session,harness)
@@ -173,7 +185,7 @@ def dispatch(arguments: List<String>) -> IO(Unit):
         IO.print(price_line(A.credit_request_price(facts)))
     case +db <> "gate-body" <> +session <> +harness <> +attempt <> +body <> +qualified <> Nil{}:
       gate_body_pair(db,session,harness,attempt,body,qualified)
-    case other: IO.die(Unit,2,"account-credits-entry: account|handoff|current|attempt|gate|complete|complete-event|reserve|reserve-bound|settle|reconcile|gate-qualified|gate-held|gate-priced|price-body|gate-body|facts|price|history-needed")
+    case other: IO.die(Unit,2,"account-credits-entry: account|handoff|current|usage-decision|attempt|gate|complete|complete-event|reserve|reserve-bound|settle|reconcile|gate-qualified|gate-held|gate-priced|price-body|gate-body|facts|price|history-needed")
 
 def main() -> IO(Unit):
   do IO<Unit>:
