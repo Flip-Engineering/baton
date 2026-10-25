@@ -1599,19 +1599,24 @@ def order_move_scan(+db: String, +session: String, +harness: String, +label: Str
     scan : Scan <- scan_order(db,session,"",False{},label,"current account, held by live read " ++ receipt,ordered)
     order_move_decided(db,session,harness,label,native,cmd,cwd,receipt,accounts_count(ordered),from_store,scan)
 
-# Before a launch: the held accounts that are due are read, and a seat whose current
+# The admission read of the seat's current account, then its hold decision.
+def order_read_decide(+db: String, +session: String, +provider: String, +label: String, +model: String, +helper: String) -> IO(UW.Gate):
+  do IO<UW.Gate>:
+    read : Unit <- UW.read_with(db,session,provider,label,helper,"admission")
+    UW.decide(db,provider,label,model)
+
+# Before a launch: the seat's current account is read, and a seat whose current
 # account a live read holds moves to the first available entry of its order. Returns
 # whether it moved. A selected move that fails exits with its retained failure.
 def order_move_with(+db: String, +session: String, +native: String, +cmd: String, +cwd: String, +helper: String) -> IO(Bool):
   do IO<Bool>:
-    due : Unit <- UW.reread_due(db,session,helper)
     +harness_text : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +harness : String <- IO.pure(String,Tx.trim_nl(harness_text))
     +ordered : List<&2,AccountRecord> <- ordered_accounts(db,harness)
     +label : String <- handoff_label_io(db,session)
     +provider : String <- UW.seat_provider_io(db,session)
     +model : String <- UW.seat_model_io(db,session)
-    +gate : UW.Gate <- Bool.pick(IO(UW.Gate),Bool.or(String.is_empty(provider),accounts_empty(ordered)),IO.pure(UW.Gate,UW.GateNone{}),UW.decide(db,provider,label,model))
+    +gate : UW.Gate <- Bool.pick(IO(UW.Gate),Bool.or(String.is_empty(provider),accounts_empty(ordered)),IO.pure(UW.Gate,UW.GateNone{}),order_read_decide(db,session,provider,label,model,helper))
     Bool.pick(IO(Bool),UW.gate_held(gate),order_move_scan(db,session,harness,label,native,cmd,cwd,held_receipt(gate),ordered),IO.pure(Bool,False{}))
 
 def order_move(+db: String, +session: String, +native: String, +cmd: String, +cwd: String) -> IO(Unit):
