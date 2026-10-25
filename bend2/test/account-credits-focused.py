@@ -89,6 +89,36 @@ class FocusedAccountCredits(unittest.TestCase):
         self.assertEqual(self.current('leaf'), 'claude-credit-primary')
         self.assertEqual(sidecar.read_text().splitlines()[-2:], ['claude-credit-normal', 'claude-credit-primary'])
 
+    def legacy_usage_hold(self):
+        document = json.dumps({'schema': 'baton2-usage-read-v1', 'provider': 'anthropic', 'source': 'fixture',
+                               'observedAt': 1000, 'state': 'read',
+                               'windows': [{'window': '5-hour', 'usedPercent': 100, 'resetsAt': None, 'exhausted': True}]})
+        self.execute("INSERT INTO usage_reads(observed_at,provider,account,session,trigger,state,source,reason,document) "
+                     "VALUES(1000,'anthropic','claude-credit-normal','leaf','provider-refusal:legacy','read','fixture','',?)",
+                     (document,))
+        self.execute("INSERT INTO usage_windows(recorded_at,harness,model,provider,account,window,resets_at,reset_source,used_fraction,receipt,message) "
+                     "VALUES(1000,'claude-code','','anthropic','claude-credit-normal','5-hour',NULL,'provider-message',NULL,'legacy','')")
+
+    def usage_decision(self, account):
+        completed = self.entry('usage-decision', 'anthropic', account)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return completed.stdout.strip()
+
+    def test_credit_rename_keeps_a_live_read_hold(self):
+        self.legacy_usage_hold()
+        self.assertEqual(self.usage_decision('claude-credit-normal'), 'held')
+        self.legacy_credit_account()
+        self.assertEqual(self.current('leaf'), 'claude-credit-primary')
+        self.assertEqual(self.usage_decision('claude-credit-primary'), 'held')
+        for table in ('usage_reads', 'usage_windows'):
+            self.assertEqual(self.query('SELECT account FROM ' + table), [('claude-credit-primary',)])
+
+    def test_credit_rename_installs_the_usage_read_table_of_an_older_database(self):
+        self.execute('DROP TABLE usage_reads')
+        self.legacy_credit_account()
+        self.assertEqual(self.current('leaf'), 'claude-credit-primary')
+        self.assertEqual(self.query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='usage_reads'"), [(1,)])
+
     def test_credit_rename_preserves_conflicting_credentials_and_history(self):
         sidecar = self.legacy_credit_account('file:/fixture/different')
         self.json_account('read')

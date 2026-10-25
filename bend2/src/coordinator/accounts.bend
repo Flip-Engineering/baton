@@ -577,6 +577,8 @@ def accounts_priority_ensured(+db: String) -> IO(Unit):
 
 # The legacy label is merged only when the destination has the same credential
 # identity. Session sidecars are advanced before the legacy account is removed.
+# The rows move through commit_read, which installs the usage read tables of an
+# older database first, so the live reads and holds of the legacy label follow it.
 def credit_rename_sidecars(paths: List<String>) -> IO(Unit):
   match paths:
     case Nil{}: IO.pure(Unit,Unit{})
@@ -592,6 +594,8 @@ def credit_rename_rows_sql() -> String:
   ++ "UPDATE credit_reservations SET account='claude-credit-primary' WHERE account='claude-credit-normal';"
   ++ "UPDATE credit_authorizations SET account='claude-credit-primary' WHERE account='claude-credit-normal';"
   ++ "UPDATE OR IGNORE credit_observations SET id='claude-credit-primary:'||substr(id,length('claude-credit-normal:')+1) WHERE substr(id,1,length('claude-credit-normal:'))='claude-credit-normal:';"
+  ++ "UPDATE usage_reads SET account='claude-credit-primary' WHERE account='claude-credit-normal';"
+  ++ "UPDATE usage_windows SET account='claude-credit-primary' WHERE account='claude-credit-normal';"
   ++ "DELETE FROM accounts WHERE id='claude-credit-normal';"
 
 def credit_rename_compatible(+db: String, compatible: Bool) -> IO(Unit):
@@ -601,7 +605,7 @@ def credit_rename_compatible(+db: String, compatible: Bool) -> IO(Unit):
       copied : String <- IO.try(String,DB.Sql.query(db,"INSERT OR IGNORE INTO accounts(id,provider,harness,funding,secret_ref,organization,verified_at,priority) SELECT 'claude-credit-primary',provider,harness,funding,secret_ref,organization,verified_at,priority FROM accounts WHERE id='claude-credit-normal';"))
       paths : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ C.q(db ++ ".account-") ++ "||lower(hex(id)) FROM sessions;"))
       advanced : Unit <- credit_rename_sidecars(Tx.split_lines(Tx.trim_nl(paths)))
-      migrated : String <- IO.try(String,DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ credit_rename_rows_sql() ++ "COMMIT;"))
+      migrated : String <- IO.try(String,commit_read(db,credit_rename_rows_sql()))
       IO.pure(Unit,Unit{})
 
 def credit_rename(+db: String) -> IO(Unit):
