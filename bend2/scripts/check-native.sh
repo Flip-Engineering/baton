@@ -53,6 +53,10 @@ rm -f .scratch/bend2/usage-hold-error-text.db
 sh bend2/scripts/build-native.sh bend2/test/usage-live-reads.bend .scratch/bend2/usage-live-reads-test
 rm -f .scratch/bend2/usage-live-reads.db .scratch/bend2/usage-live-reads.db.answer
 .scratch/bend2/usage-live-reads-test .scratch/bend2/usage-live-reads.db bend2/test/fake-usage-read
+for usage_case in ordering serialization persistence release-retry account-switch admission delay; do
+  rm -rf .scratch/bend2/usage-live-reads-case.db .scratch/bend2/usage-live-reads-case.db.answer .scratch/bend2/usage-live-reads-case.db.serial
+  .scratch/bend2/usage-live-reads-test --case "$usage_case" .scratch/bend2/usage-live-reads-case.db bend2/test/fake-usage-read
+done
 sh bend2/scripts/build-native.sh bend2/test/clear-stop-quota.bend .scratch/bend2/clear-stop-quota-test
 clear_stop_quota_db=$(mktemp "$root/.scratch/bend2/clear-stop-quota.XXXXXXXX")
 rm -f "$clear_stop_quota_db"
