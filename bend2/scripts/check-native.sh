@@ -41,6 +41,8 @@ sh bend2/scripts/build-native.sh bend2/test/api-key-spec.bend .scratch/bend2/api
 BATON2_API_KEY_SPEC="$root/.scratch/bend2/api-key-spec" "$PYTHON3" bend2/test/api-key-spec.py
 sh bend2/scripts/build-native.sh bend2/test/account-credits-entry.bend .scratch/bend2/account-credits-entry
 BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-credits-entry" "$PYTHON3" bend2/test/account-credits-focused.py
+sh bend2/scripts/build-native.sh bend2/test/account-order-entry.bend .scratch/bend2/account-order-entry
+BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-order-entry" "$PYTHON3" bend2/test/account-order-fallback.py
 sh bend2/scripts/build-native.sh bend2/harness/claude-credit-observe.bend .scratch/bend2/claude-credit-observe
 BATON2_CREDIT_OBSERVE="$root/.scratch/bend2/claude-credit-observe" "$PYTHON3" bend2/test/claude-credit-observe.py
 sh bend2/scripts/build-native.sh bend2/harness/usage-read.bend .scratch/bend2/usage-read
@@ -50,6 +52,11 @@ sh bend2/scripts/build-native.sh bend2/test/zai-quota.bend .scratch/bend2/zai-qu
 .scratch/bend2/zai-quota-test
 sh bend2/scripts/build-native.sh bend2/test/codex-rate-limits.bend .scratch/bend2/codex-rate-limits-test
 .scratch/bend2/codex-rate-limits-test
+for reader in deepseek-usage kimi-usage claude-usage; do
+  sh bend2/scripts/build-native.sh "bend2/test/$reader.bend" ".scratch/bend2/$reader-test"
+  rm -f ".scratch/bend2/$reader.db"
+  ".scratch/bend2/$reader-test" ".scratch/bend2/$reader.db"
+done
 sh bend2/scripts/build-native.sh bend2/test/usage-windows-store.bend .scratch/bend2/usage-windows-store-test
 rm -f .scratch/bend2/usage-windows-store.db
 .scratch/bend2/usage-windows-store-test .scratch/bend2/usage-windows-store.db
