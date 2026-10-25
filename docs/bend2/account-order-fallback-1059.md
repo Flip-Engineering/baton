@@ -36,8 +36,12 @@ after the incognito subscription row is recorded:
 | 3 | `claude-max-incognito` | `subscription` |
 | empty | `claude-credit-normal` | `api_key` |
 
-The older profile records can name `claude-credit-primary`, which has no account
-row. The operator's rule leaves `claude-max-primary` unrecorded. If that account
+The first account operation of a release that contains #1011 renames the
+`claude-credit-normal` row to `claude-credit-primary` when no `claude-credit-primary`
+row with other credentials exists. The renamed row keeps its credentials and priority,
+and the rename moves its attempts, credit rows, live usage reads and session account
+records with it. The older profile records that name `claude-credit-primary` then
+name that row. The operator's rule leaves `claude-max-primary` unrecorded. If that account
 is later recorded, it requires an open live read at every position in the order.
 
 Credit expiry dates are recorded as information. They are not an input to the
@@ -121,8 +125,8 @@ account --action record --id claude-max-incognito --provider anthropic --harness
 ```
 
 `accounts_priority_ensured` from #1011 writes priority 3 to this id where the
-priority is still empty. The unprioritized `claude-credit-normal` row sorts after
-incognito. A seat refused on incognito holds when the other entries are
+priority is still empty. The unprioritized `claude-credit-primary` row (recorded as
+`claude-credit-normal` before the rename) sorts after incognito. A seat refused on incognito holds when the other entries are
 unlaunchable, and a live read that opens incognito resumes it.
 
 The `claude-max-primary` row (priority 4, `secret_ref`
