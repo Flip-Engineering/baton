@@ -6,6 +6,7 @@ Set COMPILE_QUEUE_POLICY_SOURCE to compare the same cases with another revision.
 """
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -24,8 +25,17 @@ def function(text, name):
     start = 0
     for line in text.splitlines(keepends=True):
         if line.startswith('static ') and name + '(' in line and not line.rstrip().endswith(';'):
-            end = text.index('\n}\n', start) + len('\n}\n')
-            return text[start:end]
+            body = text.index('{', start)
+            depth = 0
+            for token in re.finditer(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*|[{}]',
+                                     text[body:], re.DOTALL):
+                if token.group() == '{':
+                    depth += 1
+                elif token.group() == '}':
+                    depth -= 1
+                    if not depth:
+                        return text[start:body + token.end()] + '\n'
+            raise AssertionError('unterminated C function: ' + name)
         start += len(line)
     raise AssertionError('missing C function: ' + name)
 
