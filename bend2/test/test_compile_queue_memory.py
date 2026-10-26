@@ -5,11 +5,14 @@ queue. It runs no Bend compiler and allocates no fixture compiler workload.
 Set COMPILE_QUEUE_POLICY_SOURCE to compare the same cases with another revision.
 """
 import os
+import json
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 import compile_queue
@@ -81,6 +84,15 @@ int main(int argc, char **argv) {
     if (!index) view.tickets = &tickets[1];
     int admitted = cq_admit_decision(&view, index, &backfill);
     printf("%d\n", admitted);
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "idle")) {
+    CqTicket ticket = {.expected = 137184188, .history = 1};
+    CqAdmission view = {.tickets = &ticket, .ticket_count = 1,
+                       .total = 230946112, .available = 230946112,
+                       .memory_known = 1};
+    int backfill;
+    printf("%d\n", cq_admit_decision(&view, 0, &backfill));
     return 0;
   }
   return 2;
@@ -177,6 +189,55 @@ class QueueMemoryTests(unittest.TestCase):
                 result = subprocess.check_output([
                     str(self.binary), 'admit', str(expected), str(position)], text=True)
                 self.assertEqual(result.strip(), '0')
+
+    def test_small_children_follow_the_admission_decision(self):
+        self.peak('peaks/prior-group', 35133848)
+        self.peak('peaks/en.cgen.d1db20486b1b3fdd', 137184188)
+        expected, _ = self.estimate()
+        events = []
+        children = []
+
+        def start(tag):
+            child = subprocess.Popen([
+                sys.executable, '-c',
+                'import sys; print("ready", flush=True); sys.stdin.buffer.read()'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            children.append((tag, child))
+            self.assertEqual(child.stdout.readline(), 'ready\n')
+            events.append(dict(event='started', tag=tag, pid=child.pid, ns=time.time_ns()))
+            return child
+
+        def finish(tag, child):
+            if child.stdin and not child.stdin.closed:
+                child.stdin.close()
+            code = child.wait()
+            child.stdout.close()
+            events.append(dict(event='finished', tag=tag, pid=child.pid,
+                               exit=code, ns=time.time_ns()))
+            self.assertEqual(code, 0)
+
+        try:
+            first = start('root')
+            admitted = subprocess.check_output([
+                str(self.binary), 'admit', str(expected), '1'], text=True).strip() == '1'
+            events.append(dict(event='policy', expected_kb=expected, admitted=admitted))
+            second = start('check') if admitted else None
+            overlapped = second is not None and first.poll() is None and second.poll() is None
+            finish('root', first)
+            if second is None:
+                self.assertEqual(subprocess.check_output([
+                    str(self.binary), 'idle'], text=True).strip(), '1')
+                second = start('check')
+            finish('check', second)
+            self.assertFalse(overlapped, 'the existing policy admitted both small children')
+        finally:
+            for tag, child in children:
+                if child.poll() is None:
+                    finish(tag, child)
+            evidence = os.environ.get('COMPILE_QUEUE_POLICY_EVIDENCE')
+            if evidence:
+                (pathlib.Path(evidence) / 'child-processes.json').write_text(
+                    json.dumps(events, indent=2) + '\n')
 
 
 if __name__ == '__main__':
