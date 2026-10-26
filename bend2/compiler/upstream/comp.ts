@@ -36,6 +36,16 @@ function diagnostic_join(site: string, values: (string | number)[],
   return result;
 }
 
+// A full collection between emission passes. Under `bun --smol` JSC runs
+// few full collections on this workload, so each pass's garbage stays in the
+// old generation: on bend2/src/coordinator/main.bend the heap grew by 6-27 GB
+// a pass until libpas exhausted its fixed 128 MiB compact-heap reservation
+// for page metadata (Baton #1017). A forced collection at each pass boundary
+// keeps the heap near the live set.
+function collect_full(): void {
+  (globalThis as { Bun?: { gc(force: boolean): void } }).Bun?.gc(true);
+}
+
 // Facts-only passes are OFF by default on this lineage. They converge
 // own/hot/stat before emitting C, but on the large fixtures they measured
 // 22-24% slower than the two full passes they replace, with identical output
@@ -3287,8 +3297,106 @@ function arm_eq(a: HTerm, b: HTerm): boolean {
   return go(a, b, 0);
 }
 
+// The free binders of an arm body, in first-occurrence order with the use
+// count of each. arm_eq compares free variables in this same order, so two
+// structurally equal bodies have the same free list; the counts drive the
+// capture pops below. A body carrying a Sub refuses sharing (arm_eq already
+// refuses its reuse, and its substitution index aliases binders).
+function term_free(h: HTerm): [Probe, number][] | null {
+  const bound = new Map<number, number>();
+  const out: [Probe, number][] = [];
+  const idx = new Map<number, number>();
+  const bind = (i: number): void => {
+    bound.set(i, (bound.get(i) ?? 0) + 1);
+  };
+  const unbind = (i: number): void => {
+    const n = (bound.get(i) ?? 0) - 1;
+    if (n <= 0) {
+      bound.delete(i);
+    } else {
+      bound.set(i, n);
+    }
+  };
+  const go = (u: HTerm, d: number): boolean => {
+    const x = term_force(u);
+    switch (x.$) {
+      case "Var": {
+        if (!bound.has(x.i)) {
+          const at = idx.get(x.i);
+          if (at === undefined) {
+            idx.set(x.i, out.length);
+            out.push([PROBES[x.i], 1]);
+          } else {
+            out[at][1] += 1;
+          }
+        }
+        return true;
+      }
+      case "Ref":
+      case "Lit":
+      case "Hol":
+      case "Qnt":
+      case "Rfl":
+      case "Efq":
+      case "Qua":
+        return true;
+      case "Lam": {
+        const o = term_open(x);
+        bind(o.ps[0].i);
+        const r = go(o.b, d + 1);
+        unbind(o.ps[0].i);
+        return r;
+      }
+      case "Let": {
+        const o = term_open(x);
+        for (const v of x.v) {
+          if (!go(v, d)) {
+            return false;
+          }
+        }
+        o.ps.forEach((p) => bind(p.i));
+        const r = go(o.b, d + o.ps.length);
+        o.ps.forEach((p) => unbind(p.i));
+        return r;
+      }
+      case "App":
+        return go(x.f, d) && go(x.x, d);
+      case "Ctr":
+        return x.x.every((z) => go(z, d));
+      case "Mat":
+        return go(x.h, d) && go(x.m, d);
+      case "Ann":
+        return go(x.x, d) && go(x.T, d);
+      case "Rwt":
+        return go(x.e, d) && go(x.p, d) && go(x.f, d);
+      case "Eql":
+        return go(x.a, d) && go(x.b, d) && go(x.T, d);
+      case "ADT":
+        return x.x.every((z) => go(z, d));
+      case "Min":
+        return go(x.a, d) && go(x.b, d);
+      case "Typ":
+        return go(x.g, d);
+      case "All": {
+        const key = -2 - d;
+        const va = Bend.Var(x.k, key);
+        bind(key);
+        const r = go(x.B(va), d + 1);
+        unbind(key);
+        return r;
+      }
+      case "Sub":
+        return false;
+      default:
+        return false;
+    }
+  };
+  return go(h, 0) ? out : null;
+}
+
 function emit_arm_shared(fl: File, h: HTerm, av: Val[], dst: Dst): boolean {
-  if (term_uses(fl, h).length !== 0) {
+  const frees = term_free(h);
+  if (frees === null) {
     return false;
   }
   // A shared arm is emitted as an ordinary C helper with only its explicit
@@ -3301,24 +3409,56 @@ function emit_arm_shared(fl: File, h: HTerm, av: Val[], dst: Dst): boolean {
   if (has_segment_jump) {
     return false;
   }
+  // Capture the frame binders the body reads. Each capture pops the binder
+  // as many times as the body uses it, exactly as inline emission would, so
+  // the emitted keeps match the inlined body; the popped values become extra
+  // spin parameters. A binder the frame does not hold (a match arm parameter
+  // bound at emit) or cannot cover refuses the share.
+  const captured: { p: Probe; n: number; A: HTerm }[] = [];
+  for (const [p, n] of frees) {
+    const b = fl.uses.get(p);
+    if (b === undefined || b.n < n) {
+      return false;
+    }
+    captured.push({ p, n, A: b.A });
+  }
   const lay = dst?.lay ?? fl.seg.ret;
-  const ks = av.flatMap((v) => v.lay.ks);
-  const base = [ks.join("."), lay.ks.join("."),
+  const base = [av.map((v) => v.lay.ks.join(".")).join(","),
+    captured.map((c) => {
+      const v = fl.uses.get(c.p) as Bind;
+      return v.val.lay.ks.join(".");
+    }).join(","),
+    lay.ks.join("."),
     lay.arms === null ? "" : lay.arms.map((a) => a.k).join(",")].join("|");
   const hint = arm_hint(h) + "|" + base;
   const reps = fl.armHints.get(hint) ?? [];
+  let rec: { term: HTerm; name: string; lay: Lay; ks: Kind[] } | null = null;
   for (const rep of reps) {
     if (arm_eq(rep.term, h)) {
       if (fl.armBusy.has(rep.name)) {
         return false;
       }
-      emit_arm_call(fl, rep, av, dst);
-      return true;
+      rec = rep;
+      break;
     }
   }
+  const capVals: Val[] = [];
+  for (const { p, n } of captured) {
+    let v: Val | null = null;
+    for (let i = 0; i < n; i++) {
+      v = bind_pop(fl, p);
+    }
+    capVals.push(v as unknown as Val);
+  }
+  const args = [...av, ...capVals];
+  const ks = args.flatMap((v) => v.lay.ks);
+  if (rec !== null) {
+    emit_arm_call(fl, rec, args, dst);
+    return true;
+  }
   const name = seg_ref(fl, `arm_${fl.armSeq++}`);
-  const rec = { term: h, name, lay, ks };
-  reps.push(rec);
+  const entry = { term: h, name, lay, ks };
+  reps.push(entry);
   fl.armHints.set(hint, reps);
   fl.armBusy.add(name);
   const ts = ks.map(() => name_local(fl, "a"));
@@ -3326,14 +3466,17 @@ function emit_arm_shared(fl: File, h: HTerm, av: Val[], dst: Dst): boolean {
     tab: fl.tab, rest: fl.rest };
   const seg = seg_new(name, lay, ts, ks);
   fl.segs.push(seg);
-  Object.assign(fl, { seg, spares: [], tab: 2,
-    uses: new Map(fl.uses) });
+  const uses = new Map(fl.uses);
   let at = 0;
-  const argv = av.map((v) => {
+  const argv = args.map((v) => {
     const w = val_new(ts.slice(at, at + v.lay.ks.length), v.lay);
     at += v.lay.ks.length;
     return w;
   });
+  captured.forEach(({ p, n, A }, i) => {
+    uses.set(p, { val: argv[av.length + i], n, A });
+  });
+  Object.assign(fl, { seg, spares: [], tab: 2, uses });
   const d = val_new(lay.ks.map(() => name_local(fl, "v")), lay);
   emit_body(fl, h, null, [], argv, d);
   if (!fl.dry) {
@@ -3348,7 +3491,7 @@ function emit_arm_shared(fl: File, h: HTerm, av: Val[], dst: Dst): boolean {
   }
   Object.assign(fl, outer);
   fl.armBusy.delete(name);
-  emit_arm_call(fl, rec, av, dst);
+  emit_arm_call(fl, entry, args, dst);
   return true;
 }
 
@@ -3624,6 +3767,7 @@ export function compile_book(book: Bend.Book): string {
   let v_dropped = false;
   const pass = (defs: [Bend.Name, Def][], dry = false): File => {
     const pass_number = ++diagnostic_pass;
+    collect_full();
     diagnostic("pass.begin", { pass: pass_number, definitions: defs.length,
       own: cb.own.size, hot: cb.hot.size, stat: cb.stat.size, dry });
     [cb.lend, BRWS].forEach((m) => m.clear());
@@ -3688,6 +3832,7 @@ export function compile_book(book: Bend.Book): string {
     was = facts();
     fl = pass(emission_defs, false);
   } while (was !== facts());
+  collect_full();
   // Foreign source text and request stubs do not contribute to own/hot/stat/lend facts.
   // Emit them once after the fixed point reaches its stable pass.
   diagnostic("requests.begin", { pass: diagnostic_pass, segments: fl.segs.length });
