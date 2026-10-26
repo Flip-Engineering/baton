@@ -31,7 +31,7 @@ class SqlSource:
                 self.definitions[match[1]] = (names, body)
         control = (COORD / 'control.bend').read_text()
         self.configure_predicate = re.search(
-            r'configure_owned\(canonical,id,(C\.configure_eligible\([^\n]*?\)),lock,', control)[1]
+            r'configure_owned\(canonical,id,(C\.configure_(?:eligible|matches)\([^\n]*?\)),lock,', control)[1]
 
     def call(self, name, *values):
         if name == 'q':
