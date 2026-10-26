@@ -46,11 +46,14 @@ def function(text, name):
 HARNESS = r'''
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int cq_peak_load(const char *path, long long *peak) {
   *peak = -1;
@@ -65,6 +68,24 @@ static int cq_peak_load(const char *path, long long *peak) {
 
 MAIN = r'''
 int main(int argc, char **argv) {
+#ifdef HAVE_ADMISSION_RECORD
+  if (argc == 3 && !strcmp(argv[1], "record")) {
+    CqClaim root = {.id = "root-claim", .pid = 103311, .root = 103311,
+                    .key = "root-key", .expected = 137184188, .current = 122955644,
+                    .history = 1};
+    CqTicket ticket = {.expected = 137184188, .history = 1, .queued = 123,
+                       .kind = "cgen", .shape = "a1e5c4efd11c041a", .mode = "check",
+                       .compiler = "compiler-digest"};
+    CqAdmission view = {.claims = &root, .claim_count = 1,
+                       .tickets = &ticket, .ticket_count = 1,
+                       .total = 230946112, .available = 100000000, .reserve = 1000,
+                       .memory_known = 1};
+    cq_record_admission(argv[2], "key=check-key\nexpected_kb=137184188\nhistory=1\n", &view, 0);
+    int backfill;
+    printf("%d\n", cq_admit_decision(&view, 0, &backfill));
+    return 0;
+  }
+#endif
   if (argc == 10 && !strcmp(argv[1], "estimate")) {
     long long expected; int history;
     cq_expected(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8], argv[9],
@@ -114,6 +135,11 @@ class QueueMemoryTests(unittest.TestCase):
         functions = '\n'.join(function(text, name) for name in (
             'cq_path', 'cq_fnv', 'cq_entry_key', 'cq_max_ll', 'cq_expected',
             'cq_need', 'cq_admit_decision'))
+        cls.has_record = 'static void cq_record_admission(' in text
+        if cls.has_record:
+            functions += '\n#define HAVE_ADMISSION_RECORD 1\n' + '\n'.join(
+                function(text, name) for name in (
+                    'cq_write_all_fd', 'cq_write_text', 'cq_text_append', 'cq_record_admission'))
         source = cls.root / 'policy.c'
         source.write_text(HARNESS + types + functions + MAIN)
         cls.binary = cls.root / 'policy'
@@ -238,6 +264,35 @@ class QueueMemoryTests(unittest.TestCase):
             if evidence:
                 (pathlib.Path(evidence) / 'child-processes.json').write_text(
                     json.dumps(events, indent=2) + '\n')
+
+    def test_admission_evidence_retains_the_observed_view(self):
+        if not self.has_record:
+            self.skipTest('target has no admission evidence writer')
+        result = subprocess.run([str(self.binary), 'record', str(self.state)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '0')
+        text = (self.state / 'admission').read_text()
+        fields = dict(line.split('=', 1) for line in text.splitlines())
+        self.assertEqual(fields['expected_kb'], '137184188')
+        self.assertEqual(fields['uid'], str(os.getuid()))
+        self.assertEqual(fields['gid'], str(os.getgid()))
+        self.assertEqual(fields['queued_ns'], '123')
+        self.assertEqual(fields['mode'], 'check')
+        self.assertEqual(fields['shape'], 'a1e5c4efd11c041a')
+        self.assertEqual(fields['available_kb'], '100000000')
+        self.assertEqual(fields['outside_growth_kb'], '1000')
+        self.assertIn('key=root-key', fields['running'])
+        self.assertIn('expected_kb=137184188\tcurrent_kb=122955644', fields['running'])
+
+    def test_evidence_write_failure_keeps_the_policy_result(self):
+        if not self.has_record:
+            self.skipTest('target has no admission evidence writer')
+        result = subprocess.run([str(self.binary), 'record', str(self.state / 'missing')],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), '0')
+        self.assertIn('admission evidence: No such file or directory', result.stderr)
 
 
 if __name__ == '__main__':

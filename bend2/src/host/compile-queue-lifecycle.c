@@ -1391,6 +1391,43 @@ static int cq_claim_create(const char *state, const char *id, const char *body, 
   return error;
 }
 
+static int cq_text_append(char **text, size_t *used, size_t *capacity, const char *format, ...)
+  __attribute__((format(printf, 4, 5)));
+
+/* OOM #1068 left no admission-time memory view after its claims ended. Retain
+   the actual view in the existing attempt as diagnostic evidence. Admission
+   and later decisions do not read this file. */
+static void cq_record_admission(const char *attempt, const char *claim,
+                                const CqAdmission *view, size_t index) {
+  char path[PATH_MAX];
+  size_t used = 0, capacity = 2048;
+  char *text = malloc(capacity);
+  int error = text ? 0 : ENOMEM;
+  const CqTicket *ticket = &view->tickets[index];
+  if (!error) error = cq_text_append(&text, &used, &capacity,
+    "schema=baton-compile-queue-admission-v1\n%suid=%u\ngid=%u\nqueued_ns=%llu\nposition=%zu\n"
+    "kind=%s\nshape=%s\nmode=%s\ncompiler=%s\n"
+    "total_kb=%lld\navailable_kb=%lld\noutside_growth_kb=%lld\n"
+    "memory_known=%d\nunreliable=%d\nlegacy_pid=%d\nlegacy_current_kb=%lld\n",
+    claim, (unsigned)getuid(), (unsigned)getgid(), ticket->queued, index + 1,
+    ticket->kind, ticket->shape, ticket->mode, ticket->compiler,
+    view->total, view->available, view->reserve, view->memory_known, view->unreliable,
+    view->legacy_pid, view->legacy_current);
+  for (size_t i = 0; !error && i < view->claim_count; i++) {
+    const CqClaim *other = &view->claims[i];
+    error = cq_text_append(&text, &used, &capacity,
+      "running=%s\tpid=%d\troot=%d\tmeasure=%s\tkey=%s\tgroup=%s\tentry=%s\t"
+      "expected_kb=%lld\tcurrent_kb=%lld\thistory=%d\tbackfill=%d\n",
+      other->id, other->pid, other->root, other->tree ? "tree" : "session",
+      other->key, other->group, other->entry, other->expected, other->current,
+      other->history, other->backfill);
+  }
+  if (!error) error = cq_path(path, "%s/admission", attempt);
+  if (!error) error = cq_write_text(path, text, used);
+  if (error) dprintf(STDERR_FILENO, "compile-queue: admission evidence: %s\n", strerror(error));
+  free(text);
+}
+
 /* Wait for admission. Returns the claim descriptor installed as descriptor 8.
    queued overrides the queue time (a takeover keeps the queue position of the
    supervisor it replaces); old_pid and old_start name that supervisor, which
@@ -1474,7 +1511,10 @@ static int cq_wait_admission(const char *attempt, const char *queued_text,
         "history=%d\nbackfill=%d\nadmitted_ns=%llu\n", (int)getpid(), start, (int)getsid(0), key, group, entry,
         cq_need(&view, ticket), ticket->history, backfill, cq_clock_ns(CLOCK_REALTIME));
       error = cq_claim_create(state, id, body, claim_fd);
-      if (!error) { unlink(ticket_path); admitted = 1; snprintf(cq_my_claim, sizeof(cq_my_claim), "%s", id); }
+      if (!error) {
+        cq_record_admission(attempt, body, &view, (size_t)index);
+        unlink(ticket_path); admitted = 1; snprintf(cq_my_claim, sizeof(cq_my_claim), "%s", id);
+      }
     }
     cq_admission_free(&view);
     cq_admission_unlock(fd);
@@ -1553,9 +1593,6 @@ static void cq_record_peak(const char *attempt, long long peak, int failed) {
   if (!failed) cq_raise_peaks(state, group, shape, entry, cq_mode(attempt), compiler, kind, peak);
   cq_admission_unlock(fd);
 }
-
-static int cq_text_append(char **text, size_t *used, size_t *capacity, const char *format, ...)
-  __attribute__((format(printf, 4, 5)));
 
 /* Group text: the paths that belong to one checkout or one attempt are replaced
    by placeholders, so the same job in two worktrees has one text. */
