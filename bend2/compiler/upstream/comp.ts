@@ -137,7 +137,8 @@ type File = Carb & {
   spun: Map<string, string>;
   armSeq: number;
   armBusy: Set<string>;
-  armHints: Map<string, { term: HTerm; name: string; lay: Lay; ks: Kind[] }[]>;
+  armHints: Map<string, { term: HTerm; name: string; lay: Lay; ks: Kind[];
+    caps: HTerm[] }[]>;
   clos: Set<string>;
   img: string[];
   lits: Map<string, number>;
@@ -3423,18 +3424,28 @@ function emit_arm_shared(fl: File, h: HTerm, av: Val[], dst: Dst): boolean {
     captured.push({ p, n, A: b.A });
   }
   const lay = dst?.lay ?? fl.seg.ret;
+  // The reuse identity must carry the captured binders' types, not only
+  // their value layouts: two alpha-equal bodies can read binders of
+  // different boxed ADTs whose value layouts coincide, and the spin
+  // compiles the first site's Bind.A into its keeps and any later
+  // re-binding through bind_uses. arm_eq on the bodies never compares
+  // Bind.A, so the caps are compared per capture and stored on the rep.
+  const capLays = captured.map((c) => lay_of(fl.book, c.A));
   const base = [av.map((v) => v.lay.ks.join(".")).join(","),
     captured.map((c) => {
-      const v = fl.uses.get(c.p) as Bind;
-      return v.val.lay.ks.join(".");
+      const b = fl.uses.get(c.p) as Bind;
+      return b.val.lay.ks.join(".");
     }).join(","),
+    capLays.map((l) => l.ks.join(".") + (l.arms === null ? ""
+      : "<" + l.arms.map((a) => a.k).join(",") + ">")).join(","),
     lay.ks.join("."),
     lay.arms === null ? "" : lay.arms.map((a) => a.k).join(",")].join("|");
   const hint = arm_hint(h) + "|" + base;
   const reps = fl.armHints.get(hint) ?? [];
-  let rec: { term: HTerm; name: string; lay: Lay; ks: Kind[] } | null = null;
+  let rec: (typeof reps)[number] | null = null;
   for (const rep of reps) {
-    if (arm_eq(rep.term, h)) {
+    if (arm_eq(rep.term, h) && rep.caps.length === captured.length
+      && rep.caps.every((t, i) => arm_eq(t, captured[i].A))) {
       if (fl.armBusy.has(rep.name)) {
         return false;
       }
@@ -3457,7 +3468,8 @@ function emit_arm_shared(fl: File, h: HTerm, av: Val[], dst: Dst): boolean {
     return true;
   }
   const name = seg_ref(fl, `arm_${fl.armSeq++}`);
-  const entry = { term: h, name, lay, ks };
+  const entry = { term: h, name, lay, ks,
+    caps: captured.map((c) => c.A) };
   reps.push(entry);
   fl.armHints.set(hint, reps);
   fl.armBusy.add(name);
