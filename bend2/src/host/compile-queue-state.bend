@@ -196,7 +196,9 @@ def replace_roots(+text: String, +roots: List<&2,String>) -> String:
     case SNil{}: ""
     case SCon{char,rest}:
       +size = root_length(roots,text,0n)
-      Bool.pick(String,Nat.is_gt(size,0n),"@root" ++ replace_roots(String.drop(text,size),roots),Char.show(char) ++ replace_roots(rest,roots))
+      match Nat.is_gt(size,0n):
+        case True{}: "@root" ++ replace_roots(String.drop(text,size),roots)
+        case False{}: Char.show(char) ++ replace_roots(rest,roots)
 
 def name_length( +text: String) -> Nat:
   match text:
@@ -228,9 +230,9 @@ def replace_pattern(+text: String, +attempts: Bool, +acc: String) -> String:
     case SNil{}: String.reverse(acc)
     case SCon{char,rest}:
       +size = pattern_length(text,attempts)
-      Bool.pick(String,Nat.is_gt(size,0n),
-        replace_pattern(String.drop(text,size),attempts,String.reverse(Bool.pick(String,attempts,"@attempt","@worktree")) ++ trim_path(acc)),
-        replace_pattern(rest,attempts,SCon{char,acc}))
+      match Nat.is_gt(size,0n):
+        case True{}: replace_pattern(String.drop(text,size),attempts,String.reverse(Bool.pick(String,attempts,"@attempt","@worktree")) ++ trim_path(acc))
+        case False{}: replace_pattern(rest,attempts,SCon{char,acc})
 
 def group_text( +text: String, +roots: String) -> String:
   replace_pattern(replace_pattern(replace_roots(text,String.lines(roots)),False{},""),True{},"")
