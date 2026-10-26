@@ -2376,18 +2376,19 @@ static int cq_run_command(const char *argv_text, size_t argv_length, const char 
   sigaction(SIGHUP, &old_hup, NULL);
   close(out); close(err); free(parsed);
   if (waited < 0) return errno;
-  if (!cq_cancel_signal) {
-    cq_sample(&sampler, 1);
-    long long peak = cq_children_peak_kb();
-    if (sampler.peak > peak) peak = sampler.peak;
-    const char *suffix = strrchr(stdout_path, '/');
-    if (suffix && !strcmp(suffix, "/stdout")) {
-      char attempt[PATH_MAX];
-      size_t length = (size_t)(suffix - stdout_path);
-      if (length < sizeof(attempt)) {
-        memcpy(attempt, stdout_path, length); attempt[length] = 0;
-        cq_record_peak(attempt, peak, !(WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0));
-      }
+  /* Interrupted cgen 37b29ce4 in OOM #1068 lost its measured high water.
+     Preserve it for the attempt and key; interrupted runs raise no shared tier. */
+  cq_sample(&sampler, 1);
+  long long peak = cq_children_peak_kb();
+  if (sampler.peak > peak) peak = sampler.peak;
+  const char *suffix = strrchr(stdout_path, '/');
+  if (suffix && !strcmp(suffix, "/stdout")) {
+    char attempt[PATH_MAX];
+    size_t length = (size_t)(suffix - stdout_path);
+    if (length < sizeof(attempt)) {
+      memcpy(attempt, stdout_path, length); attempt[length] = 0;
+      cq_record_peak(attempt, peak, cq_cancel_signal ||
+        !(WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0));
     }
   }
   if (cq_cancel_signal) { *code = 130; *disposition = 2; return 0; }
