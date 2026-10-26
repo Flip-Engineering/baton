@@ -828,6 +828,12 @@ static void cq_call_write_text(IoWork *work) {
   CqCall *call = (CqCall *)work->data;
   call->error = cq_write_text(call->path, call->text, strlen(call->text));
 }
+
+static void cq_call_write_bytes(IoWork *work) {
+  CqCall *call = (CqCall *)work->data;
+  call->error = cq_write_text(call->path, call->argv, call->argv_length);
+}
+
 static void cq_call_write_stderr(IoWork *work) {
   CqCall *call = (CqCall *)work->data;
   call->error = cq_write_all_fd(2, call->text, strlen(call->text));
@@ -1195,6 +1201,21 @@ static Term cq_write_text_run(Env env, Term *fields, IoWork *work) {
   return io_work(work, cq_write_text_call, cq_write_text_pack);
 }
 static void __attribute__((constructor)) cq_write_text_use(void) { io_eff(CID_COMPILEQUEUELIFECYCLE_WRITE_TEXT, cq_write_text_run, 0); }
+#endif
+
+#ifdef CID_COMPILEQUEUELIFECYCLE_WRITE_BYTES
+static void cq_write_bytes_call(IoWork *work) { cq_call_write_bytes(work); }
+static Term cq_write_bytes_pack(Env env, IoWork *work) { return cq_unit_pack(env, work); }
+static Term cq_write_bytes_run(Env env, Term *fields, IoWork *work) {
+  CqCall *call = calloc(1, sizeof(*call));
+  if (!call) return io_fail(env, ENOMEM, NULL);
+  call->error = cq_text_arg(env, fields[0], &call->path);
+  if (!call->error) call->error = cq_bytes_arg(env, fields[1], &call->argv, &call->argv_length);
+  work->data = (char *)call;
+  if (call->error) return cq_write_bytes_pack(env, work);
+  return io_work(work, cq_write_bytes_call, cq_write_bytes_pack);
+}
+static void __attribute__((constructor)) cq_write_bytes_use(void) { io_eff(CID_COMPILEQUEUELIFECYCLE_WRITE_BYTES, cq_write_bytes_run, 0); }
 #endif
 
 #ifdef CID_COMPILEQUEUELIFECYCLE_WRITE_STDERR

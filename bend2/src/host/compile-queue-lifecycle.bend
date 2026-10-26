@@ -72,6 +72,10 @@ def CompileQueueLifecycle.mkdir_p(path: String) -> IO(Result<&1,&1,U32 & String,
 
 def CompileQueueLifecycle.write_text(path: String, text: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   import "./compile-queue-lifecycle.c"
+
+# Writes string bytes, including NUL separators in a stored argument vector.
+def CompileQueueLifecycle.write_bytes(path: String, bytes: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  import "./compile-queue-lifecycle.c"
 def CompileQueueLifecycle.write_stderr(text: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   import "./compile-queue-lifecycle.c"
 

@@ -170,6 +170,48 @@ else
     || bad 'check phase lost compiler failure status'
 fi
 
+# A check waiting for the shared lock revalidates the compiler before execution.
+CHECK_COMPILER="$T/check-compiler"
+cp "$FAKE" "$CHECK_COMPILER"
+chmod +x "$CHECK_COMPILER"
+CHECK_KEY=$(sh "$QUEUE" key --kind check --state-root "$STATE" --cwd "$T/src" --root "$T/src" \
+  --source-root "$T/src" --entry bend2/src/fixture.bend --compiler "$CHECK_COMPILER" \
+  --option test=identity-change -- \
+  "$CHECK_COMPILER" --tag identity-change --log "$LOG" --check-only)
+: > "$LOG"
+(
+  flock -x "$STATE/heavy.lock" sh -c 'touch "$1"; sleep 1' sh "$T/heavy-lock-held"
+) &
+BLOCKER=$!
+i=0
+while [ ! -e "$T/heavy-lock-held" ] && [ "$i" -lt 200 ]; do i=$((i + 1)); sleep 0.01; done
+if [ ! -e "$T/heavy-lock-held" ]; then
+  bad 'heavy lock fixture did not acquire the queue lock'
+else
+  sh "$QUEUE" run --kind check --state-root "$STATE" --cwd "$T/src" --root "$T/src" \
+    --source-root "$T/src" --entry bend2/src/fixture.bend --compiler "$CHECK_COMPILER" \
+    --receipt "$T/identity-change.receipt" --option test=identity-change --token tok-identity-change \
+    -- "$CHECK_COMPILER" --tag identity-change --log "$LOG" --check-only \
+    >"$T/identity-change.out" 2>"$T/identity-change.err" &
+  CHECK_REQUEST=$!
+  i=0
+  while [ ! -e "$STATE/keys/$CHECK_KEY/active" ] && [ "$i" -lt 200 ]; do i=$((i + 1)); sleep 0.01; done
+  if [ ! -e "$STATE/keys/$CHECK_KEY/active" ]; then
+    bad 'check request did not publish active custody while queued'
+  else
+    printf '\n# compiler changed while the check waited for admission\n' >> "$CHECK_COMPILER"
+  fi
+  wait "$BLOCKER" || bad 'heavy lock fixture failed'
+  check_rc=0
+  wait "$CHECK_REQUEST" || check_rc=$?
+  [ "$check_rc" != 0 ] \
+    && grep -q '^status=failed$' "$T/identity-change.receipt" \
+    && grep -q 'request identity changed before execution' "$T/identity-change.err" \
+    && [ "$(grep -c '^start' "$LOG" 2>/dev/null || true)" = 0 ] \
+    && pass 'changed compiler identity failed before check execution' \
+    || bad 'queued check ran after compiler identity changed'
+fi
+
 # A release-root compiler identity walks nested release files. Host list_dir
 # returns newline-terminated rows, so this checks the terminal empty row too.
 RELEASE="$T/compiler-release"

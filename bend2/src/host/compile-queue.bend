@@ -556,6 +556,12 @@ def command_text(args: List<&2,String>, +work: String, +inputs: List<&2,Input>, 
       +tail = command_text(rest, work, inputs, artifacts)
       value ++ "\n" ++ tail
 
+def command_tokens(args: List<&2,String>, +work: String, +inputs: List<&2,Input>, +artifacts: List<&2,Artifact>) -> List<&2,String>:
+  match args:
+    case Nil{}: Nil{}
+    case Con{token, rest}:
+      Con{replace_token(token, work, inputs, artifacts), command_tokens(rest, work, inputs, artifacts)}
+
 def meta_text(config: Config, key: String, keydir: String, attempt: String, artifacts: List<&2,Artifact>) -> String:
   match config:
     case Config{+text, command}:
@@ -587,7 +593,10 @@ def write_attempt_files(+config: Config, +key: String, keydir: String, +attempt:
         rechecked : String <- identity_key(config)
         checked : Unit <- Bool.pick(IO(Unit), Tx.str_eq(rechecked, key), IO.pure(Unit, Unit{}),
           IO.die(Unit, 1, "compile-queue: inputs changed before execution"))
+        wrote_identity_config : Unit <- IO.try(Unit, L.CompileQueueLifecycle.write_text(attempt ++ "/identity-config", text))
+        wrote_identity_command : Unit <- IO.try(Unit, L.CompileQueueLifecycle.write_bytes(attempt ++ "/identity-command", P.argv(command)))
         wrote_command : Unit <- IO.try(Unit, L.CompileQueueLifecycle.write_text(attempt ++ "/command", command_text(command, work, inputs, artifacts)))
+        wrote_argv : Unit <- IO.try(Unit, L.CompileQueueLifecycle.write_bytes(attempt ++ "/argv", P.argv(command_tokens(command, work, inputs, artifacts))))
         wrote_meta : Unit <- IO.try(Unit, L.CompileQueueLifecycle.write_text(attempt ++ "/meta", meta_text(config, key, keydir, attempt, artifacts)))
         digest_written : Unit <- Bool.pick(IO(Unit),
           Bool.or(Tx.str_eq(field(text, "kind"), "cgen"), Tx.str_eq(field(text, "kind"), "check")),
@@ -804,17 +813,24 @@ def supervised_result(outcome: Result<&1,&1,U32 & String,U32 & String>, attempt:
       +failed = Bool.and(Bool.not(canceled), Bool.not(U32.is_eq(code, 0)))
       supervised_completion(canceled, failed, code, disposition, attempt, keydir, kind, key, started, names)
 
+def command_argv(present: Bool, +attempt: String) -> IO(String):
+  Bool.pick(IO(String), present,
+    IO.try(String, L.CompileQueueLifecycle.read_text(attempt ++ "/argv")),
+    do IO<String>:
+      text : String <- IO.try(String, L.CompileQueueLifecycle.read_text(attempt ++ "/command"))
+      IO.pure(String, P.argv(Tx.split_lines(text))))
+
 def run_supervised(+attempt: String, +keydir: String, +kind: String, +key: String,
                    started: String, names: List<&2,String>, +cwd: String) -> IO(Unit):
   do IO<Unit>:
-    text : String <- IO.try(String, L.CompileQueueLifecycle.read_text(attempt ++ "/command"))
-    argv : String <- IO.pure(String, P.argv(Tx.split_lines(text)))
+    present : Bool <- regular(attempt ++ "/argv")
+    argv : String <- command_argv(present, attempt)
     outcome : Result<&1,&1,U32 & String,U32 & String> <- L.CompileQueueLifecycle.run_command(
       argv, cwd, attempt ++ "/stdout", attempt ++ "/stderr")
     supervised_result(outcome, attempt, keydir, kind, key, started, names, cwd)
 
-def supervise_kind(+kind: String, source_root: String, entry: String, +attempt: String,
-                    +keydir: String, +key: String, +started: String, +names: List<&2,String>, +cwd: String) -> IO(Unit):
+def supervise_source(+kind: String, source_root: String, entry: String, +attempt: String,
+                     +keydir: String, +key: String, +started: String, +names: List<&2,String>, +cwd: String) -> IO(Unit):
   Bool.pick(IO(Unit), Bool.or(Tx.str_eq(kind, "cgen"), Tx.str_eq(kind, "check")),
     do IO<Unit>:
       before : String <- IO.try(String, L.CompileQueueLifecycle.read_text(attempt ++ "/source-digest"))
@@ -825,6 +841,23 @@ def supervise_kind(+kind: String, source_root: String, entry: String, +attempt: 
         write_failure(attempt, keydir, "failed", 1, kind, key, started,
           "source changed before execution", names)),
     run_supervised(attempt, keydir, kind, key, started, names, cwd))
+
+def supervise_identity_matches(matches: Bool, +kind: String, source_root: String, entry: String,
+                               +attempt: String, +keydir: String, +key: String, +started: String,
+                               +names: List<&2,String>, cwd: String) -> IO(Unit):
+  Bool.pick(IO(Unit), matches,
+    supervise_source(kind, source_root, entry, attempt, keydir, key, started, names, cwd),
+    write_failure(attempt, keydir, "failed", 1, kind, key, started,
+      "request identity changed before execution", names))
+
+def supervise_kind(+kind: String, source_root: String, entry: String, +attempt: String,
+                    +keydir: String, +key: String, +started: String, +names: List<&2,String>, +cwd: String) -> IO(Unit):
+  do IO<Unit>:
+    text : String <- IO.try(String, L.CompileQueueLifecycle.read_text(attempt ++ "/identity-config"))
+    packed_command : String <- IO.try(String, L.CompileQueueLifecycle.read_text(attempt ++ "/identity-command"))
+    current_key : String <- identity_key(Config{text, Tx.split_nul(packed_command)})
+    supervise_identity_matches(Tx.str_eq(current_key, key), kind, source_root, entry,
+      attempt, keydir, key, started, names, cwd)
 
 @unsafe
 def watch_heavy(+attempt: String, +pid: U32, +start: String) -> IO(Unit):
