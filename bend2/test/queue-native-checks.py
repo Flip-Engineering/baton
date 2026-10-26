@@ -105,7 +105,7 @@ class NativeCheckAdmissionTests(unittest.TestCase):
         separator = len(options) - 1 - options[::-1].index('--')
         self.assertIn('--kind', options[:separator])
         self.assertEqual(options[options.index('--kind') + 1], 'check')
-        self.assertEqual(options[options.index('--compiler') + 1], str(compiler))
+        self.assertEqual(options[options.index('--compiler') + 1], str(compiler.resolve()))
         self.assertEqual(options[options.index('--entry') + 1], 'laws.bend')
         self.assertNotIn('--artifact', options[:separator])
         self.assertEqual(request['command'], [

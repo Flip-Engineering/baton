@@ -312,9 +312,14 @@ def compiler(mode, argv, key_only=False):
         directory = evidence / uuid.uuid4().hex
         directory.mkdir()
         if mode == 'check':
-            entry = next(str(Path(a).resolve()) for a in argv if a.endswith('.bend') and Path(a).is_file())
+            entries = [Path(value).resolve() for value in argv[1:]
+                       if value.endswith('.bend') and Path(value).is_file()]
+            if len(entries) != 1:
+                raise SystemExit('queued Bend check requires exactly one existing .bend entry')
+            entry = str(entries[0])
+            compiler = str(Path(shutil.which(argv[0]) or argv[0]).resolve())
             options = ['--kind', 'check', '--source-root', str(Path.cwd()),
-                       '--entry', os.path.relpath(entry), '--compiler', argv[0]]
+                       '--entry', os.path.relpath(entry), '--compiler', compiler]
             command = [sys.executable, SCRIPT, 'execute-check', *argv]
         elif mode == 'cc':
             output_flag = '--binary' if '--binary' in argv else '-o'
