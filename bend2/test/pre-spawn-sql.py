@@ -29,21 +29,32 @@ class SqlSource:
                 body = '\n'.join(line for line in body.splitlines() if not line.lstrip().startswith('#')).strip()
                 names = re.findall(r'\+?(\w+): String', match[2])
                 self.definitions[match[1]] = (names, body)
+        control = (COORD / 'control.bend').read_text()
+        self.configure_predicate = re.search(
+            r'configure_owned\(canonical,id,(.*),lock,write\)', control)[1]
 
     def call(self, name, *values):
         if name == 'q':
             return quote(*values)
         names, body = self.definitions[name]
         self.assert_arity(name, names, values)
+        return self.expression(body, dict(zip(names, values)))
+
+    def expression(self, body, bindings):
         expression = body.replace('++', '+').replace('C.', '')
         tree = ast.parse('(' + expression + ')', mode='eval')
         allowed = (ast.Expression, ast.Constant, ast.BinOp, ast.Add, ast.Call, ast.Name, ast.Load)
         if any(not isinstance(node, allowed) for node in ast.walk(tree)):
-            raise AssertionError('SQL fixture expects a pure string expression: ' + name)
+            raise AssertionError('SQL fixture expects a pure string expression: ' + body)
         scope = {key: (lambda *args, selected=key: self.call(selected, *args)) for key in self.definitions}
         scope['q'] = quote
-        scope.update(zip(names, values))
-        return eval(compile(tree, name, 'eval'), {'__builtins__': {}}, scope)
+        scope.update(bindings)
+        return eval(compile(tree, '<production SQL>', 'eval'), {'__builtins__': {}}, scope)
+
+    def configure_expected(self, harness='omp', model='new-model', endpoint='["receiver"]'):
+        return self.expression(self.configure_predicate, dict(
+            id='film', harness=harness, model=model, endpoint=endpoint,
+            expected_harness='omp', expected_model='old-model', expected_effort='high'))
 
     @staticmethod
     def assert_arity(name, names, values):
@@ -72,7 +83,7 @@ INSERT INTO turns VALUES('prior-turn','Provider quota failure');
         self.database = '/retained/orchestra.db'
         self.ident = "receive:film:1:quote'λ"
         self.directory = self.database + '.attempt-' + self.ident.encode().hex()
-        self.expected = self.sql('configure_matches', 'film', 'omp', 'old-model', 'high')
+        self.expected = self.source.configure_expected()
         self.db.execute('INSERT INTO executions VALUES(?,?,?,?,?,?)',
                         ('film', self.ident, 'retained', self.directory, 'starting', ''))
         self.db.commit()
@@ -147,6 +158,23 @@ INSERT INTO turns VALUES('prior-turn','Provider quota failure');
             self.db.executescript('BEGIN IMMEDIATE;' + self.release() + 'SELECT * FROM absent;COMMIT;')
         self.db.rollback()
         self.assertEqual(self.db.execute('SELECT * FROM executions').fetchall(), before)
+
+    def test_ineligible_requested_route_preserves_the_admission_and_session(self):
+        for harness, model, endpoint in [('minimax', 'new-model', ''),
+                                         ('omp', '', '["receiver"]'),
+                                         ('omp', 'new-model', 'invalid-json')]:
+            with self.subTest(harness=harness, model=model, endpoint=endpoint):
+                self.db.execute("UPDATE executions SET phase='starting',status=''")
+                before = self.snapshot()
+                execution = self.db.execute('SELECT * FROM executions').fetchall()
+                predicate = self.sql('configure_admitted', 'film', harness, model, endpoint,
+                                     'omp', 'old-model', 'high')
+                self.assertFalse(self.db.execute('SELECT ' + predicate).fetchone()[0])
+                expected = self.source.configure_expected(harness, model, endpoint)
+                self.db.execute(self.release(expected=expected))
+                self.assertEqual(self.db.execute('SELECT * FROM executions').fetchall(), execution)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.selected(expected), [])
 
     def test_same_model_effort_change_keeps_the_owned_attempt(self):
         self.assertTrue(self.configuration_allowed('old-model'))

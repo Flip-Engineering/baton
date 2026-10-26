@@ -285,7 +285,7 @@ def configure(+db: String, +id: String, +harness: String, +model: String, effort
           Bool.pick(String,available,C.configure_admitted(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),"0")) ++ "COMMIT;")
     +saved : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,expected_harness),String.eq(model,expected_model)),
       IO.try(String,write(True{},"")),
-      Lock.SessionLock.acquire_session(String,db,id,canonical => lock => configure_owned(canonical,id,C.configure_matches(id,expected_harness,expected_model,expected_effort),lock,write)))
+      Lock.SessionLock.acquire_session(String,db,id,canonical => lock => configure_owned(canonical,id,C.configure_eligible(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),lock,write)))
     migrated : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,"codex"),Bool.not(Tx.starts_with(saved,"{\"error\":\"configure-refused\""))),CodexRoute.normalize(db,id),IO.pure(String,""))
     configure_result(saved,Tx.starts_with(saved,"{\"error\":\"configure-refused\""))
 
