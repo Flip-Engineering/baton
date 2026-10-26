@@ -1,17 +1,31 @@
 """Load the literal-source worker overlay with the installed DSH schema.
 
-Set BATON_DSH_MODULES to the installed node_modules directory and NODE to its
-Node executable. The native generator and custody require dsh-worker-native.
+Discover the pinned DSH package through Node resolution or DSH_CLI / dsh on
+PATH. BATON_DSH_MODULES and NODE can select an explicit installation.
+The native generator and custody require dsh-worker-native.
 """
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 NODE = os.environ.get('NODE', 'node')
+
+DEPENDENCIES = r'''import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+const require = createRequire(process.argv[2]);
+const manifest = require.resolve('@deepseek-ai/dsh/package.json');
+const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
+if (pkg.version !== '0.2.1-rc.2') throw new Error(`Expected @deepseek-ai/dsh@0.2.1-rc.2; found ${pkg.version}`);
+const installed = createRequire(manifest);
+console.log(JSON.stringify({node: process.version, manifest, version: pkg.version,
+  packages: Object.fromEntries(['cordis', 'dsh-app-boot', 'cordis-plugin-loader'].map(
+    name => [name, installed.resolve('@deepseek-ai/' + name)]))}));
+'''
 
 PIPELINE = r'''import assert from 'node:assert/strict';
 import { Context } from CORDIS;
@@ -38,10 +52,27 @@ try {
 
 class WorkerOverlay(unittest.TestCase):
     def test_source_overlay_loads_and_uses_recorded_worker_environment(self):
-        modules = pathlib.Path(os.environ['BATON_DSH_MODULES']).resolve()
         retained = pathlib.Path(os.environ.get('BATON_WORKER_EVIDENCE', ROOT / '.scratch/dsh-worker-overlay'))
         retained.mkdir(parents=True, exist_ok=True)
         directory = pathlib.Path(tempfile.mkdtemp(dir=retained))
+        modules = os.environ.get('BATON_DSH_MODULES')
+        cli = os.environ.get('DSH_CLI') or shutil.which('dsh')
+        anchor = (pathlib.Path(modules) / 'package.json' if modules else
+                  pathlib.Path(cli) if cli else ROOT / 'package.json').resolve()
+        resolver = directory / 'dependencies.mjs'
+        resolver.write_text(DEPENDENCIES)
+        argv = [NODE, str(resolver), str(anchor)]
+        child = subprocess.Popen(argv, cwd=ROOT, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = child.communicate()
+        result = {'argv': argv, 'cwd': str(ROOT), 'pid': child.pid,
+                  'exit_code': child.returncode, 'stdout': stdout, 'stderr': stderr}
+        (directory / 'dependencies.json').write_text(json.dumps(result, indent=2) + '\n')
+        self.assertEqual(child.returncode, 0,
+                         'Install @deepseek-ai/dsh@0.2.1-rc.2 as described in '
+                         'docs/bend2/harness-setup.md and expose dsh on PATH, or use '
+                         'Node package resolution (including NODE_PATH). ' + str(result))
+        packages = json.loads(stdout)['packages']
         source = (ROOT / 'bend2/src/harness/dsh-player.bend').read_text()
         start = source.index('def tool_patch() -> String:')
         prefix = r'Tx.join("\n",'
@@ -55,7 +86,7 @@ class WorkerOverlay(unittest.TestCase):
         for label, package in [('CORDIS', 'cordis'), ('BOOT', 'dsh-app-boot'),
                                ('LOADER', 'cordis-plugin-loader')]:
             pipeline = pipeline.replace('from ' + label + ';', 'from ' + json.dumps(
-                (modules / '@deepseek-ai' / package / 'lib/index.js').as_uri()) + ';')
+                pathlib.Path(packages[package]).as_uri()) + ';')
         script = directory / 'overlay.mjs'
         script.write_text(pipeline)
         env = {key: os.environ[key] for key in ('PATH', 'LANG', 'LC_ALL') if key in os.environ}

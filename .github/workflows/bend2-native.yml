@@ -133,7 +133,10 @@ jobs:
           printf 'BEND=%s\n' "$run/toolchain-home/bin/bend" >> "$GITHUB_ENV"
           sha256sum "$run/toolchain-home/bin/bend" > "$run/evidence/compiler.sha256"
           npm install --prefix "$run/typescript-runtime" --ignore-scripts --no-audit --no-fund \
-            typescript@5.9.3 > "$run/evidence/typescript-install.stdout" 2> "$run/evidence/typescript-install.stderr"
+            typescript@5.9.3 @deepseek-ai/dsh@0.2.1-rc.2 \
+            > "$run/evidence/typescript-install.stdout" 2> "$run/evidence/typescript-install.stderr"
+          cp "$run/typescript-runtime/package-lock.json" "$run/evidence/node-runtime-package-lock.json"
+          printf '%s\n' "$run/typescript-runtime/node_modules/.bin" >> "$GITHUB_PATH"
           printf 'BATON2_CONTEXT_TYPESCRIPT=%s\n' "$run/typescript-runtime/node_modules/typescript" >> "$GITHUB_ENV"
       - name: Verify optional retained Main compilation
         shell: bash
@@ -334,6 +337,11 @@ jobs:
           export BEND="$run/toolchain-home/bin/bend"
           sha256sum "$BEND" > "$run/evidence/compiler.sha256"
           export BATON2_TARGET_RUN="$run"
+          npm install --prefix "$run/dsh-runtime" --ignore-scripts --no-audit --no-fund \
+            @deepseek-ai/dsh@0.2.1-rc.2 \
+            > "$run/evidence/dsh-install.stdout" 2> "$run/evidence/dsh-install.stderr"
+          cp "$run/dsh-runtime/package-lock.json" "$run/evidence/dsh-runtime-package-lock.json"
+          export PATH="$run/dsh-runtime/node_modules/.bin:$PATH"
           unset BEND_GENERATED_C
           ulimit -s unlimited
           ulimit -a > "$run/evidence/limits.txt"
@@ -456,7 +464,9 @@ jobs:
           BEND_HOME="$run/toolchain-home" sh "$run/build-source/docs/bend2/reference/toolchain/install-2.0.25.sh" \
             > "$run/toolchain/install.log" 2>&1
           npm install --prefix "$run/typescript-runtime" --ignore-scripts --no-audit --no-fund \
-            typescript@5.9.3 > "$run/typescript-install.stdout" 2> "$run/typescript-install.stderr"
+            typescript@5.9.3 @deepseek-ai/dsh@0.2.1-rc.2 \
+            > "$run/typescript-install.stdout" 2> "$run/typescript-install.stderr"
+          printf '%s\n' "$run/typescript-runtime/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Prepare required Darwin REPL runtime
         shell: bash
