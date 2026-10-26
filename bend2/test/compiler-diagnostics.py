@@ -1,9 +1,10 @@
+import hashlib
 import json
 import os
 import pathlib
 import shutil
 import subprocess
-import tempfile
+import time
 import unittest
 
 
@@ -12,20 +13,39 @@ MAIN = pathlib.Path(os.environ.get(
     'BEND_COMPILER_MAIN', ROOT / 'bend2' / 'compiler' / 'upstream' / 'main.ts'))
 TARGET = os.environ.get('BEND_COMPILER_TARGET', '671e3ee9b2d5ece49a09616b6960769c9e6730d2')
 BUN = os.environ.get('BUN') or shutil.which('bun')
+EVIDENCE_DIR = os.environ.get('BEND_COMPILER_EVIDENCE_DIR')
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
 
 
 def read_book_err(source):
-    start = source.index('function book_err(') if 'function book_err(' in source else source.index('export function book_err(')
+    marker = 'function book_err(' if 'function book_err(' in source else 'export function book_err('
+    start = source.index(marker)
     end = source.index('\n}\n\n// Load', start) + 2
-    return source[start:end].replace('export function book_err(', 'function book_err(').replace('e as Bend.Err', 'e')
+    return source[start:end].replace(
+        'export function book_err(', 'function book_err(').replace('e as Bend.Err', 'e')
 
 
 class CompilerDiagnostics(unittest.TestCase):
-    def evaluate(self, source, error, diagnostics=None, write_error=None):
+    @classmethod
+    def setUpClass(cls):
         if not BUN:
-            self.skipTest('Bun is required to run the compiler diagnostic fixture')
+            raise unittest.SkipTest('Bun is required to run the compiler diagnostic fixture')
+        cls.sources = {
+            'target': subprocess.run(
+                ['git', 'show', f'{TARGET}:bend2/compiler/upstream/main.ts'],
+                cwd=ROOT, capture_output=True, check=True).stdout.decode(),
+            'candidate': MAIN.read_text(),
+        }
+        cls.source_hashes = {
+            name: sha256(source.encode()) for name, source in cls.sources.items()
+        }
+
+    def evaluate(self, source_ref, case, error, diagnostics=None, write_error=None):
+        source = self.sources[source_ref]
         mode = json.dumps(write_error)
-        body = read_book_err(source)
         script = f'''import * as outputFs from "node:fs";
 const writes = [];
 const fs = {{ writeSync(fd, text) {{
@@ -33,78 +53,112 @@ const fs = {{ writeSync(fd, text) {{
   writes.push({{ fd, text }}); return text.length;
 }} }};
 const Bend = {{ err_show: String }};
-{body}
+{read_book_err(source)}
 process.env.BEND_COMPILER_DIAGNOSTICS = {json.dumps(diagnostics or '')};
 const result = book_err({error});
 process.exitCode = 1;
 outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCode }}));
 '''
-        with tempfile.TemporaryDirectory(prefix='bend-book-err-') as tmp:
-            script_path = pathlib.Path(tmp) / 'fixture.ts'
+        child_dir = None
+        script_path = None
+        if EVIDENCE_DIR:
+            child_dir = pathlib.Path(EVIDENCE_DIR) / f'{case}-{source_ref}'
+            child_dir.mkdir(parents=True, exist_ok=True)
+            script_path = child_dir / 'fixture.ts'
             script_path.write_text(script)
-            return subprocess.run(
-                [BUN, str(script_path)], capture_output=True, text=True, check=False)
+        else:
+            import tempfile
+            temp_dir = tempfile.TemporaryDirectory(prefix='bend-book-err-')
+            script_path = pathlib.Path(temp_dir.name) / 'fixture.ts'
+            script_path.write_text(script)
+        argv = [BUN, str(script_path)]
+        started_ns = time.time_ns()
+        process = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = process.communicate()
+        finished_ns = time.time_ns()
+        result = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+        if child_dir:
+            (child_dir / 'stdout.log').write_bytes(result.stdout)
+            (child_dir / 'stderr.log').write_bytes(result.stderr)
+            execution = {
+                'status': 'completed',
+                'case': case,
+                'source': source_ref,
+                'source_sha256': self.source_hashes[source_ref],
+                'bun': BUN,
+                'bun_sha256': sha256(pathlib.Path(BUN).read_bytes()),
+                'argv': argv,
+                'cwd': str(ROOT),
+                'environment': {'BEND_COMPILER_DIAGNOSTICS': diagnostics or ''},
+                'pid': process.pid,
+                'started_ns': started_ns,
+                'finished_ns': finished_ns,
+                'returncode': result.returncode,
+                'stdout_sha256': sha256(result.stdout),
+                'stderr_sha256': sha256(result.stderr),
+                'script_sha256': sha256(script.encode()),
+            }
+            (child_dir / 'execution.json').write_text(json.dumps(execution, indent=2) + '\n')
+        if 'temp_dir' in locals():
+            temp_dir.cleanup()
+        return result
 
-    def source_for(self, ref):
-        if ref == 'candidate':
-            return MAIN.read_text()
-        result = subprocess.run(
-            ['git', 'show', f'{TARGET}:bend2/compiler/upstream/main.ts'],
-            cwd=ROOT, capture_output=True, text=True, check=True)
-        return result.stdout
+    def pair(self, case, error, diagnostics=None, write_error=None):
+        return {
+            ref: self.evaluate(ref, case, error, diagnostics, write_error)
+            for ref in ('target', 'candidate')
+        }
 
-    def test_default_range_error_mapping_is_unchanged_on_target_and_candidate(self):
-        expected = 'Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)'
-        for ref in ('target', 'candidate'):
-            with self.subTest(ref=ref):
-                result = self.evaluate(self.source_for(ref), 'new RangeError("raw range failure")')
-                self.assertEqual(result.returncode, 1, result.stderr)
-                output = json.loads(result.stdout)
-                self.assertEqual(output['result'], expected)
+    def output(self, child, returncode=1):
+        self.assertEqual(child.returncode, returncode, child.stderr.decode(errors='replace'))
+        return json.loads(child.stdout)
+
+    def test_default_range_error_mapping_is_same_for_target_and_candidate(self):
+        pair = self.pair('default-range', 'new RangeError("raw range failure")')
+        for ref, child in pair.items():
+            with self.subTest(source=ref):
+                output = self.output(child)
+                self.assertEqual(output['result'], 'Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)')
                 self.assertEqual(output['writes'], [])
                 self.assertEqual(output['exitCode'], 1)
 
-    def test_opt_in_diagnostic_adds_raw_range_error_without_changing_mapping(self):
-        target = self.evaluate(self.source_for('target'), 'new RangeError("raw range failure")', '1')
-        candidate = self.evaluate(self.source_for('candidate'), 'new RangeError("raw range failure")', '1')
-        self.assertEqual(target.returncode, 1, target.stderr)
-        self.assertEqual(candidate.returncode, 1, candidate.stderr)
-        target_output = json.loads(target.stdout)
-        candidate_output = json.loads(candidate.stdout)
-        self.assertEqual(target_output['result'], candidate_output['result'])
-        self.assertEqual(target_output['writes'], [])
-        self.assertEqual(candidate_output['writes'][0]['fd'], 2)
-        diagnostic = json.loads(candidate_output['writes'][0]['text'].removeprefix(
-            'Compiler exception: ').strip())
+    def test_opt_in_range_error_detail_preserves_mapping_for_both_sources(self):
+        pair = self.pair('opt-in-range', 'new RangeError("raw range failure")', '1')
+        outputs = {ref: self.output(child) for ref, child in pair.items()}
+        self.assertEqual(outputs['target']['result'], outputs['candidate']['result'])
+        self.assertEqual(outputs['target']['writes'], [])
+        detail = outputs['candidate']['writes'][0]
+        self.assertEqual(detail['fd'], 2)
+        diagnostic = json.loads(detail['text'].removeprefix('Compiler exception: ').strip())
         self.assertEqual(diagnostic['name'], 'RangeError')
         self.assertEqual(diagnostic['message'], 'raw range failure')
         self.assertIn('RangeError: raw range failure', diagnostic['stack'])
 
-    def test_non_range_error_mapping_and_diagnostic_are_preserved(self):
-        result = self.evaluate(
-            self.source_for('candidate'), 'new TypeError("raw type failure")', '1')
-        self.assertEqual(result.returncode, 1, result.stderr)
-        output = json.loads(result.stdout)
-        self.assertEqual(output['result'], 'TypeError: raw type failure')
-        diagnostic = json.loads(output['writes'][0]['text'].removeprefix(
-            'Compiler exception: ').strip())
+    def test_opt_in_type_error_detail_preserves_mapping_for_both_sources(self):
+        pair = self.pair('opt-in-type', 'new TypeError("raw type failure")', '1')
+        outputs = {ref: self.output(child) for ref, child in pair.items()}
+        self.assertEqual(outputs['target']['result'], 'TypeError: raw type failure')
+        self.assertEqual(outputs['candidate']['result'], outputs['target']['result'])
+        self.assertEqual(outputs['target']['writes'], [])
+        detail = outputs['candidate']['writes'][0]
+        self.assertEqual(detail['fd'], 2)
+        diagnostic = json.loads(detail['text'].removeprefix('Compiler exception: ').strip())
         self.assertEqual(diagnostic['name'], 'TypeError')
         self.assertEqual(diagnostic['message'], 'raw type failure')
         self.assertIn('TypeError: raw type failure', diagnostic['stack'])
 
-    def test_broken_stderr_does_not_change_mapping_or_caller_failure(self):
-        for error_code in ('EPIPE', 'EIO'):
-            with self.subTest(error_code=error_code):
-                result = self.evaluate(
-                    self.source_for('candidate'), 'new RangeError("raw range failure")',
-                    '1', error_code)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                output = json.loads(result.stdout)
-                self.assertEqual(
-                    output['result'],
-                    'Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)')
-                self.assertEqual(output['exitCode'], 1)
-                self.assertEqual(output['writes'], [])
+    def test_stderr_failures_preserve_mapping_and_caller_exit_for_both_sources(self):
+        expected = 'Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)'
+        for failure in ('EPIPE', 'EIO'):
+            pair = self.pair(
+                f'logger-{failure.lower()}',
+                'new RangeError("raw range failure")', '1', failure)
+            for ref, child in pair.items():
+                with self.subTest(error=failure, source=ref):
+                    output = self.output(child)
+                    self.assertEqual(output['result'], expected)
+                    self.assertEqual(output['writes'], [])
+                    self.assertEqual(output['exitCode'], 1)
 
 
 if __name__ == '__main__':
