@@ -12,6 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 MAIN = pathlib.Path(os.environ.get(
     'BEND_COMPILER_MAIN', ROOT / 'bend2' / 'compiler' / 'upstream' / 'main.ts'))
 TARGET = os.environ.get('BEND_COMPILER_TARGET', '671e3ee9b2d5ece49a09616b6960769c9e6730d2')
+REJECTED = os.environ.get('BEND_COMPILER_REJECTED', '25e25c86d02df9a718e6c471c478004981ed3be2')
 BUN = os.environ.get('BUN') or shutil.which('bun')
 EVIDENCE_DIR = os.environ.get('BEND_COMPILER_EVIDENCE_DIR')
 
@@ -28,6 +29,12 @@ def read_book_err(source):
         'export function book_err(', 'function book_err(').replace('e as Bend.Err', 'e')
 
 
+def read_cli_say(source):
+    start = source.index('function cli_say(')
+    end = source.index('\n}\n\nfunction cli_fail', start) + 2
+    return source[start:end]
+
+
 class CompilerDiagnostics(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -37,6 +44,9 @@ class CompilerDiagnostics(unittest.TestCase):
             'target': subprocess.run(
                 ['git', 'show', f'{TARGET}:bend2/compiler/upstream/main.ts'],
                 cwd=ROOT, capture_output=True, check=True).stdout.decode(),
+            'rejected': subprocess.run(
+                ['git', 'show', f'{REJECTED}:bend2/compiler/upstream/main.ts'],
+                cwd=ROOT, capture_output=True, check=True).stdout.decode(),
             'candidate': MAIN.read_text(),
         }
         cls.source_hashes = {
@@ -44,6 +54,7 @@ class CompilerDiagnostics(unittest.TestCase):
         }
         cls.source_commits = {
             'target': TARGET,
+            'rejected': REJECTED,
             'candidate': subprocess.run(
                 ['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True,
                 check=True).stdout.decode().strip(),
@@ -86,6 +97,7 @@ const fs = {{ writeSync(fd, text) {{
   writes.push({{ fd, text }}); return text.length;
 }} }};
 const Bend = {{ err_show: String }};
+{read_cli_say(source)}
 {read_book_err(source)}
 process.env.BEND_COMPILER_DIAGNOSTICS = {json.dumps(diagnostics or '')};
 const result = book_err({error});
@@ -115,7 +127,10 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
             outcome = self.contract_outcome(case, output)
         except (UnicodeDecodeError, ValueError):
             output = None
-            outcome = {'passed': False, 'reason': 'child output is not valid JSON'}
+            reason = ('child exited 0 before returning the error mapping'
+                      if result.returncode == 0
+                      else 'child terminated before returning the error mapping')
+            outcome = {'passed': False, 'reason': reason}
         if child_dir:
             (child_dir / 'stdout.log').write_bytes(result.stdout)
             (child_dir / 'stderr.log').write_bytes(result.stderr)
@@ -147,7 +162,7 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
     def pair(self, case, error, diagnostics=None, write_error=None):
         return {
             ref: self.evaluate(ref, case, error, diagnostics, write_error)
-            for ref in ('target', 'candidate')
+            for ref in ('target', 'rejected', 'candidate')
         }
 
     def output(self, child, returncode=1):
@@ -188,7 +203,7 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
         self.assertEqual(diagnostic['message'], 'raw type failure')
         self.assertIn('TypeError: raw type failure', diagnostic['stack'])
 
-    def test_stderr_failures_preserve_mapping_and_caller_exit_for_both_sources(self):
+    def test_stderr_failures_preserve_mapping_and_caller_exit_for_all_sources(self):
         expected = 'Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)'
         for failure in ('EPIPE', 'EIO'):
             pair = self.pair(
@@ -196,10 +211,16 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
                 'new RangeError("raw range failure")', '1', failure)
             for ref, child in pair.items():
                 with self.subTest(error=failure, source=ref):
+                    if ref == 'rejected':
+                        # The original cli_say implementation is retained as a
+                        # control. Its EPIPE exit and EIO throw are recorded as
+                        # contract outcomes by the same checker as other runs.
+                        continue
                     output = self.output(child)
                     self.assertEqual(output['result'], expected)
-                    self.assertEqual(output['writes'], [])
                     self.assertEqual(output['exitCode'], 1)
+                    self.assertTrue(self.contract_outcome(
+                        f'logger-{failure.lower()}', output)['passed'])
 
 
 if __name__ == '__main__':
