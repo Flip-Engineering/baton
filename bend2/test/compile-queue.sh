@@ -1230,10 +1230,8 @@ if [ -r /proc/meminfo ] && [ "${room:-0}" -ge 131072 ]; then
     || bad 'an entry with no record ran together with its peers'
 fi
 
-# A check and a full generation of one entry have separate records. A new command
-# that has no record of its own is bounded by the peak recorded for its entry in
-# the same mode, so a new wrapper of a check of a large entry is not bounded by the
-# generation of the entry.
+# A new cgen key reserves the successful high water of its entry. OOM #1068
+# showed a new source version outgrowing its group and check-mode estimates.
 if [ -r /proc/meminfo ] && [ "${room:-0}" -ge 131072 ]; then
   STATE_MODE=$(fresh_state mode)
   printf 'import Base\ndef main() -> IO(Unit): IO.die(Unit,0,"mode")\n' > "$T/src/bend2/src/mode.bend"
@@ -1268,8 +1266,8 @@ PY
   mode_run mode-two mode-check-b --check-only & mb=$!
   wait "$ma" || bad 'mode: first check failed'
   wait "$mb" || bad 'mode: second check failed'
-  assert_serialized && bad 'new checks of an entry were bounded by the generation of the entry' \
-    || pass 'a new check of an entry is bounded by the peak recorded for checks of the entry'
+  assert_serialized && pass 'new checks reserve the successful high water of their entry' \
+    || bad 'new checks used a smaller mode estimate than the entry high water'
   : > "$LOG"
   mode_run mode-three mode-full-a "" & mc=$!
   mode_run mode-four mode-full-b "" & md=$!

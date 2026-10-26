@@ -1010,7 +1010,11 @@ static const char *cq_mode(const char *attempt) {
    recorded peak of its group, otherwise of its kind, entry and command shape on
    any compiler, otherwise of its kind and entry in the same mode (check or full),
    otherwise of its kind and entry with any command, otherwise of its kind and
-   compiler, otherwise of its kind.
+   compiler, otherwise of its kind. A new cgen key also reserves the largest
+   successful peak of its entry. In OOM #1068 a new main check inherited a
+   35133848 KiB group peak and reached 65284740 KiB beside a full generation.
+   The entry already had a successful 137184188 KiB peak. Group, shape and mode
+   records omit source contents, so they cannot lower this entry estimate.
    History is false when none exists. */
 static void cq_expected(const char *state, const char *key, const char *group,
                         const char *shape, const char *entry, const char *mode, const char *compiler, const char *kind,
@@ -1019,6 +1023,7 @@ static void cq_expected(const char *state, const char *key, const char *group,
   long long peak = -1;
   *expected = 0; *history = 0;
   if (!cq_path(path, "%s/keys/%s/peak", state, key)) cq_peak_load(path, &peak);
+  int exact = peak >= 0;
   if (peak < 0 && *group && !cq_path(path, "%s/peaks/%s", state, group)) cq_peak_load(path, &peak);
   if (peak < 0 && *kind && *shape && !cq_path(path, "%s/peaks/sh.%s.%s", state, kind, shape))
     cq_peak_load(path, &peak);
@@ -1031,6 +1036,12 @@ static void cq_expected(const char *state, const char *key, const char *group,
   if (peak < 0 && *kind && *compiler && !cq_path(path, "%s/peaks/kc.%s.%s", state, kind, compiler))
     cq_peak_load(path, &peak);
   if (peak < 0 && *kind && !cq_path(path, "%s/peaks/k.%s", state, kind)) cq_peak_load(path, &peak);
+  if (!exact && !strcmp(kind, "cgen") && *entry_key
+      && !cq_path(path, "%s/peaks/en.%s.%s", state, kind, entry_key)) {
+    long long entry_peak = -1;
+    cq_peak_load(path, &entry_peak);
+    if (entry_peak > peak) peak = entry_peak;
+  }
   if (peak >= 0) { *expected = peak; *history = 1; }
 }
 
