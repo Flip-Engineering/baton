@@ -819,104 +819,240 @@ export function term_higher(tm: LTerm, env: Env = null): HTerm {
   }
 }
 
-type TermLowerMemo = WeakMap<HTerm, Map<number, LTerm>>;
-
-function term_lower_save(tm: HTerm, d: number, out: LTerm,
-  memo: TermLowerMemo | null): LTerm {
-  if (memo !== null) {
-    let depths = memo.get(tm);
-    if (depths === undefined) {
-      depths = new Map();
-      memo.set(tm, depths);
-    }
-    depths.set(d, out);
-  }
-  return out;
-}
-
-function term_lower_with(term: HTerm, d: number, memo: TermLowerMemo | null): LTerm {
+export function term_lower(term: HTerm, d: number = 0): LTerm {
   const tm = term_force(term);
-  const depths = memo?.get(tm);
-  const cached = depths?.get(d);
-  if (cached !== undefined) {
-    return cached;
-  }
   switch (tm.$) {
     case "Var": {
-      return term_lower_save(tm, d, Var(tm.k, tm.i, tm.s), memo);
+      return Var(tm.k, tm.i, tm.s);
     }
     case "Ref": {
-      return term_lower_save(tm, d, Ref(tm.k, tm.s, tm.b), memo);
+      return Ref(tm.k, tm.s, tm.b);
     }
     case "Sub": {
-      return term_lower_save(tm, d, Sub(tm.i, tm.v.$ === "PVar" || tm.v.$ === "PCtr" ? tm.v : term_lower_with(tm.v, d, memo), term_lower_with(tm.f, d, memo), tm.s), memo);
+      return Sub(tm.i, tm.v.$ === "PVar" || tm.v.$ === "PCtr" ? tm.v : term_lower(tm.v, d), term_lower(tm.f, d), tm.s);
     }
     case "Let": {
       const xs = tm.k.map((k, j): HTerm => Var(k, d + j));
-      const vs = tm.v.map((v) => term_lower_with(v, d, memo));
-      return term_lower_save(tm, d, Let(tm.k, xs.map((_, j) => d + j), vs, term_lower_with(tm.f(xs), d + tm.k.length, memo), tm.s, tm.q), memo);
+      const vs = tm.v.map((v) => term_lower(v, d));
+      return Let(tm.k, xs.map((_, j) => d + j), vs, term_lower(tm.f(xs), d + tm.k.length), tm.s, tm.q);
     }
     case "Typ": {
-      return term_lower_save(tm, d, Typ(term_lower_with(tm.g, d, memo), tm.s), memo);
+      return Typ(term_lower(tm.g, d), tm.s);
     }
     case "Qnt":
     case "Qua": {
-      return term_lower_save(tm, d, tm, memo);
+      return tm;
     }
     case "Min": {
-      return term_lower_save(tm, d, Min(term_lower_with(tm.a, d, memo), term_lower_with(tm.b, d, memo), tm.s), memo);
+      return Min(term_lower(tm.a, d), term_lower(tm.b, d), tm.s);
     }
     case "All": {
       const x: HTerm = Var(tm.k, d);
-      return term_lower_save(tm, d, All(tm.q, tm.k, d, term_lower_with(tm.A, d, memo), term_lower_with(tm.B(x), d + 1, memo), tm.s), memo);
+      return All(tm.q, tm.k, d, term_lower(tm.A, d), term_lower(tm.B(x), d + 1), tm.s);
     }
     case "Lam": {
       const x: HTerm = Var(tm.k, d);
-      return term_lower_save(tm, d, Lam(tm.k, d, term_lower_with(tm.f(x), d + 1, memo), tm.s, tm.q), memo);
+      return Lam(tm.k, d, term_lower(tm.f(x), d + 1), tm.s, tm.q);
     }
     case "App": {
-      return term_lower_save(tm, d, App(term_lower_with(tm.f, d, memo), term_lower_with(tm.x, d, memo), tm.s), memo);
+      return App(term_lower(tm.f, d), term_lower(tm.x, d), tm.s);
     }
     case "ADT": {
-      return term_lower_save(tm, d, ADT(tm.k, tm.x.map((x) => term_lower_with(x, d, memo)), tm.s, tm.r), memo);
+      return ADT(tm.k, tm.x.map((x) => term_lower(x, d)), tm.s, tm.r);
     }
     case "Ctr": {
-      return term_lower_save(tm, d, Ctr(tm.k, tm.x.map((x) => term_lower_with(x, d, memo)), tm.s), memo);
+      return Ctr(tm.k, tm.x.map((x) => term_lower(x, d)), tm.s);
     }
     case "Lit": {
-      return term_lower_save(tm, d, tm, memo);
+      return tm;
     }
     case "Mat": {
-      return term_lower_save(tm, d, Mat(tm.k, term_lower_with(tm.h, d, memo), term_lower_with(tm.m, d, memo), tm.s), memo);
+      return Mat(tm.k, term_lower(tm.h, d), term_lower(tm.m, d), tm.s);
     }
     case "Efq": {
-      return term_lower_save(tm, d, Efq(tm.s), memo);
+      return Efq(tm.s);
     }
     case "Eql": {
-      return term_lower_save(tm, d, Eql(term_lower_with(tm.a, d, memo), term_lower_with(tm.b, d, memo), term_lower_with(tm.T, d, memo), tm.s), memo);
+      return Eql(term_lower(tm.a, d), term_lower(tm.b, d), term_lower(tm.T, d), tm.s);
     }
     case "Rfl": {
-      return term_lower_save(tm, d, Rfl(tm.s), memo);
+      return Rfl(tm.s);
     }
     case "Rwt": {
-      return term_lower_save(tm, d, Rwt(term_lower_with(tm.e, d, memo), term_lower_with(tm.p, d, memo), term_lower_with(tm.f, d, memo), tm.s), memo);
+      return Rwt(term_lower(tm.e, d), term_lower(tm.p, d), term_lower(tm.f, d), tm.s);
     }
     case "Hol": {
-      return term_lower_save(tm, d, Hol(tm.k, tm.s), memo);
+      return Hol(tm.k, tm.s);
     }
     case "Ann": {
-      return term_lower_save(tm, d, Ann(term_lower_with(tm.x, d, memo), term_lower_with(tm.T, d, memo), tm.s), memo);
+      return Ann(term_lower(tm.x, d), term_lower(tm.T, d), tm.s);
     }
   }
 }
 
-export function term_lower(term: HTerm, d: number = 0): LTerm {
-  return term_lower_with(term, d, null);
+type SharedLowerFrame = {
+  tm: HTerm;
+  d: number;
+  stage: number;
+  children: LTerm[];
+  xs?: HTerm[];
+  x?: HTerm;
+};
+
+function shared_lower_frame(term: HTerm, d: number): SharedLowerFrame {
+  const tm = term_force(term);
+  return {
+    tm, d, stage: 0, children: [],
+    xs: tm.$ === "Let" ? tm.k.map((k, j): HTerm => Var(k, d + j)) : undefined,
+    x: tm.$ === "All" || tm.$ === "Lam" ? Var(tm.k, d) : undefined,
+  };
+}
+
+function shared_lower_next(frame: SharedLowerFrame): [HTerm, number] | null {
+  const { tm, d } = frame;
+  switch (tm.$) {
+    case "Sub": {
+      if (frame.stage === 0) {
+        frame.stage = 1;
+        if (tm.v.$ !== "PVar" && tm.v.$ !== "PCtr") {
+          return [tm.v, d];
+        }
+      }
+      if (frame.stage === 1) {
+        frame.stage = 2;
+        return [tm.f, d];
+      }
+      return null;
+    }
+    case "Let": {
+      if (frame.stage < tm.v.length) {
+        return [tm.v[frame.stage++], d];
+      }
+      if (frame.stage === tm.v.length) {
+        frame.stage += 1;
+        return [tm.f(frame.xs as HTerm[]), d + tm.k.length];
+      }
+      return null;
+    }
+    case "Typ":
+      return frame.stage++ === 0 ? [tm.g, d] : null;
+    case "All": {
+      if (frame.stage === 0) {
+        frame.stage = 1;
+        return [tm.A, d];
+      }
+      if (frame.stage === 1) {
+        frame.stage = 2;
+        return [tm.B(frame.x as HTerm), d + 1];
+      }
+      return null;
+    }
+    case "Lam":
+      return frame.stage++ === 0 ? [tm.f(frame.x as HTerm), d + 1] : null;
+    case "App":
+      if (frame.stage === 0) { frame.stage = 1; return [tm.f, d]; }
+      if (frame.stage === 1) { frame.stage = 2; return [tm.x, d]; }
+      return null;
+    case "ADT": case "Ctr":
+      return frame.stage < tm.x.length ? [tm.x[frame.stage++], d] : null;
+    case "Min":
+      if (frame.stage === 0) { frame.stage = 1; return [tm.a, d]; }
+      if (frame.stage === 1) { frame.stage = 2; return [tm.b, d]; }
+      return null;
+    case "Mat":
+      if (frame.stage === 0) { frame.stage = 1; return [tm.h, d]; }
+      if (frame.stage === 1) { frame.stage = 2; return [tm.m, d]; }
+      return null;
+    case "Eql":
+      if (frame.stage === 0) { frame.stage = 1; return [tm.a, d]; }
+      if (frame.stage === 1) { frame.stage = 2; return [tm.b, d]; }
+      if (frame.stage === 2) { frame.stage = 3; return [tm.T, d]; }
+      return null;
+    case "Rwt":
+      if (frame.stage === 0) { frame.stage = 1; return [tm.e, d]; }
+      if (frame.stage === 1) { frame.stage = 2; return [tm.p, d]; }
+      if (frame.stage === 2) { frame.stage = 3; return [tm.f, d]; }
+      return null;
+    case "Ann":
+      if (frame.stage === 0) { frame.stage = 1; return [tm.x, d]; }
+      if (frame.stage === 1) { frame.stage = 2; return [tm.T, d]; }
+      return null;
+    case "Var": case "Ref": case "Qnt": case "Qua": case "Lit":
+    case "Efq": case "Rfl": case "Hol":
+      return null;
+  }
+}
+
+function shared_lower_build(frame: SharedLowerFrame): LTerm {
+  const { tm, d, children } = frame;
+  switch (tm.$) {
+    case "Var": return Var(tm.k, tm.i, tm.s);
+    case "Ref": return Ref(tm.k, tm.s, tm.b);
+    case "Sub": {
+      const pattern = tm.v.$ === "PVar" || tm.v.$ === "PCtr";
+      return Sub(tm.i, pattern ? tm.v : children[0], children[pattern ? 0 : 1], tm.s);
+    }
+    case "Let":
+      return Let(tm.k, (frame.xs as HTerm[]).map((_, j) => d + j),
+        children.slice(0, tm.v.length), children[tm.v.length], tm.s, tm.q);
+    case "Typ": return Typ(children[0], tm.s);
+    case "Qnt": case "Qua": return tm;
+    case "Min": return Min(children[0], children[1], tm.s);
+    case "All": return All(tm.q, tm.k, d, children[0], children[1], tm.s);
+    case "Lam": return Lam(tm.k, d, children[0], tm.s, tm.q);
+    case "App": return App(children[0], children[1], tm.s);
+    case "ADT": return ADT(tm.k, children, tm.s, tm.r);
+    case "Ctr": return Ctr(tm.k, children, tm.s);
+    case "Lit": return tm;
+    case "Mat": return Mat(tm.k, children[0], children[1], tm.s);
+    case "Efq": return Efq(tm.s);
+    case "Eql": return Eql(children[0], children[1], children[2], tm.s);
+    case "Rfl": return Rfl(tm.s);
+    case "Rwt": return Rwt(children[0], children[1], children[2], tm.s);
+    case "Hol": return Hol(tm.k, tm.s);
+    case "Ann": return Ann(children[0], children[1], tm.s);
+  }
 }
 
 // Preserve shared nodes for callers that encode the lowered structure by identity.
 export function term_lower_shared(term: HTerm, d: number = 0): LTerm {
-  return term_lower_with(term, d, new WeakMap());
+  const memo: TermLowerMemo = new WeakMap();
+  const stack: SharedLowerFrame[] = [shared_lower_frame(term, d)];
+  const active = new WeakSet<HTerm>([stack[0].tm]);
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    const child = shared_lower_next(frame);
+    if (child !== null) {
+      const tm = term_force(child[0]);
+      const lowered = memo.get(tm)?.get(child[1]);
+      if (lowered !== undefined) {
+        frame.children.push(lowered);
+      } else {
+        if (active.has(tm)) {
+          throw new RangeError("Maximum call stack size exceeded");
+        }
+        const next = shared_lower_frame(tm, child[1]);
+        active.add(next.tm);
+        stack.push(next);
+      }
+      continue;
+    }
+    const lowered = shared_lower_build(frame);
+    let depths = memo.get(frame.tm);
+    if (depths === undefined) {
+      depths = new Map();
+      memo.set(frame.tm, depths);
+    }
+    depths.set(frame.d, lowered);
+    active.delete(frame.tm);
+    stack.pop();
+    if (stack.length > 0) {
+      stack[stack.length - 1].children.push(lowered);
+    } else {
+      return lowered;
+    }
+  }
+  throw new Error("term_lower_shared completed without a root term");
 }
 
 export function term_descend(q: Quant, arg: HTerm, col: HTerm): Cmp {

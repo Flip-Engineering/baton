@@ -1247,50 +1247,7 @@ const LAY_KEY_OMIT = Symbol();
 function lay_key(term: HTerm): number {
   const lowered = Bend.term_lower_shared(term);
   const seen = new WeakMap<object, number>();
-  const visiting = new WeakSet<object>();
-  let encode: (value: unknown, inArray: boolean) => unknown;
-  const intern = (value: object): number => {
-    const got = seen.get(value);
-    if (got !== undefined) {
-      return got;
-    }
-    if (visiting.has(value)) {
-      throw new TypeError("Converting circular structure to JSON");
-    }
-    visiting.add(value);
-    let descriptor: unknown[];
-    if (Array.isArray(value)) {
-      descriptor = ["array", Array.from({ length: value.length }, (_, i) => {
-        const item = encode(value[i], true);
-        return item === LAY_KEY_OMIT ? ["null"] : item;
-      })];
-    } else {
-      const fields: unknown[][] = [];
-      for (const key of Object.keys(value)) {
-        if (key === "s") {
-          continue;
-        }
-        const item = encode((value as Record<string, unknown>)[key], false);
-        if (item !== LAY_KEY_OMIT) {
-          fields.push([key, item]);
-        }
-      }
-      descriptor = ["object", fields];
-    }
-    const signature = JSON.stringify(descriptor);
-    if (signature === undefined) {
-      throw new TypeError("Unable to encode a layout key");
-    }
-    let id = LAY_KEY_NODES.get(signature);
-    if (id === undefined) {
-      id = LAY_KEY_NEXT++;
-      LAY_KEY_NODES.set(signature, id);
-    }
-    visiting.delete(value);
-    seen.set(value, id);
-    return id;
-  };
-  encode = (value: unknown, inArray: boolean): unknown => {
+  const encode = (value: unknown, inArray: boolean): unknown => {
     if (value === null) {
       return ["null"];
     }
@@ -1309,9 +1266,87 @@ function lay_key(term: HTerm): number {
     if (typeof value === "bigint") {
       throw new TypeError("Do not know how to serialize a BigInt");
     }
-    return ["ref", intern(value)];
+    const id = seen.get(value);
+    if (id === undefined) {
+      throw new Error("Layout key child was not interned");
+    }
+    return ["ref", id];
   };
-  return intern(lowered);
+  const children = (value: object): object[] => {
+    const out: object[] = [];
+    const add = (child: unknown): void => {
+      if (typeof child === "object" && child !== null) {
+        out.push(child);
+      }
+    };
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        add(value[i]);
+      }
+    } else {
+      for (const key of Object.keys(value)) {
+        if (key !== "s") {
+          add((value as Record<string, unknown>)[key]);
+        }
+      }
+    }
+    return out;
+  };
+  const descriptor = (value: object): unknown[] => {
+    if (Array.isArray(value)) {
+      return ["array", Array.from({ length: value.length }, (_, i) => {
+        const item = encode(value[i], true);
+        return item === LAY_KEY_OMIT ? ["null"] : item;
+      })];
+    }
+    const fields: unknown[][] = [];
+    for (const key of Object.keys(value)) {
+      if (key === "s") {
+        continue;
+      }
+      const item = encode((value as Record<string, unknown>)[key], false);
+      if (item !== LAY_KEY_OMIT) {
+        fields.push([key, item]);
+      }
+    }
+    return ["object", fields];
+  };
+  type Frame = { value: object; children: object[]; next: number };
+  const active = new WeakSet<object>();
+  const stack: Frame[] = [{ value: lowered, children: children(lowered), next: 0 }];
+  active.add(lowered);
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.next < frame.children.length) {
+      const child = frame.children[frame.next++];
+      if (seen.has(child)) {
+        continue;
+      }
+      if (active.has(child)) {
+        throw new TypeError("Converting circular structure to JSON");
+      }
+      active.add(child);
+      stack.push({ value: child, children: children(child), next: 0 });
+      continue;
+    }
+    const signature = JSON.stringify(descriptor(frame.value));
+    if (signature === undefined) {
+      throw new TypeError("Unable to encode a layout key");
+    }
+    let id = LAY_KEY_NODES.get(signature);
+    if (id === undefined) {
+      id = LAY_KEY_NEXT++;
+      LAY_KEY_NODES.set(signature, id);
+    }
+    seen.set(frame.value, id);
+    active.delete(frame.value);
+    stack.pop();
+  }
+  const id = seen.get(lowered);
+  if (id === undefined) {
+    throw new Error("Layout key root was not interned");
+  }
+  return id;
 }
 
 // An Array's cell is its element datatype's open layout (the type its

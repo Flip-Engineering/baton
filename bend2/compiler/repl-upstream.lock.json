@@ -9,13 +9,13 @@
     },
     {
       "path": "bend.ts",
-      "bytes": 137593,
-      "sha256": "947bb618e3ac2db416161c98ae982549bdabcb2665a7eaac6a5f8814f3913e1c"
+      "bytes": 141584,
+      "sha256": "fd01a7938ebddd8bf889e4a5fc31364dc82adb03a3360296b93137f7267172a4"
     },
     {
       "path": "comp.ts",
-      "bytes": 232900,
-      "sha256": "bf6c89cacb3d6bee2d3a1246d3579c9ed20f51b6134721ca3cb507c4c3fc4e5c"
+      "bytes": 233951,
+      "sha256": "884e029fb521fb6b43eb428a23df7c28438c0eb50da7062d746c46dce4524913"
     },
     {
       "path": "effs/args.c",
