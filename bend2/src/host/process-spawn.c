@@ -2247,7 +2247,13 @@ static int br_ipc_prepare(const char *path) {
     *at=0;
     /* Intermediate components belong to the system, so an existing one is
        accepted as it is; only the directory this call creates is validated. */
-    if(mkdir(copy,0700) && errno!=EEXIST) {int error=errno;free(copy);return error;}
+    struct stat parent_info;
+    if(stat(copy,&parent_info)) {
+      if(errno!=ENOENT) {int error=errno;free(copy);return error;}
+      if(mkdir(copy,0700) && errno!=EEXIST) {int error=errno;free(copy);return error;}
+      if(stat(copy,&parent_info)) {int error=errno;free(copy);return error;}
+    }
+    if(!S_ISDIR(parent_info.st_mode)) {free(copy);return ENOTDIR;}
     *at='/';
   }
   int error=mkdir(copy,0700)&&errno!=EEXIST?errno:0;
