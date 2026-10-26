@@ -279,7 +279,7 @@ def configure_owned(+db: String, session: String, expected: String, lock: Maybe<
       released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(handle)
       configure_released(saved,released)
 
-def configure(+db: String, +id: String, +harness: String, +model: String, effort: String, cmd: String, log: String, +expected_harness: String, +expected_model: String, +expected_effort: String) -> IO(String):
+def configure(+db: String, +id: String, +harness: String, +model: String, +effort: String, cmd: String, log: String, +expected_harness: String, +expected_model: String, +expected_effort: String) -> IO(String):
   do IO<String>:
     found : String <- IO.try(String,Store.apply(db,C.Session{id}))
     accepted : String <- registered(found)
