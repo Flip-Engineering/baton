@@ -29,6 +29,9 @@ def function(text, name):
     for line in text.splitlines(keepends=True):
         if line.startswith('static ') and name + '(' in line and not line.rstrip().endswith(';'):
             body = text.index('{', start)
+            if ';' in text[start:body]:
+                start += len(line)
+                continue
             depth = 0
             for token in re.finditer(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|/\*.*?\*/|//[^\n]*|[{}]',
                                      text[body:], re.DOTALL):
