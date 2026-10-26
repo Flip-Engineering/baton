@@ -18,6 +18,9 @@ def SessionLock.recover_observer(database: String, session: String, directory: S
 def SessionLock.executable() -> IO(Result<&1,&1,U32 & String,String>):
   import "./process-spawn.c"
 
+def SessionLock.dispatch_runtime() -> IO(Result<&1,&1,U32 & String,String>):
+  import "./process-spawn.c"
+
 def SessionLock.canonical(database: String) -> IO(Result<&1,&1,U32 & String,String>):
   import "./process-spawn.c"
 

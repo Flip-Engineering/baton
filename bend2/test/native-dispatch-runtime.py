@@ -89,6 +89,13 @@ class DispatchRuntime(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.receipt_rows()[0], ['runtime', str(node)])
 
+    def test_invalid_explicit_runtime_has_actionable_error(self):
+        result = self.run_dispatch({'BATON2_NODE': 'missing-node'})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('BATON2_NODE must name an executable absolute path', result.stderr)
+        self.assertIn('unset it to use the installed runtime', result.stderr)
+        self.assertFalse(self.receipt.exists(), 'an invalid explicit runtime must not fall through')
+
     def test_sibling_node_takes_precedence_over_bundled_runtime(self):
         node = self.bin / 'node'
         node.write_text(RUNTIME)

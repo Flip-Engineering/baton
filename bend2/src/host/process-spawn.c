@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 extern char **environ;
+extern char *baton2_dispatch_runtime(int *error);
 
 typedef struct {
   pid_t pid;
@@ -5960,7 +5961,7 @@ static int br_monitor_checkpoint(BatonProcessCall *call,BatonRetained *retained)
   return error;
 }
 
-#if defined(CID_SESSIONLOCK_CANONICAL) || defined(CID_SESSIONLOCK_TRY_ACQUIRE) || defined(CID_SESSIONLOCK_WAIT_ACQUIRE) || defined(CID_SESSIONLOCK_RELEASE) || defined(CID_SESSIONLOCK_EXECUTABLE) || defined(CID_SESSIONLOCK_RECOVER_OBSERVER)
+#if defined(CID_SESSIONLOCK_CANONICAL) || defined(CID_SESSIONLOCK_TRY_ACQUIRE) || defined(CID_SESSIONLOCK_WAIT_ACQUIRE) || defined(CID_SESSIONLOCK_RELEASE) || defined(CID_SESSIONLOCK_EXECUTABLE) || defined(CID_SESSIONLOCK_DISPATCH_RUNTIME) || defined(CID_SESSIONLOCK_RECOVER_OBSERVER)
 static int br_adopt_orphan(BatonProcessCall *call,const char *directory,int lock) {
   int error=br_admission_verify(directory,call->database,-1);
   BrManifest manifest={0};
@@ -6250,6 +6251,16 @@ static void baton_session_lock_call(IoWork *w) {
     if(!call->path) call->error=errno;
     return;
   }
+  if(call->kind==7) {
+    int error=0;
+    call->path=baton2_dispatch_runtime(&error);
+    if(!call->path) {
+      call->error=error?error:(errno?errno:ENOMEM);
+      if(call->error==EINVAL)
+        call->detail="BATON2_NODE must name an executable absolute path; unset it to use the installed runtime.";
+    }
+    return;
+  }
   if(call->kind==2) {
 #ifdef __APPLE__
     uint32_t size=0;
@@ -6301,7 +6312,7 @@ static void baton_session_lock_call(IoWork *w) {
 static Term baton_session_lock_pack(Env e, IoWork *w) {
   BatonSessionLock *call=(BatonSessionLock *)w->data;
   Term value=call->kind==1 ? term_pak(CID_UNIT,0) : (Term)call->handle;
-  if((call->kind==2 || call->kind==4) && !call->error) value=io_str(e,call->path,strlen(call->path));
+  if((call->kind==2 || call->kind==4 || call->kind==7) && !call->error) value=io_str(e,call->path,strlen(call->path));
   if(call->kind==3) {
     if(call->error==EWOULDBLOCK || call->error==EAGAIN) {call->error=0;value=term_pak(CID_NONE,0);}
     else if(!call->error) value=io_box(e,CID_SOME,(Term)call->handle);
@@ -6388,6 +6399,10 @@ static void __attribute__((constructor)) baton_session_lock_use_recover_observer
 #ifdef CID_SESSIONLOCK_RELEASE
 static Term baton_session_lock_release(Env e,Term *f,IoWork *w) {return baton_session_lock_begin(e,f,w,1);}
 static void __attribute__((constructor)) baton_session_lock_use_release(void) {io_eff(CID_SESSIONLOCK_RELEASE,baton_session_lock_release,0);}
+#endif
+#ifdef CID_SESSIONLOCK_DISPATCH_RUNTIME
+static Term baton_session_lock_dispatch_runtime(Env e,Term *f,IoWork *w) {return baton_session_lock_begin(e,f,w,7);}
+static void __attribute__((constructor)) baton_session_lock_use_dispatch_runtime(void) {io_eff(CID_SESSIONLOCK_DISPATCH_RUNTIME,baton_session_lock_dispatch_runtime,0);}
 #endif
 #ifdef CID_SESSIONLOCK_EXECUTABLE
 static Term baton_session_lock_executable(Env e,Term *f,IoWork *w) {return baton_session_lock_begin(e,f,w,2);}

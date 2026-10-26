@@ -54,7 +54,9 @@ def wake_path(+executable: String) -> IO(Result<&1,&1,U32 & String,String>):
 def wake_start(path: Result<&1,&1,U32 & String,String>, thread: String, pointer: String, stderr: String) -> IO(Result<&1,&1,U32 & String,U32>):
   match path:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,U32>,Fail{error})
-    case Done{script}: P.ProcessChild.spawn(P.argv(["node",script,thread,pointer]),".",stderr)
+    case Done{script}: do IO<Result<&1,&1,U32 & String,U32>>:
+      runtime : String <- IO.try(String,Lock.SessionLock.dispatch_runtime())
+      P.ProcessChild.spawn(P.argv([runtime,script,thread,pointer]),".",stderr)
 
 def inbox_admission(executable: Result<&1,&1,U32 & String,String>, thread: String, pointer: String, stderr: String) -> IO(Result<&1,&1,U32 & String,U32>):
   match executable:
@@ -66,7 +68,9 @@ def inbox_admission(executable: Result<&1,&1,U32 & String,String>, thread: Strin
 def inbox_follow_source(executable: String, db: String, session: String, native: String, source: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match source:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
-    case Done{script}: Process.Process.run(Tx.enc_argv(["node",script,"--follow",executable,db,session,native]),".")
+    case Done{script}: do IO<Result<&1,&1,U32 & String,String>>:
+      runtime : String <- IO.try(String,Lock.SessionLock.dispatch_runtime())
+      Process.Process.run(Tx.enc_argv([runtime,script,"--follow",executable,db,session,native]),".")
 
 def inbox_follow(executable: Result<&1,&1,U32 & String,String>, db: String, session: String, native: String) -> IO(Result<&1,&1,U32 & String,String>):
   match executable:

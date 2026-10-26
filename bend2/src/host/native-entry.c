@@ -82,10 +82,15 @@ static int executable_at(const char *path) {
 /* The installed package can carry a Node executable beside the router or the
    bundled Bun runtime below libexec. BATON2_NODE selects an absolute runtime
    explicitly. The PATH lookup remains the final fallback. */
-static char *dispatch_runtime(void) {
+char *baton2_dispatch_runtime(int *error) {
+  if(error) *error=0;
   const char *configured=getenv("BATON2_NODE");
-  if(configured && configured[0]=='/' && executable_at(configured))
-    return strdup(configured);
+  if(configured) {
+    if(configured[0]=='/' && executable_at(configured)) return strdup(configured);
+    if(error) *error=EINVAL;
+    errno=EINVAL;
+    return NULL;
+  }
   char *executable=application_executable();
   char *directory=executable?strdup(executable):NULL;
   char *slash=directory?strrchr(directory,'/'):NULL;
@@ -148,8 +153,14 @@ static int dispatch_entry(int argc,char **argv) {
   }
   char **args=calloc((size_t)argc+9,sizeof(*args));
   if(!args) {free(helper);free(executable);perror("baton dispatch arguments");return 1;}
-  char *runtime=dispatch_runtime();
-  if(!runtime) {free(args);free(helper);free(executable);perror("baton dispatch runtime");return 1;}
+  int runtime_error=0;
+  char *runtime=baton2_dispatch_runtime(&runtime_error);
+  if(!runtime) {
+    if(runtime_error==EINVAL)
+      fputs("baton dispatch: BATON2_NODE must name an executable absolute path; unset it to use the installed runtime.\n",stderr);
+    else perror("baton dispatch runtime");
+    free(args);free(helper);free(executable);return 1;
+  }
   int count=0;
   args[count++]=runtime;args[count++]=helper;
   args[count++]="--baton2";args[count++]=executable;
