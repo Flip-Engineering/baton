@@ -3480,13 +3480,19 @@ function emit_arm_shared(fl: File, h: HTerm, av: Val[], dst: Dst): boolean {
   fl.segs.push(seg);
   const uses = new Map(fl.uses);
   let at = 0;
-  const argv = args.map((v) => {
+  const paramOf = (v: Val): Val => {
     const w = val_new(ts.slice(at, at + v.lay.ks.length), v.lay);
     at += v.lay.ks.length;
     return w;
-  });
+  };
+  const argv = av.map(paramOf);
+  // The captured values enter the spin as parameters bound in `uses`
+  // only. Passing them as pending args would make the body's own
+  // lambda/match binders eta-expand past the result type (an eta past
+  // its type), exactly what inline emission does not do.
+  const capWs = capVals.map(paramOf);
   captured.forEach(({ p, n, A }, i) => {
-    uses.set(p, { val: argv[av.length + i], n, A });
+    uses.set(p, { val: capWs[i], n, A });
   });
   Object.assign(fl, { seg, spares: [], tab: 2, uses });
   const d = val_new(lay.ks.map(() => name_local(fl, "v")), lay);
