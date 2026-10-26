@@ -335,23 +335,25 @@ def CompileQueueResult.write(+path: String, +status: String, +code: String, +kin
     row_result : CompileQueueRow <- IO.try(CompileQueueRow, CompileQueueResult.work_rows(work, String.lines(names), CompileQueueRow{"", "1"}))
     CompileQueueResult.write_rows(path, status, code, kind, key, started, finished, attempt, work, stdout_row, stderr_row, row_result, detail)
 
-def CompileQueueResult.retain_rows(+work: String, +destination: String, +names: List<&2,String>) -> IO(Result<&1,&1,U32 & String,Unit>):
+# A successful attempt transfers artifact custody within its queue filesystem.
+# The old paths resolve to completed custody for native object and header reuse.
+def CompileQueueResult.transfer_rows(+work: String, +staging: String, +completed: String, +names: List<&2,String>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match names:
     case Nil{}:
       IO.pure(Result<&1,&1,U32 & String,Unit>, Done{Unit{}})
-    case name <> rest:
+    case +name <> rest:
       Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), String.is_empty(name),
-        CompileQueueResult.retain_rows(work, destination, rest),
+        CompileQueueResult.transfer_rows(work, staging, completed, rest),
         do IO<Result<&1,&1,U32 & String,Unit>>:
-          +target : String <- IO.pure(String, destination ++ "/" ++ name)
-          +staging : String <- IO.pure(String, target ++ ".queue-tmp")
+          +source : String <- IO.pure(String, work ++ "/" ++ name)
+          +target : String <- IO.pure(String, staging ++ "/" ++ name)
           made : Unit <- IO.try(Unit, L.CompileQueueLifecycle.mkdir_p(CompileQueueResult.dirname(target)))
-          removed : Unit <- IO.try(Unit, Artifact.CompileQueueArtifact.remove(staging))
-          installed : Unit <- IO.try(Unit, Artifact.CompileQueueArtifact.install(work ++ "/" ++ name, target, staging))
-          CompileQueueResult.retain_rows(work, destination, rest))
+          transferred : Unit <- IO.try(Unit, F.Files.rename(source, target))
+          linked : Unit <- IO.try(Unit, F.Files.symlink(completed ++ "/" ++ name, source))
+          CompileQueueResult.transfer_rows(work, staging, completed, rest))
 
-def CompileQueueResult.retain_artifacts(+work: String, +destination: String, +names: String) -> IO(Result<&1,&1,U32 & String,Unit>):
-  CompileQueueResult.retain_rows(work, destination, String.lines(names))
+def CompileQueueResult.transfer_artifacts(+work: String, +staging: String, +completed: String, +names: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  CompileQueueResult.transfer_rows(work, staging, completed, String.lines(names))
 
 def CompileQueueResult.retain_external(+path: String, +destination: String, +name: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:

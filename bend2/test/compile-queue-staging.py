@@ -93,7 +93,10 @@ if '--fail' in sys.argv:sys.exit(3)
         self.assertTrue(any(p.is_file() and p.read_bytes() == self.input.read_bytes()
                             for p in inputs), 'staged source input')
         self.assertTrue(self.receipt.is_file(), 'actual requester receipt')
-        self.assertFalse((attempt / 'work/native').exists(), 'completed directory staging remains')
+        staging = attempt / 'work/native'
+        self.assertTrue(staging.is_symlink(), 'completed directory staging remains')
+        self.assertEqual(staging.resolve(), (retained / 'artifacts/native').resolve())
+        self.assert_artifact(staging)
         evidence = {p: p.read_bytes() for p in (attempt / 'result', retained / 'result',
                                                retained / 'stdout', retained / 'stderr')}
         shutil.rmtree(self.output)

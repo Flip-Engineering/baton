@@ -756,12 +756,12 @@ def finish_success(+attempt: String, +keydir: String, +kind: String, +key: Strin
     +work : String <- IO.pure(String, attempt ++ "/work")
     +cache : String <- IO.pure(String, keydir ++ "/completed.tmp." ++ U32.show(pid))
     made : Unit <- IO.try(Unit, L.CompileQueueLifecycle.mkdir_p(cache ++ "/artifacts"))
-    retained : Unit <- IO.try(Unit, Result.CompileQueueResult.retain_artifacts(work, cache ++ "/artifacts", artifact_paths_text(names)))
     finished : String <- IO.try(String, L.CompileQueueLifecycle.now_ns())
     wrote : Unit <- IO.try(Unit, Result.CompileQueueResult.write(cache ++ "/result", "completed", "0", kind, key, started,
       finished, attempt, work, attempt ++ "/stdout", attempt ++ "/stderr", "", artifact_paths_text(names)))
     copied_out : Unit <- IO.try(Unit, L.CompileQueueLifecycle.copy_file(attempt ++ "/stdout", cache ++ "/stdout"))
     copied_err : Unit <- IO.try(Unit, L.CompileQueueLifecycle.copy_file(attempt ++ "/stderr", cache ++ "/stderr"))
+    transferred : Unit <- IO.try(Unit, Result.CompileQueueResult.transfer_artifacts(work, cache ++ "/artifacts", keydir ++ "/completed/artifacts", artifact_paths_text(names)))
     renamed : Unit <- IO.try(Unit, F.Files.rename(cache, keydir ++ "/completed"))
     copied_result : Unit <- IO.try(Unit, L.CompileQueueLifecycle.copy_file(keydir ++ "/completed/result", attempt ++ "/result"))
     removed : Unit <- IO.try(Unit, L.CompileQueueLifecycle.remove(keydir ++ "/active"))
