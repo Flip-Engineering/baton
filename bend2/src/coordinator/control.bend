@@ -263,7 +263,7 @@ def configure_prepared(saved: Result<&1,&1,U32 & String,String>, write: Bool -> 
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
     case Done{reconcile}: write(True{},reconcile)
 
-def configure_write(+db: String, +id: String, harness: String, model: String, effort: String, endpoint: String, expected_harness: String, expected_model: String, expected_effort: String, available: Bool, reconcile: String) -> IO(Result<&1,&1,U32 & String,String>):
+def configure_write(+db: String, +id: String, +harness: String, +model: String, +effort: String, +endpoint: String, +expected_harness: String, +expected_model: String, +expected_effort: String, available: Bool, reconcile: String) -> IO(Result<&1,&1,U32 & String,String>):
   DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ reconcile
     ++ C.configure_update_sql(id,harness,model,effort,endpoint,expected_harness,expected_model,expected_effort,
       Bool.pick(String,available,C.configure_admitted(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),"0")) ++ "COMMIT;")
