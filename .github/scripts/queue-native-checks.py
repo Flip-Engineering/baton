@@ -311,11 +311,16 @@ def compiler(mode, argv, key_only=False):
         fcntl.flock(lock, fcntl.LOCK_EX)
         directory = evidence / uuid.uuid4().hex
         directory.mkdir()
-        output_flag = '--binary' if '--binary' in argv else '-o'
-        output = Path(argv[argv.index(output_flag) + 1]).absolute() if output_flag in argv else directory / 'checked.c'
-        if output_flag in argv:
-            argv[argv.index(output_flag) + 1] = str(output)
-        if mode == 'cc':
+        if mode == 'check':
+            entry = next(str(Path(a).resolve()) for a in argv if a.endswith('.bend') and Path(a).is_file())
+            options = ['--kind', 'check', '--source-root', str(Path.cwd()),
+                       '--entry', os.path.relpath(entry), '--compiler', argv[0]]
+            command = [sys.executable, SCRIPT, 'execute-check', *argv]
+        elif mode == 'cc':
+            output_flag = '--binary' if '--binary' in argv else '-o'
+            output = Path(argv[argv.index(output_flag) + 1]).absolute() if output_flag in argv else directory / 'checked.c'
+            if output_flag in argv:
+                argv[argv.index(output_flag) + 1] = str(output)
             actual = argv[argv.index('--cc') + 1] if '--cc' in argv else argv[0]
             actual = str(Path(shutil.which(actual) or actual).resolve())
             version = subprocess.check_output([actual, '--version'], text=True)
@@ -326,18 +331,24 @@ def compiler(mode, argv, key_only=False):
                 if value != str(output) and not value.startswith('-') and Path(value).is_file():
                     options.extend(['--aux', str(Path(value).resolve())])
             command = [sys.executable if argv[0] == 'python3' else argv[0], *argv[1:]]
-        else:
+        elif mode == 'bend':
+            output_flag = '--binary' if '--binary' in argv else '-o'
+            output = Path(argv[argv.index(output_flag) + 1]).absolute() if output_flag in argv else directory / 'checked.c'
+            if output_flag in argv:
+                argv[argv.index(output_flag) + 1] = str(output)
             entry = next(str(Path(a).resolve()) for a in argv if a.endswith('.bend') and Path(a).is_file())
             options = ['--kind', 'cgen', '--source-root', str(Path.cwd()), '--entry', os.path.relpath(entry),
                        '--compiler', argv[0], '--artifact', 'output.c=' + str(output)]
             command = [sys.executable, SCRIPT, 'execute-cgen', str(output), *argv]
+        else:
+            raise ValueError('compiler mode must be bend, check, or cc')
         options.extend(['--option', 'adapter-sha256=' + hashlib.sha256(Path(SCRIPT).read_bytes()).hexdigest()])
         return submit(config, directory, options, command, key_only)
 
 
 def config_tool(mode):
     config = json.loads(Path(os.environ['BATON2_NATIVE_QUEUE']).read_text())
-    return config['bend' if mode == 'bend' else 'cc']
+    return config['cc' if mode == 'cc' else 'bend']
 
 
 def main():
@@ -361,6 +372,16 @@ def main():
         if not code and '-o' not in command:
             Path(output).write_text('/* Compiler check completed successfully. */\n')
         return code
+    if mode == 'execute-check':
+        command = argv
+        code = subprocess.run(command).returncode
+        if code < 0:
+            signum = -code
+            if signum not in (signal.SIGKILL, signal.SIGSTOP):
+                signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+            return 128 + signum
+        return code
     if mode == 'stage':
         return compiler(argv[0], argv[1:])
     if mode == 'key-stage':
@@ -372,7 +393,7 @@ def main():
             request = json.loads(path.read_text())
             codes.append(cancel(config, request, path.parent))
         return int(any(codes))
-    raise SystemExit('usage: queue-native-checks.py compiler|key bend|cc ARGS | stage|key-stage bend|cc COMMAND | cancel RUN')
+    raise SystemExit('usage: queue-native-checks.py compiler|key bend|check|cc ARGS | stage|key-stage bend|check|cc COMMAND | cancel RUN')
 
 
 if __name__ == '__main__':

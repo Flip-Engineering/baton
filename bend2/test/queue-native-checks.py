@@ -16,6 +16,116 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 ADAPTER = Path(os.environ.get(
     'BATON2_NATIVE_QUEUE_ADAPTER', ROOT / '.github/scripts/queue-native-checks.py'))
+CHECK_LAUNCHER = ROOT / 'bend2/scripts/check-native-compiler.sh'
+
+
+class NativeCheckAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='native-check-admission-')
+        self.addCleanup(temporary.cleanup)
+        self.temp = Path(temporary.name)
+
+    def test_check_launcher_preserves_compiler_args_environment_and_failure(self):
+        observation = self.temp / 'driver.json'
+        fake_driver = self.temp / 'fake-driver.py'
+        fake_driver.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, pathlib, sys\n'
+            'pathlib.Path(os.environ["FIXTURE_OBSERVATION"]).write_text(json.dumps({'
+            '"argv": sys.argv[1:], "no_telemetry": os.environ.get("BEND_NO_TELEMETRY"), '
+            '"stack": os.environ.get("BUN_JSC_maxPerThreadStackUsage")}))\n'
+            'raise SystemExit(37)\n')
+        fake_driver.chmod(0o755)
+        compiler = self.temp / 'bend'
+        compiler_marker = self.temp / 'compiler-ran'
+        compiler.write_text('#!/bin/sh\ntouch "$COMPILER_MARKER"\nexit 0\n')
+        compiler.chmod(0o755)
+        environment = dict(os.environ, BATON2_NATIVE_QUEUE_DRIVER=str(fake_driver),
+                           FIXTURE_OBSERVATION=str(observation),
+                           COMPILER_MARKER=str(compiler_marker),
+                           BEND_NO_TELEMETRY='1', BUN_JSC_maxPerThreadStackUsage='67108864')
+        result = subprocess.run(
+            ['sh', str(CHECK_LAUNCHER), str(compiler), 'bend2/src/coordinator/laws.bend', '--check-only'],
+            env=environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(json.loads(observation.read_text()), {
+            'argv': ['stage', 'check', str(compiler), 'bend2/src/coordinator/laws.bend', '--check-only'],
+            'no_telemetry': '1', 'stack': '67108864'})
+        self.assertFalse(compiler_marker.exists())
+
+    def test_check_phase_submits_exact_command_without_artifact(self):
+        adapter_spec = importlib.util.spec_from_file_location('queue_native_checks_adapter', ADAPTER)
+        adapter = importlib.util.module_from_spec(adapter_spec)
+        adapter_spec.loader.exec_module(adapter)
+        run = self.temp / 'run'
+        (run / 'evidence').mkdir(parents=True)
+        compiler = self.temp / 'toolchain/bin/bend'
+        compiler.parent.mkdir(parents=True)
+        compiler.write_text('#!/bin/sh\nexit 0\n')
+        compiler.chmod(0o755)
+        entry = self.temp / 'source/laws.bend'
+        entry.parent.mkdir()
+        entry.write_text('def fixture: Unit: Unit{}\n')
+        config_path = run / 'queue-config.json'
+        config_path.write_text(json.dumps({
+            'run': str(run), 'bend': str(compiler), 'cc': str(compiler),
+            'client': 'fixture-client', 'state': str(self.temp / 'state')}))
+        old_cwd = Path.cwd()
+        old_queue = os.environ.get('BATON2_NATIVE_QUEUE')
+        os.environ['BATON2_NATIVE_QUEUE'] = str(config_path)
+        try:
+            os.chdir(entry.parent)
+            captured = {}
+
+            def key(argv, text):
+                captured['key_argv'] = argv
+                return 'fixture-key'
+
+            class QueueRun:
+                def __init__(self, argv, stdout, stderr):
+                    captured['run_argv'] = argv
+
+                def wait(self):
+                    return 23
+
+            with mock.patch.object(adapter.subprocess, 'check_output', side_effect=key), \
+                    mock.patch.object(adapter.subprocess, 'Popen', side_effect=QueueRun), \
+                    mock.patch.object(adapter.sys, 'stderr', io.StringIO()):
+                code = adapter.compiler('check', [str(compiler), 'laws.bend', '--check-only'])
+        finally:
+            os.chdir(old_cwd)
+            if old_queue is None:
+                os.environ.pop('BATON2_NATIVE_QUEUE', None)
+            else:
+                os.environ['BATON2_NATIVE_QUEUE'] = old_queue
+
+        request_path = next((run / 'evidence/compile-queue').glob('*/request.json'))
+        request = json.loads(request_path.read_text())
+        options = request['key_argv']
+        separator = len(options) - 1 - options[::-1].index('--')
+        self.assertIn('--kind', options[:separator])
+        self.assertEqual(options[options.index('--kind') + 1], 'check')
+        self.assertEqual(options[options.index('--compiler') + 1], str(compiler))
+        self.assertEqual(options[options.index('--entry') + 1], 'laws.bend')
+        self.assertNotIn('--artifact', options[:separator])
+        self.assertEqual(request['command'], [
+            sys.executable, str(ADAPTER.resolve()), 'execute-check',
+            str(compiler), 'laws.bend', '--check-only'])
+        self.assertEqual(captured['run_argv'][2], 'run')
+        self.assertEqual(code, 23)
+        self.assertFalse((request_path.parent / 'checked.c').exists())
+
+    def test_check_executor_preserves_compiler_failure_and_output(self):
+        compiler = self.temp / 'fake-bend'
+        compiler.write_text('#!/bin/sh\nprintf "check stdout\\n"\nprintf "check stderr\\n" >&2\nexit 19\n')
+        compiler.chmod(0o755)
+        result = subprocess.run(
+            [sys.executable, str(ADAPTER), 'execute-check', str(compiler),
+             'bend2/src/coordinator/laws.bend', '--check-only'],
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 19)
+        self.assertEqual(result.stdout, 'check stdout\n')
+        self.assertEqual(result.stderr, 'check stderr\n')
 
 
 @unittest.skipUnless(os.name == 'posix', 'Linux CI adapter requires POSIX signals')
