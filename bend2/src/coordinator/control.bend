@@ -5,6 +5,7 @@ import ./recruit.bend as Recruit
 import ./knowledge.bend as Knowledge
 import ./delivery.bend as Delivery
 import ./codex-route.bend as CodexRoute
+import ./pre-spawn.bend as PreSpawn
 import ../host/sqlite.bend as DB
 import ../host/text.bend as Text
 import ../host/session-lock.bend as Lock
@@ -248,12 +249,43 @@ def configure_result(saved: String, denied: Bool) -> IO(String):
     case True{}: IO.die(String,2,saved)
     case False{}: IO.pure(String,saved)
 
-def configure(+db: String, +id: String, +harness: String, +model: String, effort: String, cmd: String, log: String, +expected_harness: String, +expected_model: String, expected_effort: String) -> IO(String):
+def configure_released(saved: Result<&1,&1,U32 & String,String>, released: Result<&1,&1,U32 & String,Unit>) -> IO(String):
+  match saved:
+    case Fail{(code,cause)}: match released:
+      case Done{unit}: IO.die(String,code,cause)
+      case Fail{(release_code,release_cause)}: IO.die(String,code,cause ++ "\nSession lock release failed: " ++ U32.show(release_code) ++ ": " ++ release_cause)
+    case Done{value}: do IO<String>:
+      unlocked : Unit <- IO.pass(Unit,released)
+      IO.pure(String,value)
+
+def configure_prepared(saved: Result<&1,&1,U32 & String,String>, write: Bool -> String -> IO(Result<&1,&1,U32 & String,String>)) -> IO(Result<&1,&1,U32 & String,String>):
+  match saved:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
+    case Done{reconcile}: write(True{},reconcile)
+
+# A provider change reconciles pre-spawn admission under the same guard that
+# receive holds through native custody. A busy guard preserves its owner.
+def configure_owned(+db: String, session: String, expected: String, lock: Maybe<U32>, write: Bool -> String -> IO(Result<&1,&1,U32 & String,String>)) -> IO(String):
+  match lock:
+    case None{}: IO.try(String,write(False{},""))
+    case Some{handle}: do IO<String>:
+      prepared : Result<&1,&1,U32 & String,String> <- PreSpawn.prepare(db,session,expected)
+      saved : Result<&1,&1,U32 & String,String> <- configure_prepared(prepared,write)
+      released : Result<&1,&1,U32 & String,Unit> <- Lock.SessionLock.release(handle)
+      configure_released(saved,released)
+
+def configure(+db: String, +id: String, +harness: String, +model: String, effort: String, cmd: String, log: String, +expected_harness: String, +expected_model: String, +expected_effort: String) -> IO(String):
   do IO<String>:
     found : String <- IO.try(String,Store.apply(db,C.Session{id}))
     accepted : String <- registered(found)
-    endpoint : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,expected_harness),String.eq(model,expected_model)),IO.pure(String,""),configure_endpoint(db,id,harness,cmd,log,model))
-    +saved : String <- IO.try(String,DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ C.configure_sql(id,harness,model,effort,endpoint,expected_harness,expected_model,expected_effort) ++ "COMMIT;"))
+    +endpoint : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,expected_harness),String.eq(model,expected_model)),IO.pure(String,""),configure_endpoint(db,id,harness,cmd,log,model))
+    +write : Bool -> String -> IO(Result<&1,&1,U32 & String,String>) = available => reconcile =>
+      DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ reconcile
+        ++ C.configure_update_sql(id,harness,model,effort,endpoint,expected_harness,expected_model,expected_effort,
+          Bool.pick(String,available,C.configure_admitted(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),"0")) ++ "COMMIT;")
+    +saved : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,expected_harness),String.eq(model,expected_model)),
+      IO.try(String,write(True{},"")),
+      Lock.SessionLock.acquire_session(String,db,id,canonical => lock => configure_owned(canonical,id,C.configure_matches(id,expected_harness,expected_model,expected_effort),lock,write)))
     migrated : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,"codex"),Bool.not(Tx.starts_with(saved,"{\"error\":\"configure-refused\""))),CodexRoute.normalize(db,id),IO.pure(String,""))
     configure_result(saved,Tx.starts_with(saved,"{\"error\":\"configure-refused\""))
 

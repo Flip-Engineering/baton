@@ -121,6 +121,63 @@ class Configure(unittest.TestCase):
         self.assertIn('configure-refused', delayed['stderr'])
         self.assertEqual(self.assignment('leaf'), moved)
 
+    def pre_spawn(self):
+        ident = 'receive:leaf:1:interrupted-before-spawn'
+        directory = str(self.db.resolve()) + '.attempt-' + ident.encode().hex()
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO executions(session,id,mode,directory,phase,status) "
+                       "VALUES('leaf',?,'retained',?,'starting','')", (ident, directory))
+            db.commit()
+        return ident, pathlib.Path(directory)
+
+    def test_route_change_reconciles_a_missing_pre_spawn_attempt(self):
+        self.root()
+        self.recruit('leaf')
+        self.call('connect', 'leaf', 'retained-conversation', self.assignment('leaf')['endpoint'])
+        self.call('message', 'unread', 'root', 'leaf', 'guidance', 'Continue the retained work. λ🙂')
+        before = self.assignment('leaf')
+        messages = self.messages()
+        ident, directory = self.pre_spawn()
+        self.assertFalse(directory.exists())
+        changed = self.route('leaf', 'omp', 'gpt-6-astra', 'high', ('omp', 'kimi-code/k3', 'low'))
+        self.assertEqual(changed['model'], 'gpt-6-astra')
+        for field in ('id', 'parent', 'native', 'workspace', 'branch', 'base'):
+            self.assertEqual(changed[field], before[field], field)
+        execution = self.rows("SELECT id,directory,phase,status FROM executions WHERE session='leaf'")
+        self.assertEqual(execution, [{'id': ident, 'directory': str(directory), 'phase': 'exited',
+                                     'status': 'not spawned: attempt directory absent'}])
+        self.assertEqual(self.messages(), messages)
+        self.assertEqual(self.read_count('unread'), 0)
+        self.assertFalse(directory.exists())
+
+    def test_route_change_preserves_a_pre_spawn_row_when_the_expected_route_differs(self):
+        self.root()
+        self.recruit('leaf')
+        self.pre_spawn()
+        before = self.assignment('leaf')
+        execution = self.rows("SELECT * FROM executions WHERE session='leaf'")
+        refused = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
+                            ('omp', 'kimi-code/k3', 'max'), ok=False)
+        self.assertEqual(refused['code'], 2)
+        self.assertIn('configure-refused', refused['stderr'])
+        self.assertEqual(self.assignment('leaf'), before)
+        self.assertEqual(self.rows("SELECT * FROM executions WHERE session='leaf'"), execution)
+
+    def test_route_change_retains_a_starting_attempt_with_an_existing_directory(self):
+        self.root()
+        self.recruit('leaf')
+        _, directory = self.pre_spawn()
+        directory.mkdir()
+        before = self.assignment('leaf')
+        execution = self.rows("SELECT * FROM executions WHERE session='leaf'")
+        refused = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
+                            ('omp', 'kimi-code/k3', 'low'), ok=False)
+        self.assertEqual(refused['code'], 2)
+        self.assertIn('configure-refused', refused['stderr'])
+        self.assertEqual(self.assignment('leaf'), before)
+        self.assertEqual(self.rows("SELECT * FROM executions WHERE session='leaf'"), execution)
+        self.assertTrue(directory.exists())
+
     def test_route_change_refuses_an_owned_attempt_a_stop_and_a_missing_session(self):
         self.root()
         self.recruit('leaf')
