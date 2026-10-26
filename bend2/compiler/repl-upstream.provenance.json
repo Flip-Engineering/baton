@@ -3,7 +3,7 @@
   "upstream": "Baton fork of Bend 2.0.25",
   "compiler_archive_sha256": "6e03633ff79f14781c35281bf3004b21da9dd5ea46bd3199c62b0ab7b2d3f6c7",
   "official_release_artifact": false,
-  "lock_sha256": "2802e6b247718cd33d84d1de72e42323940f64dfdc5f9a3735530fb0ef060a14",
+  "lock_sha256": "2ca4b70c86bc6678082c1539fa315a297682655a5a22eaf19d0dd7569206c538",
   "files": [
     {
       "path": "base.bend",
@@ -382,8 +382,8 @@
     },
     {
       "path": "main.ts",
-      "bytes": 27453,
-      "sha256": "4067461da3662ea69d66e39663b157fbb56aa90a083c86548dfcfdec98a5020f"
+      "bytes": 27451,
+      "sha256": "8d39137cafab466e0b661d1a6e2cb31a67fb1a080102d5b8b72df4baddb98663"
     }
   ],
   "license": {

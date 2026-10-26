@@ -731,13 +731,13 @@ function book_run(book: Bend.Book, n0: number, argv: string[]): number {
   return 0;
 }
 
-export function book_err(e: unknown): string {
+function book_err(e: unknown): string {
   if (process.env.BEND_COMPILER_DIAGNOSTICS === "1") {
     try {
       const detail = e instanceof Error
         ? { name: e.name, message: e.message, stack: e.stack ?? null }
         : { name: typeof e, message: String(e), stack: null };
-      cli_say(2, "Compiler exception: " + JSON.stringify(detail) + "\n");
+      fs.writeSync(2, "Compiler exception: " + JSON.stringify(detail) + "\n");
     } catch {}
   }
   const err = e as Bend.Err;
