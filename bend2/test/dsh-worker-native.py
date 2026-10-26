@@ -3,6 +3,8 @@
 Set BATON2_DSH_WORKER_NATIVE_EXE to the focused fixture binary and
 BATON_DSH_MODULES to an installed DSH node_modules directory. The controlled
 native process owns the admitted birth; no model provider or live worker runs.
+Set BATON2_DSH_WORKER_ROUTE_EXE to test the production focused receiver's
+receive command, native worker admission and contextual input routes.
 """
 import importlib.util
 import json
@@ -93,7 +95,9 @@ try {
 
 class NativeWorker(unittest.TestCase):
     def setUp(self):
-        self.binary = pathlib.Path(os.environ['BATON2_DSH_WORKER_NATIVE_EXE']).resolve()
+        route = os.environ.get('BATON2_DSH_WORKER_ROUTE_EXE')
+        self.production = bool(route)
+        self.binary = pathlib.Path(route or os.environ['BATON2_DSH_WORKER_NATIVE_EXE']).resolve()
         self.modules = pathlib.Path(os.environ['BATON_DSH_MODULES']).resolve()
         self.fixture = WORKER.DshWorker('test_report_and_completion_forward_complete_text_with_recorded_actor')
         self.fixture._testMethodName = self._testMethodName
@@ -125,10 +129,22 @@ class NativeWorker(unittest.TestCase):
         (runtime / 'baton2').mkdir(mode=0o700)
         self.env.update(NODE=WORKER.NODE, BATON_DSH_FIXTURE_PORT=str(self.server.getsockname()[1]),
                         BATON_DSH_FIXTURE_PIPELINE=str(self.pipeline), XDG_RUNTIME_DIR=str(runtime))
-        setup = self.fixture.child([self.binary, 'setup', self.fixture.database, self.fixture.attempt,
-                            self.fixture.workspace, 'session-retained-fixture'], self.root)
+        if self.production:
+            setup = self.fixture.child([self.binary, '--ensure-schema', self.fixture.database], self.root)
+        else:
+            setup = self.fixture.child([self.binary, 'setup', self.fixture.database, self.fixture.attempt,
+                                self.fixture.workspace, 'session-retained-fixture'], self.root)
         self.assertEqual(setup['returncode'], 0, setup)
         with sqlite3.connect(self.fixture.database) as db:
+            if self.production:
+                db.execute("INSERT INTO sessions(id,harness) VALUES('operator','terminal')")
+                db.execute("INSERT INTO session_roles(session,role) VALUES('operator','operator')")
+                db.execute("INSERT INTO sessions(id,parent,harness,model,effort,native,workspace,branch) "
+                           "VALUES('worker','operator','dsh','deepseek-flash','max',?,?, 'worker-branch')",
+                           ('session-retained-fixture', str(self.fixture.workspace)))
+                db.execute("INSERT INTO session_roles(session,role) VALUES('worker','player')")
+                db.execute("INSERT INTO messages(id,sender,recipient,kind,body,receipt) "
+                           "VALUES('worker-assignment','operator','worker','task','Fixture worker task.','earlier-receipt')")
             db.executemany('INSERT INTO messages(id,sender,recipient,kind,body,receipt) VALUES(?,?,?,?,?,?)', [
                 ('owed-detail', 'operator', 'worker', 'guidance', 'Complete native input λ🙂\n' * 10000, None),
                 ('owed-inbox', 'operator', 'worker', 'guidance', 'Complete inbox body', None),
@@ -137,8 +153,13 @@ class NativeWorker(unittest.TestCase):
         (self.fixture.workspace / 'native-contribution').write_text('Native fixture contribution\n')
         self.output = (self.root / 'native-observer.stdout').open('w')
         self.errors = (self.root / 'native-observer.stderr').open('w')
-        self.launch = subprocess.Popen([str(self.binary), 'launch', str(self.fixture.database),
-            str(self.fixture.attempt), str(self.fixture.workspace), str(self.native), 'session-retained-fixture'],
+        if self.production:
+            argv = [str(self.binary), str(self.fixture.database), 'receive', 'worker', str(self.native),
+                    '', '', '', str(self.root / 'worker.native.jsonl'), '']
+        else:
+            argv = [str(self.binary), 'launch', str(self.fixture.database), str(self.fixture.attempt),
+                    str(self.fixture.workspace), str(self.native), 'session-retained-fixture']
+        self.launch = subprocess.Popen(argv,
             cwd=self.fixture.workspace, env=self.env, stdout=self.output, stderr=self.errors)
         self.addCleanup(self.finish)
         while True:
@@ -151,6 +172,9 @@ class NativeWorker(unittest.TestCase):
         self.stream = self.connection.makefile('rwb', buffering=0)
         self.started = json.loads(self.stream.readline())
         (self.root / 'native-started.json').write_text(json.dumps(self.started, indent=2))
+        with sqlite3.connect(self.fixture.database) as db:
+            self.attempt_id, self.attempt_directory = db.execute(
+                "SELECT id,directory FROM executions WHERE session='worker'").fetchone()
 
     def action(self, kind, **fields):
         self.stream.write((json.dumps({'kind': kind, **fields}) + '\n').encode())
@@ -180,11 +204,12 @@ class NativeWorker(unittest.TestCase):
     def test_native_context_generated_overlay_and_scoped_operations(self):
         self.assertEqual(self.started['cwd'], str(self.fixture.workspace))
         self.assertEqual(self.started['context']['BATON_COORDINATOR'], str(self.binary))
+        self.assertEqual(self.started['context']['BATON_ATTEMPT_DIRECTORY'], self.attempt_directory)
         context = self.action('context')
         self.assertEqual(context['code'], 0, context)
         value = json.loads(context['stdout'])
         self.assertEqual((value['session'], value['attempt'], value['native'], value['model'], value['branch']),
-                         ('worker', 'worker-turn', 'session-retained-fixture', 'deepseek-flash', 'worker-branch'))
+                         ('worker', self.attempt_id, 'session-retained-fixture', 'deepseek-flash', 'worker-branch'))
         other_database = self.root / 'other.db'
         other_database.touch()
         for changed in [{'BATON_DATABASE': str(other_database)}, {'BATON_SESSION': 'other-worker'},
@@ -197,10 +222,10 @@ class NativeWorker(unittest.TestCase):
             messages = db.execute("SELECT sender,recipient,kind,body FROM messages WHERE sender='worker'").fetchall()
             self.assertIn(('worker', 'operator', 'report', 'Production native worker report λ'), messages)
             self.assertIn(('worker', 'operator', 'completion-request', 'Production native completion evidence λ'), messages)
-            read_query = "SELECT message,recipient,attempt,native,identity,handled FROM message_reads WHERE attempt='worker-turn' ORDER BY message"
-            reads = db.execute(read_query).fetchall()
+            read_query = "SELECT message,recipient,attempt,native,identity,handled FROM message_reads WHERE attempt=? ORDER BY message"
+            reads = db.execute(read_query, (self.attempt_id,)).fetchall()
             self.assertEqual({row[0] for row in reads}, {'owed-detail', 'owed-inbox', 'already-handled'})
-            self.assertTrue(all(row[1:4] == ('worker', 'worker-turn', 'session-retained-fixture')
+            self.assertTrue(all(row[1:4] == ('worker', self.attempt_id, 'session-retained-fixture')
                                 and row[4] and row[5] is None
                                 for row in reads), reads)
             owed_query = "SELECT m.id FROM messages m WHERE m.recipient='worker' AND NOT EXISTS(SELECT 1 FROM message_reads r WHERE r.message=m.id AND r.recipient=m.recipient) ORDER BY m.id"
@@ -220,7 +245,7 @@ class NativeWorker(unittest.TestCase):
         self.finish()
         self.assertEqual(self.launch.returncode, 0, (self.root / 'native-observer.stderr').read_text())
         with sqlite3.connect(self.fixture.database) as db:
-            self.assertEqual(db.execute(read_query).fetchall(), reads)
+            self.assertEqual(db.execute(read_query, (self.attempt_id,)).fetchall(), reads)
             self.assertEqual(db.execute(owed_query).fetchall(), [('late-unread',)])
             self.assertEqual(db.execute("SELECT receipt FROM messages WHERE id='owed-detail'").fetchone(),
                              (None,))
