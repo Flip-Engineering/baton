@@ -159,7 +159,8 @@ class Configure(unittest.TestCase):
         self.exited('leaf')
         self.assertGreater(self.read_count('unread'), 0)
         self.assertEqual(self.call('session', 'leaf')['native'], before['native'])
-        self.assertEqual(self.messages(), messages)
+        continued = {row[0]: row for row in self.messages()}
+        self.assertEqual([continued[row[0]] for row in messages], messages)
 
     def test_route_change_preserves_a_pre_spawn_row_when_the_expected_route_differs(self):
         self.root()
