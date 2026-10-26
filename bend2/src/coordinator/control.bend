@@ -263,6 +263,11 @@ def configure_prepared(saved: Result<&1,&1,U32 & String,String>, write: Bool -> 
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
     case Done{reconcile}: write(True{},reconcile)
 
+def configure_write(+db: String, +id: String, harness: String, model: String, effort: String, endpoint: String, expected_harness: String, expected_model: String, expected_effort: String, available: Bool, reconcile: String) -> IO(Result<&1,&1,U32 & String,String>):
+  DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ reconcile
+    ++ C.configure_update_sql(id,harness,model,effort,endpoint,expected_harness,expected_model,expected_effort,
+      Bool.pick(String,available,C.configure_admitted(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),"0")) ++ "COMMIT;")
+
 # A provider change reconciles pre-spawn admission under the same guard that
 # receive holds through native custody. A busy guard preserves its owner.
 def configure_owned(+db: String, session: String, expected: String, lock: Maybe<U32>, write: Bool -> String -> IO(Result<&1,&1,U32 & String,String>)) -> IO(String):
@@ -279,13 +284,10 @@ def configure(+db: String, +id: String, +harness: String, +model: String, effort
     found : String <- IO.try(String,Store.apply(db,C.Session{id}))
     accepted : String <- registered(found)
     +endpoint : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,expected_harness),String.eq(model,expected_model)),IO.pure(String,""),configure_endpoint(db,id,harness,cmd,log,model))
-    +write : Bool -> String -> IO(Result<&1,&1,U32 & String,String>) = available => reconcile =>
-      DB.Sql.query(db,"BEGIN IMMEDIATE;" ++ reconcile
-        ++ C.configure_update_sql(id,harness,model,effort,endpoint,expected_harness,expected_model,expected_effort,
-          Bool.pick(String,available,C.configure_admitted(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),"0")) ++ "COMMIT;")
     +saved : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,expected_harness),String.eq(model,expected_model)),
-      IO.try(String,write(True{},"")),
-      Lock.SessionLock.acquire_session(String,db,id,canonical => lock => configure_owned(canonical,id,C.configure_eligible(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),lock,write)))
+      IO.try(String,configure_write(db,id,harness,model,effort,endpoint,expected_harness,expected_model,expected_effort,True{},"")),
+      Lock.SessionLock.acquire_session(String,db,id,canonical => lock => configure_owned(canonical,id,C.configure_eligible(id,harness,model,endpoint,expected_harness,expected_model,expected_effort),lock,
+        available => reconcile => configure_write(db,id,harness,model,effort,endpoint,expected_harness,expected_model,expected_effort,available,reconcile))))
     migrated : String <- Bool.pick(IO(String),Bool.and(String.eq(harness,"codex"),Bool.not(Tx.starts_with(saved,"{\"error\":\"configure-refused\""))),CodexRoute.normalize(db,id),IO.pure(String,""))
     configure_result(saved,Tx.starts_with(saved,"{\"error\":\"configure-refused\""))
 
