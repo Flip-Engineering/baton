@@ -392,6 +392,124 @@ class ObserverMonitor(unittest.TestCase):
         self.assertFalse((self.attempt / 'acknowledged').exists())
         self.assertFalse((self.attempt / 'released').exists())
 
+    def assert_codex_fallback_eof(self, message, terminal, state_format):
+        frames = [
+            {'type': 'item.completed', 'item': {
+                'id': 'earlier', 'type': 'agent_message', 'text': 'Earlier output'}},
+            message, terminal,
+        ]
+        stdout = ''.join(json.dumps(frame, ensure_ascii=False, separators=(',', ':')) + '\n'
+                         for frame in frames).encode()
+        observer, birth, manifest = self.start_attempt(
+            stdout_text=stdout.decode(), hold=True, reporter=True)
+        fallback = ('Player process ended without a native result (exit 0). Output: '
+                    + str(self.log) + '. Stderr: ' + str(self.attempt / 'native.stderr'))
+        receipt = 'fallback-already-read'
+        with sqlite3.connect(self.db) as database:
+            database.execute(
+                'INSERT INTO messages(id,sender,recipient,kind,body,receipt) '
+                'VALUES(?,?,?,?,?,?)',
+                (self.attempt_id, 'parent', 'reporter', 'report', fallback, receipt))
+            database.execute(
+                'INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)',
+                ('later-guidance', 'reporter', 'parent', 'guidance', 'Continue the retained work.'))
+        report_sql = 'SELECT id,sender,recipient,kind,body,receipt FROM messages WHERE id=?'
+        original_report = self.row(report_sql, self.attempt_id)
+        self.assertEqual(original_report,
+                         (self.attempt_id, 'parent', 'reporter', 'report', fallback, receipt))
+        self.assertEqual(self.row('SELECT count(*) FROM turns WHERE id=?', self.attempt_id), (0,))
+        self.assertEqual((self.attempt / 'stdout').read_bytes(), stdout)
+
+        self.hold_marker.touch()
+        recovered = self.recover_to_eof(observer)
+        diagnostics = recovered.stdout + recovered.stderr
+        self.assertNotEqual(recovered.returncode, 0, diagnostics)
+        self.assertNotIn('message-id-conflict', diagnostics)
+        self.assertNotIn('Native output observation failed', diagnostics)
+        self.assertEqual(self.row(report_sql, self.attempt_id), original_report)
+        self.assertEqual(self.row('SELECT count(*) FROM turns WHERE id=?', self.attempt_id), (0,))
+        self.assertEqual(self.row("SELECT count(*) FROM turns WHERE worker='parent'"), (0,))
+        self.assertEqual((self.attempt / 'stdout').read_bytes(), stdout)
+        self.assertEqual((self.attempt / 'native.birth').read_bytes(), birth)
+        self.assertEqual((self.attempt / 'manifest').read_bytes(), manifest)
+        self.assertEqual(int((self.attempt / 'native.pid').read_text()), self.native_process)
+        self.assertEqual(self.uuid_marker.read_text(), NATIVE_UUID)
+        self.assertEqual(checkpoint_offset(self.attempt), len(stdout))
+        self.assertEqual(custody_offset(self.attempt), len(stdout))
+        self.assert_unknown_pending(native_exited=True)
+        state = checkpoint_state(self.attempt)
+        self.assertIsNotNone(state)
+        self.assertTrue(state['output_done'], 'normal EOF did not finish output observation')
+        if state_format == 'legacy':
+            saved_frames = [json.loads(line) for line in state['codex_log'].splitlines()]
+            self.assertEqual(saved_frames, [message, terminal])
+        else:
+            parts = state['codex_log'].split('\n')
+            self.assertEqual(parts[0], 'codex-span-v1')
+            self.assertEqual(len(parts), 3)
+
+            def saved_frame(slot):
+                if slot == '-':
+                    return None
+                if slot.startswith('\x1e'):
+                    empty, spool, bounds = slot.split('\x1e')
+                    self.assertEqual(empty, '')
+                    self.assertEqual(spool, str(self.attempt / 'stdout'))
+                    offset, length = map(int, bounds.split(':'))
+                    self.assertGreaterEqual(offset, 0)
+                    self.assertGreater(length, 0)
+                    self.assertLessEqual(offset + length, len(stdout))
+                    return json.loads(stdout[offset:offset + length])
+                return json.loads(slot)
+
+            self.assertEqual(saved_frame(parts[1]),
+                             None if state_format == 'terminal-span' else message)
+            self.assertEqual(saved_frame(parts[2]), terminal)
+        for message_id in ('task', 'later-guidance'):
+            self.assertEqual(self.row('SELECT receipt FROM messages WHERE id=?', message_id), (None,))
+            self.assertEqual(self.row('SELECT count(*) FROM message_reads '
+                                      'WHERE message=? AND recipient=?', message_id, 'parent'), (0,))
+        self.assertFalse((self.attempt / 'acknowledged').exists())
+        self.assertFalse((self.attempt / 'released').exists())
+
+        # Recovery has reached EOF after this fixture's native exits naturally.
+        try:
+            native_stat = (pathlib.Path('/proc') / str(self.native_process) / 'stat').read_text()
+        except FileNotFoundError:
+            pass
+        else:
+            self.assertEqual(native_stat.rsplit(')', 1)[1].strip().split()[0], 'Z',
+                             'native process remains live after recovery EOF')
+        self.native_process = None
+
+    def test_codex_legacy_eof_preserves_fallback_without_turn(self):
+        message = {'type': 'item.completed', 'item': {
+            'id': 'final', 'type': 'agent_message', 'text': 'Complete retained final 雪 🌍'}}
+        terminal = {'type': 'turn.completed', 'usage': {'input_tokens': 47, 'output_tokens': 11}}
+        self.assert_codex_fallback_eof(message, terminal, 'legacy')
+
+    def test_codex_spanned_eof_preserves_fallback_without_turn(self):
+        message = {'type': 'item.completed', 'item': {
+            'id': 'final', 'type': 'agent_message', 'text': 'Complete retained final 雪 🌍\n' * 400}}
+        terminal = {'type': 'turn.completed', 'usage': {'input_tokens': 47, 'output_tokens': 11}}
+        self.assert_codex_fallback_eof(message, terminal, 'message-span')
+
+    def test_codex_legacy_failed_eof_preserves_fallback_without_turn(self):
+        message = {'type': 'item.completed', 'item': {
+            'id': 'before-error', 'type': 'agent_message', 'text': 'Retained before failure'}}
+        terminal = {'type': 'turn.failed', 'error': {
+            'message': 'Complete retained error 雪 🌍', 'code': 'retained-error'},
+            'usage': {'input_tokens': 83, 'output_tokens': 17}, 'diagnostic': {'keep': True}}
+        self.assert_codex_fallback_eof(message, terminal, 'legacy')
+
+    def test_codex_spanned_failed_eof_preserves_fallback_without_turn(self):
+        message = {'type': 'item.completed', 'item': {
+            'id': 'before-error', 'type': 'agent_message', 'text': 'Retained before failure'}}
+        terminal = {'type': 'turn.failed', 'error': {
+            'message': 'Complete retained error 雪 🌍\n' * 400, 'code': 'retained-error'},
+            'usage': {'input_tokens': 83, 'output_tokens': 17}, 'diagnostic': {'keep': True}}
+        self.assert_codex_fallback_eof(message, terminal, 'terminal-span')
+
     def test_codex_escape_boundary_reports_latest_assistant(self):
         prefix = '{"type":"item.completed","item":{"id":"latest","type":"agent_message","text":"'
         text = ('A' * (4095 - len(prefix))) + '\n' + ('B' * 5000) + '完整'
