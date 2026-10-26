@@ -148,9 +148,14 @@ def with_frame_step(-R: Type, step: List<String> & String, next: List<String> ->
 def delivery_result(+error: String) -> Result<&1,&1,U32 & String,Unit>:
   Bool.pick(Result<&1,&1,U32 & String,Unit>,String.is_empty(error),Done{Unit{}},Fail{(1,error)})
 
+# A stored report supplies this attempt's delivery even when recovery has no
+# native terminal in turns. Its original body and receipt remain authoritative.
+def result_present_sql(+id: String, +player: String) -> String:
+  "SELECT CASE WHEN EXISTS(SELECT 1 FROM turns WHERE id=" ++ C.q(id) ++ ") OR EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ " AND sender=" ++ C.q(player) ++ " AND recipient=" ++ C.report_recipient(C.q(player)) ++ " AND kind='report') THEN '1' ELSE '0' END;"
+
 def prepare_finished(+db: String, +player: String, +id: String, log: String, stderr: String, +error: String, +status: String, +event: String) -> IO(Unit):
   do IO<Unit>:
-    result : String <- IO.try(String,DB.Sql.query(db,"SELECT count(*) FROM turns WHERE id=" ++ C.q(id) ++ ";"))
+    result : String <- IO.try(String,DB.Sql.query(db,result_present_sql(id,player)))
     noted : Unit <- diagnostic(db,player,id,error,event,String.is_empty(error))
     missing : Unit <- result_missing(db,player,id,log,stderr,status,String.eq(result,"1\n"))
     exit_failure(db,player,id,status,String.eq(status,"exit 0"),event)
@@ -322,8 +327,9 @@ def send_prompt(+handle: U32,prompt: String,+harness: String,level: String) -> I
 
 # An EOF projection preserves the terminal report already bound to this player.
 # The current native result still supplies the outcome and remains in its log.
+# A fallback report can precede the retained terminal without a turn row.
 def codex_report_recorded_sql(+player: String, id: String) -> String:
-  "SELECT EXISTS(SELECT 1 FROM messages m JOIN turns t ON t.id=m.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=" ++ C.report_recipient(C.q(player)) ++ " AND m.kind='report' AND t.worker=" ++ C.q(player) ++ ");"
+  "SELECT EXISTS(SELECT 1 FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.id=" ++ C.q(id) ++ " AND m.sender=" ++ C.q(player) ++ " AND m.recipient=" ++ C.report_recipient(C.q(player)) ++ " AND m.kind='report' AND (t.id IS NULL OR t.worker=" ++ C.q(player) ++ "));"
 
 def codex_report(+db: String, +player: String, +id: String, event: String, empty: Bool, sealed: Bool) -> IO(Unit):
   match empty:
