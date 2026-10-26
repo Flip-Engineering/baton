@@ -1,5 +1,5 @@
 import Base
-import ./commands.bend as C
+import ../coordinator/commands.bend as C
 import ../host/sqlite.bend as DB
 import ../host/files.bend as F
 import ../git/text.bend as Tx
