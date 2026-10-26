@@ -16,6 +16,7 @@ const SCRATCH = join(ROOT, '.scratch', 'bend2');
 const ENV = { ...process.env, BEND_NO_TELEMETRY: '1' };
 
 function resolveBend() {
+  if (process.env.BEND && existsSync(process.env.BEND)) return resolve(process.env.BEND);
   if (existsSync(BEND_INSTALLED)) return BEND_INSTALLED;
   if (existsSync(BEND_FALLBACK)) return BEND_FALLBACK;
   if (!existsSync(INSTALLER)) {
@@ -58,6 +59,12 @@ function moduleName(path) {
 }
 
 function run(args, opts = {}) {
+  if (process.env.BATON2_NATIVE_QUEUE_DRIVER && args.includes('--check-only')) {
+    return execFileSync('python3', [process.env.BATON2_NATIVE_QUEUE_DRIVER,
+      'stage', 'bend', BEND, ...args], {
+      env: ENV, cwd: ROOT, encoding: 'utf8', maxBuffer: Infinity, ...opts,
+    });
+  }
   return execFileSync(BEND, args, { env: ENV, cwd: ROOT, encoding: 'utf8', maxBuffer: Infinity, ...opts });
 }
 

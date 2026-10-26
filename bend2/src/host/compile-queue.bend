@@ -199,6 +199,11 @@ def artifact_set_valid(artifacts: List<&2,Artifact>) -> Bool:
     case Con{Artifact{name, path}, rest}:
       Bool.and(artifact_path_ok(name), artifact_paths_ok(rest))
 
+def artifacts_absent(artifacts: List<&2,Artifact>) -> Bool:
+  match artifacts:
+    case Nil{}: True{}
+    case Con{artifact, rest}: False{}
+
 def artifact_names(artifacts: List<&2,Artifact>) -> List<&2,String>:
   match artifacts:
     case Nil{}: Nil{}
@@ -365,10 +370,12 @@ def validate_config(config: Config, need_command: Bool) -> String:
       artifacts = artifact_rows(text)
       inputs = input_rows(text)
       +token = field(text, "token")
-      +kind_ok = Bool.or(Tx.str_eq(kind, "cgen"), Tx.str_eq(kind, "cc"))
+      +kind_ok = Bool.or(Tx.str_eq(kind, "cgen"),
+        Bool.or(Tx.str_eq(kind, "cc"), Tx.str_eq(kind, "check")))
       +command_ok = Bool.pick(Bool, need_command, non_empty_list(command), True{})
-      +artifact_ok = artifact_set_valid(artifacts)
-      +source_ok = Bool.pick(Bool, Tx.str_eq(kind, "cgen"),
+      +artifact_ok = Bool.pick(Bool, Tx.str_eq(kind, "check"),
+        artifacts_absent(artifacts), artifact_set_valid(artifacts))
+      +source_ok = Bool.pick(Bool, Bool.or(Tx.str_eq(kind, "cgen"), Tx.str_eq(kind, "check")),
         Bool.and(non_empty(source), non_empty(entry)), True{})
       +cc_source_ok = Bool.pick(Bool, Tx.str_eq(kind, "cc"), valid_state_root(source), True{})
       +linker = field(text, "linker")
@@ -398,11 +405,11 @@ def validate_config(config: Config, need_command: Bool) -> String:
                       "compile-queue: cc requires --linker and --version"),
                     "compile-queue: cc requires an absolute --source-root"),
                   "compile-queue: cgen requires --source-root and --entry"),
-                "compile-queue: artifact names must be safe relative paths"),
+                          "compile-queue: artifact declarations are invalid for this kind"),
               "compile-queue: a command is required after --"),
             "compile-queue: cwd is unavailable"),
           "compile-queue: set BATON_COMPILE_QUEUE_ROOT or pass an absolute --state-root"),
-        "compile-queue: kind must be cgen or cc")
+        "compile-queue: kind must be cgen, cc or check")
 
 def input_pairs_text(inputs: List<&2,Input>) -> String:
   match inputs:
@@ -634,7 +641,8 @@ def write_attempt_files(+config: Config, +key: String, keydir: String, +attempt:
         wrote_meta : Unit <- IO.try(Unit, L.CompileQueueLifecycle.write_text(attempt ++ "/meta", meta_text(config, key, keydir, attempt, artifacts)))
         group : String <- history_group(config)
         wrote_group : Unit <- IO.try(Unit, L.CompileQueueLifecycle.write_text(attempt ++ "/group", group))
-        digest_written : Unit <- Bool.pick(IO(Unit), Tx.str_eq(field(text, "kind"), "cgen"),
+        digest_written : Unit <- Bool.pick(IO(Unit),
+          Bool.or(Tx.str_eq(field(text, "kind"), "cgen"), Tx.str_eq(field(text, "kind"), "check")),
           write_attempt_digest(attempt, text), IO.pure(Unit, Unit{}))
         IO.pure(Unit, Unit{})
 
@@ -893,7 +901,7 @@ def run_supervised(+attempt: String, +keydir: String, +kind: String, +key: Strin
 
 def supervise_kind(+kind: String, source_root: String, entry: String, +attempt: String,
                     +keydir: String, +key: String, +started: String, +names: List<&2,String>, +cwd: String) -> IO(Unit):
-  Bool.pick(IO(Unit), Tx.str_eq(kind, "cgen"),
+  Bool.pick(IO(Unit), Bool.or(Tx.str_eq(kind, "cgen"), Tx.str_eq(kind, "check")),
     do IO<Unit>:
       before : String <- IO.try(String, L.CompileQueueLifecycle.read_text(attempt ++ "/source-digest"))
       before_digest : String <- IO.pure(String, field(before, "digest"))
@@ -1729,8 +1737,8 @@ def adopt_command(args: List<&2,String>) -> IO(Unit):
     adopt_parsed_config(parsed)
 
 def usage() -> String:
-  "usage: compile-queue.sh run --kind cgen|cc --state-root DIR --cwd DIR [--priority extreme|high|rest] [options] -- COMMAND...\n"
-  ++ "       compile-queue.sh key --kind cgen|cc [options]\n"
+  "usage: compile-queue.sh run --kind cgen|cc|check --state-root DIR --cwd DIR [--priority extreme|high|rest] [options] -- COMMAND...\n"
+  ++ "       compile-queue.sh key --kind cgen|cc|check [options]\n"
   ++ "       compile-queue.sh cancel --state-root DIR --key KEY --token TOKEN\n"
   ++ "       compile-queue.sh wait --state-root DIR --key KEY\n"
   ++ "       compile-queue.sh status --state-root DIR [--key KEY]\n"

@@ -46,11 +46,11 @@ type CompileQueueWalk is Data:
 # record.
 #
 # Material encoding for `material` and `material_key`:
-#   kind                "cgen" or "cc"
+#   kind                "cgen", "cc" or "check"
 #   entry               worktree-relative Bend entry, empty for cc
 #   options             one KEY=VALUE per line; sorted bytewise here
-#   source_digest       64-hex digest of the cgen source closure, empty for cc
-#   file_closure_digest 64-hex digest of the cc file closure, empty for cgen
+#   source_digest       64-hex digest of the cgen/check source closure, empty for cc
+#   file_closure_digest 64-hex digest of the cc file closure, empty for cgen/check
 #   compiler_digest     64-hex digest of the compiler/linker/version closure
 #   input_rows          one `destination<TAB>sha256<TAB>bytes` per line; the
 #                       destination is the work-relative staged name
@@ -65,7 +65,7 @@ type CompileQueueWalk is Data:
 #   kind=KIND
 #   entry=ENTRY
 #   option=VALUE            (sorted, one per line)
-#   source-digest=HEX       (cgen) or file-digest=HEX (cc)
+#   source-digest=HEX       (cgen/check) or file-digest=HEX (cc)
 #   toolchain-digest=HEX
 #   input=DEST<TAB>SHA<TAB>BYTES
 #   artifact-name=NAME
@@ -170,7 +170,8 @@ def CompileQueueIdentity.argv_lines(+tokens: String) -> String:
       CompileQueueIdentity.argv_plain(String.lines(tokens))))
 
 def CompileQueueIdentity.digest_lines(kind: String, source_digest: String, file_closure_digest: String) -> String:
-  Bool.pick(String, String.eq(kind, "cgen"), "source-digest=" ++ source_digest ++ "\n", "file-digest=" ++ file_closure_digest ++ "\n")
+  Bool.pick(String, Bool.or(String.eq(kind, "cgen"), String.eq(kind, "check")),
+    "source-digest=" ++ source_digest ++ "\n", "file-digest=" ++ file_closure_digest ++ "\n")
 
 def CompileQueueIdentity.path_absolute(+path: String) -> Bool:
   String.starts_with(path, "/")
@@ -696,15 +697,16 @@ def CompileQueueIdentity.closure_files(+sources: String, +aux: String) -> String
 # already normalized to @root/@cwd, {in:...}, {out:...} and {compiler}.
 def CompileQueueIdentity.request_key(+kind: String, +cwd: String, +root: String, +source_root: String, +entry: String, +compiler: String, +linker: String, +version: String, +inputs: String, +aux: String, +artifacts: String, +options: String, +command: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
-    +closure : String <- Bool.pick(IO(String), String.eq(kind, "cgen"),
+    +source_kind = Bool.or(String.eq(kind, "cgen"), String.eq(kind, "check"))
+    +closure : String <- Bool.pick(IO(String), source_kind,
       IO.try(String, CompileQueueIdentity.source_digest(source_root, entry)),
       IO.try(String, CompileQueueIdentity.file_closure_digest(source_root, CompileQueueIdentity.closure_files(CompileQueueIdentity.input_sources(String.lines(inputs)), aux))))
     +ccache : String <- IO.pure(String, CompileQueueIdentity.ccache_expand(CompileQueueIdentity.ccache_path(String.lines(command)), cwd, root, compiler))
     toolchain : String <- IO.try(String, CompileQueueIdentity.compiler_closure_digest(compiler, linker, version, ccache))
     rows : String <- IO.try(String, CompileQueueIdentity.input_rows(String.lines(inputs)))
     CompileQueueIdentity.material_key(kind, entry, options,
-      Bool.pick(String, String.eq(kind, "cgen"), closure, ""),
-      Bool.pick(String, String.eq(kind, "cgen"), "", closure),
+      Bool.pick(String, source_kind, closure, ""),
+      Bool.pick(String, source_kind, "", closure),
       toolchain, rows,
       CompileQueueIdentity.artifact_names(String.lines(artifacts)), command)
 

@@ -137,6 +137,16 @@ run_cgen() { # tag output extra...
     -- "${CQ_FAKE:-$FAKE}" --tag "$tag" --log "$LOG" -o "$out" "$@" >"$T/$(basename "$out").out" 2>"$T/$(basename "$out").err"
 }
 
+run_check() { # tag receipt extra...
+  tag=$1
+  receipt=$2
+  shift 2
+  BATON_COMPILE_QUEUE_ROOT="${CQ_STATE:-$STATE}" sh "$QUEUE" run --kind check --state-root "${CQ_STATE:-$STATE}" --cwd "$T/src" --root "$T/src" \
+    --source-root "$T/src" --entry bend2/src/fixture.bend --compiler "${CQ_FAKE:-$FAKE}" --receipt "$receipt" \
+    --option "test=$tag" --token "tok-$tag" \
+    -- "${CQ_FAKE:-$FAKE}" --tag "$tag" --log "$LOG" --check-only "$@" >"$T/$tag.out" 2>"$T/$tag.err"
+}
+
 cgen_key() { # tag output extra...
   tag=$1
   out=$2
@@ -159,6 +169,23 @@ else
 fi
 [ "$(count_starts)" = 0 ] && pass 'failed source closure did not start the fake compiler' || bad 'failed source closure started the fake compiler'
 printf 'int main(void){return 0;}\n' > "$T/input.c"
+
+# A check request is admitted as a source-bound phase with no output artifact.
+CHECK_STATE=$(fresh_state check)
+CHECK_RECEIPT="$T/check.receipt"
+( CQ_STATE=$CHECK_STATE; run_check check-success "$CHECK_RECEIPT" ) \
+  && grep -q '^status=completed$' "$CHECK_RECEIPT" \
+  && ! grep -q '^artifact-' "$CHECK_RECEIPT" \
+  && pass 'check phase completed and recorded no artifacts' \
+  || bad 'check phase did not complete without artifacts'
+if ( CQ_STATE=$CHECK_STATE; run_check check-failure "$T/check-failure.receipt" --fail ); then
+  bad 'check phase accepted a failing compiler'
+else
+  grep -q '^status=failed$' "$T/check-failure.receipt" \
+    && grep -q '^exit=3$' "$T/check-failure.receipt" \
+    && pass 'check phase preserved compiler failure status' \
+    || bad 'check phase lost compiler failure status'
+fi
 
 # A release-root compiler identity walks nested release files. Host list_dir
 # returns newline-terminated rows, so this checks the terminal empty row too.

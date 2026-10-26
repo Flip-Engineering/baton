@@ -17,8 +17,9 @@ import ./compile-queue-lifecycle.bend as L
 #   verified=0|1
 #   external=0|1
 #
-# `verified=1` means the supervisor verified the recorded artifacts (or, for
-# an adopted external execution, the lifecycle matched every adoption field).
+# `verified=1` means the supervisor verified the recorded artifacts, completed
+# a source-bound check request with no output artifacts, or matched every
+# adoption field for an external execution.
 # A result without identity_schema, with a different schema or identity
 # schema, without the requested key, or with verified=0 is never reused. The
 # bootstrap shell cache uses baton-compile-queue-v1 keys and the v1 result
@@ -89,7 +90,9 @@ def CompileQueueResult.read_rows(+path: String) -> IO(Result<&1,&1,U32 & String,
     CompileQueueResult.read_rows_result(read)
 
 def CompileQueueResult.completed(+result: String) -> Bool:
-  Bool.and(String.eq(CompileQueueResult.field(result, "status"), "completed"), Bool.not(String.is_empty(CompileQueueResult.artifact_rows(result))))
+  Bool.and(String.eq(CompileQueueResult.field(result, "status"), "completed"),
+    Bool.or(String.eq(CompileQueueResult.field(result, "kind"), "check"),
+      Bool.not(String.is_empty(CompileQueueResult.artifact_rows(result)))))
 
 def CompileQueueResult.base_verified(+result: String, +key: String) -> Bool:
   Bool.and(String.eq(CompileQueueResult.field(result, "schema"), CompileQueueResult.schema()),
@@ -178,7 +181,8 @@ def CompileQueueResult.acceptable(+result: String, +key: String, +rows: String) 
   Bool.and(String.eq(CompileQueueResult.field(result, "external"), "0"),
     Bool.and(CompileQueueResult.base_verified(result, key),
       Bool.and(CompileQueueResult.completed(result),
-        Bool.not(String.is_empty(rows)))))
+        Bool.pick(Bool, String.eq(CompileQueueResult.field(result, "kind"), "check"),
+          String.is_empty(rows), Bool.not(String.is_empty(rows))))))
 
 def CompileQueueResult.verify_result_read(read: Result<&1,&1,U32 & String,String>, +keydir: String, +key: String) -> IO(Bool):
   match read:
