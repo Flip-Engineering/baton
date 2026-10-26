@@ -109,6 +109,34 @@ class TurnInputRead(unittest.TestCase):
         self.assertEqual(self.owed(), 1)
         self.assertEqual(self.db.execute('SELECT * FROM message_reads').fetchall(), [])
 
+    def test_dsh_prompt_delivers_complete_owed_reports_and_guidance_once(self):
+        self.db.execute("UPDATE sessions SET harness='dsh' WHERE id='worker'")
+        bodies = [('old-report', 'report', 'The source update is retained.\n'),
+                  ('new-report', 'report', 'The contribution is published.\n'),
+                  ('guidance', 'guidance', 'Continue the authorized work. λ🙂\n' * 100)]
+        for ident, kind, body in bodies:
+            self.message(ident, kind, body)
+        self.db.execute("INSERT INTO messages(id,sender,recipient,kind,body) "
+                        "VALUES('foreign','worker','coordinator','guidance','Other actor input')")
+        self.db.execute("INSERT INTO wake_claims VALUES('worker','claimed','old-report',1)")
+        prompt = self.admitted_prompt()
+        for ident, kind, body in bodies:
+            self.assertIn(f'Message ({kind}) from coordinator [id: {ident}]:\n{body}', prompt)
+            self.assertIsNone(self.receipt(ident))
+        self.assertNotIn('Other actor input', prompt)
+        self.assertEqual(self.owed(), 0)
+        self.assertEqual(self.db.execute('SELECT message FROM message_reads ORDER BY message').fetchall(),
+                         [('guidance',), ('new-report',), ('old-report',)])
+        self.assertEqual(self.db.execute('SELECT * FROM wake_claims').fetchall(), [])
+        self.db.execute("UPDATE executions SET phase='exited',status='exit 0'")
+        self.assertEqual(json.loads(self.db.execute(self.selection).fetchone()[0])['ids'], [])
+        self.message('later-guidance', 'guidance', 'New work after that turn.')
+        selected = json.loads(self.db.execute(self.selection).fetchone()[0])
+        self.assertEqual(selected['ids'], ['later-guidance'])
+        self.assertIn('New work after that turn.', selected['text'])
+        self.assertEqual(self.owed(), 1)
+        self.assertIsNone(self.receipt('later-guidance'))
+
 
     def test_complete_read_remains_recorded_after_provider_failure(self):
         self.message('dispatch:task', 'task', 'Do the work.')

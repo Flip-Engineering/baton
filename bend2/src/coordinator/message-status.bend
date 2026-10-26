@@ -85,11 +85,14 @@ def forwarded_read_sql(+session: String, +attempt: String, +native: String, iden
 
 # Turn-start input. Tasks, task assignments and completion confirmations carry
 # their complete stored body, so the admitted prompt records them as read.
-# Other kinds carry a pointer to the stored body. A completion confirmation
-# delivered as a pointer stayed unread and started another turn at each turn
-# end (#1054, consol-788-sonnet-20261022).
+# DSH carries every owed body in its prompt. The ACP DSH session repeatedly
+# received pointers while its confined read command failed to record reads,
+# producing 232 empty turn reports (#1084). Complete prompt delivery records
+# those reads through the existing native witness.
+# Other harnesses carry pointers for other message kinds. A completion
+# confirmation delivered as a pointer started repeated turns (#1054).
 def prompt_selection_sql(+session: String, +cursor: String) -> String:
-  "SELECT json_object('ids',json_group_array(id),'text',coalesce(group_concat(input,char(10)||char(10)),'')) FROM (SELECT id,CASE WHEN kind IN ('task','task-assignment','completion-confirmed') THEN 'Message (' || kind || ') from ' || sender || ' [id: ' || id || ']:' || char(10) || body ELSE 'Message (' || kind || ') from ' || sender || ' [id: ' || id || '] retained ' || CAST(length(CAST(body AS BLOB)) AS TEXT) || ' bytes; read the complete body with baton read ' || id || '.' END AS input FROM messages WHERE recipient=" ++ q(session) ++ " AND " ++ owed_sql("messages") ++ " AND seq<=CAST(" ++ q(cursor) ++ " AS INTEGER) ORDER BY seq);"
+  "SELECT json_object('ids',json_group_array(id),'text',coalesce(group_concat(input,char(10)||char(10)),'')) FROM (SELECT id,CASE WHEN kind IN ('task','task-assignment','completion-confirmed') OR EXISTS(SELECT 1 FROM sessions prompt_session WHERE prompt_session.id=messages.recipient AND prompt_session.harness='dsh') THEN 'Message (' || kind || ') from ' || sender || ' [id: ' || id || ']:' || char(10) || body ELSE 'Message (' || kind || ') from ' || sender || ' [id: ' || id || '] retained ' || CAST(length(CAST(body AS BLOB)) AS TEXT) || ' bytes; read the complete body with baton read ' || id || '.' END AS input FROM messages WHERE recipient=" ++ q(session) ++ " AND " ++ owed_sql("messages") ++ " AND seq<=CAST(" ++ q(cursor) ++ " AS INTEGER) ORDER BY seq);"
 
 # The admitted complete prompt supplies the exact stored header and body.
 def prompt_record_sql(+session: String, +attempt: String, +native: String, identity: String, +input: String) -> String:
