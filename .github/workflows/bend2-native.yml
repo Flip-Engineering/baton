@@ -15,6 +15,7 @@ name: bend2-native-development
       - 'bend2/src/**'
       - 'bend2/test/**'
       - 'bend2/scripts/build-native.sh'
+      - 'bend2/scripts/check-native-compiler.sh'
       - 'bend2/scripts/package-native.py'
       - 'bend2/scripts/stage-repl-compiler.py'
       - 'bend2/scripts/check-install.py'
