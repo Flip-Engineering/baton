@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -125,8 +126,8 @@ class NativeWorker(unittest.TestCase):
         self.server.listen()
         self.server.settimeout(.2)
         self.addCleanup(self.server.close)
-        runtime = self.root / 'runtime'
-        runtime.mkdir(mode=0o700)
+        runtime = pathlib.Path(tempfile.mkdtemp(prefix='bdsh-worker-ipc-'))
+        (self.root / 'runtime-path.json').write_text(json.dumps({'XDG_RUNTIME_DIR': str(runtime)}))
         (runtime / 'baton2').mkdir(mode=0o700)
         self.env.update(NODE=WORKER.NODE, BATON_DSH_FIXTURE_PORT=str(self.server.getsockname()[1]),
                         BATON_DSH_FIXTURE_PIPELINE=str(self.pipeline), XDG_RUNTIME_DIR=str(runtime))
