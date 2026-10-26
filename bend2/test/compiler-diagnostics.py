@@ -42,6 +42,39 @@ class CompilerDiagnostics(unittest.TestCase):
         cls.source_hashes = {
             name: sha256(source.encode()) for name, source in cls.sources.items()
         }
+        cls.source_commits = {
+            'target': TARGET,
+            'candidate': subprocess.run(
+                ['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True,
+                check=True).stdout.decode().strip(),
+        }
+
+    def contract_outcome(self, case, output):
+        if output.get('exitCode') != 1:
+            return {'passed': False, 'reason': 'caller exitCode differs from 1'}
+        if case == 'opt-in-type':
+            expected = 'TypeError: raw type failure'
+        else:
+            expected = 'Error: the machine stack overflowed (a deep recursion, or a literal too large to expand)'
+        if output.get('result') != expected:
+            return {'passed': False, 'reason': 'user-facing error mapping changed'}
+        if case in ('opt-in-range', 'opt-in-type'):
+            writes = output.get('writes', [])
+            if len(writes) != 1 or writes[0].get('fd') != 2:
+                return {'passed': False, 'reason': 'expected one diagnostic write to stderr'}
+            try:
+                diagnostic = json.loads(writes[0]['text'].removeprefix(
+                    'Compiler exception: ').strip())
+            except (KeyError, TypeError, ValueError):
+                return {'passed': False, 'reason': 'diagnostic is not valid JSON'}
+            name, message = ('RangeError', 'raw range failure') if case == 'opt-in-range' else ('TypeError', 'raw type failure')
+            if diagnostic.get('name') != name or diagnostic.get('message') != message:
+                return {'passed': False, 'reason': 'diagnostic name or message differs'}
+            if not isinstance(diagnostic.get('stack'), str) or f'{name}: {message}' not in diagnostic['stack']:
+                return {'passed': False, 'reason': 'diagnostic stack omits the original error'}
+        elif output.get('writes') != []:
+            return {'passed': False, 'reason': 'diagnostic output was not suppressed'}
+        return {'passed': True, 'reason': None}
 
     def evaluate(self, source_ref, case, error, diagnostics=None, write_error=None):
         source = self.sources[source_ref]
@@ -77,6 +110,12 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
         stdout, stderr = process.communicate()
         finished_ns = time.time_ns()
         result = subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+        try:
+            output = json.loads(result.stdout)
+            outcome = self.contract_outcome(case, output)
+        except (UnicodeDecodeError, ValueError):
+            output = None
+            outcome = {'passed': False, 'reason': 'child output is not valid JSON'}
         if child_dir:
             (child_dir / 'stdout.log').write_bytes(result.stdout)
             (child_dir / 'stderr.log').write_bytes(result.stderr)
@@ -84,6 +123,7 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
                 'status': 'completed',
                 'case': case,
                 'source': source_ref,
+                'source_commit': self.source_commits[source_ref],
                 'source_sha256': self.source_hashes[source_ref],
                 'bun': BUN,
                 'bun_sha256': sha256(pathlib.Path(BUN).read_bytes()),
@@ -97,6 +137,7 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
                 'stdout_sha256': sha256(result.stdout),
                 'stderr_sha256': sha256(result.stderr),
                 'script_sha256': sha256(script.encode()),
+                'contract_outcome': outcome,
             }
             (child_dir / 'execution.json').write_text(json.dumps(execution, indent=2) + '\n')
         if 'temp_dir' in locals():
@@ -126,7 +167,7 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
         pair = self.pair('opt-in-range', 'new RangeError("raw range failure")', '1')
         outputs = {ref: self.output(child) for ref, child in pair.items()}
         self.assertEqual(outputs['target']['result'], outputs['candidate']['result'])
-        self.assertEqual(outputs['target']['writes'], [])
+        self.assertTrue(self.contract_outcome('opt-in-range', outputs['candidate'])['passed'])
         detail = outputs['candidate']['writes'][0]
         self.assertEqual(detail['fd'], 2)
         diagnostic = json.loads(detail['text'].removeprefix('Compiler exception: ').strip())
@@ -139,7 +180,7 @@ outputFs.writeSync(1, JSON.stringify({{ result, writes, exitCode: process.exitCo
         outputs = {ref: self.output(child) for ref, child in pair.items()}
         self.assertEqual(outputs['target']['result'], 'TypeError: raw type failure')
         self.assertEqual(outputs['candidate']['result'], outputs['target']['result'])
-        self.assertEqual(outputs['target']['writes'], [])
+        self.assertTrue(self.contract_outcome('opt-in-type', outputs['candidate'])['passed'])
         detail = outputs['candidate']['writes'][0]
         self.assertEqual(detail['fd'], 2)
         diagnostic = json.loads(detail['text'].removeprefix('Compiler exception: ').strip())
