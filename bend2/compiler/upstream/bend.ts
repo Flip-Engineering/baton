@@ -819,75 +819,104 @@ export function term_higher(tm: LTerm, env: Env = null): HTerm {
   }
 }
 
-export function term_lower(term: HTerm, d: number = 0): LTerm {
+type TermLowerMemo = WeakMap<HTerm, Map<number, LTerm>>;
+
+function term_lower_save(tm: HTerm, d: number, out: LTerm,
+  memo: TermLowerMemo | null): LTerm {
+  if (memo !== null) {
+    let depths = memo.get(tm);
+    if (depths === undefined) {
+      depths = new Map();
+      memo.set(tm, depths);
+    }
+    depths.set(d, out);
+  }
+  return out;
+}
+
+function term_lower_with(term: HTerm, d: number, memo: TermLowerMemo | null): LTerm {
   const tm = term_force(term);
+  const depths = memo?.get(tm);
+  const cached = depths?.get(d);
+  if (cached !== undefined) {
+    return cached;
+  }
   switch (tm.$) {
     case "Var": {
-      return Var(tm.k, tm.i, tm.s);
+      return term_lower_save(tm, d, Var(tm.k, tm.i, tm.s), memo);
     }
     case "Ref": {
-      return Ref(tm.k, tm.s, tm.b);
+      return term_lower_save(tm, d, Ref(tm.k, tm.s, tm.b), memo);
     }
     case "Sub": {
-      return Sub(tm.i, tm.v.$ === "PVar" || tm.v.$ === "PCtr" ? tm.v : term_lower(tm.v, d), term_lower(tm.f, d), tm.s);
+      return term_lower_save(tm, d, Sub(tm.i, tm.v.$ === "PVar" || tm.v.$ === "PCtr" ? tm.v : term_lower_with(tm.v, d, memo), term_lower_with(tm.f, d, memo), tm.s), memo);
     }
     case "Let": {
       const xs = tm.k.map((k, j): HTerm => Var(k, d + j));
-      const vs = tm.v.map((v) => term_lower(v, d));
-      return Let(tm.k, xs.map((_, j) => d + j), vs, term_lower(tm.f(xs), d + tm.k.length), tm.s, tm.q);
+      const vs = tm.v.map((v) => term_lower_with(v, d, memo));
+      return term_lower_save(tm, d, Let(tm.k, xs.map((_, j) => d + j), vs, term_lower_with(tm.f(xs), d + tm.k.length, memo), tm.s, tm.q), memo);
     }
     case "Typ": {
-      return Typ(term_lower(tm.g, d), tm.s);
+      return term_lower_save(tm, d, Typ(term_lower_with(tm.g, d, memo), tm.s), memo);
     }
     case "Qnt":
     case "Qua": {
-      return tm;
+      return term_lower_save(tm, d, tm, memo);
     }
     case "Min": {
-      return Min(term_lower(tm.a, d), term_lower(tm.b, d), tm.s);
+      return term_lower_save(tm, d, Min(term_lower_with(tm.a, d, memo), term_lower_with(tm.b, d, memo), tm.s), memo);
     }
     case "All": {
       const x: HTerm = Var(tm.k, d);
-      return All(tm.q, tm.k, d, term_lower(tm.A, d), term_lower(tm.B(x), d + 1), tm.s);
+      return term_lower_save(tm, d, All(tm.q, tm.k, d, term_lower_with(tm.A, d, memo), term_lower_with(tm.B(x), d + 1, memo), tm.s), memo);
     }
     case "Lam": {
       const x: HTerm = Var(tm.k, d);
-      return Lam(tm.k, d, term_lower(tm.f(x), d + 1), tm.s, tm.q);
+      return term_lower_save(tm, d, Lam(tm.k, d, term_lower_with(tm.f(x), d + 1, memo), tm.s, tm.q), memo);
     }
     case "App": {
-      return App(term_lower(tm.f, d), term_lower(tm.x, d), tm.s);
+      return term_lower_save(tm, d, App(term_lower_with(tm.f, d, memo), term_lower_with(tm.x, d, memo), tm.s), memo);
     }
     case "ADT": {
-      return ADT(tm.k, tm.x.map((x) => term_lower(x, d)), tm.s, tm.r);
+      return term_lower_save(tm, d, ADT(tm.k, tm.x.map((x) => term_lower_with(x, d, memo)), tm.s, tm.r), memo);
     }
     case "Ctr": {
-      return Ctr(tm.k, tm.x.map((x) => term_lower(x, d)), tm.s);
+      return term_lower_save(tm, d, Ctr(tm.k, tm.x.map((x) => term_lower_with(x, d, memo)), tm.s), memo);
     }
     case "Lit": {
-      return tm;
+      return term_lower_save(tm, d, tm, memo);
     }
     case "Mat": {
-      return Mat(tm.k, term_lower(tm.h, d), term_lower(tm.m, d), tm.s);
+      return term_lower_save(tm, d, Mat(tm.k, term_lower_with(tm.h, d, memo), term_lower_with(tm.m, d, memo), tm.s), memo);
     }
     case "Efq": {
-      return Efq(tm.s);
+      return term_lower_save(tm, d, Efq(tm.s), memo);
     }
     case "Eql": {
-      return Eql(term_lower(tm.a, d), term_lower(tm.b, d), term_lower(tm.T, d), tm.s);
+      return term_lower_save(tm, d, Eql(term_lower_with(tm.a, d, memo), term_lower_with(tm.b, d, memo), term_lower_with(tm.T, d, memo), tm.s), memo);
     }
     case "Rfl": {
-      return Rfl(tm.s);
+      return term_lower_save(tm, d, Rfl(tm.s), memo);
     }
     case "Rwt": {
-      return Rwt(term_lower(tm.e, d), term_lower(tm.p, d), term_lower(tm.f, d), tm.s);
+      return term_lower_save(tm, d, Rwt(term_lower_with(tm.e, d, memo), term_lower_with(tm.p, d, memo), term_lower_with(tm.f, d, memo), tm.s), memo);
     }
     case "Hol": {
-      return Hol(tm.k, tm.s);
+      return term_lower_save(tm, d, Hol(tm.k, tm.s), memo);
     }
     case "Ann": {
-      return Ann(term_lower(tm.x, d), term_lower(tm.T, d), tm.s);
+      return term_lower_save(tm, d, Ann(term_lower_with(tm.x, d, memo), term_lower_with(tm.T, d, memo), tm.s), memo);
     }
   }
+}
+
+export function term_lower(term: HTerm, d: number = 0): LTerm {
+  return term_lower_with(term, d, null);
+}
+
+// Preserve shared nodes for callers that encode the lowered structure by identity.
+export function term_lower_shared(term: HTerm, d: number = 0): LTerm {
+  return term_lower_with(term, d, new WeakMap());
 }
 
 export function term_descend(q: Quant, arg: HTerm, col: HTerm): Cmp {

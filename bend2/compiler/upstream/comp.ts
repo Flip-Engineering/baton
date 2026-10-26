@@ -678,7 +678,10 @@ const SPINES: Map<HTerm, Spine> = new Map();
 
 const NODES: Map<Bend.Name, Lay> = new Map();
 
-const LAYS: Map<string, Lay> = new Map();
+const LAYS: Map<number, Lay> = new Map();
+
+const LAY_KEY_NODES: Map<string, number> = new Map();
+let LAY_KEY_NEXT = 0;
 
 const CYCLES: Map<Bend.Name, boolean> = new Map();
 
@@ -1220,8 +1223,12 @@ function lay_of(book: Bend.Book, A: HTerm | null): Lay {
   if (t === null) {
     return BOX;
   }
-  const key = Bend.term_key(Bend.term_lower(t));
-  return WORDS[t.k] ?? memo(LAYS, key, () => {
+  const word = WORDS[t.k];
+  if (word !== undefined) {
+    return word;
+  }
+  const key = lay_key(t);
+  return memo(LAYS, key, () => {
     const tld = book.tlds[t.k];
     if (t.k === "Array" || t.k === "IO.OP" || tld?.$ !== "ADT"
       || lay_cyclic(book, t.k)) {
@@ -1231,6 +1238,80 @@ function lay_of(book: Bend.Book, A: HTerm | null): Lay {
     return lay_pack(tld.c.map((c) =>
       [c.k, lay_wide(ctr_doms(book, c, t.x).map((A) => lay_of(book, A)))]));
   });
+}
+
+const LAY_KEY_OMIT = Symbol();
+
+// Intern the lowered JSON structure bottom-up. Child ids keep the descriptor
+// size proportional to the distinct structure and preserve exact key equality.
+function lay_key(term: HTerm): number {
+  const lowered = Bend.term_lower_shared(term);
+  const seen = new WeakMap<object, number>();
+  const visiting = new WeakSet<object>();
+  let encode: (value: unknown, inArray: boolean) => unknown;
+  const intern = (value: object): number => {
+    const got = seen.get(value);
+    if (got !== undefined) {
+      return got;
+    }
+    if (visiting.has(value)) {
+      throw new TypeError("Converting circular structure to JSON");
+    }
+    visiting.add(value);
+    let descriptor: unknown[];
+    if (Array.isArray(value)) {
+      descriptor = ["array", Array.from({ length: value.length }, (_, i) => {
+        const item = encode(value[i], true);
+        return item === LAY_KEY_OMIT ? ["null"] : item;
+      })];
+    } else {
+      const fields: unknown[][] = [];
+      for (const key of Object.keys(value)) {
+        if (key === "s") {
+          continue;
+        }
+        const item = encode((value as Record<string, unknown>)[key], false);
+        if (item !== LAY_KEY_OMIT) {
+          fields.push([key, item]);
+        }
+      }
+      descriptor = ["object", fields];
+    }
+    const signature = JSON.stringify(descriptor);
+    if (signature === undefined) {
+      throw new TypeError("Unable to encode a layout key");
+    }
+    let id = LAY_KEY_NODES.get(signature);
+    if (id === undefined) {
+      id = LAY_KEY_NEXT++;
+      LAY_KEY_NODES.set(signature, id);
+    }
+    visiting.delete(value);
+    seen.set(value, id);
+    return id;
+  };
+  encode = (value: unknown, inArray: boolean): unknown => {
+    if (value === null) {
+      return ["null"];
+    }
+    if (value === undefined || typeof value === "function" || typeof value === "symbol") {
+      return inArray ? ["null"] : LAY_KEY_OMIT;
+    }
+    if (typeof value === "string") {
+      return ["string", value];
+    }
+    if (typeof value === "number") {
+      return Number.isFinite(value) ? ["number", JSON.stringify(value)] : ["null"];
+    }
+    if (typeof value === "boolean") {
+      return ["boolean", value];
+    }
+    if (typeof value === "bigint") {
+      throw new TypeError("Do not know how to serialize a BigInt");
+    }
+    return ["ref", intern(value)];
+  };
+  return intern(lowered);
 }
 
 // An Array's cell is its element datatype's open layout (the type its
@@ -1710,6 +1791,8 @@ function carb_book(src: Bend.Book, roots: Bend.Name[]): Carb {
   book_owned(src);
   [TELES, SRCS, NODES, LAYS, CYCLES, FLATS, SIGS, BRWS].forEach((m) =>
     m.clear());
+  LAY_KEY_NODES.clear();
+  LAY_KEY_NEXT = 0;
   LOCAL.clear();
   for (const [k, tld] of Object.entries(src.tlds)) {
     if (def_foreign(tld)) {
