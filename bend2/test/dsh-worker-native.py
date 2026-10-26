@@ -151,10 +151,11 @@ class NativeWorker(unittest.TestCase):
                 ('already-handled', 'operator', 'worker', 'guidance', 'Retained history', 'earlier-receipt'),
                 ('other-recipient', 'worker', 'operator', 'report', 'Other recipient body', None)])
         (self.fixture.workspace / 'native-contribution').write_text('Native fixture contribution\n')
-        self.start_native()
         self.addCleanup(self.finish)
+        self.start_native()
 
     def start_native(self, label='native-observer'):
+        self.launch_label = label
         self.output = (self.root / (label + '.stdout')).open('w')
         self.errors = (self.root / (label + '.stderr')).open('w')
         if self.production:
@@ -187,7 +188,7 @@ class NativeWorker(unittest.TestCase):
         return result
 
     def finish(self):
-        if self.output.closed:
+        if not hasattr(self, 'output') or self.output.closed:
             return
         if hasattr(self, 'stream'):
             try:
@@ -200,7 +201,7 @@ class NativeWorker(unittest.TestCase):
         code = self.launch.wait()
         self.output.close()
         self.errors.close()
-        (self.root / 'native-observer.result.json').write_text(json.dumps({'pid': self.launch.pid, 'exit_code': code}))
+        (self.root / (self.launch_label + '.result.json')).write_text(json.dumps({'pid': self.launch.pid, 'exit_code': code}))
         result = self.fixture.child([self.binary, '--instance-shutdown', self.fixture.database], self.root)
         self.assertEqual(result['returncode'], 0, result)
 
