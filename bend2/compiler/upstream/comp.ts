@@ -4310,9 +4310,6 @@ export function compile_book(book: Bend.Book): string {
       pass(emission_defs, false);
     } while (was !== facts());
   }
-  // The fixed point's last pass leaves its temporary terms and maps dead
-  // before the assembly builds the final source string.
-  collect_full();
   // Foreign source text and request stubs do not contribute to own/hot/stat/lend
   // facts. Emit them once after the fixed point reaches its stable pass.
   diagnostic("requests.begin", { pass: diagnostic_pass, segments: fl.segs.length });
