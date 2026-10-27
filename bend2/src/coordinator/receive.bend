@@ -1015,13 +1015,24 @@ def acquired_attempt(db: String, session: String, lock: U32, directory: String, 
     case None{}: pending(again)
     case Some{args}: recover_owned(db,session,directory,lock,String.split(args,Char.from_u32(0)),again)
 
+# A recovery failure for a retained execution that the database already
+# recorded as exited admits the pending input as a new attempt. The recorded
+# exited phase is terminal, so no keeper holds the attempt. A recovery
+# failure for any other phase returns its recorded cause unchanged.
+def acquired_recovery(+db: String, +session: String, +lock: U32, +attempt: String, recovery: Result<&1,&1,U32 & String,Maybe<String>>, again: String -> IO(Result<&1,&1,U32 & String,Unit>), pending: (String -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match recovery:
+    case Done{found}: acquired_attempt(db,session,lock,attempt,found,again,pending)
+    case Fail{error}: do IO<Result<&1,&1,U32 & String,Unit>>:
+      +phase : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT phase FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='retained'),'');"))
+      Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),String.eq(Tx.trim_nl(phase),"exited"),pending(again),IO.pure(Result<&1,&1,U32 & String,Unit>,Fail{error}))
+
 # The canonical guard owner resolves the current durable attempt before admission.
 def acquired_recorded(+db: String, +session: String, +lock: U32, again: String -> IO(Result<&1,&1,U32 & String,Unit>), pending: (String -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     +directory : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='retained'),'');"))
     +attempt : String <- IO.pure(String,Tx.trim_nl(directory))
-    recovery : Maybe<String> <- IO.try(Maybe<String>,P.ProcessChild.recovery_argv(attempt))
-    acquired_attempt(db,session,lock,attempt,recovery,again,pending)
+    recovery : Result<&1,&1,U32 & String,Maybe<String>> <- P.ProcessChild.recovery_argv(attempt)
+    acquired_recovery(db,session,lock,attempt,recovery,again,pending)
 
 def acquired(+db: String, +session: String, cmd: String, model: String, effort: String, cwd: String, log: String, result: Maybe<U32>, again: String -> IO(Result<&1,&1,U32 & String,Unit>), predecessor: String, +updates: Chan(String)) -> IO(Result<&1,&1,U32 & String,Unit>):
   match result:
