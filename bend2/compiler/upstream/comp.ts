@@ -4193,14 +4193,46 @@ function compile_tables(fl: File, entries: Seg[]): string[] {
 
 function compile_segs(fl: File): string {
   diagnostic("segments.begin", { segments: fl.segs.length });
-  return diagnostic_join("segments.all", fl.segs.map((seg) => {
-    const out = [`  WL_CASE(${seg.fid})`, "  {",
-      ...seg_take(seg).map((l) => "    " + l),
-      "    WL_OPEN", ...seg.spin ? ["    WL_SPIN"] : [],
-      ...seg.lines, ...seg.spin ? ["    WL_SPUN"] : [], "  }}"];
+  // A case body's local temporaries carry per-definition numbering. Normalize
+  // those names to compare bodies; CIDs, FIDs, constants and keywords remain
+  // exact. Host cases with equal bodies share one WL_FN helper, and each case
+  // body becomes a musttail WL_JMP to it.
+  const shape = (line: string): string =>
+    line.replace(/\b_[A-Za-z0-9]+_\d+\b/g, "_L").replace(/\s+/g, " ").trim();
+  const body = (seg: Seg): string[] => [
+    ...seg_take(seg).map((l) => "    " + l),
+    "    WL_OPEN",
+    ...seg.spin ? ["    WL_SPIN"] : [],
+    ...seg.lines,
+    ...seg.spin ? ["    WL_SPUN"] : [],
+    "  }}",
+  ];
+  const groups = new Map<string, Seg[]>();
+  for (const seg of fl.segs) {
+    if (seg.host !== true || seg.lines.length < 6) continue;
+    const key = body(seg).map(shape).join("\n");
+    const g = groups.get(key);
+    if (g === undefined) groups.set(key, [seg]); else g.push(seg);
+  }
+  const shared = new Map<Seg, string>();
+  const helpers: string[] = [];
+  for (const g of groups.values()) {
+    if (g.length < 2) continue;
+    const name = "SHARED_" + String(helpers.length);
+    for (const seg of g) shared.set(seg, name);
+    helpers.push("WL_FN WL_" + name + "(WL_SIG)\n{\n" + body(g[0]).join("\n"));
+  }
+  const cases = fl.segs.map((seg) => {
+    const name = shared.get(seg);
+    const out = name === undefined
+      ? ["  WL_CASE(" + seg.fid + ")", "  {", ...body(seg)]
+      : ["  WL_CASE(" + seg.fid + ")", "  {", "    WL_JMP(" + name + ");", "  }"];
     return diagnostic_join("segments." + seg.fid,
       seg.host ? ["#if !DEVICE", ...out, "#endif"] : out, "\n");
-  }), "\n\n");
+  });
+  const head = helpers.length === 0 ? ""
+    : "#if !DEVICE\n\n" + helpers.join("\n\n") + "\n\n#endif\n\n";
+  return head + diagnostic_join("segments.all", cases, "\n\n");
 }
 
 export function compile_book(book: Bend.Book): string {
