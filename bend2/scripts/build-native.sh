@@ -88,6 +88,41 @@ if [ -z "$generated" ] && [ -n "${BATON2_MAIN_GENERATED_C:-}" ] &&
     --generated-c "$BATON2_MAIN_GENERATED_C" \
     --output "$output.main-c-reuse.json")
 fi
+# A heavy coordinator compile runs its compiler through the installed shared
+# compile queue by default. A direct heavy build runs beside an admitted queue
+# compile of the same source and doubles the compiler's resident memory; the
+# 20261027 receive-focused duplicate reached about 81GiB beside release build
+# 40445039079. An explicit BATON2_NATIVE_QUEUE_DRIVER keeps its existing
+# meaning, a host without the installed client keeps the direct path, and the
+# small harness entries never enter this branch. No memory cap and no
+# acknowledgement are involved; the queue owns admission and execution.
+if [ -z "$generated" ] && [ -z "${BATON2_NATIVE_QUEUE_DRIVER:-}" ] \
+   && [ -n "${BEND:-}" ] && [ -x /var/tmp/baton2-compile-queue/compile-queue-runner ]; then
+  case $entry_path in
+    */bend2/src/coordinator/main.bend|*/bend2/src/coordinator/receive-focused.bend|*/bend2/src/coordinator/receive-recovery-focused.bend)
+      shared_bend=$(command -v -- "$BEND" 2>/dev/null || :)
+      shared_cc_path=$(command -v -- "${CC:-clang}" 2>/dev/null || :)
+      if [ -z "$shared_cc_path" ]; then
+        for shared_cc_candidate in /usr/lib/llvm-*/bin/clang; do
+          if [ -x "$shared_cc_candidate" ]; then
+            shared_cc_path=$shared_cc_candidate
+            break
+          fi
+        done
+      fi
+      if [ -n "$shared_bend" ] && [ -n "$shared_cc_path" ]; then
+        shared_queue_run=$root/.scratch/bend2/$(basename "$output").queue
+        mkdir -p "$shared_queue_run"
+        printf '{"run":"%s","bend":"%s","cc":"%s","client":"/var/tmp/baton2-compile-queue/compile-queue-runner","state":"/var/tmp/baton2-compile-queue"}\n' \
+          "$shared_queue_run" "$shared_bend" "$shared_cc_path" > "$shared_queue_run/queue-config.tmp"
+        mv -f "$shared_queue_run/queue-config.tmp" "$shared_queue_run/queue-config.json"
+        BATON2_NATIVE_QUEUE=$shared_queue_run/queue-config.json
+        BATON2_NATIVE_QUEUE_DRIVER=$root/.github/scripts/queue-native-checks.py
+        export BATON2_NATIVE_QUEUE BATON2_NATIVE_QUEUE_DRIVER
+      fi
+      ;;
+  esac
+fi
 if [ -n "$generated" ]; then
   cp "$generated" "$output.c"
 else
