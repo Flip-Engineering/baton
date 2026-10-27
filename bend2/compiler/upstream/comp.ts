@@ -2203,6 +2203,9 @@ function v_live(cb: Carb): Set<Bend.Name> {
   // visited node's names are already in `live`, so the closure adds the same
   // names.
   const type_seen = new WeakSet<HTerm>();
+  // Annotation bodies share one identity set too: a node visited for one
+  // definition already contributed its names to `live`.
+  const ann_seen = new WeakSet<HTerm>();
   // A book handed to compile_book must stay runnable: book_run reads main.v.
   live.add("main");
   for (const tld of Object.values(cb.book.tlds)) {
@@ -2217,7 +2220,7 @@ function v_live(cb: Carb): Set<Bend.Name> {
     if (tld?.$ === "Def" && tld.h !== undefined) {
       const details = { definition: k, index: ++ann_definitions, total: SRCS.size };
       diagnostic("pass.v_live.ann_live.begin", details);
-      ann_live(tld.h, live, new WeakSet(), 0, type_seen);
+      ann_live(tld.h, live, ann_seen, 0, type_seen);
       diagnostic("pass.v_live.ann_live.end", details);
     }
   }
