@@ -1299,7 +1299,7 @@ def status_row_selected(selected: Bool, state_root: String, +key: String) -> IO(
           ++ " started_ns=" ++ field(text, "started_ns") ++ "\n"),
         IO.pure(Unit, Unit{}))
       +record : String <- IO.try(String, L.CompileQueueLifecycle.read_text(keydir ++ "/completed/result"))
-      +completed = Result.CompileQueueResult.recorded_completed(record, key)
+      completed : Bool <- IO.pure(Bool, Result.CompileQueueResult.recorded_completed(record, key))
       present : Bool <- regular(keydir ++ "/completed/result")
       status_cache_row(present, completed, keydir, key),
     IO.pure(Unit, Unit{}))
