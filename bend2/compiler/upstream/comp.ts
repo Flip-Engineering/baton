@@ -52,6 +52,20 @@ function diagnostic_join(site: string, values: (string | number)[],
   return result;
 }
 
+// Reclaim garbage at an emission-pass boundary. Under `bun --smol` JSC runs
+// few full collections on this workload, so each pass's dead File and
+// temporary terms otherwise stay in the old generation while the next pass
+// allocates. A forced collection at the boundary keeps the peak near the
+// live set. Memory management only: the emitted C is unchanged.
+function collect_full(): void {
+  // Bun installs gc; this compiler has no ambient Bun type. The cast names
+  // the one host member read here.
+  const runtime = globalThis as typeof globalThis & {
+    Bun?: { gc(force: boolean): void };
+  };
+  runtime.Bun?.gc(true);
+}
+
 // Facts-only passes are OFF by default. They converge own/hot/stat before
 // emitting C, but on the large fixtures they measured 22-24% slower than
 // the full passes they replace, with identical output (paired interleaved
@@ -2288,13 +2302,25 @@ function cid_mac(k: string): string {
 // File
 // ====
 
-function file_new(cb: Carb, decl: string): File {
-  return { ...cb, decl, segs: [], seg: seg_new("", BOX, []), tab: 2,
-    cids: new Map(), tabs: new Map(), spins: [], spun: new Map(), armSeq: 0, armBusy: new Set(), armHints: new Map(), clos: new Set(),
+// A File's per-pass state. `file_reset` is the only initializer: a File
+// reused across the emission fixed point then starts exactly as a new one,
+// and a field added to the File type cannot be initialized on one path only.
+// The Carb fields (`src`, `book`, the `own`/`hot`/`stat` facts and `lend`)
+// are the cross-pass state and are copied by reference.
+function file_reset(fl: File, cb: Carb, decl: string): File {
+  return Object.assign(fl, cb, {
+    decl, segs: [], seg: seg_new("", BOX, []), tab: 2,
+    cids: new Map(), tabs: new Map(), spins: [], spun: new Map(), armSeq: 0,
+    armBusy: new Set(), armHints: new Map(), clos: new Set(),
     img: [], lits: new Map(), consts: new Map(), reqs: "", fuel: 0,
     fresh: new Map(), spares: [],
     uses: new Map(), brwl: new Map(), rest: [], def: "",
-    dry: false, dry_lines: 0, dry_units: 0 };
+    dry: false, dry_lines: 0, dry_units: 0,
+  });
+}
+
+function file_new(cb: Carb, decl: string): File {
+  return file_reset({} as File, cb, decl);
 }
 
 function file_push(fl: File, line: string): void {
@@ -4191,12 +4217,18 @@ export function compile_book(book: Bend.Book): string {
   const facts = () => cb.own.size + cb.hot.size + cb.stat.size;
   let diagnostic_pass = 0;
   let v_dropped = false;
+  // One File serves every pass. Resetting it drops the previous pass's
+  // emitted lines and per-pass maps before the next pass allocates; the
+  // collection after the reset releases them instead of carrying every
+  // pass's File to the end of the fixed point.
+  const fl = file_new(cb, "Term");
   const pass = (defs: [Bend.Name, Def][], dry = false): File => {
     const pass_number = ++diagnostic_pass;
     diagnostic("pass.begin", { pass: pass_number, definitions: defs.length,
       own: cb.own.size, hot: cb.hot.size, stat: cb.stat.size, dry });
     [cb.lend, BRWS].forEach((m) => m.clear());
-    const fl = file_new(cb, "Term");
+    file_reset(fl, cb, "Term");
+    collect_full();
     fl.dry = dry;
     diagnostic_stage("pass.layouts", { pass: pass_number });
     for (const k of SRCS.keys()) {
@@ -4220,6 +4252,10 @@ export function compile_book(book: Bend.Book): string {
       [emission_defs, defs].forEach((ps) => ps.forEach((p) => {
         p[1] = cb.book.tlds[p[0]] as Def;
       }));
+      // The dropped parsed bodies are unreachable now. Collect them before
+      // the emission loop allocates, so the first-pass peak excludes the
+      // pre-drop graph instead of carrying it to the next pass boundary.
+      collect_full();
     }
     for (const [k, tld] of defs) {
       compile_def(fl, k, tld);
@@ -4245,12 +4281,10 @@ export function compile_book(book: Bend.Book): string {
       own: cb.own.size, hot: cb.hot.size, stat: cb.stat.size, dry });
     return fl;
   };
-  // Dry emission walks converge the monotone facts; they still run
-  // emit_body/emit_args/val_own and skip only retained lines and spin
-  // sources. Each iteration gets a fresh File. The one real pass after the
-  // fixed point must not add facts; growth means the dry walk missed a
-  // producer and the result is not safe to emit.
-  let fl: File;
+  // Emission walks converge the monotone facts; they still run
+  // emit_body/emit_args/val_own. The one real pass after the fixed point
+  // must not add facts; growth means the walk missed a producer and the
+  // result is not safe to emit.
   let was: number;
   if (FACTS_ONLY_FIRST) {
     do {
@@ -4258,7 +4292,7 @@ export function compile_book(book: Bend.Book): string {
       pass(emission_defs, true);
     } while (was !== facts());
     const before = { own: cb.own.size, hot: cb.hot.size, stat: cb.stat.size };
-    fl = pass(emission_defs, false);
+    pass(emission_defs, false);
     const after = { own: cb.own.size, hot: cb.hot.size, stat: cb.stat.size };
     diagnostic("facts.no_growth", { before, after,
       added: { own: after.own - before.own, hot: after.hot - before.hot,
@@ -4271,9 +4305,12 @@ export function compile_book(book: Bend.Book): string {
   } else {
     do {
       was = facts();
-      fl = pass(emission_defs, false);
+      pass(emission_defs, false);
     } while (was !== facts());
   }
+  // The fixed point's last pass leaves its temporary terms and maps dead
+  // before the assembly builds the final source string.
+  collect_full();
   // Foreign source text and request stubs do not contribute to own/hot/stat/lend facts.
   // Emit them once after the fixed point reaches its stable pass.
   diagnostic("requests.begin", { pass: diagnostic_pass, segments: fl.segs.length });
