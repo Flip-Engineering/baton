@@ -935,10 +935,13 @@ def supervise(+attempt: String) -> IO(Unit):
     supervise_owner_count(owners, attempt, keydir, kind, source_root, entry, key,
       started, names, cwd, pid, start, gate)
 
-def status_number(text: String) -> U32:
-  match U32.read(text):
-    case None{}: 0
+def status_number_result(result: Maybe<&2,U32>) -> U32:
+  match result:
     case Some{value}: value
+    case None{}: 0
+
+def status_number(text: String) -> U32:
+  status_number_result(U32.read(text))
 
 def start_attempt_result_exists(exists: Bool, +text: String, +key: String, +keydir: String,
                                 +attempt: String, +owner: String, now: String, +waited: String) -> IO(Unit):
