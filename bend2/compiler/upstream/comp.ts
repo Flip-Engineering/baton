@@ -4136,11 +4136,15 @@ export function book_owned(src: Bend.Book, ks = OWNED): void {
 
 function compile_tables(fl: File, entries: Seg[]): string[] {
   const defs: string[] = [];
-  for (const ms of [[...fl.cids.keys()].map(cid_mac),
-    [...entries.map((s) => s.fid), "FID_EXIT", "FID_ENTER"]]) {
+  const namespaces: [string, string[]][] = [
+    ["CID", [...fl.cids.keys()].map(cid_mac)],
+    ["FID", [...entries.map((s) => s.fid), "FID_EXIT", "FID_ENTER"]],
+  ];
+  for (const [ns, ms] of namespaces) {
     const dup = [...ms, ...TABLES].find((m, i, a) => a.indexOf(m) < i);
-    if (ms.length > 65536 || dup !== undefined) {
-      die(dup === undefined ? "an id over 65535"
+    if (ms.length > 131072 || dup !== undefined) {
+      die(dup === undefined
+        ? "a " + ns + " id count of " + String(ms.length) + " over 131071"
         : "two names mangle to " + dup);
     }
     defs.push(...ms.map((m, i) => `#define ${m} ${i}`));
@@ -4837,7 +4841,7 @@ using namespace metal;
   Loc wtl = task_tail(T); \
   u64 wtw = e.mem[wtl + 1]; \
   STK(0) = e.mem[wtl]; \
-  STK(1) = (wtw >> 32) & 0xFFFF; \
+  STK(1) = (wtw >> 32) & 0xFFFFFFFF; \
   STK(2) = FID_EXIT; \
   sp += 3 * LANE_STEP;
 #define WL_ARGS(A, N) \
@@ -5339,7 +5343,7 @@ INLINE void spare_free(Env e, Cls cls, Loc loc) {
 // ====
 
 #define term_make(tag, aux, loc) \
-  (((u64)(tag) << 56) | ((u64)(aux) << 40) | (u64)(loc))
+  (((u64)(tag) << 57) | ((u64)(aux) << 40) | (u64)(loc))
 
 #define term_ctr(cid, loc) term_make(TAG_CTR, cid, loc)
 #define term_pak(cid, loc) term_make(TAG_PAK, cid, loc)
@@ -5352,7 +5356,7 @@ INLINE Term term_blk(bool arr, Cls cls, Loc loc) {
 }
 
 INLINE u64 term_tag(Term t) {
-  return (t >> 56) & 0x7f;
+  return (t >> 57) & 0x3f;
 }
 
 INLINE bool term_rfc(Term t) {
@@ -5360,7 +5364,7 @@ INLINE bool term_rfc(Term t) {
 }
 
 INLINE u64 term_aux(Term t) {
-  return (t >> 40) & 0xFFFF;
+  return (t >> 40) & 0x1FFFF;
 }
 
 INLINE Loc term_loc(Term t) {
@@ -6749,7 +6753,7 @@ OUTLINE Term corpus_eval(Corpus H, Term t) {
       if (io_gpu && fid_bangs((u32)term_aux(t))) {
         Loc  tl   = task_tail(t);
         Term cont = H[tl];
-        u32  idx  = (u32)(H[tl + 1] >> 32) & 0xFFFF;
+        u32  idx  = (u32)(H[tl + 1] >> 32) & 0xFFFFFFFF;
         H[tl]     = TERM_HOLE;
         a32_store(a32_at(H, H_CURSOR), 1);
         ring_push(H, 0, t);
