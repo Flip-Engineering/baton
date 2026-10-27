@@ -380,6 +380,16 @@ def derive(original_c, old_host, current_host, spawn=None):
     return result, substitution, spawn_substitution
 
 
+def verify_substitution_proof(proof, substitution, spawn_substitution):
+    require(substitution == proof['foreign_source_substitution'],
+            'Foreign source substitution proof differs.')
+    require(spawn_substitution == proof.get('foreign_source_substitution_spawn'),
+            'Durable-status substitution proof differs.')
+    expected_changed_input_2 = SPAWN_SOURCE if spawn_substitution is not None else None
+    require(proof.get('changed_input_2') == expected_changed_input_2,
+            'Second changed source input differs from the durable-status substitution.')
+
+
 def prepare(args):
     root = pathlib.Path(args.source).resolve()
     require(os.environ.get('BEND_LIB') is None, 'Focused recovery C reuse requires the default Bend Base lookup.')
@@ -462,9 +472,7 @@ def select(args):
     generated = pathlib.Path(args.generated_c).resolve()
     require(generated.is_file() and file_sha256(generated) == proof['generated_c_sha256']
             and generated.read_bytes() == derived, 'Selected recovery C differs from the derived C.')
-    require(substitution == proof['foreign_source_substitution'], 'Foreign source substitution proof differs.')
-    require(spawn_substitution == proof.get('foreign_source_substitution_spawn'),
-            'Durable-status substitution proof differs.')
+    verify_substitution_proof(proof, substitution, spawn_substitution)
     return generated
 
 
