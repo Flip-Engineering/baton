@@ -761,6 +761,130 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(semantic['status'], 'admitted')
         self.assertEqual(semantic['delivery']['body'], current_second)
 
+    def stoppable_worker(self, name, request_text='The assignment is complete.'):
+        """An OMP Player with no endpoint, so a stop is recorded without a live attempt."""
+        self.legacy('recruit', name, 'root', 'omp', 'model', 'low', str(self.repo),
+                    name + '-branch', str(self.directory / name), 'HEAD')
+        self.legacy('message', name + '-assignment', 'root', name, 'task-assignment',
+                    'Complete the bounded assignment for ' + name + '.')
+        return self.action(name, 'completion-request', '--text', request_text)[0]['id']
+
+    def stop_rows(self):
+        with sqlite3.connect(self.db) as db:
+            return db.execute('SELECT session,id,reason,outcome FROM session_stops '
+                              'ORDER BY session').fetchall()
+
+    def test_confirmation_without_next_assignment_ends_the_session(self):
+        request = self.stoppable_worker('ending-worker')
+        self.assertEqual(self.stop_rows(), [])
+        rows = self.action('root', 'completion-confirmed', '--to', 'ending-worker')
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]['status'], 'admitted')
+        self.assertEqual(rows[0]['delivery']['body'], request)
+        self.assertEqual(rows[1]['action'], 'end-session')
+        self.assertEqual(rows[1]['session'], 'ending-worker')
+        self.assertEqual(rows[1]['stop']['stopId'], 'completion-end:' + request)
+        self.assertEqual(rows[1]['stop']['status'], 'stopped')
+        stops = self.stop_rows()
+        self.assertEqual([(row[0], row[1], row[3]) for row in stops],
+                         [('ending-worker', 'completion-end:' + request, 'stopped')])
+        self.assertIn(request, stops[0][2])
+        self.assertIn('root', stops[0][2])
+        # The session is ended: input that would start work is refused.
+        for kind in ('guidance', 'task'):
+            with self.subTest(kind=kind):
+                further = self.action('root', 'send', 'ending-worker', '--kind', kind,
+                                      '--text', 'More work.')[0]
+                self.assertEqual(further['status'], 'refused')
+
+    def test_confirmation_with_next_assignment_dispatches_it_and_keeps_the_session(self):
+        request = self.stoppable_worker('continuing-worker')
+        text = 'Next bounded assignment.\nλ🙂'
+        rows = self.action('root', 'completion-confirmed', '--to', 'continuing-worker',
+                           '--next', text)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]['status'], 'admitted')
+        self.assertEqual(rows[0]['delivery']['body'], request)
+        self.assertEqual((rows[1]['kind'], rows[1]['recipient']), ('task', 'continuing-worker'))
+        self.assertEqual(rows[1]['delivery']['body'], text)
+        self.assertEqual(self.stop_rows(), [])
+        state = self.legacy('session', 'continuing-worker')['taskCompletion']
+        self.assertEqual(state['assignmentId'], rows[1]['id'])
+        self.assertIsNone(state['requestId'])
+        self.assertTrue(state['open'])
+        self.assertFalse(state['confirmed'])
+        # The next assignment completes through the same decision.
+        second = self.action('continuing-worker', 'completion-request', '--text',
+                             'Next assignment complete.')[0]['id']
+        file = self.directory / 'next-assignment.txt'
+        file.write_text('Third assignment from a file.\nλ🙂\n')
+        rows = self.action('root', 'completion-confirmed', '--to', 'continuing-worker',
+                           '--next-file', file)
+        self.assertEqual(rows[0]['delivery']['body'], second)
+        self.assertEqual(rows[1]['delivery']['body'], file.read_text())
+        self.assertEqual(self.stop_rows(), [])
+        # Without a further assignment the final confirmation ends it.
+        third = self.action('continuing-worker', 'completion-request', '--text',
+                            'Third assignment complete.')[0]['id']
+        rows = self.action('root', 'completion-confirmed', '--to', 'continuing-worker')
+        self.assertEqual(rows[1]['stop']['stopId'], 'completion-end:' + third)
+        self.assertEqual([row[0] for row in self.stop_rows()], ['continuing-worker'])
+
+    def test_confirmation_keeps_an_explicit_stop_and_dispatches_nothing(self):
+        request = self.stoppable_worker('stopped-worker')
+        self.legacy('stop', 'stopped-worker', 'operator-stop', 'Operator holds this session.')
+        before = self.stop_rows()
+        self.assertEqual([(row[0], row[1]) for row in before],
+                         [('stopped-worker', 'operator-stop')])
+        for arguments in ((), ('--next', 'Next assignment.')):
+            with self.subTest(arguments=arguments):
+                messages = self.stored_messages()
+                rows = self.action('root', 'completion-confirmed', '--to', 'stopped-worker',
+                                   '--request', request, *arguments)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['status'], 'refused')
+                self.assertEqual(self.stop_rows(), before)
+                self.assertEqual(self.stored_messages(), messages)
+
+    def test_confirmation_refused_before_admission_requests_no_stop_or_task(self):
+        request = self.stoppable_worker('refused-worker')
+        before = self.stored_messages()
+        for arguments in (('--request', 'unknown-completion-request'),
+                          ('--request', request, '--to', 'worker-b')):
+            for extra in ((), ('--next', 'Next assignment.')):
+                with self.subTest(arguments=arguments, extra=extra):
+                    rows = self.action('root', 'completion-confirmed', *arguments, *extra)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]['status'], 'refused')
+                    self.assertEqual(self.stop_rows(), [])
+                    self.assertEqual(self.stored_messages(), before)
+
+    def test_confirmation_reports_a_stop_that_cannot_be_admitted(self):
+        # The fixture harness has no retained stop support.
+        self.legacy('message', 'unsupported-task', 'root', 'worker-a', 'task-assignment',
+                    'Complete the bounded assignment.')
+        request = self.action('worker-a', 'completion-request', '--text', 'Complete.')[0]['id']
+        rows = self.action('root', 'completion-confirmed', '--to', 'worker-a')
+        self.assertEqual(rows[0]['status'], 'admitted')
+        self.assertEqual(rows[1]['action'], 'end-session')
+        self.assertEqual(rows[1]['stop']['status'], 'not-ended')
+        self.assertIn('Stop supports', rows[1]['stop']['cause'])
+        self.assertEqual(self.stop_rows(), [])
+        self.assertTrue(self.legacy('session', 'worker-a')['taskCompletion']['confirmed'])
+
+    def test_confirmation_next_options_reject_ambiguous_or_empty_assignments(self):
+        request = self.stoppable_worker('option-worker')
+        before = self.stored_messages()
+        file = self.directory / 'option-next.txt'
+        file.write_text('Next.')
+        for arguments in (('--next', 'a', '--next-file', file), ('--next', 'a', '--next', 'b'),
+                          ('--next', ''), ('--next-file', file, '--next-file', file)):
+            with self.subTest(arguments=arguments):
+                self.action('root', 'completion-confirmed', '--to', 'option-worker',
+                            *arguments, success=False)
+                self.assertEqual(self.stored_messages(), before)
+        self.assertEqual(self.stop_rows(), [])
+
     def test_mixed_confirmation_infers_current_request_and_retains_exact_native_result(self):
         self.legacy('message', 'mixed-inferred-task', 'root', 'worker-a',
                     'task-assignment', 'Complete the bounded mixed assignment.\nλ🙂')
