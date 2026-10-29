@@ -8,7 +8,6 @@ import ../host/process.bend as P
 import ../git/text.bend as Tx
 import ../context/native-runtime.bend as ContextRuntime
 import ../host/files.bend as F
-import ../json/canonical.bend as J
 
 # The session lock owner publishes one current attempt before it launches.
 # Stop and attempt admission use the same database transaction order.
@@ -334,29 +333,3 @@ def run(+db: String, +session: String, +id: String, +reason: String, force: Bool
     runtime_stopped : Unit <- ContextRuntime.runtime_stop_owner(db,session)
     result : String <- IO.try(String,DB.Sql.query(db,result_sql(session)))
     IO.write(result)
-
-# A conductor decision that ends a finished Player stops its session through
-# the same request, reconcile and runtime-owner steps as an explicit stop. The
-# answer is a JSON object. A refusal, including an earlier explicit stop on the
-# session, leaves that stop in place and is reported as not ended.
-def not_ended(+session: String, +cause: String) -> String:
-  "{\"session\":" ++ J.string_literal(session) ++ ",\"status\":\"not-ended\",\"cause\":" ++ J.string_literal(Tx.trim_nl(cause)) ++ "}"
-
-def ended_reply(+db: String, +session: String, +refusal: String) -> IO(String):
-  Bool.pick(IO(String),String.is_empty(Tx.trim_nl(refusal)),
-    (do IO<String>:
-      reconciled : Unit <- reconcile_request(db,session)
-      runtime_stopped : Unit <- ContextRuntime.runtime_stop_owner(db,session)
-      result : String <- IO.try(String,DB.Sql.query(db,result_sql(session)))
-      IO.pure(String,Tx.trim_nl(result))),
-    IO.pure(String,not_ended(session,refusal)))
-
-def ended_result(+db: String, +session: String, admitted: Result<&1,&1,U32 & String,String>) -> IO(String):
-  match admitted:
-    case Fail{(code,cause)}: IO.pure(String,not_ended(session,U32.show(code) ++ ": " ++ cause))
-    case Done{refusal}: ended_reply(db,session,refusal)
-
-def end_session(+db: String, +session: String, +id: String, +reason: String) -> IO(String):
-  do IO<String>:
-    admitted : Result<&1,&1,U32 & String,String> <- request(db,session,id,reason,False{})
-    ended_result(db,session,admitted)

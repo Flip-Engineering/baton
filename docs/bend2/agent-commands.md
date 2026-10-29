@@ -85,23 +85,23 @@ from that worker addressed to the current coordinator. `confirm` without a Playe
 selects the sole current request.
 The named completion commands retain explicit body and identity options.
 
-A confirmation ends the Player's session unless the same decision dispatches its
-next assignment. After the confirmation is recorded, `completion-confirmed` without
-`--next` or `--next-file` requests a terminal stop of the Player with the reason
-`Completion request ID was confirmed by COORDINATOR and no further assignment was
-dispatched.` and the stop identity `completion-end:REQUEST_ID`. The result array
-holds the confirmation and an `end-session` item with the stop result. A stop that
-cannot be admitted, including an earlier explicit stop, is reported with status
-`not-ended` and its cause. `completion-confirmed --next TEXT` and `--next-file PATH`
-send the text or file content to the same Player as a `task`, then record the
-confirmation. The new assignment is newer than the request, so the request is never
-reported as confirmed while the assignment is absent. The Player's session
-continues and the result array holds the confirmation and the admitted task. A
-refused confirmation or assignment, such as one addressed to an explicitly stopped
-session, requests no stop. The
-low-level `message ... completion-confirmed` form records the message only. The MCP
-`baton2_guide` and `baton2_message_batch` tools accept `next` on a
-`completion-confirmed` item and pass it as `--next`.
+A confirmation ends the Player's assignment unless the same decision dispatches the
+next assignment. `taskCompletion.ended` in the session, player and assignment reads
+is true when the Player's current completion request has a stored
+`completion-confirmed` and the session has no explicit stop; a newer assignment from
+the coordinator makes it false again. The state derives from the stored messages, so
+the `message ... completion-confirmed` low-level form produces it as well. Baton
+signals no native process and records no stop.
+
+`completion-confirmed --next TEXT` and `--next-file PATH` read the text or file
+content first (UTF-8, no NUL, nonempty), then store the confirmation and a `task`
+for the same Player in one transaction. Delivery wakes follow the committed outcome.
+The task identity is the confirmation identity followed by `:next-assignment`, so
+repeating the decision with the same `--id` stores no second task. The result array
+holds the admitted confirmation and the admitted task. An explicit stop, a refused
+route or an identity conflict stores neither message. The MCP `baton2_guide` and
+`baton2_message_batch` tools accept `next` on a `completion-confirmed` item and pass
+it as `--next`.
 
 ## Teams and branching
 

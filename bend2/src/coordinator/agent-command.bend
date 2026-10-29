@@ -10,13 +10,11 @@ import ../coordinator/commands.bend as C
 import ./store.bend as Store
 import ./message-batch.bend as Batch
 import ./project.bend as Project
-import ./stop.bend as Stop
 import ../host/sqlite.bend as DB
 import ../host/instance.bend as Custody
 import ../context/raw.bend as Raw
 import ../context/request.bend as Req
 import ../git/text.bend as Tx
-import ../json/canonical.bend as J
 
 type ContextSource is Data:
   Direct{db: String, session: String}
@@ -160,74 +158,68 @@ def confirmation_refused(+session: String, +recipient: String, +id: String,
   IO.pure(String,"[" ++ Batch.send_refused("0",id,session,recipient,
     "completion-confirmed",2,cause) ++ "]")
 
-# A confirmed request with no next assignment ends the Player's session after
-# the confirmation is recorded. A next assignment is recorded before its
-# confirmation, so no reader sees the request confirmed while the session still
-# lacks the assignment that continues it. A refused confirmation or assignment,
-# such as one to an explicitly stopped session, requests no stop.
-def confirmation_recorded(+db: String, +target: String) -> IO(Bool):
-  do IO<Bool>:
-    value : String <- IO.try(String,DB.Sql.read(db,
-      "SELECT CASE WHEN " ++ C.task_confirmed_sql(C.q(target)) ++ " THEN 1 ELSE 0 END;"))
-    IO.pure(Bool,String.eq(value,"1\n"))
+# Ended is derived from the stored confirmation (C.task_ended_sql), so a
+# confirmation without a next assignment is the whole decision. A next
+# assignment is read and validated first, then confirmed and recorded in one
+# transaction; delivery wakes follow the committed outcome.
+def next_refused(+session: String, +target: String, +code: U32, +cause: String) -> IO(String):
+  IO.pure(String,"[" ++ Batch.send_refused("1","",session,target,"task",code,cause) ++ "]")
 
-def message_recorded(+db: String, +id: String) -> IO(Bool):
-  do IO<Bool>:
-    value : String <- IO.try(String,DB.Sql.read(db,
-      "SELECT EXISTS(SELECT 1 FROM messages WHERE id=" ++ C.q(id) ++ ");"))
-    IO.pure(Bool,String.eq(value,"1\n"))
-
-def confirmation_ended(+db: String, +session: String, +target: String,
-                       +request: String, +confirmation: String) -> IO(String):
-  do IO<String>:
-    +reason : String = "Completion request " ++ request ++ " was confirmed by " ++ session ++ " and no further assignment was dispatched."
-    ended : String <- Stop.end_session(db,target,"completion-end:" ++ request,reason)
-    +item : String = "{\"index\":1,\"action\":\"end-session\",\"session\":" ++ J.string_literal(target) ++ ",\"stop\":" ++ ended ++ "}"
-    IO.pure(String,"[" ++ confirmation ++ "," ++ item ++ "]")
-
-def confirmation_decided(recorded: Bool, +db: String, +session: String, +target: String,
-                         +request: String, +confirmation: String) -> IO(String):
-  match recorded:
-    case True{}: confirmation_ended(db,session,target,request,confirmation)
-    case False{}: IO.pure(String,"[" ++ confirmation ++ "]")
-
-def confirmation_final(+db: String, +session: String, +target: String, +request: String,
-                       +id: String) -> IO(String):
-  do IO<String>:
-    +confirmation : String <- send_item(db,session,0,Native.Unused{},
-      A.Item{target,id,"completion-confirmed",A.Text{request}})
-    recorded : Bool <- confirmation_recorded(db,target)
-    confirmation_decided(recorded,db,session,target,request,confirmation)
-
-def confirmation_after_assignment(recorded: Bool, +db: String, +session: String, +target: String,
-                                  +request: String, +id: String, +assignment: String) -> IO(String):
-  match recorded:
-    case True{}: do IO<String>:
-      confirmation : String <- send_item(db,session,0,Native.Unused{},
-        A.Item{target,id,"completion-confirmed",A.Text{request}})
+def next_rows(rows: List<String>, +db: String, +session: String, +target: String, +request: String,
+              +id: String, +task_id: String, +task: String) -> IO(String):
+  match rows:
+    case +confirmed <> +assigned <> Nil{}: do IO<String>:
+      confirmation : String <- Batch.admitted(db,"0",id,session,target,"completion-confirmed",confirmed,
+        C.Message{id,session,target,"completion-confirmed",request})
+      assignment : String <- Batch.admitted(db,"1",task_id,session,target,"task",assigned,
+        C.Message{task_id,session,target,"task",task})
       IO.pure(String,"[" ++ confirmation ++ "," ++ assignment ++ "]")
-    case False{}: IO.pure(String,"[" ++ assignment ++ "]")
+    case other: next_refused(session,target,2,"The confirmation and next assignment were not both recorded; read the Player and its messages.")
 
-def confirmation_assigned(+db: String, +session: String, +target: String, +request: String,
-                          +id: String, next: A.Body, generated: Result<&1,&1,U32 & String,String>) -> IO(String):
-  match generated:
-    case Fail{(code,cause)}: IO.pure(String,"[" ++ Batch.send_refused("1","",session,target,"task",code,cause) ++ "]")
-    case Done{+assignment_id}: do IO<String>:
-      +assignment : String <- send_item(db,session,1,Native.Unused{},A.Item{target,assignment_id,"task",next})
-      recorded : Bool <- message_recorded(db,assignment_id)
-      confirmation_after_assignment(recorded,db,session,target,request,id,assignment)
+def next_stored(stored: Result<&1,&1,U32 & String,String>, +db: String, +session: String, +target: String,
+                +request: String, +id: String, +task_id: String, +task: String) -> IO(String):
+  match stored:
+    case Fail{(code,cause)}: IO.pure(String,"[" ++ Batch.send_refused("0",id,session,target,"completion-confirmed",code,cause) ++ "]")
+    case Done{saved}: next_rows(Tx.split_lines(saved),db,session,target,request,id,task_id,task)
 
-def confirmation_continued(+db: String, +session: String, +target: String, +request: String,
-                           +id: String, next: A.Body) -> IO(String):
+def next_committed(+db: String, +session: String, +target: String, +request: String,
+                   +id: String, +task: String) -> IO(String):
   do IO<String>:
-    generated : Result<&1,&1,U32 & String,String> <- message_id(db,session,"")
-    confirmation_assigned(db,session,target,request,id,next,generated)
+    +task_id : String = id ++ ":next-assignment"
+    stored : Result<&1,&1,U32 & String,String> <- Store.apply(db,C.ConfirmNext{id,session,target,request,task_id,task})
+    next_stored(stored,db,session,target,request,id,task_id,task)
+
+def next_identified(identified: Result<&1,&1,U32 & String,String>, +db: String, +session: String,
+                    +target: String, +request: String, +task: String) -> IO(String):
+  match identified:
+    case Fail{(code,cause)}: next_refused(session,target,code,cause)
+    case Done{id}: next_committed(db,session,target,request,id,task)
+
+def next_loaded(loaded: Result<&1,&1,U32 & String,String>, +db: String, +session: String,
+                +target: String, +request: String, +id: String) -> IO(String):
+  match loaded:
+    case Fail{(code,cause)}: next_refused(session,target,code,cause)
+    case Done{+task}:
+      Bool.pick(IO(String),String.is_empty(task),
+        next_refused(session,target,2,"The next assignment is empty."),
+        (do IO<String>:
+          identified : Result<&1,&1,U32 & String,String> <- message_id(db,session,id)
+          next_identified(identified,db,session,target,request,task)))
+
+def confirmation_next(+db: String, +session: String, +target: String, +request: String,
+                      +id: String, next: A.Body) -> IO(String):
+  do IO<String>:
+    loaded : Result<&1,&1,U32 & String,String> <- body_value(next)
+    next_loaded(loaded,db,session,target,request,id)
 
 def confirmation_sent(+db: String, +session: String, +target: String, +request: String,
                       +id: String, next: A.Body) -> IO(String):
   match next:
-    case A.Missing{}: confirmation_final(db,session,target,request,id)
-    case other: confirmation_continued(db,session,target,request,id,other)
+    case A.Missing{}: do IO<String>:
+      item : String <- send_item(db,session,0,Native.Unused{},
+        A.Item{target,id,"completion-confirmed",A.Text{request}})
+      IO.pure(String,"[" ++ item ++ "]")
+    case other: confirmation_next(db,session,target,request,id,other)
 
 def confirmation_target(+db: String, +session: String, +recipient: String,
                         +request: String, +id: String, next: A.Body,
@@ -275,7 +267,7 @@ def confirmation_inferred(rows: List<String>, +db: String, +session: String, +re
     case Nil{}: confirmation_refused(session,recipient,id,"No current completion request is addressed to this coordinator for the selected Player.")
     case other: confirmation_refused(session,recipient,id,"Multiple Players have current completion requests. Select the Player with --to.")
 
-def completion_confirmed(+db: String, +session: String, +recipient: String, +request: String, +id: String, next: A.Body) -> IO(String):
+def completion_confirmed(+db: String, +session: String, +recipient: String, +request: String, +id: String, +next: A.Body) -> IO(String):
   Bool.pick(IO(String),String.is_empty(request),
     (do IO<String>:
       rows : String <- IO.try(String,DB.Sql.read(db,confirmation_requests_sql(session,recipient)))
