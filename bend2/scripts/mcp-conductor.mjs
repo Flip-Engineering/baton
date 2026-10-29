@@ -950,7 +950,7 @@ function notifyPending(messageId = null) {
   const key = JSON.stringify([message.native, nativePrompt, message.id]);
   if (inputNotice?.key === key) return;
   const review = message.kind === 'completion-request'
-    ? `\nReview the work against ${message.sender}'s assignment and the supplied evidence. Confirm with completion-confirmed --to ${message.sender} when the assignment is satisfied. Otherwise use guide --to ${message.sender} --text TEXT to state what is missing and direct the remaining work. Confirmation ends ${message.sender}'s session; add --next TEXT or --next-file PATH to completion-confirmed to dispatch the next assignment and keep the session.`
+    ? `\nReview the work against ${message.sender}'s assignment and the supplied evidence. Confirm with completion-confirmed --to ${message.sender} when the assignment is satisfied. Otherwise use guide --to ${message.sender} --text TEXT to state what is missing and direct the remaining work.`
     : '';
   const content = `Message (${message.kind}) from ${message.sender} [id: ${message.id}]:\n${message.body}${review}`;
   const readInstruction = rootHarness === 'codex'

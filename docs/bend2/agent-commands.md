@@ -93,10 +93,12 @@ dispatched.` and the stop identity `completion-end:REQUEST_ID`. The result array
 holds the confirmation and an `end-session` item with the stop result. A stop that
 cannot be admitted, including an earlier explicit stop, is reported with status
 `not-ended` and its cause. `completion-confirmed --next TEXT` and `--next-file PATH`
-send the text or file content to the same Player as a `task` after the
-confirmation. The Player's session continues and the result array holds the
-confirmation and the admitted task. A refused confirmation, such as one addressed to
-an explicitly stopped session, dispatches no task and requests no stop. The
+send the text or file content to the same Player as a `task`, then record the
+confirmation. The new assignment is newer than the request, so the request is never
+reported as confirmed while the assignment is absent. The Player's session
+continues and the result array holds the confirmation and the admitted task. A
+refused confirmation or assignment, such as one addressed to an explicitly stopped
+session, requests no stop. The
 low-level `message ... completion-confirmed` form records the message only. The MCP
 `baton2_guide` and `baton2_message_batch` tools accept `next` on a
 `completion-confirmed` item and pass it as `--next`.

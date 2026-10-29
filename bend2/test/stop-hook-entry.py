@@ -414,8 +414,7 @@ print(json.dumps(results), flush=True)
 
     REVIEW = ("Review the work against coordinator's assignment and the supplied evidence. "
               "Confirm with completion-confirmed --to coordinator when the assignment is satisfied. "
-              "Otherwise use guide --to coordinator --text TEXT to state what is missing and direct the remaining work. "
-              "Confirmation ends coordinator's session; add --next TEXT or --next-file PATH to completion-confirmed to dispatch the next assignment and keep the session.")
+              "Otherwise use guide --to coordinator --text TEXT to state what is missing and direct the remaining work.")
 
     def test_tool_hook_gives_a_completion_request_with_the_review_instruction(self):
         self.owe(ident='message:coordinator:request', kind='completion-request', body='Evidence: tests pass.\nλ🙂')
