@@ -697,7 +697,8 @@ class AgentInput(unittest.TestCase):
             if kind == 'completion-request':
                 expected += ("\nReview the work against root's assignment and the supplied evidence. "
                              'Confirm with completion-confirmed --to root when the assignment is satisfied. '
-                             'Otherwise use guide --to root --text TEXT to state what is missing and direct the remaining work.')
+                             'Otherwise use guide --to root --text TEXT to state what is missing and direct the remaining work. '
+                             "Confirmation ends root's session; add --next TEXT or --next-file PATH to completion-confirmed to dispatch the next assignment and keep the session.")
             self.assertEqual(steered['message'], expected)
             expected_ids.add(ident)
             self.assertEqual({row['message'] for row in self.reads()}, expected_ids)

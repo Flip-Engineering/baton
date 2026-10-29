@@ -85,6 +85,22 @@ from that worker addressed to the current coordinator. `confirm` without a Playe
 selects the sole current request.
 The named completion commands retain explicit body and identity options.
 
+A confirmation ends the Player's session unless the same decision dispatches its
+next assignment. After the confirmation is recorded, `completion-confirmed` without
+`--next` or `--next-file` requests a terminal stop of the Player with the reason
+`Completion request ID was confirmed by COORDINATOR and no further assignment was
+dispatched.` and the stop identity `completion-end:REQUEST_ID`. The result array
+holds the confirmation and an `end-session` item with the stop result. A stop that
+cannot be admitted, including an earlier explicit stop, is reported with status
+`not-ended` and its cause. `completion-confirmed --next TEXT` and `--next-file PATH`
+send the text or file content to the same Player as a `task` after the
+confirmation. The Player's session continues and the result array holds the
+confirmation and the admitted task. A refused confirmation, such as one addressed to
+an explicitly stopped session, dispatches no task and requests no stop. The
+low-level `message ... completion-confirmed` form records the message only. The MCP
+`baton2_guide` and `baton2_message_batch` tools accept `next` on a
+`completion-confirmed` item and pass it as `--next`.
+
 ## Teams and branching
 
 A Principal Conductor coordinates the whole assignment; an Associate Conductor
