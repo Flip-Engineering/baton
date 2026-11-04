@@ -18,6 +18,18 @@ import traceback
 
 ARCHIVE_SHA = '91c0e2640f8d2e3e73fd3dd62ed4d178ce9a6f7ce8f8980b4dc4abf7a6f9ccd4'
 COMPILER_ARCHIVES = {
+    '4d808540d022094bc5861f57282284f63979693bf7c9faf4f2032ca150f1ba91': {
+        'name': 'Bend 2.0.25 from main b842c71ee with settled unit-cache writes, statm admission reads, fragment read buffers and sharded fixture compilation',
+        'official_release_artifact': False,
+        'binary_sha256': '5de0b620087e30747db8bee95d974e7805bf574a8d243bcc324f4278462e167e',
+        'bun_sha256': '10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235',
+        'source_commit': 'b842c71ee9e350c214f47559dd72b0c82b7e4155',
+        'source_tree': '002b11341de10dd680518a7a3f41882ae7802d94',
+        'source_lock_sha256': '42ace8629498d76192b8a42beb910aa8bf8460a08cd901196abf606b7f087f54',
+        'source_manifest_sha256': 'cd646bbda21e5734f48d50dae50a29d3fd91be635498f0e0e87344a5c15aa352',
+        'source_metadata_sha256': '6492b243b6dc728246be6bb44bed6c4fe38242bbd07959141a0d97651f8be4e1',
+        'source_input_count': 84,
+    },
     '73f56cb6523cea699cd43664a7231233b0d2076b74bf2be4edb680dc4fd79dcd': {
         'name': 'Bend 2.0.25 with whole-Baton coordinator C generation optimizations',
         'official_release_artifact': False,

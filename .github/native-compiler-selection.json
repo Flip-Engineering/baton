@@ -1,5 +1,5 @@
 {
   "schema": "baton2-native-compiler-selection-v1",
-  "archive": "/var/tmp/baton2-compile-queue/toolchains/compiler-cgen-coordinator-1397-20261030/bend-2.0.25-linux-x64-compiler-cgen-coordinator-1397-20261030.tar.gz",
-  "archive_sha256": "73f56cb6523cea699cd43664a7231233b0d2076b74bf2be4edb680dc4fd79dcd"
+  "archive": "/var/tmp/baton2-compile-queue/toolchains/compiler-main-b842c71e-20261104/bend-2.0.25-linux-x64-compiler-main-b842c71e-20261104.tar.gz",
+  "archive_sha256": "4d808540d022094bc5861f57282284f63979693bf7c9faf4f2032ca150f1ba91"
 }
