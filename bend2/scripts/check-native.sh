@@ -80,6 +80,11 @@ BATON2_EXE="$root/.scratch/bend2/focused-reads" "$PYTHON3" bend2/test/harness-in
 sh bend2/scripts/build-native.sh bend2/test/knowledge-behavior.bend .scratch/bend2/knowledge-behavior-test
 BATON2_EXE="$root/.scratch/bend2/knowledge-behavior-test" "$PYTHON3" bend2/test/knowledge-behavior.py
 sh bend2/scripts/build-native.sh bend2/harness/api-key-exec.bend .scratch/bend2/api-key-exec
+sh bend2/scripts/build-native.sh bend2/test/api-key-exec-test-entry.bend .scratch/bend2/api-key-exec-test-entry
+sh bend2/scripts/build-native.sh bend2/test/api-key-codex-entry.bend .scratch/bend2/api-key-codex-entry
+BATON2_API_KEY_EXEC_TEST="$root/.scratch/bend2/api-key-exec-test-entry"
+BATON2_CODEX_API_EXEC_FIXTURE="$root/.scratch/bend2/api-key-codex-entry"
+export BATON2_API_KEY_EXEC_TEST BATON2_CODEX_API_EXEC_FIXTURE
 sh bend2/scripts/build-native.sh bend2/test/api-key-spec.bend .scratch/bend2/api-key-spec
 BATON2_API_KEY_SPEC="$root/.scratch/bend2/api-key-spec" "$PYTHON3" bend2/test/api-key-spec.py
 sh bend2/scripts/build-native.sh bend2/test/account-credits-entry.bend .scratch/bend2/account-credits-entry

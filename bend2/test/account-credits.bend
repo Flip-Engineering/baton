@@ -52,21 +52,14 @@ def binding_refuses(binding: Maybe<List<String>>, +label: String) -> IO(Unit):
     case None{}: check(label,True{})
     case Some{values}: IO.die(Unit,1,"fixture-account " ++ label ++ ": unexpected binding")
 
-def binding_three_values(values: List<String>, +label: String, +first: String, +second: String, +third: String) -> IO(Unit):
-  match values:
-    case a <> rest_a:
-      match rest_a:
-        case b <> rest_b:
-          match rest_b:
-            case c <> Nil{}: check(label,Bool.and(String.eq(a,first),Bool.and(String.eq(b,second),String.eq(c,third))))
-            case other: IO.die(Unit,1,"fixture-account " ++ label ++ ": unexpected binding tail")
-        case other: IO.die(Unit,1,"fixture-account " ++ label ++ ": unexpected binding tail")
-    case other: IO.die(Unit,1,"fixture-account " ++ label ++ ": empty binding")
-
-def binding_three(binding: Maybe<List<String>>, +label: String, +first: String, +second: String, +third: String) -> IO(Unit):
+def binding_codex(binding: Maybe<List<String>>, +label: String) -> IO(Unit):
   match binding:
     case None{}: IO.die(Unit,1,"fixture-account " ++ label ++ ": no binding")
-    case Some{values}: binding_three_values(values,label,first,second,third)
+    case Some{values}:
+      match values:
+        case script <> reference <> mode <> home <> organization <> Nil{}:
+          check(label,Bool.and(String.eq(script,"/fixture/libexec/api-key-exec"),Bool.and(String.eq(reference,"file:/fixture/secrets/openai"),Bool.and(String.eq(mode,"--codex"),Bool.and(String.eq(home,"attempt-9/codex-home"),String.eq(organization,"org-openai"))))))
+        case other: IO.die(Unit,1,"fixture-account " ++ label ++ ": unexpected binding")
 
 def binding_checks() -> IO(Unit):
   do IO<Unit>:
@@ -79,11 +72,11 @@ def binding_checks() -> IO(Unit):
     other_provider : Unit <- binding_is(A.account_binding("codex",Some{A.Ac{"openai-codex","openai","codex","subscription","/fixture/stores/codex","org-openai","2026-10-18"}},None{},""),"other-provider-subscription-binding-is-unchanged","CODEX_HOME=/fixture/stores/codex")
     codex_api_needs_attempt : Unit <- binding_refuses(A.account_binding("codex",Some{A.Ac{"openai-api","openai","codex","api_key","file:/fixture/secrets/openai","org-openai","2026-10-18"}},Some{"/fixture/libexec/api-key-exec"},""),"codex-api-key-binding-needs-an-attempt-directory")
     codex_launch_needs_attempt : Unit <- binding_refuses(A.launch_binding("codex","api_key","file:/fixture/secrets/openai",Some{"/fixture/libexec/api-key-exec"}),"codex-api-key-launch-binding-needs-an-attempt-directory")
-    codex_api : Unit <- binding_three(A.codex_api_key_binding("file:/fixture/secrets/openai","/fixture/libexec/api-key-exec","attempt-9"),"codex-api-key-binding-carries-helper-secret-and-home","/fixture/libexec/api-key-exec","file:/fixture/secrets/openai","attempt-9/codex-home")
-    codex_no_helper : Unit <- binding_refuses(A.codex_api_key_binding("file:/fixture/secrets/openai","","attempt-9"),"codex-api-key-binding-needs-a-helper")
-    codex_no_attempt : Unit <- binding_refuses(A.codex_api_key_binding("file:/fixture/secrets/openai","/fixture/libexec/api-key-exec",""),"codex-api-key-binding-needs-an-attempt-directory")
-    codex_resolved : Unit <- binding_three(A.codex_api_key_resolved("file:/fixture/secrets/openai",Some{"/fixture/libexec/api-key-exec"},"attempt-9"),"codex-api-key-resolved-binding-carries-helper-secret-and-home","/fixture/libexec/api-key-exec","file:/fixture/secrets/openai","attempt-9/codex-home")
-    codex_unresolved : Unit <- binding_refuses(A.codex_api_key_resolved("file:/fixture/secrets/openai",None{},"attempt-9"),"codex-api-key-unresolved-binding-needs-a-helper")
+    codex_api : Unit <- binding_codex(A.codex_api_key_binding("file:/fixture/secrets/openai","/fixture/libexec/api-key-exec","attempt-9","org-openai"),"codex-api-key-binding-carries-helper-secret-and-home")
+    codex_no_helper : Unit <- binding_refuses(A.codex_api_key_binding("file:/fixture/secrets/openai","","attempt-9","org-openai"),"codex-api-key-binding-needs-a-helper")
+    codex_no_attempt : Unit <- binding_refuses(A.codex_api_key_binding("file:/fixture/secrets/openai","/fixture/libexec/api-key-exec","","org-openai"),"codex-api-key-binding-needs-an-attempt-directory")
+    codex_resolved : Unit <- binding_codex(A.codex_api_key_resolved("file:/fixture/secrets/openai",Some{"/fixture/libexec/api-key-exec"},"attempt-9","org-openai"),"codex-api-key-resolved-binding-carries-helper-secret-and-home")
+    codex_unresolved : Unit <- binding_refuses(A.codex_api_key_resolved("file:/fixture/secrets/openai",None{},"attempt-9","org-openai"),"codex-api-key-unresolved-binding-needs-a-helper")
     codex_home : Unit <- check("codex-api-key-home-sits-under-the-attempt",String.eq(A.codex_api_key_home("attempt-9"),"attempt-9/codex-home"))
     IO.pure(Unit,Unit{})
 
@@ -128,8 +121,8 @@ def order_checks() -> IO(Unit):
 
 def argv_checks() -> IO(Unit):
   do IO<Unit>:
-    +argv : String = Codex.argv_api_key(["/fixture/libexec/api-key-exec","file:/fixture/secrets/openai","attempt-9/codex-home"],Nil{},"codex","gpt-5","xhigh","",True{})
-    omits_chatgpt : Unit <- check("codex-api-key-argv-omits-chatgpt-login",Bool.not(String.contains(argv,"forced_login_method")))
+    +argv : String = Codex.argv_api_key(["/fixture/libexec/api-key-exec","file:/fixture/secrets/openai","--codex","attempt-9/codex-home","org-openai"],Nil{},"codex","gpt-5","xhigh","",True{})
+    omits_chatgpt : Unit <- check("codex-api-key-argv-omits-chatgpt-login",String.contains(argv,"forced_login_method=\"api\""))
     binds_home : Unit <- check("codex-api-key-argv-carries-the-home",String.contains(argv,"attempt-9/codex-home"))
     unbinds_keys : Unit <- check("codex-api-key-argv-unbinds-host-keys",Bool.and(String.contains(argv,"-u"),String.contains(argv,"OPENAI_API_KEY")))
     IO.pure(Unit,Unit{})
@@ -142,8 +135,8 @@ def launch_argv_decided(launched: Result<&1,&1,U32 & String,String>, +label: Str
 def launch_argv_checks() -> IO(Unit):
   do IO<Unit>:
     +key : A.AccountRecord = A.Ac{"codex-key","openai","codex","api_key","file:/fixture/secrets/openai","org-key","2026-10-18"}
-    key_launch : Result<&1,&1,U32 & String,String> = Turn.retained_launch_arguments(False{},False{},False{},"codex","gpt-5","xhigh","","","native-1","","","","codex",Some{key},(Some{["/fixture/libexec/api-key-exec","file:/fixture/secrets/openai","attempt-9/codex-home"]},""))
-    keyed : Unit <- launch_argv_decided(key_launch,"codex-api-key-launch-omits-chatgpt-login","attempt-9/codex-home","forced_login_method")
+    key_launch : Result<&1,&1,U32 & String,String> = Turn.retained_launch_arguments(False{},False{},False{},"codex","gpt-5","xhigh","","","native-1","","","","codex",Some{key},(Some{["/fixture/libexec/api-key-exec","file:/fixture/secrets/openai","--codex","attempt-9/codex-home","org-openai"]},""))
+    keyed : Unit <- launch_argv_decided(key_launch,"codex-api-key-launch-omits-chatgpt-login","attempt-9/codex-home","forced_login_method=\"chatgpt\"")
     +sub : A.AccountRecord = A.Ac{"codex-sub","openai","codex","subscription","/fixture/stores/codex","org-sub","2026-10-18"}
     sub_launch : Result<&1,&1,U32 & String,String> = Turn.retained_launch_arguments(False{},False{},False{},"codex","gpt-5","xhigh","","","native-1","","","","codex",Some{sub},(Some{["CODEX_HOME=/fixture/stores/codex"]},""))
     kept : Unit <- launch_argv_decided(sub_launch,"codex-subscription-launch-keeps-chatgpt-login","forced_login_method","attempt-9/codex-home")

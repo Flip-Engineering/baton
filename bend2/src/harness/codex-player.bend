@@ -56,7 +56,7 @@ def argv_profile(binding: List<String>, override: List<String>, cmd: String, mod
 # reports a key-logged-in home as not logged in. An empty override adds
 # nothing.
 def bound_api_key_head(binding: List<String>, override: List<String>, cmd: String, resume: Bool, session: String) -> List<String>:
-  List.append(&1,String,List.append(&1,String,List.append(&1,String,["/usr/bin/env","-u","OPENAI_API_KEY","-u","CODEX_API_KEY"],binding),Con{cmd,List.append(&1,String,override,["exec"])}),Bool.pick(List<String>,resume,["resume",session],Nil{}))
+  List.append(&1,String,List.append(&1,String,List.append(&1,String,["/usr/bin/env","-u","OPENAI_API_KEY","-u","CODEX_API_KEY"],binding),Con{cmd,List.append(&1,String,override,["-c","forced_login_method=\"api\"","exec"])}),Bool.pick(List<String>,resume,["resume",session],Nil{}))
 
 def bound_api_key_arguments(binding: List<String>, override: List<String>, cmd: String, model: String, effort: String, session: String, fresh: Bool) -> List<String>:
   match fresh:

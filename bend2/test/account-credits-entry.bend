@@ -29,16 +29,15 @@ def current_decided(account: Maybe<&2,A.AccountRecord>) -> IO(Unit):
     case None{}: IO.print("")
     case Some{+chosen}: IO.print(A.account_id(chosen))
 
+def binding_tail(values: List<String>) -> String:
+  match values:
+    case Nil{}: ""
+    case first <> rest: "|" ++ first ++ binding_tail(rest)
+
 def binding_text(values: List<String>) -> String:
   match values:
-    case first <> rest_first:
-      match rest_first:
-        case second <> rest_second:
-          match rest_second:
-            case third <> rest: first ++ "|" ++ second ++ "|" ++ third
-            case other: first ++ "|" ++ second
-        case other: first
-    case other: ""
+    case Nil{}: ""
+    case first <> rest: first ++ binding_tail(rest)
 
 def admission_line(decision: A.CreditAdmission) -> String:
   match decision:

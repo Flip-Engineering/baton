@@ -314,6 +314,7 @@ test('the production helper refuses missing references without probing them', as
 function fakeCodexScript(directory, calls, loginKey, mode) {
   return `#!/bin/sh
 calls=${JSON.stringify(calls)}
+[ -z "$OPENAI_API_KEY$CODEX_API_KEY$OPENAI_BASE_URL" ] || exit 79
 if [ "$1" = "login" ]; then
   cat > ${JSON.stringify(loginKey)}
   mkdir -p "$CODEX_HOME"
@@ -328,9 +329,9 @@ exit 0
 }
 
 function runCodexMode(reference, home, fake, args, env) {
-  const native = process.env.BATON2_API_KEY_EXEC;
-  if (!native) throw new Error('BATON2_API_KEY_EXEC must name the production api-key-exec helper');
-  return execFileSync(native, [reference, '--codex', home, fake, ...args], {
+  const native = process.env.BATON2_CODEX_API_EXEC_FIXTURE;
+  if (!native) throw new Error('BATON2_CODEX_API_EXEC_FIXTURE must name the organization response fixture');
+  return execFileSync(native, [reference, home, 'org-fixture', env.FIXTURE_HTTP_STATUS || '200', fake, ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
     env,
@@ -343,18 +344,28 @@ test('the codex mode logs the dedicated home in with the key from stdin', async 
     const secret = '[REDACTED]';
     const reference = await withSecret(directory, 'secret', secret);
     const home = path.join(directory, 'codex-home');
+    const host = path.join(directory, 'host-codex');
+    await mkdir(host);
+    const hostAuth = '{"auth_mode":"chatgpt","tokens":{"access_token":"fixture-host-login"}}';
+    await writeFile(path.join(host, 'auth.json'), hostAuth);
     const calls = path.join(directory, 'calls.txt');
     const loginKey = path.join(directory, 'login-key');
     const fake = path.join(directory, 'codex');
     await writeFile(fake, fakeCodexScript(directory, calls, loginKey, 'ok'));
     await chmod(fake, 0o755);
     const stdout = runCodexMode(reference, home, fake, ['exec', '--json'],
-      { PATH: process.env.PATH });
+      { PATH: process.env.PATH, CODEX_HOME: host, OPENAI_API_KEY: 'fixture-personal-key',
+        CODEX_API_KEY: 'fixture-personal-key', OPENAI_BASE_URL: 'https://personal.invalid' });
+    assert.equal(await readFile(path.join(host, 'auth.json'), 'utf8'), hostAuth);
     assert.equal(stdout.includes(secret), false);
     assert.equal(await readFile(loginKey, 'utf8'), secret + '\n');
     const lines = (await readFile(calls, 'utf8')).trim().split('\n');
     assert.equal(lines[0], 'login --with-api-key');
-    assert.equal(lines[1], 'exec --json');
+    assert.ok(lines[1].includes('forced_login_method="api"'));
+    assert.ok(lines[1].endsWith('exec --json'));
+    const config = await readFile(path.join(home, 'config.toml'), 'utf8');
+    assert.ok(config.includes('OpenAI-Organization" = "org-fixture'));
+    assert.ok(config.includes('https://api.openai.com/v1'));
     assert.equal(lines[2], 'CODEX_HOME=' + home);
     assert.equal(JSON.parse(await readFile(path.join(home, 'auth.json'), 'utf8')).auth_mode, 'apikey');
   } finally {
@@ -389,4 +400,45 @@ test('the codex mode refuses when the login exits nonzero and starts no child', 
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+
+test('a refused organization starts neither login nor a model request', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'api-key-codex-organization-'));
+  try {
+    const reference = await withSecret(directory, 'secret', 'fixture-organization-key');
+    const calls = path.join(directory, 'calls');
+    const fake = path.join(directory, 'codex');
+    await writeFile(fake, fakeCodexScript(directory, calls, path.join(directory, 'login-key'), 'ok'));
+    await chmod(fake, 0o755);
+    assert.throws(() => runCodexMode(reference, path.join(directory, 'api-home'), fake, ['exec'],
+      { PATH: process.env.PATH, FIXTURE_HTTP_STATUS: '403' }), error => {
+      assert.equal(JSON.parse(error.stderr.trim()).condition, 'openaiOrganizationRefused');
+      assert.equal(existsSync(calls), false);
+      return true;
+    });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a missing organization key cannot reach the host ChatGPT login', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'api-key-codex-isolation-'));
+  try {
+    const host = path.join(directory, 'host-codex');
+    await mkdir(host);
+    const auth = JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'fixture-host-login' } });
+    await writeFile(path.join(host, 'auth.json'), auth);
+    const calls = path.join(directory, 'calls');
+    const fake = path.join(directory, 'codex');
+    await writeFile(fake, fakeCodexScript(directory, calls, path.join(directory, 'login-key'), 'ok'));
+    await chmod(fake, 0o755);
+    assert.throws(() => execFileSync(process.env.BATON2_API_KEY_EXEC,
+      ['file:' + path.join(directory, 'missing-key'), '--codex', path.join(directory, 'api-home'), 'org-fixture', fake, 'exec'],
+      { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: directory, CODEX_HOME: host,
+        OPENAI_API_KEY: 'fixture-personal-key', CODEX_API_KEY: 'fixture-personal-key' } }), error => {
+      assert.equal(error.status, 2);
+      assert.equal(existsSync(calls), false);
+      return true;
+    });
+    assert.equal(await readFile(path.join(host, 'auth.json'), 'utf8'), auth);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

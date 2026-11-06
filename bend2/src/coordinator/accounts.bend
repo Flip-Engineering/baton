@@ -431,18 +431,18 @@ def credit_request_admission(+account: AccountRecord, +meter: CreditMeter, +curr
 # splices ahead of the Codex command: the helper, the secret-store reference
 # and the home. An empty helper or an empty attempt directory yields no
 # binding, so the caller reports the actual cause rather than launching on
-# another account's credential. A future per-account credit limit check plugs
-# in beside this binding.
+# another account's credential. The helper checks the requested organization
+# before login.
 def codex_api_key_home(+attempt: String) -> String:
   attempt ++ "/codex-home"
 
-def codex_api_key_binding(+secret_ref: String, +script: String, +attempt: String) -> Maybe<List<String>>:
-  Bool.pick(Maybe<List<String>>,Bool.or(String.is_empty(script),String.is_empty(attempt)),None{},Some{Con{script,Con{secret_ref,Con{codex_api_key_home(attempt),Nil{}}}}})
+def codex_api_key_binding(+secret_ref: String, +script: String, +attempt: String, +organization: String) -> Maybe<List<String>>:
+  Bool.pick(Maybe<List<String>>,Bool.or(String.is_empty(organization),Bool.or(String.is_empty(script),String.is_empty(attempt))),None{},Some{[script,secret_ref,"--codex",codex_api_key_home(attempt),organization]})
 
-def codex_api_key_resolved(+secret_ref: String, resolved: Maybe<String>, +attempt: String) -> Maybe<List<String>>:
+def codex_api_key_resolved(+secret_ref: String, resolved: Maybe<String>, +attempt: String, +organization: String) -> Maybe<List<String>>:
   match resolved:
     case None{}: None{}
-    case Some{+script}: codex_api_key_binding(secret_ref,script,attempt)
+    case Some{+script}: codex_api_key_binding(secret_ref,script,attempt,organization)
 
 def codex_api_key_route(+harness: String, +funding: String) -> Bool:
   Bool.and(String.eq(harness,"codex"),String.eq(funding,"api_key"))
@@ -457,6 +457,9 @@ def api_key_helper(+helper: String) -> String:
 
 def api_key_resolver_value(+helper: String) -> Maybe<String>:
   Bool.pick(Maybe<String>,String.is_empty(helper),None{},Some{helper})
+
+def codex_api_key_gate(+account: AccountRecord, +helper: String, +attempt: String) -> Maybe<List<String>> & String:
+  (codex_api_key_resolved(account_secret_ref(account),api_key_resolver_value(helper),attempt,account_organization(account)),Bool.pick(String,String.is_empty(account_organization(account)),"The organizational API route requires the account's OpenAI organization ID; the attempt was not started and its input stays owed.",""))
 
 def api_key_resolver(identity: String & String) -> Maybe<String>:
   (registry,helper)=identity
@@ -1082,7 +1085,7 @@ def credit_request_facts_for(+db: String, +body: String) -> IO(CreditRequestFact
 # One row per account, fields separated by the ASCII unit separator, in operator
 # recording order.
 def account_row_sql() -> String:
-  "SELECT id||char(31)||provider||char(31)||harness||char(31)||funding||char(31)||secret_ref||char(31)||organization||char(31)||verified_at FROM accounts ORDER BY CASE WHEN priority='' THEN 9999 ELSE CAST(priority AS INTEGER) END,rowid;"
+  "SELECT id||char(31)||provider||char(31)||harness||char(31)||funding||char(31)||secret_ref||char(31)||organization||char(31)||verified_at FROM accounts ORDER BY CASE WHEN provider='openai' AND harness='codex' AND funding='api_key' THEN 0 ELSE 1 END,CASE WHEN priority='' THEN 9999 ELSE CAST(priority AS INTEGER) END,rowid;"
 
 def account_rows_flat(fields: List<&2,String>, tail: List<&2,AccountRecord>) -> List<&2,AccountRecord>:
   match fields:
@@ -1106,17 +1109,18 @@ def observation_object_sql() -> String:
 
 # --- recording an account ----------------------------------------------------
 
-def account_insert_sql(+id: String, +provider: String, +harness: String, +funding: String, +secret_ref: String) -> String:
-  "INSERT INTO accounts(id,provider,harness,funding,secret_ref,organization,verified_at) VALUES(" ++ C.q(id) ++ "," ++ C.q(provider) ++ "," ++ C.q(harness) ++ "," ++ C.q(funding) ++ "," ++ C.q(secret_ref) ++ ",'','') ON CONFLICT(id) DO NOTHING;"
+def account_insert_sql(+id: String, +provider: String, +harness: String, +funding: String, +secret_ref: String, +organization: String) -> String:
+  "INSERT INTO accounts(id,provider,harness,funding,secret_ref,organization,verified_at) VALUES(" ++ C.q(id) ++ "," ++ C.q(provider) ++ "," ++ C.q(harness) ++ "," ++ C.q(funding) ++ "," ++ C.q(secret_ref) ++ "," ++ C.q(organization) ++ ",'') ON CONFLICT(id) DO NOTHING;"
   ++ accounts_answer_sql("id=" ++ C.q(id))
 
-# No supplied organization is recorded: the mapping is written only by an
-# observation that verified it.
-def record_admitted(+db: String, id: String, provider: String, harness: String, funding: String, secret_ref: String, present: Bool) -> IO(Unit):
+# OpenAI API-key accounts retain the requested organization for the launch
+# check. A provider observation supplies verified_at. Other routes acquire
+# their organization through that observation.
+def record_admitted(+db: String, id: String, provider: String, harness: String, funding: String, secret_ref: String, organization: String, present: Bool) -> IO(Unit):
   match present:
     case False{}: IO.die(Unit,2,"Account recording requires a label without whitespace or control characters, a provider name, a launchable harness (codex, omp, muse or claude-code), a funding route of subscription or api_key (api_key launches on the claude-code and codex harnesses), and a nonempty secret-store reference without control characters. No account was recorded.")
     case True{}: do IO<Unit>:
-      saved : String <- IO.try(String,commit_read(db,account_insert_sql(id,provider,harness,funding,secret_ref)))
+      saved : String <- IO.try(String,commit_read(db,account_insert_sql(id,provider,harness,funding,secret_ref,organization)))
       IO.print(Tx.trim_nl(saved))
 
 # Whether the label is free, already holds this exact record, or holds a
@@ -1125,15 +1129,20 @@ def record_admitted(+db: String, id: String, provider: String, harness: String, 
 def record_state_sql(+id: String, +provider: String, +harness: String, +funding: String, +secret_ref: String) -> String:
   "SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM accounts WHERE id=" ++ C.q(id) ++ ") THEN 'new' WHEN EXISTS(SELECT 1 FROM accounts WHERE id=" ++ C.q(id) ++ " AND provider=" ++ C.q(provider) ++ " AND harness=" ++ C.q(harness) ++ " AND funding=" ++ C.q(funding) ++ " AND secret_ref=" ++ C.q(secret_ref) ++ ") THEN 'same' ELSE 'different' END;"
 
-def record_decided(+db: String, +id: String, provider: String, harness: String, funding: String, secret_ref: String, present: Bool, state: String) -> IO(Unit):
+def record_decided(+db: String, +id: String, provider: String, harness: String, funding: String, secret_ref: String, organization: String, present: Bool, state: String) -> IO(Unit):
   match present:
-    case False{}: record_admitted(db,id,provider,harness,funding,secret_ref,False{})
-    case True{}: Bool.pick(IO(Unit),String.eq(state,"different"),IO.die(Unit,2,"Account " ++ id ++ " is already recorded with a different provider, harness, funding route or secret-store reference; nothing was changed. Record the rotated credential under a new label."),record_admitted(db,id,provider,harness,funding,secret_ref,True{}))
+    case False{}: record_admitted(db,id,provider,harness,funding,secret_ref,organization,False{})
+    case True{}: Bool.pick(IO(Unit),String.eq(state,"different"),IO.die(Unit,2,"Account " ++ id ++ " is already recorded with a different provider, harness, funding route or secret-store reference; nothing was changed. Record the rotated credential under a new label."),record_admitted(db,id,provider,harness,funding,secret_ref,organization,True{}))
 
-def record(+db: String, +id: String, +provider: String, +harness: String, +funding: String, +secret_ref: String) -> IO(Unit):
+def record_scoped(+db: String, +id: String, +provider: String, +harness: String, +funding: String, +secret_ref: String, +organization: String) -> IO(Unit):
   do IO<Unit>:
     state : String <- IO.try(String,DB.Sql.read(db,record_state_sql(id,provider,harness,funding,secret_ref)))
-    record_decided(db,id,provider,harness,funding,secret_ref,Bool.and(label_ok(id),Bool.and(Bool.not(String.is_empty(provider)),Bool.and(harness_launchable(harness),Bool.and(funding_known(funding),Bool.and(funding_route_ok(harness,funding),ref_ok(secret_ref)))))),Tx.trim_nl(state))
+    conflicting : String <- IO.try(String,DB.Sql.read(db,"SELECT EXISTS(SELECT 1 FROM accounts WHERE id=" ++ C.q(id) ++ " AND " ++ C.q(organization) ++ "<>'' AND organization<>" ++ C.q(organization) ++ ");"))
+    valid_org : Bool = Bool.or(String.is_empty(organization),Bool.and(String.starts_with(organization,"org-"),label_ok(organization)))
+    record_decided(db,id,provider,harness,funding,secret_ref,organization,Bool.and(valid_org,Bool.and(label_ok(id),Bool.and(Bool.not(String.is_empty(provider)),Bool.and(harness_launchable(harness),Bool.and(funding_known(funding),Bool.and(funding_route_ok(harness,funding),ref_ok(secret_ref))))))),Bool.pick(String,String.eq(Tx.trim_nl(conflicting),"1"),"different",Tx.trim_nl(state)))
+
+def record(+db: String, +id: String, +provider: String, +harness: String, +funding: String, +secret_ref: String) -> IO(Unit):
+  record_scoped(db,id,provider,harness,funding,secret_ref,"")
 
 # --- reading accounts --------------------------------------------------------
 
@@ -1564,10 +1573,20 @@ def advance_in_order(+db: String, +session: String, +id: String, +harness: Strin
 
 # A harness with recorded accounts follows their order. A harness without recorded
 # accounts keeps the operator profile list.
+def organization_route(chosen: Maybe<&2,AccountRecord>) -> Bool:
+  match chosen:
+    case None{}: False{}
+    case Some{+account}: Bool.and(String.eq(account_provider(account),"openai"),codex_api_key_route(account_harness(account),account_funding(account)))
+
+def organization_refused(+db: String, +session: String, +id: String, +cause: String) -> IO(Bool):
+  do IO<Bool>:
+    reported : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),Subs.report_body(db,session,id,"organization-api-unavailable","The organization API account refused this attempt. Its account and unfinished work remain recorded; cause: " ++ cause))
+    IO.pure(Bool,False{})
+
 def handoff_ordered(+db: String, +session: String, +id: String, +event: String, +native: String, +cmd: String, +cwd: String, +cause: String, +harness: String, +label: String, +helper: String, +bound: Maybe<&2,AccountRecord>, +ordered: List<&2,AccountRecord>) -> IO(Bool):
-  Bool.pick(IO(Bool),Bool.or(String.is_empty(cause),accounts_empty(ordered)),
+  Bool.pick(IO(Bool),organization_route(bound),organization_refused(db,session,id,cause),Bool.pick(IO(Bool),Bool.or(String.is_empty(cause),accounts_empty(ordered)),
     handoff_decided(db,session,id,event,native,cmd,cwd,cause,harness,bound),
-    advance_in_order(db,session,id,harness,label,native,cmd,cwd,cause,helper,bound,ordered))
+    advance_in_order(db,session,id,harness,label,native,cmd,cwd,cause,helper,bound,ordered)))
 
 # --- the order at a wake and at a launch ------------------------------------------
 #
@@ -1591,8 +1610,9 @@ def order_gate_held(+db: String, +session: String, +helper: String, +gate: UW.Ga
     +harness_text : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +harness : String <- IO.pure(String,Tx.trim_nl(harness_text))
     +ordered : List<&2,AccountRecord> <- ordered_accounts(db,harness)
+    bound : Maybe<&2,AccountRecord> <- bound_account(db,session,harness)
     +label : String <- handoff_label_io(db,session)
-    Bool.pick(IO(UW.Gate),accounts_empty(ordered),IO.pure(UW.Gate,gate),do IO<UW.Gate>:
+    Bool.pick(IO(UW.Gate),Bool.or(organization_route(bound),accounts_empty(ordered)),IO.pure(UW.Gate,gate),do IO<UW.Gate>:
       scan : Scan <- scan_order(db,session,helper,True{},label,"current account, held by live read " ++ held_receipt(gate),ordered)
       order_gate_scan(db,session,harness,gate,scan))
 
@@ -1622,10 +1642,11 @@ def order_move_decided(+db: String, +session: String, +harness: String, +label: 
 
 def order_move_scan(+db: String, +session: String, +harness: String, +label: String, native: String, cmd: String, cwd: String, +receipt: String, +ordered: List<&2,AccountRecord>) -> IO(Bool):
   do IO<Bool>:
-    bound : Maybe<&2,AccountRecord> <- bound_account(db,session,harness)
+    +bound : Maybe<&2,AccountRecord> <- bound_account(db,session,harness)
+    +locked : Bool = organization_route(bound)
     +from_store : String <- store_in_force(db,session,harness,bound)
     scan : Scan <- scan_order(db,session,"",False{},label,"current account, held by live read " ++ receipt,ordered)
-    order_move_decided(db,session,harness,label,native,cmd,cwd,receipt,accounts_count(ordered),from_store,scan)
+    Bool.pick(IO(Bool),locked,IO.pure(Bool,False{}),order_move_decided(db,session,harness,label,native,cmd,cwd,receipt,accounts_count(ordered),from_store,scan))
 
 # Before a launch, a seat whose current account is held moves to the first
 # available entry from the wake gate's recorded reads. Returns whether it moved.
@@ -1963,7 +1984,7 @@ def reconcile_action(+db: String, +request: String, +detail: String) -> IO(Unit)
 def run(+db: String, +action: String, +id: String, +provider: String, +harness: String, +funding: String, +secret_ref: String, +organization: String, +detail: String, +session: String) -> IO(Unit):
   do IO<Unit>:
     ready : Unit <- ensure(db)
-    taken : Unit <- Bool.pick(IO(Unit),String.eq(action,"record"),record(db,id,provider,harness,funding,secret_ref),
+    taken : Unit <- Bool.pick(IO(Unit),String.eq(action,"record"),record_scoped(db,id,provider,harness,funding,secret_ref,Bool.pick(String,Bool.and(String.eq(provider,"openai"),codex_api_key_route(harness,funding)),organization,"")),
       Bool.pick(IO(Unit),String.eq(action,"read"),read(db,id),
       Bool.pick(IO(Unit),String.eq(action,"bind"),bind(db,id,session),
       Bool.pick(IO(Unit),String.eq(action,"attempts"),attempts(db,session),
@@ -2050,7 +2071,7 @@ def credit_launch_binding_account(+db: String, +session: String, +attempt: Strin
   match helper:
     case None{}: Bool.pick(IO(Maybe<List<String>>),Bool.and(String.eq(account_provider(account),"anthropic"),Bool.and(String.eq(account_harness(account),"claude-code"),String.eq(account_funding(account),"api_key"))),IO.pure(Maybe<List<String>>,None{}),IO.pure(Maybe<List<String>>,account_binding(harness,Some{account},None{},profile_store)))
     case Some{+script}: Bool.pick(IO(Maybe<List<String>>),codex_api_key_route(harness,account_funding(account)),
-      IO.pure(Maybe<List<String>>,codex_api_key_binding(account_secret_ref(account),script,attempt)),
+      IO.pure(Maybe<List<String>>,codex_api_key_binding(account_secret_ref(account),script,attempt,account_organization(account))),
       Bool.pick(IO(Maybe<List<String>>),Bool.and(String.eq(account_provider(account),"anthropic"),Bool.and(String.eq(account_harness(account),"claude-code"),String.eq(account_funding(account),"api_key"))),IO.pure(Maybe<List<String>>,None{}),IO.pure(Maybe<List<String>>,account_binding(harness,Some{account},Some{script},profile_store))))
 
 def credit_launch_binding(+db: String, +session: String, +attempt: String, +harness: String, chosen: Maybe<&2,AccountRecord>, helper: Maybe<String>, +profile_store: String) -> IO(Maybe<List<String>>):
@@ -2118,7 +2139,7 @@ def credit_launch_price_decided(+db: String, +session: String, +attempt: String,
 
 def credit_launch_gate_priced_account(+db: String, +session: String, +attempt: String, +harness: String, +account: AccountRecord, +helper: String, +profile_store: String, +facts: CreditRequestFacts, qualified: Bool) -> IO(Maybe<List<String>> & String):
   Bool.pick(IO(Maybe<List<String>> & String),codex_api_key_route(harness,account_funding(account)),
-    IO.pure(Maybe<List<String>> & String,(codex_api_key_resolved(account_secret_ref(account),api_key_resolver_value(helper),attempt),"")),
+    IO.pure(Maybe<List<String>> & String,codex_api_key_gate(account,helper,attempt)),
   Bool.pick(IO(Maybe<List<String>> & String),credit_guard_route_account(account),
     Bool.pick(IO(Maybe<List<String>> & String),qualified,
       credit_launch_price_decided(db,session,attempt,account,helper,credit_request_price(facts)),
@@ -2134,7 +2155,7 @@ def credit_launch_gate_priced(+db: String, +session: String, +attempt: String, +
 
 def credit_launch_gate_account(+db: String, +session: String, +attempt: String, +harness: String, +account: AccountRecord, +helper: String, +profile_store: String, qualified: Bool) -> IO(Maybe<List<String>> & String):
   Bool.pick(IO(Maybe<List<String>> & String),codex_api_key_route(harness,account_funding(account)),
-    IO.pure(Maybe<List<String>> & String,(codex_api_key_resolved(account_secret_ref(account),api_key_resolver_value(helper),attempt),"")),
+    IO.pure(Maybe<List<String>> & String,codex_api_key_gate(account,helper,attempt)),
   Bool.pick(IO(Maybe<List<String>> & String),credit_guard_route_account(account),
     Bool.pick(IO(Maybe<List<String>> & String),qualified,
       credit_launch_reserved(db,session,attempt,account,helper),

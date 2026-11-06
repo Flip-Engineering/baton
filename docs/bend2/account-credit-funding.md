@@ -75,18 +75,44 @@ The SQLite busy handler in `bend2/src/host/sqlite.c` waits at most 3000 retries 
 The attempt is not started and its input stays owed. Subscription routes and
 other harnesses keep their existing bindings.
 
-A Codex `api_key` account launches with its own `CODEX_HOME` under the attempt
-directory (#1423). `credit_launch_binding` and `credit_launch_gate` return the
-packaged `api-key-exec` helper with the account secret reference and that
-home. The helper logs the home in through `codex login --with-api-key`, which
-reads the key from stdin, then spawns the Codex command with the home. The
-Codex launch carries no forced ChatGPT login method, so the home's key auth
-decides. The launch carries no promotional-credit reservation or
-authorization. Selection and fallback list these accounts in the operator's
-recorded order, decided by live usage reads; a provider usage-limit response
-is recorded on the account through `account observe`. The `usage-read` helper
-resolves the account secret reference, logs a temporary owner-only home in
-with the key, reads the rate limits through it, then removes the key file.
+A Codex `api_key` account records its requested OpenAI organization with
+`account --action record --provider openai --harness codex --funding api_key
+--organization ORG --secret-ref REFERENCE`. The launch requires that organization
+and creates an owner-only `CODEX_HOME` under its attempt directory. The helper
+checks the key with `GET /v1/models` and the `OpenAI-Organization` header before
+logging that home in through `codex login --with-api-key`. A failed check or
+login ends the attempt with its cause. The key travels through login stdin.
+
+The generated configuration selects the OpenAI Responses endpoint, sends the
+recorded organization header, uses file credentials and requires API
+login. The child clears inherited API credentials and base URL overrides.
+OpenAI documents the organization header's billing selection in the
+[API authentication reference](https://developers.openai.com/api/reference/overview).
+Codex documents the required API login method in
+[Authentication](https://learn.chatgpt.com/docs/auth).
+
+Organizational API accounts precede Codex subscription accounts in selection.
+A seat bound to an organizational API account retains that account after a
+provider usage-limit response and reports the failure to its coordinator.
+The response remains attributed to the account. The runtime does not advance
+that seat to a subscription or another provider. Missing keys and rejected
+organizations retain the unfinished work.
+
+The usage reader reports the promotional balance as unavailable because no
+documented OpenAI API-key endpoint supplies that remaining balance. A Codex
+subscription rate-limit reading describes subscription usage. Provider usage
+and cost observations remain facts about their stated source and unit.
+
+OpenAI's [monthly API-credit benefit documentation](https://developers.openai.com/api/docs/guides/chatgpt-api-credits)
+excludes Codex usage through API keys. Organization billing and authentication
+isolation do not establish promotional-credit eligibility. This route needs
+separate funding acceptance before it can satisfy the monthly-credit part of
+#1423.
+
+For the homelab route the operator supplies the secret at
+`/mnt/nvme4tb/ci-runners/baton2-native-homelab/home/.config/baton/secrets/openai-organizational-api.key`
+with owner-only permissions and supplies the public organization ID separately.
+The secret reference is `file:` followed by that absolute path.
 
 ## Request-level reservation
 

@@ -55,8 +55,8 @@ class FocusedAccountCredits(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         return json.loads(completed.stdout)
 
-    def record(self, label, harness='claude-code', funding='subscription', secret='/fixture/store', provider='anthropic'):
-        return self.account('record', label, provider, harness, funding, secret)
+    def record(self, label, harness='claude-code', funding='subscription', secret='/fixture/store', provider='anthropic', organization=''):
+        return self.account('record', label, provider, harness, funding, secret, organization)
 
     def legacy_credit_account(self, primary_secret=None):
         self.execute("INSERT INTO accounts(id,provider,harness,funding,secret_ref,organization,priority) "
@@ -149,7 +149,7 @@ class FocusedAccountCredits(unittest.TestCase):
 
     def test_api_key_funding_records_for_the_codex_harness(self):
         recorded = self.record('codex-key', harness='codex', funding='api_key',
-                               secret='file:/fixture/openai', provider='openai')
+                               secret='file:/fixture/openai', provider='openai', organization='org-openai')
         self.assertEqual(recorded.returncode, 0, recorded.stderr)
         row = self.json_account('read', label='codex-key')['accounts'][0]
         self.assertEqual((row['id'], row['harness'], row['funding']), ('codex-key', 'codex', 'api_key'))
@@ -159,21 +159,27 @@ class FocusedAccountCredits(unittest.TestCase):
     def test_codex_api_key_launch_binding_separates_its_home(self):
         self.execute("INSERT INTO sessions(id,parent,harness) VALUES('codex-leaf','root','codex')")
         self.record('codex-key', harness='codex', funding='api_key',
+                    secret='file:/fixture/openai', provider='openai', organization='org-openai')
+        self.bind('codex-key', 'codex-leaf')
+        parts = self.gate_qualified('attempt-9', session='codex-leaf', harness='codex')
+        self.assertEqual(parts, ['binding', '/fixture/api-key-exec', 'file:/fixture/openai',
+                                 '--codex', 'attempt-9/codex-home', 'org-openai', ''])
+
+    def test_organization_api_launch_requires_an_organization(self):
+        self.execute("INSERT INTO sessions(id,parent,harness) VALUES('codex-leaf','root','codex')")
+        self.record('codex-key', harness='codex', funding='api_key',
                     secret='file:/fixture/openai', provider='openai')
         self.bind('codex-key', 'codex-leaf')
         parts = self.gate_qualified('attempt-9', session='codex-leaf', harness='codex')
-        self.assertEqual(parts[:4], ['binding', '/fixture/api-key-exec', 'file:/fixture/openai',
-                                     'attempt-9/codex-home'])
-        self.assertEqual(parts[4], '')
-        self.assertNotEqual(parts[3], '')
-        self.assertFalse(parts[3].startswith('/fixture/store'))
+        self.assertEqual(parts[0], 'refused')
+        self.assertIn('OpenAI organization ID', parts[1])
 
     def test_codex_api_key_fallback_follows_operator_order(self):
         self.execute("INSERT INTO sessions(id,parent,harness) VALUES('codex-leaf','root','codex')")
         self.record('codex-sub', harness='codex', funding='subscription',
                     secret='/fixture/codex-home', provider='openai')
         self.record('codex-key', harness='codex', funding='api_key',
-                    secret='file:/fixture/openai', provider='openai')
+                    secret='file:/fixture/openai', provider='openai', organization='org-openai')
         self.bind('codex-sub', 'codex-leaf')
         event = json.dumps({'type': 'turn.failed',
                             'error': {'message': "You've hit your usage limit"}})
@@ -182,9 +188,33 @@ class FocusedAccountCredits(unittest.TestCase):
         self.assertEqual(completed.stdout.strip(), 'advanced')
         self.assertEqual(self.current('codex-leaf', 'codex'), 'codex-key')
 
+    def test_organization_api_exhaustion_keeps_its_binding_and_reports_the_cause(self):
+        self.execute("INSERT INTO sessions(id,parent,harness) VALUES('codex-leaf','root','codex')")
+        self.record('codex-key', harness='codex', funding='api_key',
+                    secret='file:/fixture/openai', provider='openai', organization='org-openai')
+        self.record('codex-sub', harness='codex', secret='/fixture/chatgpt-login', provider='openai')
+        self.bind('codex-key', 'codex-leaf')
+        event = json.dumps({'type': 'turn.failed', 'error': {'message': "You've hit your usage limit"}})
+        completed = self.entry('handoff', 'codex-leaf', 'turn-codex-leaf', event)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), 'exhausted')
+        self.assertEqual(self.current('codex-leaf', 'codex'), 'codex-key')
+        reports = self.query("SELECT body FROM messages WHERE sender='codex-leaf' AND kind='report'")
+        self.assertTrue(any('organization API account refused' in body for (body,) in reports), reports)
+        self.assertEqual(self.query("SELECT id FROM messages WHERE id LIKE '%:account-exhausted'"), [])
+
+    def test_organization_credit_precedes_an_earlier_subscription_record(self):
+        self.record('codex-sub', harness='codex', provider='openai')
+        self.record('codex-key', harness='codex', funding='api_key', provider='openai',
+                    secret='file:/fixture/openai', organization='org-openai')
+        self.assertEqual(self.json_account('select', harness='codex')['selected'], 'codex-key')
+        changed = self.record('codex-key', harness='codex', funding='api_key', provider='openai',
+                              secret='file:/fixture/openai', organization='org-other')
+        self.assertEqual(changed.returncode, 2)
+
     def test_codex_api_key_usage_limit_observation_is_recorded(self):
         self.record('codex-key', harness='codex', funding='api_key',
-                    secret='file:/fixture/openai', provider='openai')
+                    secret='file:/fixture/openai', provider='openai', organization='org-openai')
         saved = self.observe('codex-key', 'org-openai')
         self.assertEqual(saved['accounts'][0]['organization'], 'org-openai')
         usage = self.observe_detail('codex-key', json.dumps({

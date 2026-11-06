@@ -6,6 +6,7 @@ import ../src/host/files.bend as Files
 import ../src/host/process.bend as P
 import ../src/host/text.bend as Text
 import ../src/host/sqlite.bend as DB
+import ../src/host/http.bend as Http
 import ../src/json/canonical.bend as J
 
 # Native API-credit launch boundary. Product policy resolves one secret
@@ -341,7 +342,7 @@ def codex_exec(+reference: String, +home: String, +command: String, args: List<S
   do IO<Unit>:
     +spec : String <- spec_path()
     written : Result<&1,&1,U32 & String,Unit> <- Files.Files.write_private(spec,"CODEX_HOME=" ++ home ++ "\n")
-    written_decided(written,reference,spec,command,args)
+    written_decided(written,reference,spec,"/usr/bin/env",List.append(&1,String,["-u","OPENAI_API_KEY","-u","CODEX_API_KEY","-u","OPENAI_BASE_URL",command,"-c","forced_login_method=\"api\"","-c","cli_auth_credentials_store=\"file\"","-c","model_provider=\"baton-openai-organization\""],args))
 
 def codex_login_waited(waited: Result<&1,&1,U32 & String,String>, +reference: String, +home: String, +command: String, args: List<String>) -> IO(Unit):
   match waited:
@@ -371,24 +372,48 @@ def codex_login_spawned(spawned: Result<&1,&1,U32 & String,U32>, +reference: Str
 
 def codex_login(+reference: String, +secret: String, +home: String, +command: String, args: List<String>) -> IO(Unit):
   do IO<Unit>:
-    spawned : Result<&1,&1,U32 & String,U32> <- P.ProcessChild.spawn(P.argv(["/usr/bin/env","CODEX_HOME=" ++ home,command,"login","--with-api-key"]),".","/dev/null")
+    spawned : Result<&1,&1,U32 & String,U32> <- P.ProcessChild.spawn(P.argv(["/usr/bin/env","-u","OPENAI_API_KEY","-u","CODEX_API_KEY","-u","OPENAI_BASE_URL","CODEX_HOME=" ++ home,command,"login","--with-api-key"]),".","/dev/null")
     codex_login_spawned(spawned,reference,secret,home,command,args)
 
-def codex_resolved(resolved: Result<&1,&1,Refusal,String>, +reference: String, +home: String, +command: String, args: List<String>) -> IO(Unit):
+def codex_config(+organization: String) -> String:
+  "forced_login_method = \"api\"\ncli_auth_credentials_store = \"file\"\nmodel_provider = \"baton-openai-organization\"\n[model_providers.baton-openai-organization]\nname = \"OpenAI organization API\"\nbase_url = \"https://api.openai.com/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\nhttp_headers = { \"OpenAI-Organization\" = " ++ J.string_literal(organization) ++ " }\n"
+
+def codex_config_written(written: Result<&1,&1,U32 & String,Unit>, +reference: String, +secret: String, +home: String, +command: String, args: List<String>) -> IO(Unit):
+  match written:
+    case Fail{(code,detail)}: IO.die(Unit,2,refusal_json(reference,"codexConfigFailed","the organization API configuration could not be written: " ++ U32.show(code)))
+    case Done{unit}: codex_login(reference,secret,home,command,args)
+
+def codex_organization_checked(result: Result<&1,&1,U32 & String,String & String>, +reference: String, +secret: String, +home: String, +organization: String, +command: String, args: List<String>) -> IO(Unit):
+  match result:
+    case Fail{(code,detail)}: IO.die(Unit,2,refusal_json(reference,"openaiOrganizationUnavailable","the OpenAI organization check failed: " ++ U32.show(code)))
+    case Done{(+status,body)}:
+      +trimmed : String = Tx.trim_nl(status)
+      match trimmed:
+        case "200": do IO<Unit>:
+          written : Result<&1,&1,U32 & String,Unit> <- Files.Files.write_private(home ++ "/config.toml",codex_config(organization))
+          codex_config_written(written,reference,secret,home,command,args)
+        case other: IO.die(Unit,2,refusal_json(reference,"openaiOrganizationRefused","OpenAI refused the selected key and organization: HTTP " ++ Tx.trim_nl(status)))
+
+def codex_resolved(resolved: Result<&1,&1,Refusal,String>, +reference: String, +home: String, +organization: String, +command: String, args: List<String>) -> IO(Unit):
   match resolved:
     case Fail{+rejected}: run_rejected(rejected,reference)
-    case Done{+secret}: codex_login(reference,secret,home,command,args)
+    case Done{+secret}: do IO<Unit>:
+      checked : Result<&1,&1,U32 & String,String & String> <- Http.Http.request("GET","https://api.openai.com/v1/models","Authorization: Bearer " ++ secret ++ "\nOpenAI-Organization: " ++ organization ++ "\nAccept: application/json\n","")
+      codex_organization_checked(checked,reference,secret,home,organization,command,args)
 
-def run_codex(+reference: String, +home: String, +command: String, args: List<String>) -> IO(Unit):
+def run_codex(+reference: String, +home: String, +organization: String, +command: String, args: List<String>) -> IO(Unit):
   do IO<Unit>:
-    made : Result<&1,&1,U32 & String,Unit> <- Files.Files.mkdir(home)
+    made : Unit <- IO.try(Unit,Files.Files.mkdir_mode(home,448))
     resolved : Result<&1,&1,Refusal,String> <- resolve(reference)
-    codex_resolved(resolved,reference,home,command,args)
+    codex_resolved(resolved,reference,home,organization,command,args)
+
+def codex_organization_ok(+organization: String) -> Bool:
+  Bool.and(String.starts_with(organization,"org-"),Bool.and(Bool.not(String.contains(organization,"\n")),Bool.not(String.contains(organization,"\r"))))
 
 def main_codex(+reference: String, args: List<String>) -> IO(Unit):
   match args:
-    case +home <> +command <> rest: Bool.pick(IO(Unit),Bool.or(String.is_empty(home),String.is_empty(command)),IO.die(Unit,2,refusal_json(reference,"unsupportedSecretReference","expected SECRET_REF --codex CODEX_HOME COMMAND [ARG...]")),run_codex(reference,home,command,rest))
-    case other: IO.die(Unit,2,refusal_json(reference,"unsupportedSecretReference","expected SECRET_REF --codex CODEX_HOME COMMAND [ARG...]"))
+    case +home <> +organization <> +command <> rest: Bool.pick(IO(Unit),Bool.and(Bool.not(String.is_empty(home)),Bool.and(Bool.not(String.is_empty(command)),codex_organization_ok(organization))),run_codex(reference,home,organization,command,rest),IO.die(Unit,2,refusal_json(reference,"openaiOrganizationRequired","expected SECRET_REF --codex CODEX_HOME ORGANIZATION COMMAND [ARG...]")))
+    case other: IO.die(Unit,2,refusal_json(reference,"openaiOrganizationRequired","expected SECRET_REF --codex CODEX_HOME ORGANIZATION COMMAND [ARG...]"))
 
 def main_command(+reference: String, +command: String, args: List<String>) -> IO(Unit):
   match command:
