@@ -362,7 +362,7 @@ def iso_sql(+ms: String) -> String:
 
 # The windows of one read as text: window, used percent, provider reset.
 def windows_text_sql(+read: String) -> String:
-  "coalesce((SELECT group_concat(coalesce(json_extract(w.value,'$.window'),'unnamed') || ' ' || coalesce(CAST(json_extract(w.value,'$.usedPercent') AS TEXT),'unreported') || '% used, resets ' || coalesce(" ++ iso_sql("CAST(json_extract(w.value,'$.resetsAt') AS INTEGER)") ++ ",'unreported') || CASE WHEN " ++ window_exhausted_sql("w") ++ " THEN ' (exhausted)' ELSE '' END,'; ') FROM usage_reads r, json_each(r.document,'$.windows') w WHERE r.id=" ++ read ++ "),'no windows')"
+  "coalesce((SELECT group_concat(coalesce(json_extract(w.value,'$.window'),'unnamed') || ': ' || coalesce(CAST(json_extract(w.value,'$.usedPercent') AS TEXT) || '% used','percent not reported') || ', ' || coalesce('resets ' || " ++ iso_sql("CAST(json_extract(w.value,'$.resetsAt') AS INTEGER)") ++ ",'reset time not reported') || CASE WHEN " ++ window_exhausted_sql("w") ++ " THEN ' (exhausted)' ELSE '' END,'; ') FROM usage_reads r, json_each(r.document,'$.windows') w WHERE r.id=" ++ read ++ "),'no windows')"
 
 def read_text_sql(+read: String) -> String:
   "('live read ' || " ++ read ++ " || ' of ' || (SELECT source FROM usage_reads WHERE id=" ++ read ++ ") || ' at ' || " ++ iso_sql("(SELECT observed_at FROM usage_reads WHERE id=" ++ read ++ ")") ++ " || ': ' || " ++ windows_text_sql(read) ++ ")"
@@ -599,7 +599,7 @@ def hold_name(gate: Gate) -> String:
 # The seat's hold state, its recent reads and its recent refusal evidence.
 def query_answer_sql(+session: String, +provider: String, +account: String, +hold: String) -> String:
   "SELECT json_object('schema','baton2-usage-windows-v2','session'," ++ C.q(session) ++ ",'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account) ++ ",'hold'," ++ C.q(hold)
-  ++ ",'reads',coalesce((SELECT json_group_array(json(item)) FROM (SELECT json_object('read',r.id,'observedAt',r.observed_at,'trigger',r.trigger,'state',r.state,'source',r.source,'reason',nullif(r.reason,''),'windows',CASE WHEN r.state='read' THEN json_extract(r.document,'$.windows') END) AS item FROM usage_reads r WHERE " ++ scope_sql("r.",provider,account) ++ " ORDER BY r.observed_at DESC,r.id DESC LIMIT 10)),'[]')"
+  ++ ",'reads',coalesce((SELECT json_group_array(json(item)) FROM (SELECT json_object('read',r.id,'observedAt',r.observed_at,'trigger',r.trigger,'state',r.state,'source',r.source,'reason',nullif(r.reason,''),'rawResponse',CASE WHEN json_valid(r.document) THEN json_extract(r.document,'$.rawResponse') END,'windows',CASE WHEN r.state='read' THEN json_extract(r.document,'$.windows') END) AS item FROM usage_reads r WHERE " ++ scope_sql("r.",provider,account) ++ " ORDER BY r.observed_at DESC,r.id DESC LIMIT 10)),'[]')"
   ++ ",'refusals',coalesce((SELECT json_group_array(json(item)) FROM (SELECT json_object('recordedAt',u.recorded_at,'window',u.window,'source',u.reset_source,'receipt',u.receipt,'message',nullif(u.message,'')) AS item FROM usage_windows u, sessions s WHERE s.id=" ++ C.q(session) ++ " AND u.harness=s.harness AND u.provider=" ++ model_provider_sql("s.model") ++ " AND u.account=" ++ C.q(account) ++ " ORDER BY u.id DESC LIMIT 10)),'[]'));"
 
 def query_print(+db: String, +session: String, +provider: String, +account: String, gate: Gate) -> IO(Unit):

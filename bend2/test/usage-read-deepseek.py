@@ -58,7 +58,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", ROOT / ".scratch/bend2")) as temporary:
             directory = Path(temporary)
             shim = directory / "usage-read-http-redirect.so"
             subprocess.run([*shlex.split(os.environ.get("CC", "clang")), "-O1", "-shared", "-fPIC",
@@ -87,6 +87,7 @@ def main():
             assert isinstance(document["observedAt"], int) and document["observedAt"] > 0, document
             assert document["windows"] == [{"window": "balance", "usedPercent": None, "resetsAt": None,
                                             "exhausted": False}], document
+            assert document["rawResponse"] == Fixture.answer[1], document
             assert KEY not in json.dumps(document), document
             # The shim reads each option with the exact type credit-transport.c passes
             # and refuses any other option. A bodiless GET sets exactly these options:
@@ -102,19 +103,21 @@ def main():
             document = read(environment, reference)
             assert document["state"] == "read", document
             assert document["windows"][0]["exhausted"] is True, document
+            assert document["rawResponse"] == Fixture.answer[1], document
             print("deepseek-reader-unavailable: ok", flush=True)
 
             Fixture.answer = (200, "not json")
             document = read(environment, reference)
             assert document["state"] == "unreadable", document
             assert "not JSON" in document["reason"], document
+            assert document["rawResponse"] == Fixture.answer[1], document
             print("deepseek-reader-malformed: ok", flush=True)
 
-            Fixture.answer = (401, json.dumps({"error": {"message": "Authentication Fails"}}))
+            Fixture.answer = (401, json.dumps({"error": {"message": "Authentication Fails", "echo": KEY}}))
             document = read(environment, reference)
             assert document["state"] == "unreadable", document
             assert "deepseek answered HTTP 401" in document["reason"], document
-            assert "Authentication Fails" in document["reason"], document
+            assert document["rawResponse"] == Fixture.answer[1].replace(KEY, "[redacted]"), document
             print("deepseek-reader-http-error: ok", flush=True)
 
             # Every request in the cases above set only options the shim reads with

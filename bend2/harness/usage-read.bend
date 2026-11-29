@@ -175,73 +175,52 @@ def resolve(+provider: String, +reference: String) -> IO(Result<&1,&1,String,Str
 
 # --- the parsed answer -----------------------------------------------------------
 
-def sql_text(result: Result<&1,&1,U32 & String,String>) -> String:
-  match result:
-    case Fail{(code,detail)}: "the response parser failed: " ++ U32.show(code) ++ " " ++ detail
-    case Done{+value}: Tx.trim_nl(value)
+def response_unreadable(+provider: String, +source: String, +observed: String, +reason: String, +raw: String) -> IO(Unit):
+  IO.print(UR.unreadable_response(provider,source,observed,reason,raw))
 
-def print_document(+provider: String, +source: String, +observed: String, built: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+def response_document(+provider: String, +source: String, +observed: String, +raw: String, built: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match built:
-    case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the response parser failed: " ++ U32.show(code) ++ " " ++ detail)
+    case Fail{(code,detail)}: response_unreadable(provider,source,observed,"the response parser failed: " ++ U32.show(code),raw)
     case Done{+document}: IO.print(Tx.trim_nl(document))
 
-def print_built(+provider: String, +source: String, +observed: String, +windows: String) -> IO(Unit):
+def response_checked(+provider: String, +source: String, +observed: String, +raw: String, +windows: String, result: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+  match result:
+    case Fail{(code,detail)}: response_unreadable(provider,source,observed,"the response parser failed: " ++ U32.show(code),raw)
+    case Done{+value}: do IO<Unit>:
+      +problem : String = Tx.trim_nl(value)
+      Bool.pick(IO(Unit),String.is_empty(problem),
+        do IO<Unit>:
+          built : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",UR.read_response_sql(provider,source,observed,windows,raw))
+          response_document(provider,source,observed,raw,built),
+        response_unreadable(provider,source,observed,problem,raw))
+
+def response_parsed(+provider: String, +source: String, +observed: String, +windows: String, +problem_sql: String, +raw: String) -> IO(Unit):
   do IO<Unit>:
-    built : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",UR.read_document_sql(provider,source,observed,windows))
-    print_document(provider,source,observed,built)
-
-def print_parsed(+provider: String, +source: String, +observed: String, +windows: String, +problem: String) -> IO(Unit):
-  Bool.pick(IO(Unit),String.is_empty(problem),print_built(provider,source,observed,windows),print_unreadable(provider,source,observed,problem))
-
-# --- HTTP readers ------------------------------------------------------------------
-#
-# One HTTP reader is: source(), the method and URL the read names; request(key), one
-# Http.request with the credential in its headers; windows(response), the parser's
-# SELECT of the windows array, whose value is NULL for a response it cannot read; and
-# problem(response), a SELECT answering the reason a response cannot be read or ''.
-# read_http resolves the credential, makes the request and prints the document.
+    problem : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",problem_sql)
+    response_checked(provider,source,observed,raw,windows,problem)
 
 def status_ok(+status: String) -> Bool:
   Tx.starts_with(Tx.trim_nl(status),"2")
 
-def windows_value_sql(+windows: String) -> String:
-  "SELECT coalesce((" ++ windows ++ "),'');"
-
-def http_windows(+provider: String, +source: String, +observed: String, +windows: String, +body: String, found: Result<&1,&1,U32 & String,String>) -> IO(Unit):
-  match found:
-    case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the response parser failed: " ++ U32.show(code) ++ " " ++ detail)
-    case Done{+value}: Bool.pick(IO(Unit),String.is_empty(Tx.trim_nl(value)),print_unreadable(provider,source,observed,"the " ++ provider ++ " response did not match its reader: " ++ String.take(body,300n)),print_built(provider,source,observed,windows))
-
-def http_found(+provider: String, +source: String, +observed: String, +windows: String, +body: String) -> IO(Unit):
-  do IO<Unit>:
-    found : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",windows_value_sql(windows))
-    http_windows(provider,source,observed,windows,body,found)
-
-def http_checked(+provider: String, +source: String, +observed: String, +windows: String, +body: String, +problem: String) -> IO(Unit):
-  Bool.pick(IO(Unit),String.is_empty(problem),http_found(provider,source,observed,windows,body),print_unreadable(provider,source,observed,problem))
-
-def http_parsed(+provider: String, +source: String, +observed: String, +windows: String, +problem_sql: String, +body: String) -> IO(Unit):
-  do IO<Unit>:
-    problem : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",problem_sql)
-    http_checked(provider,source,observed,windows,body,sql_text(problem))
-
-def http_status(+provider: String, +source: String, +observed: String, +windows: String, +problem_sql: String, +status: String, +body: String) -> IO(Unit):
-  Bool.pick(IO(Unit),status_ok(status),http_parsed(provider,source,observed,windows,problem_sql,body),print_unreadable(provider,source,observed,provider ++ " answered HTTP " ++ Tx.trim_nl(status) ++ ": " ++ String.take(body,300n)))
-
 def http_body(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +status: String, +body: String) -> IO(Unit):
-  http_status(provider,source,observed,windows(body),problem(body),status,body)
+  Bool.pick(IO(Unit),status_ok(status),response_parsed(provider,source,observed,windows(body),problem(body),body),
+    response_unreadable(provider,source,observed,provider ++ " answered HTTP " ++ Tx.trim_nl(status),body))
 
-def http_respond(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, result: Result<&1,&1,U32 & String,String & String>) -> IO(Unit):
+def http_respond(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +key: String, result: Result<&1,&1,U32 & String,String & String>) -> IO(Unit):
   match result:
-    case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the " ++ provider ++ " request failed: " ++ detail)
-    case Done{(status,body)}: http_body(provider,source,observed,windows,problem,status,body)
+    case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the " ++ provider ++ " request failed: " ++ U32.show(code))
+    case Done{(+status,+body)}: do IO<Unit>:
+      clean : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:","SELECT replace(" ++ C.q(body) ++ "," ++ C.q(key) ++ ",'[redacted]');")
+      match clean:
+        case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the response could not be checked for credentials: " ++ U32.show(code))
+        case Done{+value}: http_body(provider,source,observed,windows,problem,status,String.take(value,String.length(value)-1n))
 
 def http_resolved(+provider: String, +source: String, +observed: String, request: String -> IO(Result<&1,&1,U32 & String,String & String>), windows: String -> String, problem: String -> String, resolved: Result<&1,&1,String,String>) -> IO(Unit):
   match resolved:
     case Fail{+reason}: print_unreadable(provider,source,observed,reason)
     case Done{+key}: do IO<Unit>:
       result : Result<&1,&1,U32 & String,String & String> <- request(key)
-      http_respond(provider,source,observed,windows,problem,result)
+      http_respond(provider,source,observed,windows,problem,key,result)
 
 def read_http(+provider: String, +source: String, +observed: String, +reference: String, request: String -> IO(Result<&1,&1,U32 & String,String & String>), windows: String -> String, problem: String -> String) -> IO(Unit):
   do IO<Unit>:
@@ -345,9 +324,7 @@ def codex_ended(+handle: U32, +observed: String) -> IO(Unit):
     print_unreadable("codex",Codex.codex_source(),observed,"codex app-server ended before it answered account/rateLimits/read (" ++ wait_text(waited) ++ ")")
 
 def codex_result(+observed: String, +result: String) -> IO(Unit):
-  do IO<Unit>:
-    problem : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",Codex.codex_problem_sql(result))
-    print_parsed("codex",Codex.codex_source(),observed,Codex.codex_windows_sql(result),sql_text(problem))
+  response_parsed("codex",Codex.codex_source(),observed,Codex.codex_windows_sql(result),Codex.codex_problem_sql(result),result)
 
 def codex_classified(+handle: U32, +observed: String, fields: List<&2,String>) -> IO(Bool):
   match fields:
