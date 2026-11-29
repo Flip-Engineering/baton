@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run every native Python suite and Node group in four isolated workers."""
+"""Run the remaining native Python suites and Node groups in isolated workers."""
 import concurrent.futures
 import datetime
 import json
@@ -14,6 +14,10 @@ import time
 import traceback
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+BUILT_ARTIFACTS = ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test',
+                   'instance-test', 'git-test', 'land-test', 'stop-hook-entry',
+                   'prompt-status-entry', 'account-order-entry', 'usage-read',
+                   'compile-queue-test')
 
 
 def write(path, value):
@@ -91,8 +95,7 @@ def main():
             (seed / dependency).symlink_to((ROOT / dependency).resolve(), target_is_directory=True)
     scratch = seed / '.scratch/bend2'
     scratch.mkdir(parents=True)
-    for name in ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test', 'instance-test', 'git-test', 'land-test', 'stop-hook-entry', 'prompt-status-entry',
-                 'account-order-entry', 'usage-read', 'compile-queue-test'):
+    for name in BUILT_ARTIFACTS:
         shutil.copy2(ROOT / '.scratch/bend2' / name, scratch / name)
     python = sys.argv[1]
     queue = [{'label': path.name, 'argv': [python, 'bend2/test/' + path.name]}

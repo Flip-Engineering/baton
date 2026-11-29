@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 
+import receive as receive_fixture
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
@@ -38,8 +40,14 @@ class Seats(unittest.TestCase):
     def shutdown(self):
         for database in self.databases:
             if database.exists():
-                subprocess.run([str(EXE), '--instance-shutdown', str(database)],
-                               capture_output=True, text=True, env=self.environment)
+                owner = self.call('--instance-shutdown', database)
+                if owner['state'] != 'absent':
+                    self.assertEqual(self.call('--instance-wait', database)['state'], 'absent')
+        names = {EXE.resolve().name[:15], 'baton-focused'}
+        receive_fixture.Receive.eventually(self, lambda: not any(
+            str(self.directory) in process['command'] and not process['status'].startswith('Z')
+            for process in receive_fixture.process_table(names=names)),
+            'The database owner and its drain sweep did not exit.')
 
     def run_baton(self, *args):
         return subprocess.run([str(EXE), *map(str, args)], capture_output=True, text=True,
