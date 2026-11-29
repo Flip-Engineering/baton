@@ -338,11 +338,20 @@ def announce_failure_case(+db: String) -> IO(Unit):
     release : Unit <- announce_rejected(db,"release","usage-read:*:release:b*","announce")
     expect_read(db,UW.held_seats_sql("zai","announce","a"),"b\n","rejected-release-keeps-hold-eligible")
 
+def unreadable_after_reset_case(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    exhausted : Unit <- UW.record_pair(db,"a","zai","acct-zai","fixture",zai_doc("100","1","true"),"")
+    failure : Unit <- UW.record_pair(db,"a","zai","acct-zai","fixture",UR.unreadable_document("zai",zai_source(),"2","HTTP 503 from the provider"),"")
+    gate : UW.Gate <- state_of(db,"a","acct-zai")
+    elapsed : Unit <- expect("elapsed-provider-reset-ends-hold",String.eq(gate_class(gate),"none"))
+    expect_read(db,"SELECT count(*) FROM messages WHERE id='usage-read:2:unreadable';","1\n","unreadable-read-after-reset-reports")
+
 def profile_reference_case(+db: String) -> IO(Unit):
   do IO<Unit>:
     bound : Unit <- expect_read(db,UW.profile_store_sql("claude-code a /listed a\nclaude-code b /listed b"," claude-code b /active b","claude-code","b"),"/active b\n","usage-reads-bound-account-store")
     next : Unit <- expect_read(db,UW.profile_store_sql("claude-code a /listed a\nclaude-code b /listed b"," claude-code a /active a","claude-code","b"),"/listed b\n","usage-reads-fallback-account-store")
-    expect_read(db,UW.profile_store_sql("","b /legacy b","claude-code","b"),"/legacy b\n","usage-reads-legacy-account-store")
+    legacy : Unit <- expect_read(db,UW.profile_store_sql("","b /legacy b","claude-code","b"),"/legacy b\n","usage-reads-legacy-account-store")
+    expect_read(db,UW.credential_ref_sql("a","zai","acct-codex"),"\n","usage-read-does-not-borrow-another-harness-account")
 
 def raw_response_case(+db: String) -> IO(Unit):
   do IO<Unit>:
@@ -359,6 +368,7 @@ def regression(+name: String, +db: String, +helper: String, +path: String) -> IO
   match name:
     case "announce-failure": announce_failure_case(db)
     case "unreadable-episode": unreadable_episode_case(db,helper,path)
+    case "unreadable-after-reset": unreadable_after_reset_case(db)
     case "ordering": ordering_case(db)
     case "serialization": serialization_case(db,helper)
     case "persistence": persistence_case(db,helper,path)

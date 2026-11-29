@@ -26,16 +26,11 @@ import ../src/coordinator/harness-process.bend as H
 # from the printed document. The process exits 0 for a readable and an unreadable
 # read, and 2 for a bad invocation.
 #
-# Credential references: omp-models:BLOCK is the apiKey field of provider block BLOCK
-# in $HOME/.omp/agent/models.yml; omp-auth:PROVIDER is the key field of the provider's
-# enabled row in $HOME/.omp/agent/agent.db auth_credentials; claude-oauth:PATH is the
-# Claude Code OAuth access token in PATH, $HOME/.claude/.credentials.json when PATH is
-# empty; file:PATH is the first line of PATH; codex-home:PATH runs codex app-server
-# with CODEX_HOME=PATH, or with the inherited environment when PATH is empty.
-#
-# The optional third argument is the codex executable the coordinator recorded for the
-# reading seat. The Codex read runs BATON_CODEX_BIN when it is set, else that recorded
-# executable, else codex found on PATH.
+# OMP references select the profile's models.yml or agent.db. claude-oauth:PATH
+# names the Claude Code credentials file. codex-home:PATH and muse-home:PATH
+# select the native client's login store. file:PATH reads an API key in place.
+# The optional third argument supplies the seat's recorded client executable.
+# BATON_CODEX_BIN can override the Codex executable.
 
 def print_unreadable(+provider: String, +source: String, +observed: String, +reason: String) -> IO(Unit):
   IO.print(UR.unreadable_document(provider,source,observed,reason))
@@ -182,8 +177,7 @@ def resolve_scheme(+scheme: String, +reference: String) -> IO(Result<&1,&1,Strin
     case "claude-oauth": claude_oauth(reference)
     case _: IO.pure(Result<&1,&1,String,String>,Fail{"unsupported credential reference; accepted forms: " ++ Reference.http_forms()})
 
-# OMP launches use this same store directory through PI_CODING_AGENT_DIR. The
-# provider selects the credential lookup already used by its default read.
+# OMP launches use this store directory through PI_CODING_AGENT_DIR.
 def resolve_store(+provider: String, +store: String) -> IO(Result<&1,&1,String,String>):
   Bool.pick(IO(Result<&1,&1,String,String>),String.eq(provider,"deepseek"),
     do IO<Result<&1,&1,String,String>>:
@@ -453,7 +447,7 @@ def read_omp_key(+provider: String, +source: String, +observed: String, +referen
 
 # --- dispatch ------------------------------------------------------------------------
 
-# recorded is the codex executable the coordinator recorded for the reading seat, or ''.
+# recorded is the client executable from the seat or an empty string.
 def read_provider(+provider: String, +reference: String, +observed: String, +recorded: String) -> IO(Unit):
   match provider:
     case "zai": read_omp_key(provider,Zai.zai_source(),observed,reference,recorded,key => zai_request(key),response => Zai.zai_windows_sql(response),response => Zai.zai_problem_sql(response))

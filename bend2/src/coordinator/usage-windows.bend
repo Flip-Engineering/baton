@@ -259,8 +259,13 @@ def store_ref(+provider: String, +store: String) -> String:
     case "muse": "muse-home:" ++ store
     case _: store
 
-def credential_ref_sql(+account: String) -> String:
-  "SELECT coalesce((SELECT CASE WHEN funding='api_key' THEN secret_ref WHEN harness='codex' THEN 'codex-home:'||secret_ref WHEN harness='claude-code' THEN 'claude-oauth:'||secret_ref||'/.credentials.json' WHEN harness='muse' THEN 'muse-home:'||secret_ref WHEN harness='omp' THEN secret_ref ELSE '' END FROM accounts WHERE id=" ++ C.q(account) ++ "),'');"
+def account_provider_sql(+expression: String) -> String:
+  "CASE " ++ expression ++ " WHEN 'claude' THEN 'anthropic' WHEN 'codex' THEN 'openai' ELSE " ++ expression ++ " END"
+
+def credential_ref_sql(+session: String, +provider: String, +account: String) -> String:
+  "SELECT coalesce((SELECT CASE WHEN a.funding='api_key' THEN a.secret_ref WHEN a.harness='codex' THEN 'codex-home:'||a.secret_ref WHEN a.harness='claude-code' THEN 'claude-oauth:'||a.secret_ref||'/.credentials.json' WHEN a.harness='muse' THEN 'muse-home:'||a.secret_ref WHEN a.harness='omp' THEN a.secret_ref ELSE '' END"
+  ++ " FROM accounts a JOIN sessions s ON s.harness=a.harness WHERE s.id=" ++ C.q(session) ++ " AND a.id=" ++ C.q(account)
+  ++ " AND (" ++ account_provider_sql("a.provider") ++ ")=(" ++ account_provider_sql(C.q(provider)) ++ ")),'');"
 
 def reference_text(found: Result<&1,&1,U32 & String,String>) -> String:
   match found:
@@ -283,7 +288,7 @@ def profile_credential(+db: String, +session: String, +provider: String, +accoun
 
 def credential_ref(+db: String, +session: String, +provider: String, +account: String) -> IO(String):
   do IO<String>:
-    recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,credential_ref_sql(account))
+    recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,credential_ref_sql(session,provider,account))
     +ref : String = reference_text(recorded)
     Bool.pick(IO(String),String.is_empty(ref),profile_credential(db,session,provider,account),IO.pure(String,ref))
 
@@ -417,19 +422,20 @@ def release_sql(+seat: String, +provider: String, +account: String, +model: Stri
 
 # A hold row is what held_seats_sql reads to wake the seat on release, so a failed
 # announcement insert propagates its database cause and ends the decision.
-def announce(+db: String, +seat: String, +provider: String, +account: String, +model: String, gate: Gate) -> IO(Unit):
+def announce_gate(+db: String, +seat: String, +provider: String, +account: String, +model: String, gate: Gate) -> IO(Unit):
   match gate:
     case GateHeld{window,resets_at,source,receipt}: do IO<Unit>:
-      held : String <- IO.try(String,DB.Sql.query(db,hold_sql(seat,provider,account,model)))
-      unread : String <- IO.try(String,DB.Sql.query(db,unknown_sql(seat,provider,account)))
+      saved : String <- IO.try(String,DB.Sql.query(db,hold_sql(seat,provider,account,model)))
       IO.pure(Unit,Unit{})
-    case GateUnknown{source,reason,receipt}: do IO<Unit>:
-      unread : String <- IO.try(String,DB.Sql.query(db,unknown_sql(seat,provider,account)))
-      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model)))
+    case other: do IO<Unit>:
+      saved : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model)))
       IO.pure(Unit,Unit{})
-    case GateNone{}: do IO<Unit>:
-      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model)))
-      IO.pure(Unit,Unit{})
+
+def announce(+db: String, +seat: String, +provider: String, +account: String, +model: String, gate: Gate) -> IO(Unit):
+  do IO<Unit>:
+    state : Unit <- announce_gate(db,seat,provider,account,model,gate)
+    unread : String <- IO.try(String,DB.Sql.query(db,unknown_sql(seat,provider,account)))
+    IO.pure(Unit,Unit{})
 
 # --- the seat -------------------------------------------------------------------------
 
