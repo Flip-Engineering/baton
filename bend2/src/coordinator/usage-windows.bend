@@ -391,7 +391,7 @@ def iso_sql(+ms: String) -> String:
 
 # The windows of one read as text: window, used percent, provider reset.
 def windows_text_sql(+read: String) -> String:
-  "coalesce((SELECT group_concat(coalesce(json_extract(w.value,'$.window'),'unnamed') || ': ' || coalesce(CAST(json_extract(w.value,'$.usedPercent') AS TEXT) || '% used','percent not reported') || ', ' || coalesce('resets ' || " ++ iso_sql("CAST(json_extract(w.value,'$.resetsAt') AS INTEGER)") ++ ",'reset time not reported') || CASE WHEN " ++ window_exhausted_sql("w") ++ " THEN ' (exhausted)' ELSE '' END,'; ') FROM usage_reads r, json_each(r.document,'$.windows') w WHERE r.id=" ++ read ++ "),'no windows')"
+  "coalesce((SELECT group_concat(coalesce(json_extract(w.value,'$.window'),'unnamed') || coalesce(' ' || CAST(json_extract(w.value,'$.usedPercent') AS TEXT) || '% used',': percent not reported') || ', ' || coalesce('resets ' || " ++ iso_sql("CAST(json_extract(w.value,'$.resetsAt') AS INTEGER)") ++ ",'reset time not reported') || CASE WHEN " ++ window_exhausted_sql("w") ++ " THEN ' (exhausted)' ELSE '' END,'; ') FROM usage_reads r, json_each(r.document,'$.windows') w WHERE r.id=" ++ read ++ "),'no windows')"
 
 def read_text_sql(+read: String) -> String:
   "('live read ' || " ++ read ++ " || ' of ' || (SELECT source FROM usage_reads WHERE id=" ++ read ++ ") || ' at ' || " ++ iso_sql("(SELECT observed_at FROM usage_reads WHERE id=" ++ read ++ ")") ++ " || ': ' || " ++ windows_text_sql(read) ++ ")"
