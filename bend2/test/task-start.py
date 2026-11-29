@@ -28,7 +28,6 @@ class TaskStart(unittest.TestCase):
     call = identity.ControlIdentity.call
     read_count = identity.ControlIdentity.read_count
     root = identity.ControlIdentity.root
-    accept = identity.ControlIdentity.accept
     accept_any = identity.ControlIdentity.accept_any
     capture_child_output = identity.ControlIdentity.capture_child_output
     child_communication = identity.ControlIdentity.child_communication
@@ -66,6 +65,11 @@ class TaskStart(unittest.TestCase):
         self.root()
         self.call('project', self.repo)
         self.settings_path = self.repo / '.git/baton2/settings.json'
+
+    def accept(self, session):
+        stream, native = controls.Control.accept(self, session)
+        self.eventually(lambda: self.call('session', session)['native'] == native['native'])
+        return stream, native
 
     def route(self, session, model='gpt-6-astra'):
         path = self.directory / 'fixture.json'
@@ -517,7 +521,6 @@ class TaskStart(unittest.TestCase):
                     self.assert_retained_input(result, body)
                     stream, native = self.accept(session)
                     self.assertIn(body, native['prompt'])
-                    self.eventually(lambda: self.call('session', session)['native'] == native['native'])
                     self.failed_turn(session, stream, 'Complete ' + label + ' literal ' + body + ' fixture result.')
 
     def test_explicit_database_dispatch_preserves_executable_at_non_git_project_pointer(self):
@@ -791,7 +794,6 @@ class TaskStart(unittest.TestCase):
         stream, native = self.accept(session)
         self.assertEqual(native['cwd'], assignment['workspace'])
         self.assert_native_input(stream, native, result['task'], body)
-        self.eventually(lambda: self.call('session', session)['native'] == native['native'])
         self.finish(stream, 'The repaired receiver delivered the continued task.')
         self.exited(session)
 
@@ -931,7 +933,6 @@ class TaskStart(unittest.TestCase):
         self.call('receiver', 'plain', self.fixture, self.directory / 'plain.jsonl', workspace)
         stream, native = self.accept('plain')
         self.assertEqual(native['cwd'], str(workspace.resolve()))
-        self.eventually(lambda: self.call('session', 'plain')['native'] == native['native'])
         self.finish(stream)
         self.exited('plain')
         refused = self.task_call('--project', project, '--workspace', adjacent, '--harness', 'codex',
