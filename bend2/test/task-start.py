@@ -323,7 +323,13 @@ class TaskStart(unittest.TestCase):
         guided = self.task_call('--to', session, '--text', 'Use the new plan.')
         self.assertEqual(guided['taken'], 'next-turn-boundary')
         self.assertIn('it takes this input at its next turn boundary', guided['next'])
-        self.finish(stream, 'First turn done.')
+        self.assertEqual(self.action(stream, finish='First turn done.', complete_task=False),
+                         {'terminal_written': True})
+        self.assertEqual(stream.readline(), b'')
+        next_stream, next_native = self.accept(session)
+        self.assertEqual(next_native['native'], native['native'])
+        self.assert_native_input(next_stream, next_native, guided['task'], 'Use the new plan.')
+        self.finish(next_stream, 'Applied the new plan.')
 
     def test_an_unknown_harness_name_is_refused_with_the_harness_names(self):
         before = self.rows('SELECT * FROM messages ORDER BY seq')
