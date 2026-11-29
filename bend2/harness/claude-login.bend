@@ -66,6 +66,8 @@ def refresh_reply(+path: String, +before: String, result: Result<&1,&1,U32 & Str
           publish(path,updated),
         unavailable(path,"Claude Code login renewal for " ++ path ++ " answered HTTP " ++ status))
 
+# Claude Code treats the credential writer lock as stale at 15 seconds.
+# The token exchange deadline leaves time to publish and release the lock.
 def send_refresh(+path: String, +before: String, result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match result:
     case Fail{error}: unavailable(path,"could not read renewal fields from " ++ path)

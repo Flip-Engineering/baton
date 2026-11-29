@@ -142,8 +142,9 @@ trigger, source, read state and observation time.
 
 An unreadable episode starts with the first failed read after the latest
 successful read. Baton produces one report for that provider and account in
-the orchestra and shows `usage unknown since <time>` on each affected seat in
-`baton seats`. A successful read ends the episode. A previously observed
+the orchestra. `baton seats` shows each seat\x27s account, the latest
+authoritative window use and reset times, and the observation time. An unreadable
+account shows `usage unknown since <time>`. A successful read ends the episode. A previously observed
 hold can still apply until its provider reset. Hold and release reports name
 the window and its account or model scope. On release, Baton wakes the seats
 with owed input.

@@ -641,10 +641,12 @@ def hold_name(gate: Gate) -> String:
 def seat_usage_sql(+session: String, +provider: String, +account: String) -> String:
   +latest = latest_read_sql(provider,account)
   +episode = unknown_episode_sql(provider,account)
-  "SELECT json_object('id',id,'harness',harness,'model',model,'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account)
-  ++ ",'usage',CASE WHEN (SELECT state FROM usage_reads WHERE id=" ++ latest ++ ")='unreadable' THEN 'usage unknown since '||"
+  "SELECT json_object('id',s.id,'harness',s.harness,'model',s.model,'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account)
+  ++ ",'usage',CASE WHEN r.state='unreadable' THEN 'usage unknown since '||"
   ++ iso_sql("(SELECT observed_at FROM usage_reads WHERE id=" ++ episode ++ ")")
-  ++ " WHEN " ++ latest ++ " IS NOT NULL THEN 'usage reported' ELSE 'usage not read' END) FROM sessions WHERE id=" ++ C.q(session) ++ ";"
+  ++ " WHEN r.state='read' THEN 'usage reported' ELSE 'usage not read' END,"
+  ++ "'usageObservedAt',r.observed_at,'windows',CASE WHEN r.state='read' THEN json_extract(r.document,'$.windows') END)"
+  ++ " FROM sessions s LEFT JOIN usage_reads r ON r.id=" ++ latest ++ " WHERE s.id=" ++ C.q(session) ++ ";"
 
 def query_answer_sql(+session: String, +provider: String, +account: String, +hold: String) -> String:
   "SELECT json_object('schema','baton2-usage-windows-v2','session'," ++ C.q(session) ++ ",'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account) ++ ",'hold'," ++ C.q(hold)

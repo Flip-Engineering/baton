@@ -355,11 +355,14 @@ def profile_reference_case(+db: String) -> IO(Unit):
 
 def raw_response_case(+db: String) -> IO(Unit):
   do IO<Unit>:
+    seat : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('ds','coord','dsh','deepseek-flash','high','','');")
     +raw : String = "{\"is_available\":false,\"balance_infos\":[{\"total_balance\":\"0.00\"}]}"
     +windows : String = "SELECT json_array(json_object('window','balance','usedPercent',null,'resetsAt',null,'exhausted',json('true')))"
     +document : String <- read(db,UR.read_response_sql("deepseek","fixture","1",windows,raw))
-    stored : Unit <- UW.record_pair(db,"a","deepseek","balance","fixture",Tx.trim_nl(document),"")
+    stored : Unit <- UW.record_pair(db,"ds","deepseek","balance","fixture",Tx.trim_nl(document),"")
     fields : Unit <- expect_read(db,"SELECT state||'|'||json_extract(document,'$.rawResponse')||'|'||json_extract(document,'$.windows[0].window') FROM usage_reads;","read|" ++ raw ++ "|balance\n","raw-response-and-parsed-window-retained")
+    +row : String <- read(db,UW.seat_usage_sql("ds","deepseek","balance"))
+    projection : Unit <- expect_read(db,"SELECT json_extract(" ++ C.q(Tx.trim_nl(row)) ++ ",'$.windows[0].window');","balance\n","seat-usage-shows-latest-provider-window")
     rendered : Unit <- expect_read(db,"SELECT " ++ UW.windows_text_sql("1") ++ ";","balance: percent not reported, reset time not reported (exhausted)\n","unreported-usage-is-readable")
     +retry : String <- UW.held_delay(db,"")
     expect("no-reset-hold-has-a-recheck",String.eq(retry,"3600"))
