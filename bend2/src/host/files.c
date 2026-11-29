@@ -751,15 +751,15 @@ static void baton_data_work(IoWork *work) {
     if(!call->error && rename(temporary,call->first)) call->error=errno;
     if(call->error) unlink(temporary);
     free(temporary);
-  } else if(call->operation==9) {
-    size_t length=strlen(call->first)+48;
+  } else if(call->operation==9 || call->operation==10) {
+    size_t length=strlen(call->first)+sizeof(".tmp.XXXXXXXX");
     char *temporary=malloc(length);
     if(!temporary) {call->error=ENOMEM;return;}
-    snprintf(temporary,length,"%s.tmp.%u",call->first,(unsigned)getpid());
-    unlink(temporary);
-    int fd=open(temporary,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0640);
+    snprintf(temporary,length,"%s.tmp.XXXXXXXX",call->first);
+    int fd=mkstemp(temporary);
     if(fd<0) {call->error=errno;free(temporary);return;}
-    if(fchmod(fd,0640)) call->error=errno;
+    mode_t mode=call->operation==10?0600:0640;
+    if(fchmod(fd,mode)) call->error=errno;
     if(!call->error) call->error=baton_data_write(fd,call->second,call->length);
     if(!call->error && fsync(fd)) call->error=errno;
     if(close(fd) && !call->error) call->error=errno;
@@ -815,9 +815,9 @@ static Term baton_data_run(Env env,Term *fields,IoWork *work,int operation) {
   call->first=io_cstr(env,fields[0],&length);
   if(!call->first || strlen(call->first)!=length) call->error=EINVAL;
   if(operation==1 || operation==2) call->mode=(u32)fields[1];
-  if(operation==4 || operation==5 || operation==6 || operation==8 || operation==9) {
+  if(operation==4 || operation==5 || operation==6 || operation==8 || operation==9 || operation==10) {
     call->second=io_cstr(env,fields[1],&length);call->length=(size_t)length;
-    if(!call->second || (operation!=6 && operation!=9 && strlen(call->second)!=length)) call->error=EINVAL;
+    if(!call->second || (operation!=6 && operation!=9 && operation!=10 && strlen(call->second)!=length)) call->error=EINVAL;
   }
   work->data=(char *)call;
   if(call->error) return baton_data_pack(env,work);
@@ -851,6 +851,10 @@ static void __attribute__((constructor)) baton_data_write_use(void) {io_eff(CID_
 #ifdef CID_FILES_WRITE_GROUP_READ
 static Term baton_data_write_group_read_run(Env e,Term *f,IoWork *w) {return baton_data_run(e,f,w,9);}
 static void __attribute__((constructor)) baton_data_write_group_read_use(void) {io_eff(CID_FILES_WRITE_GROUP_READ,baton_data_write_group_read_run,0);}
+#endif
+#ifdef CID_FILES_REPLACE_PRIVATE
+static Term baton_data_replace_private_run(Env e,Term *f,IoWork *w) {return baton_data_run(e,f,w,10);}
+static void __attribute__((constructor)) baton_data_replace_private_use(void) {io_eff(CID_FILES_REPLACE_PRIVATE,baton_data_replace_private_run,0);}
 #endif
 #ifdef CID_FILES_BYTE_PROPERTIES
 static Term baton_data_properties(Env e,Term *f,IoWork *w) {return baton_data_run(e,f,w,7);}

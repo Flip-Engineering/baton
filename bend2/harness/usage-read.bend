@@ -13,6 +13,7 @@ import ../src/coordinator/zai-quota.bend as Zai
 import ../src/coordinator/deepseek-usage.bend as Deepseek
 import ../src/coordinator/kimi-usage.bend as Kimi
 import ../src/coordinator/claude-usage.bend as Claude
+import ./claude-login.bend as ClaudeLogin
 import ../src/coordinator/codex-rate-limits.bend as Codex
 
 # usage-read PROVIDER CREDENTIAL_REF (#1025). Performs one live read of the provider's
@@ -99,7 +100,6 @@ def stored_key(+reference: String, fields: List<&2,String>) -> Result<&1,&1,Stri
   match fields:
     case "key" <> +value <> Nil{}: secret_checked(value,reference)
     case "disabled" <> +cause <> Nil{}: Fail{"the credential of " ++ reference ++ " is disabled: " ++ cause}
-    case "expired" <> +instant <> Nil{}: Fail{"the access token of " ++ reference ++ " expired at " ++ instant ++ "; Baton does not refresh it; the account's own Claude Code login renews it"}
     case other: Fail{"no usable credential is recorded for " ++ reference}
 
 def stored_found(+reference: String, found: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,String,String>:
@@ -114,33 +114,30 @@ def omp_auth_home(+reference: String, home: Result<&1,&1,U32 & String,String>) -
       found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(Tx.trim_nl(path) ++ "/.omp/agent/agent.db",omp_auth_sql(after_colon(reference)))
       IO.pure(Result<&1,&1,String,String>,stored_found(reference,found))
 
-# claude-oauth:PATH: claudeAiOauth.accessToken of a Claude Code credentials file,
-# $HOME/.claude/.credentials.json when PATH is empty. An expired token is reported
-# and never refreshed, because a refresh writes the account's credentials.
-def claude_oauth_sql(+text: String) -> String:
-  "SELECT CASE WHEN NOT json_valid(" ++ C.q(text) ++ ") OR json_extract(" ++ C.q(text) ++ ",'$.claudeAiOauth.accessToken') IS NULL THEN 'none'||char(31) WHEN coalesce(json_extract(" ++ C.q(text) ++ ",'$.claudeAiOauth.expiresAt'),0)<=CAST(strftime('%s','now') AS INTEGER)*1000 THEN 'expired'||char(31)||strftime('%Y-%m-%dT%H:%M:%SZ',coalesce(json_extract(" ++ C.q(text) ++ ",'$.claudeAiOauth.expiresAt'),0)/1000,'unixepoch') ELSE 'key'||char(31)||json_extract(" ++ C.q(text) ++ ",'$.claudeAiOauth.accessToken') END;"
-
-def claude_oauth_text(+reference: String, read: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,String,String>):
-  match read:
-    case Fail{(code,detail)}: IO.pure(Result<&1,&1,String,String>,Fail{"cannot read the credentials file of " ++ reference ++ ": " ++ U32.show(code)})
-    case Done{+text}: do IO<Result<&1,&1,String,String>>:
-      found : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",claude_oauth_sql(text))
-      IO.pure(Result<&1,&1,String,String>,stored_found(reference,found))
+def claude_oauth_resolved(+reference: String, found: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,String,String>:
+  match found:
+    case Fail{(code,+detail)}: Fail{detail}
+    case Done{+value}: secret_checked(Tx.trim_nl(value),reference)
 
 def claude_oauth_path(+reference: String, +path: String) -> IO(Result<&1,&1,String,String>):
   do IO<Result<&1,&1,String,String>>:
-    read : Result<&1,&1,U32 & String,String> <- Text.Text.read(path)
-    claude_oauth_text(reference,read)
+    found : Result<&1,&1,U32 & String,String> <- ClaudeLogin.access_token(path)
+    IO.pure(Result<&1,&1,String,String>,claude_oauth_resolved(reference,found))
 
 def claude_oauth_home(+reference: String, home: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,String,String>):
   match home:
-    case Fail{error}: IO.pure(Result<&1,&1,String,String>,Fail{"HOME is not set, so " ++ reference ++ " cannot be resolved"})
+    case Fail{error}: IO.pure(Result<&1,&1,String,String>,Fail{"Set HOME or CLAUDE_CONFIG_DIR to locate the Claude Code login"})
     case Done{+path}: claude_oauth_path(reference,Tx.trim_nl(path) ++ "/.claude/.credentials.json")
 
 def claude_oauth_default(+reference: String) -> IO(Result<&1,&1,String,String>):
   do IO<Result<&1,&1,String,String>>:
-    home : Result<&1,&1,U32 & String,String> <- IO.get_env("HOME")
-    claude_oauth_home(reference,home)
+    config : Result<&1,&1,U32 & String,String> <- IO.get_env("CLAUDE_CONFIG_DIR")
+    +directory : String = env_value(config)
+    Bool.pick(IO(Result<&1,&1,String,String>),String.is_empty(directory),
+      do IO<Result<&1,&1,String,String>>:
+        home : Result<&1,&1,U32 & String,String> <- IO.get_env("HOME")
+        claude_oauth_home(reference,home),
+      claude_oauth_path(reference,directory ++ "/.credentials.json"))
 
 def claude_oauth(+reference: String) -> IO(Result<&1,&1,String,String>):
   Bool.pick(IO(Result<&1,&1,String,String>),String.is_empty(after_colon(reference)),claude_oauth_default(reference),claude_oauth_path(reference,after_colon(reference)))
@@ -206,14 +203,17 @@ def http_body(+provider: String, +source: String, +observed: String, windows: St
   Bool.pick(IO(Unit),status_ok(status),response_parsed(provider,source,observed,windows(body),problem(body),body),
     response_unreadable(provider,source,observed,provider ++ " answered HTTP " ++ Tx.trim_nl(status),body))
 
+def http_redacted(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +status: String, clean: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+  match clean:
+    case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the response could not be checked for credentials: " ++ U32.show(code))
+    case Done{+value}: http_body(provider,source,observed,windows,problem,status,String.take(value,String.length(value)-1n))
+
 def http_respond(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +key: String, result: Result<&1,&1,U32 & String,String & String>) -> IO(Unit):
   match result:
     case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the " ++ provider ++ " request failed: " ++ U32.show(code))
     case Done{(+status,+body)}: do IO<Unit>:
       clean : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:","SELECT replace(" ++ C.q(body) ++ "," ++ C.q(key) ++ ",'[redacted]');")
-      match clean:
-        case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the response could not be checked for credentials: " ++ U32.show(code))
-        case Done{+value}: http_body(provider,source,observed,windows,problem,status,String.take(value,String.length(value)-1n))
+      http_redacted(provider,source,observed,windows,problem,status,clean)
 
 def http_resolved(+provider: String, +source: String, +observed: String, request: String -> IO(Result<&1,&1,U32 & String,String & String>), windows: String -> String, problem: String -> String, resolved: Result<&1,&1,String,String>) -> IO(Unit):
   match resolved:
