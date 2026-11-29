@@ -41,7 +41,7 @@ def run_helper(environment, pid_file):
     return json.loads(out)
 
 
-with tempfile.TemporaryDirectory(prefix="usage-read-codex-") as temporary:
+with tempfile.TemporaryDirectory(prefix="usage-read-codex-", dir=os.environ.get("TMPDIR", ROOT / ".scratch/bend2")) as temporary:
     fake = Path(temporary) / "codex"
     fake.write_text("""#!/usr/bin/env python3
 import json, os, sys
@@ -52,7 +52,7 @@ print(json.dumps({'id': 1, 'result': {}}), flush=True)
 sys.stdin.readline()
 sys.stdin.readline()
 if os.environ['FIXTURE_CODEX_REPLY'] == 'error':
-    reply = {'id': 2, 'error': {'message': 'fixture read error'}}
+    reply = {'id': 2, 'error': {'code': -32603, 'message': 'fixture read error'}}
 elif os.environ['FIXTURE_CODEX_REPLY'] == 'exhausted':
     reply = {'id': 2, 'result': {'ordinaryUsageAllowed': False, 'rateLimits': {'primary': {'usedPercent': 100, 'windowDurationMins': 300, 'resetsAt': 1793382116}}}}
 else:
@@ -70,8 +70,9 @@ sys.stdout.flush()
         assert document["state"] == ("read" if reply == "result" else "unreadable"), document
         if reply == "result":
             assert document["windows"][0]["usedPercent"] == 15, document
+            assert json.loads(document["rawResponse"])["id"] == 2, document
         else:
-            assert "fixture read error" in document["reason"], document
+            assert "-32603" in document["reason"] and "codex login" in document["reason"], document
         print(f"codex-shutdown-{reply}: ok", flush=True)
 
     # The reader's observedAt orders this read against the account's other reads. With

@@ -21,6 +21,7 @@ import ../git/text.bend as Tx
 import ../git/types.bend as T
 import ../git/process.bend as Process
 import ../host/sqlite.bend as DB
+import ../host/text.bend as Text
 import ../host/control.bend as Host
 import ../host/session-lock.bend as Lock
 import ./store.bend as Store
@@ -248,20 +249,43 @@ def default_credential_ref(+provider: String) -> String:
     case "deepseek": "omp-auth:deepseek"
     case "codex": "codex-home:"
     case "claude": "claude-oauth:"
+    case "muse": "muse-home:"
     case _: ""
 
+def store_ref(+provider: String, +store: String) -> String:
+  match provider:
+    case "codex": "codex-home:" ++ store
+    case "claude": "claude-oauth:" ++ store ++ "/.credentials.json"
+    case "muse": "muse-home:" ++ store
+    case _: store
+
 def credential_ref_sql(+account: String) -> String:
-  "SELECT coalesce((SELECT CASE WHEN funding='api_key' THEN secret_ref WHEN harness='codex' THEN 'codex-home:'||secret_ref WHEN harness='claude-code' THEN 'claude-oauth:'||secret_ref||'/.credentials.json' ELSE '' END FROM accounts WHERE id=" ++ C.q(account) ++ "),'');"
+  "SELECT coalesce((SELECT CASE WHEN funding='api_key' THEN secret_ref WHEN harness='codex' THEN 'codex-home:'||secret_ref WHEN harness='claude-code' THEN 'claude-oauth:'||secret_ref||'/.credentials.json' WHEN harness='muse' THEN 'muse-home:'||secret_ref WHEN harness='omp' THEN secret_ref ELSE '' END FROM accounts WHERE id=" ++ C.q(account) ++ "),'');"
 
-def credential_ref_of(+provider: String, recorded: Result<&1,&1,U32 & String,String>) -> String:
-  match recorded:
-    case Fail{error}: default_credential_ref(provider)
-    case Done{+text}: Bool.pick(String,String.is_empty(Tx.trim_nl(text)),default_credential_ref(provider),Tx.trim_nl(text))
+def reference_text(found: Result<&1,&1,U32 & String,String>) -> String:
+  match found:
+    case Fail{error}: ""
+    case Done{+value}: Tx.trim_nl(value)
 
-def credential_ref(+db: String, +provider: String, +account: String) -> IO(String):
+# Profile rows carry a harness, an account label and a store path. A session's
+# legacy profile row has only the account label and store path.
+def profile_store_sql(+list: String, +binding: String, +harness: String, +account: String) -> String:
+  "WITH RECURSIVE lines(scope,n,line,rest) AS (VALUES('list',0,''," ++ C.q(list) ++ "||char(10)),('bound',0,''," ++ C.q(binding) ++ "||char(10)) UNION ALL SELECT scope,n+1,substr(rest,1,instr(rest,char(10))-1),substr(rest,instr(rest,char(10))+1) FROM lines WHERE rest<>''), fields AS (SELECT scope,n,CASE WHEN scope='list' OR line GLOB ' *' THEN substr(ltrim(line),1,instr(ltrim(line),' ')-1) ELSE " ++ C.q(harness) ++ " END AS harness,CASE WHEN scope='list' OR line GLOB ' *' THEN ltrim(substr(ltrim(line),instr(ltrim(line),' ')+1)) ELSE line END AS body FROM lines WHERE trim(line)<>''), stores AS (SELECT scope,n,harness,substr(body,1,instr(body,' ')-1) AS label,ltrim(substr(body,instr(body,' ')+1)) AS store FROM fields) SELECT coalesce((SELECT store FROM stores WHERE (scope='list' OR n=(SELECT max(n) FROM fields WHERE scope='bound')) AND (harness=" ++ C.q(harness) ++ " OR (harness='claude' AND " ++ C.q(harness) ++ "='claude-code')) AND label=" ++ C.q(account) ++ " AND store<>'' ORDER BY scope,n LIMIT 1),'');"
+
+def profile_credential(+db: String, +session: String, +provider: String, +account: String) -> IO(String):
+  do IO<String>:
+    +harness : String <- IO.try(String,DB.Sql.read(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
+    +binding_path : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ C.q(db ++ ".profile-") ++ "||lower(hex(" ++ C.q(session) ++ "));"))
+    listed : Result<&1,&1,U32 & String,String> <- Text.Text.read(db ++ ".profiles")
+    bound : Result<&1,&1,U32 & String,String> <- Text.Text.read(Tx.trim_nl(binding_path))
+    +store : String <- IO.try(String,DB.Sql.read(db,profile_store_sql(reference_text(listed),reference_text(bound),Tx.trim_nl(harness),account)))
+    IO.pure(String,Bool.pick(String,String.is_empty(Tx.trim_nl(store)),Bool.pick(String,String.is_empty(account),default_credential_ref(provider),"missing-profile:" ++ account),store_ref(provider,Tx.trim_nl(store))))
+
+def credential_ref(+db: String, +session: String, +provider: String, +account: String) -> IO(String):
   do IO<String>:
     recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,credential_ref_sql(account))
-    IO.pure(String,credential_ref_of(provider,recorded))
+    +ref : String = reference_text(recorded)
+    Bool.pick(IO(String),String.is_empty(ref),profile_credential(db,session,provider,account),IO.pure(String,ref))
 
 def drop_last(parts: List<String>) -> List<String>:
   match parts:
@@ -314,7 +338,7 @@ def run_outcome(outcome: T.RunRes) -> String & String:
 # The codex executable recorded for a Codex seat: the harness command in its receiver
 # endpoint, at the positions Usage.harness_command_sql reads. Another seat's harness
 # records no codex command, so it answers ''.
-def recorded_codex_sql(+session: String) -> String:
+def recorded_client_sql(+session: String, +provider: String) -> String:
   "SELECT coalesce((SELECT CASE WHEN harness='codex' AND json_valid(endpoint) THEN CASE json_array_length(endpoint) WHEN 9 THEN coalesce(json_extract(endpoint,'$[4]'),'') WHEN 17 THEN coalesce(json_extract(endpoint,'$[12]'),'') WHEN 19 THEN coalesce(json_extract(endpoint,'$[14]'),'') ELSE '' END ELSE '' END FROM sessions WHERE id=" ++ C.q(session) ++ "),'');"
 
 def recorded_text(found: Result<&1,&1,U32 & String,String>) -> String:
@@ -322,14 +346,14 @@ def recorded_text(found: Result<&1,&1,U32 & String,String>) -> String:
     case Fail{error}: ""
     case Done{+text}: Tx.trim_nl(text)
 
-def recorded_codex(+db: String, +session: String) -> IO(String):
+def recorded_client(+db: String, +session: String, +provider: String) -> IO(String):
   do IO<String>:
-    found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,recorded_codex_sql(session))
+    found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,recorded_client_sql(session,provider))
     IO.pure(String,recorded_text(found))
 
 # The executable passed to the helper for a Codex read, or '' for another provider.
 def read_executable(+db: String, +session: String, +provider: String) -> IO(String):
-  Bool.pick(IO(String),String.eq(provider,"codex"),recorded_codex(db,session),IO.pure(String,""))
+  recorded_client(db,session,provider)
 
 def read_argv(+helper: String, +provider: String, +ref: String, +executable: String) -> List<String>:
   Bool.pick(List<String>,String.is_empty(executable),[helper,provider,ref],[helper,provider,ref,executable])
@@ -376,8 +400,13 @@ def hold_sql(+seat: String, +provider: String, +account: String, +model: String)
   announce_sql("'usage-read:'||" ++ episode ++ "||':hold:'||" ++ C.q(seat),C.q(seat),"'usage hold: seat " ++ C.escaped(seat) ++ " (model " ++ C.escaped(model) ++ ") on " ++ C.escaped(scope_text(provider,account)) ++ " is held by window ' || " ++ field_sql(held_window_sql(provider,account,model,"json_extract(w.value,'$.window')")) ++ " || '. ' || " ++ read_text_sql(latest) ++ " || '. Owed input stays queued. Only a live read releases the hold; Baton reads this provider account again at admission, at a future reported reset time and on usage-window-refresh.'",episode ++ " IS NOT NULL")
 
 def unknown_sql(+seat: String, +provider: String, +account: String) -> String:
+  +episode = unknown_episode_sql(provider,account)
   +latest = latest_read_sql(provider,account)
-  announce_sql("'usage-read:'||" ++ unknown_episode_sql(provider,account) ++ "||':unreadable:'||" ++ C.q(seat),C.q(seat),"'usage read unreadable: seat " ++ C.escaped(seat) ++ " on " ++ C.escaped(scope_text(provider,account)) ++ ". ' || (SELECT source FROM usage_reads WHERE id=" ++ latest ++ ") || ': ' || (SELECT reason FROM usage_reads WHERE id=" ++ latest ++ ") || '. The current provider-window state is unknown. The usage read and its reason are retained.'","(SELECT state FROM usage_reads WHERE id=" ++ latest ++ ")='unreadable'")
+  +recipient = "coalesce(" ++ C.report_recipient("s.id") ++ "," ++ root_sql("s.id") ++ ")"
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT 'usage-read:'||e.id||':unreadable',s.id," ++ recipient ++ ",'report',"
+  ++ C.q("usage read unreadable for " ++ scope_text(provider,account) ++ ". ") ++ "||coalesce(nullif(r.source,'')||': ','')||r.reason||'. Run usage-window-refresh '||s.id||' after correcting the cause.'"
+  ++ " FROM usage_reads e,usage_reads r,sessions s WHERE e.id=" ++ episode ++ " AND r.id=" ++ latest ++ " AND s.id=" ++ C.q(seat)
+  ++ " AND r.state='unreadable' AND " ++ recipient ++ " IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages old WHERE old.id GLOB 'usage-read:'||e.id||':unreadable:*');"
 
 # The seat's hold announcements without a release, each answered with a release that
 # keeps the hold's recipient. The id prefix lets the read use the unique id index.
@@ -501,7 +530,7 @@ def read_with(+db: String, +session: String, +provider: String, +account: String
   do IO<Unit>:
     +canonical : String <- IO.try(String,Lock.SessionLock.canonical(db))
     lock : U32 <- IO.try(U32,Lock.SessionLock.wait_acquire(canonical,"usage-read:" ++ J.string_literal(provider) ++ ":" ++ J.string_literal(account)))
-    +ref : String <- credential_ref(canonical,provider,account)
+    +ref : String <- credential_ref(canonical,session,provider,account)
     +executable : String <- read_executable(canonical,session,provider)
     answer : String & String <- run_read(helper,provider,ref,executable)
     recorded : Unit <- record_document(canonical,session,provider,account,trigger,answer)
@@ -597,6 +626,14 @@ def hold_name(gate: Gate) -> String:
     case GateNone{}: "open"
 
 # The seat's hold state, its recent reads and its recent refusal evidence.
+def seat_usage_sql(+session: String, +provider: String, +account: String) -> String:
+  +latest = latest_read_sql(provider,account)
+  +episode = unknown_episode_sql(provider,account)
+  "SELECT json_object('id',id,'harness',harness,'model',model,'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account)
+  ++ ",'usage',CASE WHEN (SELECT state FROM usage_reads WHERE id=" ++ latest ++ ")='unreadable' THEN 'usage unknown since '||"
+  ++ iso_sql("(SELECT observed_at FROM usage_reads WHERE id=" ++ episode ++ ")")
+  ++ " WHEN " ++ latest ++ " IS NOT NULL THEN 'usage reported' ELSE 'usage not read' END) FROM sessions WHERE id=" ++ C.q(session) ++ ";"
+
 def query_answer_sql(+session: String, +provider: String, +account: String, +hold: String) -> String:
   "SELECT json_object('schema','baton2-usage-windows-v2','session'," ++ C.q(session) ++ ",'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account) ++ ",'hold'," ++ C.q(hold)
   ++ ",'reads',coalesce((SELECT json_group_array(json(item)) FROM (SELECT json_object('read',r.id,'observedAt',r.observed_at,'trigger',r.trigger,'state',r.state,'source',r.source,'reason',nullif(r.reason,''),'rawResponse',CASE WHEN json_valid(r.document) THEN json_extract(r.document,'$.rawResponse') END,'windows',CASE WHEN r.state='read' THEN json_extract(r.document,'$.windows') END) AS item FROM usage_reads r WHERE " ++ scope_sql("r.",provider,account) ++ " ORDER BY r.observed_at DESC,r.id DESC LIMIT 10)),'[]')"

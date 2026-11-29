@@ -79,7 +79,7 @@ def answer(+path: String, +document: String) -> IO(Unit):
 def setup(+db: String, +answer_path: String) -> IO(Unit):
   do IO<Unit>:
     made : Unit <- query(db,C.schema())
-    sessions : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('root',NULL,'omp','','','',''),('coord','root','omp','','','',''),('a','coord','omp','zai/glm-5.3','high','',''),('b','coord','omp','zai/glm-5.3','high','',''),('k','coord','codex','gpt-6-astra','high','',''),('opus','coord','claude-code','claude-opus-5-5','high','',''),('sonnet','coord','claude-code','claude-sonnet-5-5','high','','');")
+    sessions : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('root',NULL,'omp','','','',''),('coord','root','omp','','','',''),('a','coord','omp','zai/glm-5.3','high','',''),('b','coord','omp','zai/glm-5.3','high','',''),('k','coord','codex','gpt-6-astra','high','',''),('k2','root','codex','gpt-6-astra','high','',''),('opus','coord','claude-code','claude-opus-5-5','high','',''),('sonnet','coord','claude-code','claude-sonnet-5-5','high','','');")
     accounts : Unit <- query(db,"CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY NOT NULL,provider TEXT NOT NULL,harness TEXT NOT NULL,funding TEXT NOT NULL,secret_ref TEXT NOT NULL,organization TEXT NOT NULL DEFAULT '',verified_at TEXT NOT NULL DEFAULT '');INSERT INTO accounts(id,provider,harness,funding,secret_ref) VALUES('acct-zai','zai','omp','api_key'," ++ C.q("file:" ++ answer_path) ++ "),('acct-codex','codex','codex','api_key'," ++ C.q("file:" ++ answer_path) ++ "),('acct-claude','claude','claude-code','api_key'," ++ C.q("file:" ++ answer_path) ++ ");")
     owed : Unit <- query(db,"INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m-b','coord','b','guidance','owed input for b');")
     marks : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_marks(message TEXT NOT NULL);")
@@ -127,7 +127,7 @@ def unreadable_held_case(+db: String, +helper: String, +path: String) -> IO(Unit
     gate : UW.Gate <- UW.window_gate_with(db,"a","acct-zai",helper)
     held : Unit <- expect("unreadable-read-keeps-hold",String.eq(gate_class(gate),"held"))
     reason : Unit <- expect_read(db,"SELECT state||'|'||reason FROM usage_reads WHERE id=4;","unreadable|HTTP 503 from the provider\n","unreadable-reason-recorded")
-    expect_read(db,"SELECT recipient FROM messages WHERE id='usage-read:4:unreadable:a';","coord\n","unreadable-announced")
+    expect_read(db,"SELECT recipient FROM messages WHERE id='usage-read:4:unreadable';","coord\n","unreadable-announced")
 
 # An exhausted window whose recorded reset is not in the future is elapsed
 # (UW.current_gate), so the seat's gate is open and the next read decides any hold.
@@ -167,18 +167,18 @@ def unknown_case(+db: String, +helper: String, +path: String) -> IO(Unit):
     unknown : Unit <- expect("unreadable-provider-is-unknown",String.eq(gate_class(gate),"unknown"))
     reason : Unit <- expect("unknown-carries-reason",Tx.starts_with(gate_detail(gate),"no usage reader for provider codex in this fixture|usage-read:"))
     no_hold : Unit <- expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:hold:k*';","0\n","unknown-does-not-hold")
-    expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable:k';","1\n","unknown-announced")
+    expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable' AND sender='k';","1\n","unknown-announced")
 
 # A window named WINDOW:SCOPE holds only seats whose model contains SCOPE: an exhausted
 # Opus weekly window holds the Opus seat and leaves the Sonnet seat on the same account
 # open.
-def model_scope_case(+db: String, +helper: String, +path: String) -> IO(Unit):
+def model_scope_case(+db: String, +helper: String, +path: String, +future: String) -> IO(Unit):
   do IO<Unit>:
-    written : Unit <- answer(path,"{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"claude\",\"source\":\"GET https://api.anthropic.com/api/oauth/usage\",\"observedAt\":1,\"state\":\"read\",\"windows\":[{\"window\":\"5-hour\",\"usedPercent\":10,\"resetsAt\":1792820715847,\"exhausted\":false},{\"window\":\"7-day:opus\",\"usedPercent\":100,\"resetsAt\":1793386764984,\"exhausted\":true}]}")
+    written : Unit <- answer(path,"{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"claude\",\"source\":\"GET https://api.anthropic.com/api/oauth/usage\",\"observedAt\":1,\"state\":\"read\",\"windows\":[{\"window\":\"5-hour\",\"usedPercent\":10,\"resetsAt\":1792820715847,\"exhausted\":false},{\"window\":\"7-day:opus\",\"usedPercent\":100,\"resetsAt\":" ++ future ++ ",\"exhausted\":true}]}")
     refused : Unit <- UW.read_refused_with(db,"opus","acct-claude","att-opus",helper)
     +opus : UW.Gate <- state_of(db,"opus","acct-claude")
     held : Unit <- expect("scoped-window-holds-its-model",String.eq(gate_class(opus),"held"))
-    named : Unit <- expect("scoped-hold-names-the-window",Tx.starts_with(gate_detail(opus),"7-day:opus|1793386764984|"))
+    named : Unit <- expect("scoped-hold-names-the-window",Tx.starts_with(gate_detail(opus),"7-day:opus|" ++ future ++ "|"))
     sonnet : UW.Gate <- state_of(db,"sonnet","acct-claude")
     open : Unit <- expect("scoped-window-leaves-other-model-open",String.eq(gate_class(sonnet),"none"))
     expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:hold:sonnet*';","0\n","other-model-not-announced")
@@ -296,9 +296,11 @@ def unreadable_episode_case(+db: String, +helper: String, +path: String) -> IO(U
     written : Unit <- answer(path,UR.unreadable_document("codex","fixture","1","fixture provider unreadable"))
     first : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
     first_unknown : Unit <- expect("first-unreadable-admission-is-unknown",String.eq(gate_class(first),"unknown"))
-    second : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
+    second : UW.Gate <- UW.window_gate_with(db,"k2","acct-codex",helper)
     second_unknown : Unit <- expect("second-unreadable-admission-is-unknown",String.eq(gate_class(second),"unknown"))
-    one_pair : Unit <- expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable:k*';","2\n","unreadable-admissions-report-one-episode-pair")
+    one : Unit <- expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable';","1\n","unreadable-admissions-report-once-across-seats")
+    +seat_row : String <- read(db,UW.seat_usage_sql("k2","codex","acct-codex"))
+    since : Unit <- expect("second-seat-shows-start-of-same-episode",UW.has_sub("usage unknown since 1970-01-01T00:00:00Z",seat_row))
     +open_doc : String <- read(db,UR.read_document_sql("codex","fixture","2","SELECT json_array()"))
     available : Unit <- answer(path,Tx.trim_nl(open_doc))
     open_gate : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
@@ -306,7 +308,7 @@ def unreadable_episode_case(+db: String, +helper: String, +path: String) -> IO(U
     again : Unit <- answer(path,UR.unreadable_document("codex","fixture","3","fixture provider unreadable again"))
     new_gate : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
     unknown : Unit <- expect("new-unreadable-episode-is-unknown",String.eq(gate_class(new_gate),"unknown"))
-    expect_read(db,"SELECT group_concat(id,',') FROM (SELECT id FROM messages WHERE id GLOB 'usage-read:*:unreadable:k*' ORDER BY id);","usage-read:1:unreadable:k,usage-read:1:unreadable:k:root,usage-read:4:unreadable:k,usage-read:4:unreadable:k:root\n","readable-observation-separates-unreadable-episodes")
+    expect_read(db,"SELECT group_concat(id,',') FROM (SELECT id FROM messages WHERE id GLOB 'usage-read:*:unreadable' ORDER BY id);","usage-read:1:unreadable,usage-read:4:unreadable\n","readable-observation-separates-unreadable-episodes")
 
 def record_unreadable(+db: String, +account: String, +observed: String) -> IO(Unit):
   UW.record_pair(db,"b","zai",account,"fixture",UR.unreadable_document("zai",zai_source(),observed,"fixture provider unreadable"),"")
@@ -331,7 +333,7 @@ def announce_failure_case(+db: String) -> IO(Unit):
     held : UW.Gate <- state_of(db,"b","announce")
     recorded : Unit <- expect_read(db,UW.held_seats_sql("zai","announce","a"),"b\n","accepted-hold-wakes-on-release")
     unreadable : Unit <- record_unreadable(db,"announce","2")
-    unknown : Unit <- announce_rejected(db,"unreadable","usage-read:*:unreadable:b*","announce")
+    unknown : Unit <- announce_rejected(db,"unreadable","usage-read:*:unreadable","announce")
     opened : Unit <- sample(db,"announce","3","false")
     release : Unit <- announce_rejected(db,"release","usage-read:*:release:b*","announce")
     expect_read(db,UW.held_seats_sql("zai","announce","a"),"b\n","rejected-release-keeps-hold-eligible")
@@ -430,7 +432,7 @@ def run(+db: String, +helper: String) -> IO(Unit):
     six : Unit <- release_case(db,helper,path)
     seven : Unit <- unknown_case(db,helper,path)
     eight : Unit <- malformed_case(db,helper,path)
-    nine : Unit <- model_scope_case(db,helper,path)
+    nine : Unit <- model_scope_case(db,helper,path,Tx.trim_nl(future))
     ten : Unit <- recorded_codex_case(db)
     unknown_permission : Unit <- codex_unknown_permission_case(db,helper,path)
     affirmative_permission : Unit <- codex_affirmative_permission_case(db,helper,path)

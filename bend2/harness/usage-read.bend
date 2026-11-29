@@ -15,6 +15,9 @@ import ../src/coordinator/kimi-usage.bend as Kimi
 import ../src/coordinator/claude-usage.bend as Claude
 import ./claude-login.bend as ClaudeLogin
 import ../src/coordinator/codex-rate-limits.bend as Codex
+import ../src/coordinator/muse-usage.bend as Muse
+import ../src/coordinator/omp-usage.bend as Omp
+import ../src/coordinator/harness-process.bend as H
 
 # usage-read PROVIDER CREDENTIAL_REF (#1025). Performs one live read of the provider's
 # usage API and prints one baton2-usage-read-v1 document: the normalized windows, or
@@ -44,6 +47,11 @@ def after_colon(text: String) -> String:
   match text:
     case SNil{}: ""
     case SCon{head,+tail}: Bool.pick(Unit -> String,Char.is_eq(head,Char.from_u32(58)),u => tail,u => after_colon(tail))(Unit{})
+
+def env_value(found: Result<&1,&1,U32 & String,String>) -> String:
+  match found:
+    case Fail{error}: ""
+    case Done{+value}: Tx.trim_nl(value)
 
 # --- credentials ---------------------------------------------------------------
 
@@ -82,7 +90,7 @@ def models_home(+reference: String, home: Result<&1,&1,U32 & String,String>) -> 
   match home:
     case Fail{error}: IO.pure(Result<&1,&1,String,String>,Fail{"HOME is not set, so " ++ reference ++ " cannot be resolved"})
     case Done{+path}: do IO<Result<&1,&1,String,String>>:
-      read : Result<&1,&1,U32 & String,String> <- Text.Text.read(Tx.trim_nl(path) ++ "/.omp/agent/models.yml")
+      read : Result<&1,&1,U32 & String,String> <- Text.Text.read(Tx.trim_nl(path) ++ "/models.yml")
       models_text(reference,read)
 
 def file_text(+reference: String, read: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,String,String>:
@@ -94,12 +102,12 @@ def file_text(+reference: String, read: Result<&1,&1,U32 & String,String>) -> Re
 # provider in $HOME/.omp/agent/agent.db, opened read-only. A provider whose only rows
 # are disabled answers the recorded disabled cause.
 def omp_auth_sql(+provider: String) -> String:
-  "SELECT coalesce((SELECT 'key'||char(31)||json_extract(data,'$.key') FROM auth_credentials WHERE provider=" ++ C.q(provider) ++ " AND disabled_cause IS NULL AND json_valid(data) AND json_extract(data,'$.key') IS NOT NULL ORDER BY updated_at DESC,id DESC LIMIT 1),(SELECT 'disabled'||char(31)||disabled_cause FROM auth_credentials WHERE provider=" ++ C.q(provider) ++ " AND disabled_cause IS NOT NULL ORDER BY updated_at DESC,id DESC LIMIT 1),'none'||char(31));"
+  "SELECT coalesce((SELECT 'key'||char(31)||json_extract(data,'$.key') FROM auth_credentials WHERE provider=" ++ C.q(provider) ++ " AND disabled_cause IS NULL AND json_valid(data) AND json_extract(data,'$.key') IS NOT NULL ORDER BY updated_at DESC,id DESC LIMIT 1),(SELECT 'disabled'||char(31)||'1' FROM auth_credentials WHERE provider=" ++ C.q(provider) ++ " AND disabled_cause IS NOT NULL ORDER BY updated_at DESC,id DESC LIMIT 1),'none'||char(31));"
 
 def stored_key(+reference: String, fields: List<&2,String>) -> Result<&1,&1,String,String>:
   match fields:
     case "key" <> +value <> Nil{}: secret_checked(value,reference)
-    case "disabled" <> +cause <> Nil{}: Fail{"the credential of " ++ reference ++ " is disabled: " ++ cause}
+    case "disabled" <> cause <> Nil{}: Fail{"the credential for " ++ reference ++ " is disabled; renew it in the selected client store"}
     case other: Fail{"no usable credential is recorded for " ++ reference}
 
 def stored_found(+reference: String, found: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,String,String>:
@@ -111,7 +119,7 @@ def omp_auth_home(+reference: String, home: Result<&1,&1,U32 & String,String>) -
   match home:
     case Fail{error}: IO.pure(Result<&1,&1,String,String>,Fail{"HOME is not set, so " ++ reference ++ " cannot be resolved"})
     case Done{+path}: do IO<Result<&1,&1,String,String>>:
-      found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(Tx.trim_nl(path) ++ "/.omp/agent/agent.db",omp_auth_sql(after_colon(reference)))
+      found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(Tx.trim_nl(path) ++ "/agent.db",omp_auth_sql(after_colon(reference)))
       IO.pure(Result<&1,&1,String,String>,stored_found(reference,found))
 
 def claude_oauth_resolved(+reference: String, found: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,String,String>:
@@ -142,16 +150,34 @@ def claude_oauth_default(+reference: String) -> IO(Result<&1,&1,String,String>):
 def claude_oauth(+reference: String) -> IO(Result<&1,&1,String,String>):
   Bool.pick(IO(Result<&1,&1,String,String>),String.is_empty(after_colon(reference)),claude_oauth_default(reference),claude_oauth_path(reference,after_colon(reference)))
 
+def omp_default_from_home(home: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,String>:
+  match home:
+    case Fail{error}: Fail{error}
+    case Done{+path}: Done{Tx.trim_nl(path) ++ "/.omp/agent"}
+
+def omp_default_from_env(configured: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+  +path = env_value(configured)
+  Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(path),
+    do IO<Result<&1,&1,U32 & String,String>>:
+      home : Result<&1,&1,U32 & String,String> <- IO.get_env("HOME")
+      IO.pure(Result<&1,&1,U32 & String,String>,omp_default_from_home(home)),
+    IO.pure(Result<&1,&1,U32 & String,String>,Done{path}))
+
+def omp_default_store() -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    configured : Result<&1,&1,U32 & String,String> <- IO.get_env("PI_CODING_AGENT_DIR")
+    omp_default_from_env(configured)
+
 def resolve_scheme(+scheme: String, +reference: String) -> IO(Result<&1,&1,String,String>):
   match scheme:
     case "omp-models": do IO<Result<&1,&1,String,String>>:
-      home : Result<&1,&1,U32 & String,String> <- IO.get_env("HOME")
+      home : Result<&1,&1,U32 & String,String> <- omp_default_store()
       models_home(reference,home)
     case "file": do IO<Result<&1,&1,String,String>>:
       read : Result<&1,&1,U32 & String,String> <- Text.Text.read(after_colon(reference))
       IO.pure(Result<&1,&1,String,String>,file_text(reference,read))
     case "omp-auth": do IO<Result<&1,&1,String,String>>:
-      home : Result<&1,&1,U32 & String,String> <- IO.get_env("HOME")
+      home : Result<&1,&1,U32 & String,String> <- omp_default_store()
       omp_auth_home(reference,home)
     case "claude-oauth": claude_oauth(reference)
     case _: IO.pure(Result<&1,&1,String,String>,Fail{"unsupported credential reference; accepted forms: " ++ Reference.http_forms()})
@@ -199,14 +225,19 @@ def response_parsed(+provider: String, +source: String, +observed: String, +wind
 def status_ok(+status: String) -> Bool:
   Tx.starts_with(Tx.trim_nl(status),"2")
 
+def http_next(+provider: String, +status: String) -> String:
+  Bool.pick(String,Bool.or(String.eq(status,"401"),String.eq(status,"403")),
+    Bool.pick(String,String.eq(provider,"claude"),"; renew the selected Claude Code login with claude auth login","; update this account's key in the selected client store"),
+    "; check provider availability and retry the usage read")
+
 def http_body(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +status: String, +body: String) -> IO(Unit):
   Bool.pick(IO(Unit),status_ok(status),response_parsed(provider,source,observed,windows(body),problem(body),body),
-    response_unreadable(provider,source,observed,provider ++ " answered HTTP " ++ Tx.trim_nl(status),body))
+    response_unreadable(provider,source,observed,provider ++ " answered HTTP " ++ Tx.trim_nl(status) ++ http_next(provider,Tx.trim_nl(status)),body))
 
 def http_redacted(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +status: String, clean: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match clean:
     case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the response could not be checked for credentials: " ++ U32.show(code))
-    case Done{+value}: http_body(provider,source,observed,windows,problem,status,String.take(value,String.length(value)-1n))
+    case Done{+value}: http_body(provider,source,observed,windows,problem,status,String.take(value,Nat.sub(String.length(value),1n)))
 
 def http_respond(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +key: String, result: Result<&1,&1,U32 & String,String & String>) -> IO(Unit):
   match result:
@@ -270,27 +301,29 @@ def read_claude_max(+observed: String, +reference: String) -> IO(Unit):
 def read_claude(+observed: String, +reference: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.eq(scheme_of(reference),"claude-oauth"),read_claude_max(observed,reference),print_unreadable("claude","",observed,claude_credit_reason()))
 
-def muse_reason() -> String:
-  "no authenticated usage endpoint was identified for the configured API key"
+# --- Native subscription clients ---------------------------------------------------
 
-# --- Codex -------------------------------------------------------------------------
+def rpc_source(+provider: String) -> String:
+  Bool.pick(String,String.eq(provider,"muse"),Muse.muse_source(),Codex.codex_source())
 
-# The helper sends initialize, waits for its answer, and only then sends initialized and
-# the read; codex app-server ended without answering when all three arrived at once.
-def codex_initialize() -> String:
-  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"baton2-usage-read\",\"version\":\"1.0\"}}}\n"
+def rpc_next(+provider: String) -> String:
+  Bool.pick(String,String.eq(provider,"muse"),
+    "; verify the selected profile with muse /login and use a Muse version with usage/refresh",
+    "; verify the selected CODEX_HOME with codex login status and run codex login if needed")
 
-def codex_read_request() -> String:
-  "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
+def rpc_initialize(+provider: String) -> String:
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"baton2-usage-read\",\"version\":\"1.0\"}"
+    ++ Bool.pick(String,String.eq(provider,"muse"),",\"capabilities\":{\"experimentalApi\":true}","") ++ "}}\n"
 
+def rpc_read_request(+provider: String) -> String:
+  "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
+    ++ J.string_literal(Bool.pick(String,String.eq(provider,"muse"),"usage/refresh","account/rateLimits/read")) ++ ",\"params\":{}}\n"
 
-# The response line's role: 'initialized' for the answer to initialize, 'result' with the
-# read's result object, 'error' with an error message, or 'other' for any other line.
-def codex_line_sql(+line: String) -> String:
-  "SELECT CASE WHEN NOT json_valid(" ++ C.q(line) ++ ") THEN 'other' WHEN coalesce(json_extract(" ++ C.q(line) ++ ",'$.id'),0)=1 AND json_type(" ++ C.q(line) ++ ",'$.error') IS NULL THEN 'initialized' WHEN coalesce(json_extract(" ++ C.q(line) ++ ",'$.id'),0) NOT IN (1,2) THEN 'other' WHEN json_type(" ++ C.q(line) ++ ",'$.error') IS NOT NULL THEN 'error' || char(31) || coalesce(json_extract(" ++ C.q(line) ++ ",'$.error.message'),json_extract(" ++ C.q(line) ++ ",'$.error')) ELSE 'result' || char(31) || json_extract(" ++ C.q(line) ++ ",'$.result') END;"
+def rpc_line_sql(+line: String) -> String:
+  "WITH frame(j) AS (VALUES(" ++ C.q(line) ++ ")) SELECT CASE WHEN NOT json_valid(j) THEN 'other' WHEN coalesce(json_extract(j,'$.id'),0) NOT IN (1,2) THEN 'other' WHEN json_type(j,'$.error') IS NOT NULL THEN 'error'||char(31)||coalesce(CAST(CASE WHEN json_type(j,'$.error.code')='integer' THEN json_extract(j,'$.error.code') END AS TEXT),'unreported') WHEN json_extract(j,'$.id')=1 THEN 'initialized' ELSE 'result'||char(31)||coalesce(json_extract(j,'$.result'),'null') END FROM frame;"
 
 @unsafe
-def codex_drain_lines(+handle: U32, line: Result<&1,&1,U32 & String,Maybe<String>>) -> IO(Unit):
+def rpc_drain_lines(+handle: U32, line: Result<&1,&1,U32 & String,Maybe<String>>) -> IO(Unit):
   match line:
     case Fail{error}: IO.pure(Unit,Unit{})
     case Done{value}:
@@ -298,15 +331,15 @@ def codex_drain_lines(+handle: U32, line: Result<&1,&1,U32 & String,Maybe<String
         case None{}: IO.pure(Unit,Unit{})
         case Some{text}: do IO<Unit>:
           next : Result<&1,&1,U32 & String,Maybe<String>> <- P.ProcessChild.read_line(handle)
-          codex_drain_lines(handle,next)
+          rpc_drain_lines(handle,next)
 
 # Closing stdin starts app-server shutdown. Consume its remaining notifications
 # while it exits so its stdout writes can complete.
-def codex_finish(+handle: U32) -> IO(Unit):
+def rpc_finish(+handle: U32) -> IO(Unit):
   do IO<Unit>:
     closed : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.close_stdin(handle)
     next : Result<&1,&1,U32 & String,Maybe<String>> <- P.ProcessChild.read_line(handle)
-    drained : Unit <- codex_drain_lines(handle,next)
+    drained : Unit <- rpc_drain_lines(handle,next)
     waited : Result<&1,&1,U32 & String,String> <- P.ProcessChild.wait(handle)
     IO.pure(Unit,Unit{})
 
@@ -315,69 +348,102 @@ def wait_text(waited: Result<&1,&1,U32 & String,String>) -> String:
     case Done{+status}: Tx.trim_nl(status)
     case Fail{(code,detail)}: "status unavailable: " ++ detail
 
-# The child's own status names why it ended: a missing codex executable on PATH is
-# env's exit 127.
-def codex_ended(+handle: U32, +observed: String) -> IO(Unit):
+def rpc_ended(+provider: String, +handle: U32, +observed: String) -> IO(Unit):
   do IO<Unit>:
     closed : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.close_stdin(handle)
     waited : Result<&1,&1,U32 & String,String> <- P.ProcessChild.wait(handle)
-    print_unreadable("codex",Codex.codex_source(),observed,"codex app-server ended before it answered account/rateLimits/read (" ++ wait_text(waited) ++ ")")
+    print_unreadable(provider,rpc_source(provider),observed,"the client exited before answering (" ++ wait_text(waited) ++ ")" ++ rpc_next(provider))
 
-def codex_result(+observed: String, +result: String) -> IO(Unit):
-  response_parsed("codex",Codex.codex_source(),observed,Codex.codex_windows_sql(result),Codex.codex_problem_sql(result),result)
+def rpc_result(+provider: String, +observed: String, +result: String, +raw: String) -> IO(Unit):
+  match provider:
+    case "muse": response_parsed(provider,Muse.muse_source(),observed,Muse.muse_windows_sql(result),Muse.muse_problem_sql(result),raw)
+    case _: response_parsed(provider,Codex.codex_source(),observed,Codex.codex_windows_sql(result),Codex.codex_problem_sql(result),raw)
 
-def codex_classified(+handle: U32, +observed: String, fields: List<&2,String>) -> IO(Bool):
+def rpc_classified(+provider: String, +handle: U32, +observed: String, +raw: String, fields: List<&2,String>) -> IO(Bool):
   match fields:
     case "result" <> +result <> Nil{}: do IO<Bool>:
-      finished : Unit <- codex_finish(handle)
-      printed : Unit <- codex_result(observed,result)
+      finished : Unit <- rpc_finish(handle)
+      printed : Unit <- rpc_result(provider,observed,result,raw)
       IO.pure(Bool,True{})
     case "initialized" <> Nil{}: do IO<Bool>:
-      wrote : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.write(handle,codex_read_request())
+      wrote : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.write(handle,rpc_read_request(provider))
       IO.pure(Bool,False{})
-    case "error" <> +message <> Nil{}: do IO<Bool>:
-      finished : Unit <- codex_finish(handle)
-      printed : Unit <- print_unreadable("codex",Codex.codex_source(),observed,"codex app-server answered an error: " ++ message)
+    case "error" <> +code <> Nil{}: do IO<Bool>:
+      finished : Unit <- rpc_finish(handle)
+      printed : Unit <- print_unreadable(provider,rpc_source(provider),observed,"the client returned JSON-RPC error " ++ code ++ rpc_next(provider))
       IO.pure(Bool,True{})
     case other: IO.pure(Bool,False{})
 
 @unsafe
-def codex_lines(+handle: U32, +observed: String, line: Result<&1,&1,U32 & String,Maybe<String>>) -> IO(Unit):
+def rpc_lines(+provider: String, +handle: U32, +observed: String, line: Result<&1,&1,U32 & String,Maybe<String>>) -> IO(Unit):
   match line:
     case Fail{(code,detail)}: do IO<Unit>:
-      finished : Unit <- codex_finish(handle)
-      print_unreadable("codex",Codex.codex_source(),observed,"reading codex app-server failed: " ++ detail)
+      finished : Unit <- rpc_finish(handle)
+      print_unreadable(provider,rpc_source(provider),observed,"reading the client failed (" ++ U32.show(code) ++ ")" ++ rpc_next(provider))
     case Done{value}:
       match value:
-        case None{}: codex_ended(handle,observed)
+        case None{}: rpc_ended(provider,handle,observed)
         case Some{+text}: do IO<Unit>:
-          +role : String <- IO.try(String,DB.Sql.query(":memory:",codex_line_sql(Tx.trim_nl(text))))
-          +done : Bool <- codex_classified(handle,observed,String.split(Tx.trim_nl(role),Char.from_u32(31)))
+          +raw : String = Tx.trim_nl(text)
+          +role : String <- IO.try(String,DB.Sql.query(":memory:",rpc_line_sql(raw)))
+          +done : Bool <- rpc_classified(provider,handle,observed,raw,String.split(Tx.trim_nl(role),Char.from_u32(31)))
           next : Result<&1,&1,U32 & String,Maybe<String>> <- Bool.pick(IO(Result<&1,&1,U32 & String,Maybe<String>>),done,IO.pure(Result<&1,&1,U32 & String,Maybe<String>>,Done{None{}}),P.ProcessChild.read_line(handle))
-          Bool.pick(IO(Unit),done,IO.pure(Unit,Unit{}),codex_lines(handle,observed,next))
+          Bool.pick(IO(Unit),done,IO.pure(Unit,Unit{}),rpc_lines(provider,handle,observed,next))
 
-def codex_spawned(+observed: String, spawned: Result<&1,&1,U32 & String,U32>) -> IO(Unit):
+def rpc_spawned(+provider: String, +observed: String, spawned: Result<&1,&1,U32 & String,U32>) -> IO(Unit):
   match spawned:
-    case Fail{(code,detail)}: print_unreadable("codex",Codex.codex_source(),observed,"codex app-server did not start: " ++ detail)
+    case Fail{(code,detail)}: print_unreadable(provider,rpc_source(provider),observed,"the client did not start (" ++ U32.show(code) ++ ")" ++ rpc_next(provider))
     case Done{+handle}: do IO<Unit>:
-      wrote : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.write(handle,codex_initialize())
+      wrote : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.write(handle,rpc_initialize(provider))
       first : Result<&1,&1,U32 & String,Maybe<String>> <- P.ProcessChild.read_line(handle)
-      codex_lines(handle,observed,first)
-
-def env_value(found: Result<&1,&1,U32 & String,String>) -> String:
-  match found:
-    case Fail{error}: ""
-    case Done{+value}: Tx.trim_nl(value)
+      rpc_lines(provider,handle,observed,first)
 
 def codex_spawn(+observed: String, +reference: String, +recorded: String) -> IO(Unit):
   do IO<Unit>:
     configured : Result<&1,&1,U32 & String,String> <- IO.get_env("BATON_CODEX_BIN")
     +executable : String <- IO.pure(String,Codex.codex_executable(env_value(configured),recorded))
     spawned : Result<&1,&1,U32 & String,U32> <- P.ProcessChild.spawn(P.argv(Codex.codex_app_server_argv(after_colon(reference),executable)),".","/dev/null")
-    codex_spawned(observed,spawned)
+    rpc_spawned("codex",observed,spawned)
 
 def read_codex(+observed: String, +reference: String, +recorded: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.eq(scheme_of(reference),"codex-home"),codex_spawn(observed,reference,recorded),print_unreadable("codex",Codex.codex_source(),observed,"unsupported credential reference; accepted forms: " ++ Reference.describe(["codex-home"])))
+
+def muse_argv(+home: String, +executable: String) -> List<String>:
+  Bool.pick(List<String>,String.is_empty(home),
+    ["/usr/bin/env","MUSE_NO_AUTO_UPDATE=1",executable,"serve","--no-session-log"],
+    ["/usr/bin/env","MUSE_NO_AUTO_UPDATE=1","XDG_CONFIG_HOME=" ++ home,executable,"serve","--no-session-log"])
+
+def muse_spawn(+observed: String, +reference: String, +recorded: String) -> IO(Unit):
+  do IO<Unit>:
+    +executable : String = Bool.pick(String,String.is_empty(recorded),"muse",recorded)
+    spawned : Result<&1,&1,U32 & String,U32> <- P.ProcessChild.spawn(P.argv(muse_argv(after_colon(reference),executable)),".","/dev/null")
+    rpc_spawned("muse",observed,spawned)
+
+def read_muse(+observed: String, +reference: String, +recorded: String) -> IO(Unit):
+  Bool.pick(IO(Unit),String.eq(scheme_of(reference),"muse-home"),muse_spawn(observed,reference,recorded),print_unreadable("muse",Muse.muse_source(),observed,"use " ++ Reference.describe(["muse-home"]) ++ " to select the Muse login"))
+
+def omp_next(+provider: String) -> String:
+  "; run omp usage --provider " ++ provider ++ " in the selected profile to verify its login"
+
+def omp_capture(+provider: String, +observed: String, +status: String, +out: String) -> IO(Unit):
+  Bool.pick(IO(Unit),String.eq(status,"exit 0"),
+    response_parsed(provider,Omp.source(),observed,Omp.windows_sql(provider,out),Omp.problem_sql(provider,out),out),
+    print_unreadable(provider,Omp.source(),observed,"OMP usage ended with " ++ status ++ omp_next(provider)))
+
+def omp_output(+provider: String, +observed: String, result: Result<&1,&1,U32 & String,H.Capture>) -> IO(Unit):
+  match result:
+    case Done{H.Captured{+status,+out,err}}: omp_capture(provider,observed,status,out)
+    case Fail{(code,detail)}: print_unreadable(provider,Omp.source(),observed,"could not read OMP usage (" ++ U32.show(code) ++ ")" ++ omp_next(provider))
+
+def omp_argv(+provider: String, +reference: String, +executable: String) -> List<String>:
+  prefix = Bool.pick(List<String>,String.eq(scheme_of(reference),"store"),["/usr/bin/env","PI_CODING_AGENT_DIR=" ++ reference],Nil{})
+  List.append(&1,String,prefix,[executable,"usage","--json","--redact","--no-extensions","--provider",provider])
+
+def read_omp(+provider: String, +reference: String, +observed: String, +recorded: String) -> IO(Unit):
+  do IO<Unit>:
+    +executable : String = Bool.pick(String,String.is_empty(recorded),"omp",recorded)
+    run : Result<&1,&1,U32 & String,H.Capture> <- H.capture(omp_argv(provider,reference,executable),".","/dev/null")
+    omp_output(provider,observed,run)
 
 # --- dispatch ------------------------------------------------------------------------
 
@@ -389,8 +455,13 @@ def read_provider(+provider: String, +reference: String, +observed: String, +rec
     case "kimi-code": read_kimi(observed,reference)
     case "codex": read_codex(observed,reference,recorded)
     case "claude": read_claude(observed,reference)
-    case "muse": print_unreadable("muse","",observed,muse_reason())
-    case _: print_unreadable(provider,"",observed,"no usage reader for provider " ++ provider ++ " is in this build")
+    case "muse": read_muse(observed,reference,recorded)
+    case _: Bool.pick(IO(Unit),Bool.or(String.is_empty(reference),String.eq(scheme_of(reference),"store")),read_omp(provider,reference,observed,recorded),print_unreadable(provider,"",observed,"select an OMP account store for the " ++ provider ++ " usage read"))
+
+def configured_provider(+provider: String, +reference: String, +observed: String, +recorded: String) -> IO(Unit):
+  Bool.pick(IO(Unit),String.starts_with(reference,"missing-profile:"),
+    print_unreadable(provider,"",observed,"the store for account " ++ after_colon(reference) ++ " is missing; restore the account's profile binding"),
+    read_provider(provider,reference,observed,recorded))
 
 # A read without its observation clock cannot be ordered against the account's other
 # reads, so a failed wall-clock read prints an unreadable document and makes no
@@ -401,7 +472,7 @@ def clock_failed(+provider: String, code: U32, detail: String) -> IO(Unit):
 def read_at(+provider: String, +reference: String, now: Result<&1,&1,U32 & String,String>, +recorded: String) -> IO(Unit):
   match now:
     case Fail{(code,detail)}: clock_failed(provider,code,detail)
-    case Done{+value}: read_provider(provider,reference,Tx.trim_nl(value),recorded)
+    case Done{+value}: configured_provider(provider,reference,Tx.trim_nl(value),recorded)
 
 def main_arguments(arguments: List<String>) -> IO(Unit):
   match arguments:
@@ -411,7 +482,7 @@ def main_arguments(arguments: List<String>) -> IO(Unit):
     case +provider <> +reference <> +recorded <> Nil{}: do IO<Unit>:
       now : Result<&1,&1,U32 & String,String> <- Clock.Clock.millis()
       read_at(provider,reference,now,recorded)
-    case other: IO.die(Unit,2,"usage: usage-read PROVIDER CREDENTIAL_REF [CODEX_EXECUTABLE]")
+    case other: IO.die(Unit,2,"usage: usage-read PROVIDER CREDENTIAL_REF [CLIENT_EXECUTABLE]")
 
 def main() -> IO(Unit):
   do IO<Unit>:

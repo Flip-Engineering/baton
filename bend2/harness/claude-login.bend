@@ -14,7 +14,7 @@ def unavailable(+path: String, +reason: String) -> IO(Result<&1,&1,U32 & String,
 
 # Claude Code uses proper-lockfile directory locks. The second refresh lock
 # also coordinates with versions that use the legacy config-directory lock.
-def unlocked(+path: String, +lock: String, +result: Result<&1,&1,U32 & String,String>, released: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
+def unlocked(+path: String, +lock: String, result: Result<&1,&1,U32 & String,String>, released: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
   match released:
     case Done{unit}: IO.pure(Result<&1,&1,U32 & String,String>,result)
     case Fail{(code,detail)}: unavailable(path,"could not release Claude Code's lock " ++ lock ++ " (" ++ detail ++ ")")
@@ -93,10 +93,13 @@ def read_file(+path: String, renew: String -> IO(Result<&1,&1,U32 & String,Strin
     read : Result<&1,&1,U32 & String,String> <- Text.Text.read(path)
     file_read(path,renew,read)
 
-def refresh_file(+path: String) -> IO(Result<&1,&1,U32 & String,String>):
-  read_file(path,before => do IO<Result<&1,&1,U32 & String,String>>:
+def request_refresh(+path: String, +before: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
     request : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",refresh_sql(before))
-    send_refresh(path,before,request))
+    send_refresh(path,before,request)
+
+def refresh_file(+path: String) -> IO(Result<&1,&1,U32 & String,String>):
+  read_file(path,before => request_refresh(path,before))
 
 def login_directory(+path: String, +directory: String) -> IO(Result<&1,&1,U32 & String,String>):
   read_file(path,before =>
@@ -113,7 +116,7 @@ def access_at(+path: String, parts: List<&2,String>) -> IO(Result<&1,&1,U32 & St
   match parts:
     case Nil{}: unavailable(path,"the Claude Code credentials path is empty")
     case +filename <> +rest: do IO<Result<&1,&1,U32 & String,String>>:
-      +directory : String = Bool.pick(String,String.eq(path,filename),".",String.take(path,String.length(path)-String.length(filename)))
+      +directory : String = Bool.pick(String,String.eq(path,filename),".",String.take(path,Nat.sub(String.length(path),String.length(filename))))
       actual : Result<&1,&1,U32 & String,String> <- F.Files.realpath(directory)
       from_directory(path,filename,actual)
 
