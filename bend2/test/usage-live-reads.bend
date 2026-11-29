@@ -382,17 +382,19 @@ def regression(+name: String, +db: String, +helper: String, +path: String) -> IO
     case "admission": admission_case(db,helper,path)
     case "delay": delay_case(db)
     case _: IO.die(Unit,2,"unknown usage-read regression")
-# The Codex read passes the codex command recorded in a Codex seat's receiver endpoint;
-# another seat records none.
-def recorded_codex_case(+db: String) -> IO(Unit):
+def recorded_client_case(+db: String) -> IO(Unit):
   do IO<Unit>:
-    seats : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('kx','coord','codex','gpt-6-astra','high','','[\"receive\",\"db\",\"kx\",\"x\",\"/opt/codex/0.163.0/codex\",\"\",\"\",\"\",\"log\"]');")
+    seats : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('kx','coord','codex','gpt-6-astra','high','','[\"receive\",\"db\",\"kx\",\"x\",\"/opt/codex/0.163.0/codex\",\"\",\"\",\"\",\"log\"]'),('mx','coord','muse','muse-spark-1.3-contributor','high','','[\"receive\",\"db\",\"mx\",\"x\",\"/opt/muse\",\"\",\"\",\"\",\"log\"]'),('ox','coord','omp','kimi-code/k3','high','','[\"receive\",\"db\",\"ox\",\"x\",\"/opt/omp\",\"\",\"\",\"\",\"log\"]');")
     +codex : String <- UW.read_executable(db,"kx","codex")
     one : Unit <- expect("codex-seat-passes-recorded-command",String.eq(codex,"/opt/codex/0.163.0/codex"))
     +other : String <- UW.read_executable(db,"a","codex")
     two : Unit <- expect("other-harness-records-no-codex-command",String.is_empty(other))
     +zai : String <- UW.read_executable(db,"kx","zai")
-    expect("non-codex-read-passes-nothing",String.is_empty(zai))
+    three : Unit <- expect("non-codex-read-passes-nothing",String.is_empty(zai))
+    +muse : String <- UW.read_executable(db,"mx","muse")
+    four : Unit <- expect("muse-seat-passes-recorded-command",String.eq(muse,"/opt/muse"))
+    +omp : String <- UW.read_executable(db,"ox","kimi-code")
+    expect("omp-provider-passes-recorded-omp-command",String.eq(omp,"/opt/omp"))
 
 def codex_snapshot_with_limit(+allowed: String, +used: String, +reached: String) -> String:
   "{\"ordinaryUsageAllowed\":" ++ allowed ++ ",\"rateLimits\":{\"primary\":{\"usedPercent\":" ++ used ++ ",\"windowDurationMins\":300,\"resetsAt\":1793382116},\"secondary\":null,\"rateLimitReachedType\":" ++ reached ++ "}}"
@@ -466,7 +468,7 @@ def run(+db: String, +helper: String) -> IO(Unit):
     seven : Unit <- unknown_case(db,helper,path)
     eight : Unit <- malformed_case(db,helper,path)
     nine : Unit <- model_scope_case(db,helper,path,Tx.trim_nl(future))
-    ten : Unit <- recorded_codex_case(db)
+    ten : Unit <- recorded_client_case(db)
     unknown_permission : Unit <- codex_unknown_permission_case(db,helper,path)
     affirmative_permission : Unit <- codex_affirmative_permission_case(db,helper,path)
     reported_limit : Unit <- codex_limit_type_case(db,helper,path)

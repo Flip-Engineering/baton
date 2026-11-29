@@ -340,25 +340,21 @@ def run_outcome(outcome: T.RunRes) -> String & String:
     case T.RRun{T.SSignal{num},out}: ("","the usage-read helper ended by signal " ++ U32.show(num))
     case T.RSpawn{detail}: ("","the usage-read helper did not start: " ++ detail)
 
-# The codex executable recorded for a Codex seat: the harness command in its receiver
-# endpoint, at the positions Usage.harness_command_sql reads. Another seat's harness
-# records no codex command, so it answers ''.
+# The receiver endpoint carries the command used by the seat. Use only a
+# matching native client or the OMP client that owns the provider store.
 def recorded_client_sql(+session: String, +provider: String) -> String:
-  "SELECT coalesce((SELECT CASE WHEN harness='codex' AND json_valid(endpoint) THEN CASE json_array_length(endpoint) WHEN 9 THEN coalesce(json_extract(endpoint,'$[4]'),'') WHEN 17 THEN coalesce(json_extract(endpoint,'$[12]'),'') WHEN 19 THEN coalesce(json_extract(endpoint,'$[14]'),'') ELSE '' END ELSE '' END FROM sessions WHERE id=" ++ C.q(session) ++ "),'');"
+  "SELECT coalesce((SELECT CASE json_array_length(endpoint) WHEN 9 THEN json_extract(endpoint,'$[4]') WHEN 17 THEN json_extract(endpoint,'$[12]') WHEN 19 THEN json_extract(endpoint,'$[14]') END FROM sessions WHERE id=" ++ C.q(session)
+  ++ " AND json_valid(endpoint) AND (harness='omp' OR (harness IN ('codex','muse') AND harness=" ++ C.q(provider) ++ "))), '');"
 
 def recorded_text(found: Result<&1,&1,U32 & String,String>) -> String:
   match found:
     case Fail{error}: ""
     case Done{+text}: Tx.trim_nl(text)
 
-def recorded_client(+db: String, +session: String, +provider: String) -> IO(String):
+def read_executable(+db: String, +session: String, +provider: String) -> IO(String):
   do IO<String>:
     found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,recorded_client_sql(session,provider))
     IO.pure(String,recorded_text(found))
-
-# The executable passed to the helper for a Codex read, or '' for another provider.
-def read_executable(+db: String, +session: String, +provider: String) -> IO(String):
-  recorded_client(db,session,provider)
 
 def read_argv(+helper: String, +provider: String, +ref: String, +executable: String) -> List<String>:
   Bool.pick(List<String>,String.is_empty(executable),[helper,provider,ref],[helper,provider,ref,executable])
