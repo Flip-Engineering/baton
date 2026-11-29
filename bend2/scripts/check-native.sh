@@ -20,6 +20,11 @@ fi
     BUN_JSC_maxPerThreadStackUsage="${BUN_JSC_maxPerThreadStackUsage:-67108864}" \
     sh bend2/scripts/check-entry.sh bend2/src/coordinator/laws.bend
 )
+sh bend2/scripts/build-native.sh bend2/test/stop-hook-entry.bend .scratch/bend2/stop-hook-entry
+sh bend2/scripts/build-native.sh bend2/test/prompt-status-entry.bend .scratch/bend2/prompt-status-entry
+BATON2_STOP_HOOK_FIXTURE="$root/.scratch/bend2/stop-hook-entry" \
+BATON2_PROMPT_STATUS_FIXTURE="$root/.scratch/bend2/prompt-status-entry" \
+  "$PYTHON3" bend2/test/stop-hook-entry.py
 sh bend2/scripts/build-native.sh
 sh bend2/scripts/build-native.sh bend2/src/host/compile-queue.bend .scratch/bend2/compile-queue-test
 BATON_ROOT_TEST_BINARY="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/root-inbox-delivery.py
@@ -30,8 +35,6 @@ BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/blocked-report.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/start-setup-remote.py
 sh bend2/scripts/build-native.sh bend2/test/sqlite-stack-entry.bend .scratch/bend2/sqlite-stack-entry
 BATON2_EXE="$root/.scratch/bend2/baton2" BATON2_SQLITE_STACK_FIXTURE="$root/.scratch/bend2/sqlite-stack-entry" "$PYTHON3" bend2/test/sqlite-old-parser.py
-sh bend2/scripts/build-native.sh bend2/test/stop-hook-entry.bend .scratch/bend2/stop-hook-entry
-sh bend2/scripts/build-native.sh bend2/test/prompt-status-entry.bend .scratch/bend2/prompt-status-entry
 "$PYTHON3" bend2/test/sqlite-read-reuse.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/stop.py \
   Stop.test_retained_dsh_stop_preserves_work_and_exits_native_and_tool \
@@ -203,7 +206,6 @@ BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-play
 # The canary and the hook test use the official dsh when DSH_CLI names it or dsh is on PATH.
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-canary.py
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-hooks.py
-BATON2_STOP_HOOK_FIXTURE="$root/.scratch/bend2/stop-hook-entry" "$PYTHON3" bend2/test/stop-hook-entry.py
 sh bend2/scripts/build-native.sh bend2/test/dsh-retained.bend .scratch/bend2/dsh-retained-test
 BATON2_EXE="$root/.scratch/bend2/dsh-retained-test" "$PYTHON3" bend2/test/dsh-retained.py
 "$PYTHON3" bend2/test/dsh-worker.py

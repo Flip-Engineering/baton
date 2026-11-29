@@ -96,7 +96,8 @@ def main():
         shutil.copy2(ROOT / '.scratch/bend2' / name, scratch / name)
     python = sys.argv[1]
     queue = [{'label': path.name, 'argv': [python, 'bend2/test/' + path.name]}
-             for path in sorted((seed / 'bend2/test').glob('*.py'))]
+             for path in sorted((seed / 'bend2/test').glob('*.py'))
+             if path.name != 'stop-hook-entry.py']
     queue.extend([
         {'label': 'node-git-series', 'argv': ['node', '--test', 'bend2/test/git-series.mjs']},
         {'label': 'node-api-key-exec', 'argv': ['node', '--test', 'bend2/test/api-key-exec.test.mjs']},
