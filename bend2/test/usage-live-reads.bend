@@ -338,6 +338,23 @@ def announce_failure_case(+db: String) -> IO(Unit):
     release : Unit <- announce_rejected(db,"release","usage-read:*:release:b*","announce")
     expect_read(db,UW.held_seats_sql("zai","announce","a"),"b\n","rejected-release-keeps-hold-eligible")
 
+def profile_reference_case(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    bound : Unit <- expect_read(db,UW.profile_store_sql("claude-code a /listed a\nclaude-code b /listed b"," claude-code b /active b","claude-code","b"),"/active b\n","usage-reads-bound-account-store")
+    next : Unit <- expect_read(db,UW.profile_store_sql("claude-code a /listed a\nclaude-code b /listed b"," claude-code a /active a","claude-code","b"),"/listed b\n","usage-reads-fallback-account-store")
+    expect_read(db,UW.profile_store_sql("","b /legacy b","claude-code","b"),"/legacy b\n","usage-reads-legacy-account-store")
+
+def raw_response_case(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    +raw : String = "{\"is_available\":false,\"balance_infos\":[{\"total_balance\":\"0.00\"}]}"
+    +windows : String = "SELECT json_array(json_object('window','balance','usedPercent',null,'resetsAt',null,'exhausted',json('true')))"
+    +document : String <- read(db,UR.read_response_sql("deepseek","fixture","1",windows,raw))
+    stored : Unit <- UW.record_pair(db,"a","deepseek","balance","fixture",Tx.trim_nl(document),"")
+    fields : Unit <- expect_read(db,"SELECT state||'|'||json_extract(document,'$.rawResponse')||'|'||json_extract(document,'$.windows[0].window') FROM usage_reads;","read|" ++ raw ++ "|balance\n","raw-response-and-parsed-window-retained")
+    rendered : Unit <- expect_read(db,"SELECT " ++ UW.windows_text_sql("1") ++ ";","balance: percent not reported, reset time not reported (exhausted)\n","unreported-usage-is-readable")
+    +retry : String <- UW.held_delay(db,"")
+    expect("no-reset-hold-has-a-recheck",String.eq(retry,"3600"))
+
 def regression(+name: String, +db: String, +helper: String, +path: String) -> IO(Unit):
   match name:
     case "announce-failure": announce_failure_case(db)
@@ -345,6 +362,8 @@ def regression(+name: String, +db: String, +helper: String, +path: String) -> IO
     case "ordering": ordering_case(db)
     case "serialization": serialization_case(db,helper)
     case "persistence": persistence_case(db,helper,path)
+    case "profile-reference": profile_reference_case(db)
+    case "raw-response": raw_response_case(db)
     case "release-retry": release_retry_case(db)
     case "account-switch": account_switch_case(db)
     case "admission": admission_case(db,helper,path)
@@ -373,8 +392,9 @@ def codex_answer_raw(+db: String, +path: String, +raw: String) -> IO(Unit):
   do IO<Unit>:
     +clock : String <- read(db,"SELECT " ++ UW.now_ms() ++ ";")
     +observed : String = Tx.trim_nl(clock)
-    +problem : String <- read(db,Codex.codex_problem_sql(raw))
-    +document : String <- read(db,UR.read_document_sql("codex",Codex.codex_source(),observed,Codex.codex_windows_sql(raw)))
+    +fresh : String <- read(db,"SELECT json_set(" ++ C.q(raw) ++ ",\'$.rateLimits.primary.resetsAt\',CAST(strftime(\'%s\',\'now\') AS INTEGER)+3600);")
+    +problem : String <- read(db,Codex.codex_problem_sql(Tx.trim_nl(fresh)))
+    +document : String <- read(db,UR.read_document_sql("codex",Codex.codex_source(),observed,Codex.codex_windows_sql(Tx.trim_nl(fresh))))
     answer(path,Bool.pick(String,String.is_empty(Tx.trim_nl(problem)),Tx.trim_nl(document),UR.unreadable_document("codex",Codex.codex_source(),observed,Tx.trim_nl(problem))))
 
 def codex_answer(+db: String, +path: String, +allowed: String, +used: String) -> IO(Unit):

@@ -263,9 +263,6 @@ def read_http(+provider: String, +source: String, +observed: String, +reference:
 def zai_request(+key: String) -> IO(Result<&1,&1,U32 & String,String & String>):
   Http.Http.request("GET","https://api.z.ai/api/monitor/usage/quota/limit","Authorization: Bearer " ++ key ++ "\nAccept: application/json\nUser-Agent: baton2-usage-read/1.0\n","")
 
-def read_zai(+observed: String, +reference: String) -> IO(Unit):
-  read_http("zai",Zai.zai_source(),observed,reference,key => zai_request(key),response => Zai.zai_windows_sql(response),response => Zai.zai_problem_sql(response))
-
 # --- DeepSeek ---------------------------------------------------------------------
 
 def deepseek_request(+key: String) -> IO(Result<&1,&1,U32 & String,String & String>):
@@ -278,9 +275,6 @@ def read_deepseek(+observed: String, +reference: String) -> IO(Unit):
 
 def kimi_request(+key: String) -> IO(Result<&1,&1,U32 & String,String & String>):
   Http.Http.request("GET","https://api.kimi.com/coding/v1/usages","Authorization: Bearer " ++ key ++ "\nAccept: application/json\nUser-Agent: baton2-usage-read/1.0\n","")
-
-def read_kimi(+observed: String, +reference: String) -> IO(Unit):
-  read_http("kimi-code",Kimi.kimi_source(),observed,reference,key => kimi_request(key),response => Kimi.kimi_windows_sql(response),response => Kimi.kimi_problem_sql(response))
 
 # --- providers without a readable usage API ----------------------------------------
 
@@ -445,18 +439,30 @@ def read_omp(+provider: String, +reference: String, +observed: String, +recorded
     run : Result<&1,&1,U32 & String,H.Capture> <- H.capture(omp_argv(provider,reference,executable),".","/dev/null")
     omp_output(provider,observed,run)
 
+def omp_or_key(+provider: String, +source: String, +observed: String, +reference: String, +recorded: String, request: String -> IO(Result<&1,&1,U32 & String,String & String>), windows: String -> String, problem: String -> String, resolved: Result<&1,&1,String,String>) -> IO(Unit):
+  match resolved:
+    case Done{+key}: http_resolved(provider,source,observed,request,windows,problem,Done{key})
+    case Fail{+reason}: Bool.pick(IO(Unit),Bool.or(String.is_empty(recorded),String.eq(scheme_of(reference),"file")),
+      print_unreadable(provider,source,observed,reason ++ "; verify the account key in the selected OMP profile"),
+      read_omp(provider,reference,observed,recorded))
+
+def read_omp_key(+provider: String, +source: String, +observed: String, +reference: String, +recorded: String, request: String -> IO(Result<&1,&1,U32 & String,String & String>), windows: String -> String, problem: String -> String) -> IO(Unit):
+  do IO<Unit>:
+    credential : Result<&1,&1,String,String> <- resolve(provider,reference)
+    omp_or_key(provider,source,observed,reference,recorded,request,windows,problem,credential)
+
 # --- dispatch ------------------------------------------------------------------------
 
 # recorded is the codex executable the coordinator recorded for the reading seat, or ''.
 def read_provider(+provider: String, +reference: String, +observed: String, +recorded: String) -> IO(Unit):
   match provider:
-    case "zai": read_zai(observed,reference)
+    case "zai": read_omp_key(provider,Zai.zai_source(),observed,reference,recorded,key => zai_request(key),response => Zai.zai_windows_sql(response),response => Zai.zai_problem_sql(response))
     case "deepseek": read_deepseek(observed,reference)
-    case "kimi-code": read_kimi(observed,reference)
+    case "kimi-code": read_omp_key(provider,Kimi.kimi_source(),observed,reference,recorded,key => kimi_request(key),response => Kimi.kimi_windows_sql(response),response => Kimi.kimi_problem_sql(response))
     case "codex": read_codex(observed,reference,recorded)
     case "claude": read_claude(observed,reference)
     case "muse": read_muse(observed,reference,recorded)
-    case _: Bool.pick(IO(Unit),Bool.or(String.is_empty(reference),String.eq(scheme_of(reference),"store")),read_omp(provider,reference,observed,recorded),print_unreadable(provider,"",observed,"select an OMP account store for the " ++ provider ++ " usage read"))
+    case _: Bool.pick(IO(Unit),Bool.or(Bool.and(String.is_empty(reference),Bool.not(String.is_empty(recorded))),String.eq(scheme_of(reference),"store")),read_omp(provider,reference,observed,recorded),print_unreadable(provider,"",observed,"select an OMP account store for the " ++ provider ++ " usage read"))
 
 def configured_provider(+provider: String, +reference: String, +observed: String, +recorded: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.starts_with(reference,"missing-profile:"),

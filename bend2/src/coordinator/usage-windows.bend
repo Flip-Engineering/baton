@@ -397,7 +397,7 @@ def scope_text(+provider: String, +account: String) -> String:
 def hold_sql(+seat: String, +provider: String, +account: String, +model: String) -> String:
   +episode = episode_sql(provider,account,model)
   +latest = latest_readable_sql(provider,account)
-  announce_sql("'usage-read:'||" ++ episode ++ "||':hold:'||" ++ C.q(seat),C.q(seat),"'usage hold: seat " ++ C.escaped(seat) ++ " (model " ++ C.escaped(model) ++ ") on " ++ C.escaped(scope_text(provider,account)) ++ " is held by window ' || " ++ field_sql(held_window_sql(provider,account,model,"json_extract(w.value,'$.window')")) ++ " || '. ' || " ++ read_text_sql(latest) ++ " || '. Owed input stays queued. Only a live read releases the hold; Baton reads this provider account again at admission, at a future reported reset time and on usage-window-refresh.'",episode ++ " IS NOT NULL")
+  announce_sql("'usage-read:'||" ++ episode ++ "||':hold:'||" ++ C.q(seat),C.q(seat),"'usage hold: seat " ++ C.escaped(seat) ++ " (model " ++ C.escaped(model) ++ ") on " ++ C.escaped(scope_text(provider,account)) ++ " is held by window ' || " ++ field_sql(held_window_sql(provider,account,model,"json_extract(w.value,'$.window')")) ++ " || '. ' || " ++ read_text_sql(latest) ++ " || '. Owed input stays queued. Baton reads this account again at admission, at the provider reset and on usage-window-refresh. A window with no reset is checked in one hour.'",episode ++ " IS NOT NULL")
 
 def unknown_sql(+seat: String, +provider: String, +account: String) -> String:
   +episode = unknown_episode_sql(provider,account)
@@ -410,9 +410,10 @@ def unknown_sql(+seat: String, +provider: String, +account: String) -> String:
 
 # The seat's hold announcements without a release, each answered with a release that
 # keeps the hold's recipient. The id prefix lets the read use the unique id index.
-def release_sql(+seat: String, +provider: String, +account: String) -> String:
+def release_sql(+seat: String, +provider: String, +account: String, +model: String) -> String:
   +latest = latest_readable_sql(provider,account)
-  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT replace(h.id,':hold:',':release:'),h.sender,h.recipient,'report','usage hold released: seat " ++ C.escaped(seat) ++ " on " ++ C.escaped(scope_text(provider,account)) ++ ". ' || coalesce(" ++ read_text_sql(latest) ++ ",'No readable read is recorded for this provider and account') || '. Owed input is admitted.' FROM messages h, usage_reads e WHERE h.id GLOB 'usage-read:'||e.id||':hold:*' AND " ++ scope_sql("e.",provider,account) ++ " AND h.sender=" ++ C.q(seat) ++ " AND h.kind='report' AND NOT EXISTS(SELECT 1 FROM messages x WHERE x.id=replace(h.id,':hold:',':release:'));SELECT changes();"
+  +scope = "(SELECT w.value->>'$.window' FROM json_each(e.document,'$.windows') w WHERE " ++ window_holds_sql("w",model) ++ " ORDER BY (w.value->>'$.resetsAt') IS NULL DESC,w.value->>'$.resetsAt' DESC LIMIT 1)"
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT replace(h.id,':hold:',':release:'),h.sender,h.recipient,'report','usage hold released: seat " ++ C.escaped(seat) ++ " on " ++ C.escaped(scope_text(provider,account)) ++ "' || coalesce(', window '||" ++ scope ++ ",'') || '. ' || coalesce(" ++ read_text_sql(latest) ++ ",'No readable read is recorded for this provider and account') || '. Owed input is admitted.' FROM messages h, usage_reads e WHERE h.id GLOB 'usage-read:'||e.id||':hold:*' AND " ++ scope_sql("e.",provider,account) ++ " AND h.sender=" ++ C.q(seat) ++ " AND h.kind='report' AND NOT EXISTS(SELECT 1 FROM messages x WHERE x.id=replace(h.id,':hold:',':release:'));SELECT changes();"
 
 # A hold row is what held_seats_sql reads to wake the seat on release, so a failed
 # announcement insert propagates its database cause and ends the decision.
@@ -424,10 +425,10 @@ def announce(+db: String, +seat: String, +provider: String, +account: String, +m
       IO.pure(Unit,Unit{})
     case GateUnknown{source,reason,receipt}: do IO<Unit>:
       unread : String <- IO.try(String,DB.Sql.query(db,unknown_sql(seat,provider,account)))
-      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account)))
+      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model)))
       IO.pure(Unit,Unit{})
     case GateNone{}: do IO<Unit>:
-      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account)))
+      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model)))
       IO.pure(Unit,Unit{})
 
 # --- the seat -------------------------------------------------------------------------
@@ -475,18 +476,19 @@ def wake_head(+db: String, +self: String, +canonical: String, +seat: String, +he
     launched : Result<&1,&1,U32 & String,String> <- Host.Control.launch(Tx.enc_argv(wake_argv(self,canonical,head)),db,head ++ ":usage-read-release")
     wake_result(db,seat,head,launched))
 
-def release_open(+db: String, +self: String, +canonical: String, +seat: String, +provider: String, +account: String) -> IO(Unit):
+def release_open(+db: String, +self: String, +canonical: String, +seat: String, +provider: String, +account: String, +model: String) -> IO(Unit):
   do IO<Unit>:
     +head : String <- IO.try(String,DB.Sql.read(db,owed_head_sql(seat)))
     launched : Bool <- wake_head(db,self,canonical,seat,Tx.trim_nl(head))
-    released : String <- Bool.pick(IO(String),launched,IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account))),IO.pure(String,""))
+    released : String <- Bool.pick(IO(String),launched,IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model))),IO.pure(String,""))
     IO.pure(Unit,Unit{})
 
 def release_seat(+db: String, +self: String, +canonical: String, +seat: String, +provider: String, +account: String) -> IO(Unit):
   do IO<Unit>:
     +model : String <- seat_model_io(db,seat)
-    gate : Gate <- decide(db,provider,account,model)
-    Bool.pick(IO(Unit),gate_held(gate),IO.pure(Unit,Unit{}),release_open(db,self,canonical,seat,provider,account))
+    raw : Gate <- decide(db,provider,account,model)
+    gate : Gate <- current_gate(db,raw)
+    Bool.pick(IO(Unit),gate_held(gate),IO.pure(Unit,Unit{}),release_open(db,self,canonical,seat,provider,account,model))
 
 def release_seats(+db: String, +self: String, +canonical: String, seats: List<String>, +provider: String, +account: String) -> IO(Unit):
   match seats:
@@ -587,7 +589,7 @@ def schedule_delay_sql(+resets_at: String) -> String:
 
 def schedule_launch(+db: String, +message: String, +delay_s: String, +self: String) -> IO(Unit):
   do IO<Unit>:
-    launched : Result<&1,&1,U32 & String,String> <- Host.Control.launch(Tx.enc_argv(schedule_argv(self,db,message,delay_s)),db,message ++ ":usage-window-wake")
+    launched : String <- IO.try(String,Host.Control.launch(Tx.enc_argv(schedule_argv(self,db,message,delay_s)),db,message ++ ":usage-window-wake"))
     IO.pure(Unit,Unit{})
 
 def schedule_wake(+db: String, +message: String, +resets_at: String, +self: String) -> IO(Unit):
@@ -601,15 +603,19 @@ def schedule_held(+db: String, +message: String, +delay_s: String) -> IO(Unit):
     +canonical : String <- IO.try(String,Lock.SessionLock.canonical(db))
     schedule_launch(canonical,message,delay_s,self)
 
-# A held wake schedules a future reset read or reports the owed message and the
-# absence of a future reset to its orchestrator.
-def held(+db: String, +session: String, +message: String, +trigger: String, gate: Gate) -> IO(Unit):
+# A held wake reads again at the provider reset. An exhausted window with
+# no reset (for example a zero DeepSeek balance) is checked again in one hour.
+def held_delay(+db: String, +resets_at: String) -> IO(String):
+  do IO<String>:
+    +saved : String <- IO.try(String,DB.Sql.read(db,schedule_delay_sql(resets_at)))
+    +delay : String = Tx.trim_nl(saved)
+    IO.pure(String,Bool.pick(String,String.is_empty(delay),Bool.pick(String,String.is_empty(resets_at),"3600","0"),delay))
+
+def held(+db: String, session: String, +message: String, trigger: String, gate: Gate) -> IO(Unit):
   match gate:
-    case GateHeld{+window,+resets_at,+source,+receipt}: Bool.pick(IO(Unit),String.is_empty(message),IO.pure(Unit,Unit{}),do IO<Unit>:
-      +delay : String <- IO.try(String,DB.Sql.read(db,schedule_delay_sql(resets_at)))
-      Bool.pick(IO(Unit),String.is_empty(Tx.trim_nl(delay)),
-        window_report(db,session,receipt ++ ":" ++ message,"usage-hold-needs-read","usage hold: " ++ trigger ++ " for seat " ++ session ++ " keeps message " ++ message ++ " owed. Window " ++ window ++ " from " ++ source ++ " has no future provider reset. Its orchestrator can request usage-window-refresh or deliver further input to read the provider again."),
-        schedule_held(db,message,Tx.trim_nl(delay))))
+    case GateHeld{window,+resets_at,source,receipt}: Bool.pick(IO(Unit),String.is_empty(message),IO.pure(Unit,Unit{}),do IO<Unit>:
+      +delay : String <- held_delay(db,resets_at)
+      schedule_held(db,message,delay))
     case other: IO.pure(Unit,Unit{})
 
 # --- the commands ---------------------------------------------------------------------

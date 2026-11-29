@@ -1,177 +1,190 @@
-# Provider usage holds from live reads (#1025)
+# Live account usage
 
-A provider-held seat is held and released only by a live read of that
-provider's usage API. This document defines the read interface that each
-provider reader implements and the core that records reads, decides holds and
-announces them.
+Baton reads the provider account selected for a seat at admission, after a
+provider quota refusal, at the reset of a held window, and on
+`usage-window-refresh SESSION`. A provider response that exhausts an applicable
+window holds its account's owed input. The provider clock ends that hold and
+Baton reads again. A hold with no reported reset is checked again in one hour.
+Unrelated accounts and models remain eligible to start.
 
-## Observed failure
+## Provider sources
 
-On 2026-10-23 Baton stored z.ai's UTC+8 reset time from 429 error text as
-08:03:26Z instead of 00:03:26Z. Four GLM seats stayed held about 8 hours after
-the quota had returned. A live read at that time reported 3% of the 5-hour
-window and 20% of the weekly window used. The operator also spent z.ai reset
-cards and Codex applied a reset on its own; no recorded timer could observe
-either change.
+### Claude Pro and Max
 
-## Decision inputs
+Claude Code's `/usage` uses `GET https://api.anthropic.com/api/oauth/usage` with
+the account's OAuth access token and `anthropic-beta: oauth-2025-04-20`.
+`five_hour` and `seven_day` have `utilization` in percent and `resets_at` in
+ISO 8601. Fields such as `seven_day_opus` and `seven_day_sonnet` carry the same
+window fields and hold only their model family. Null model windows are omitted.
 
-The hold decision reads one source: the `usage_reads` rows written by live
-reads. The following are evidence only and never hold or release a seat:
+On the Linux seat runner, the credential file is
+`$CLAUDE_CONFIG_DIR/.credentials.json`, with `$HOME/.claude` as the default
+config directory. The file holds `claudeAiOauth.accessToken`, `refreshToken`,
+`expiresAt` in epoch milliseconds, and `scopes`. A named profile uses its
+own config directory. Baton renews an expired login with
+`POST https://platform.claude.com/v1/oauth/token`. It sends the JSON refresh
+grant, Claude Code's public client ID, and the account's scopes. It saves the
+returned access token, any rotated refresh token, the access expiry, and the
+scopes in the same file. The replacement is owner-only and is published by
+rename.
 
-- reset times parsed from provider error text (`usage_windows`
-  `reset_source='provider-message'`);
-- the 5-hour and 7-day window bounds and the one-hour re-probe instant;
-- operator-entered reset times (`usage-window-observe`, `usage-window-reset`);
-- a successful attempt (`provider-success` rows).
+Claude Code 2.1.332 uses directory locks at `<config>/.oauth_refresh.lock` and
+`<config>.lock` for refresh. Its credential-store writer takes
+`<config>/.storage-write.lock`. Baton takes the same locks, rereads the file
+under the locks, and releases them after saving. A rejected refresh asks the
+operator to run `claude auth login` for that config directory. The credential
+store on macOS can use Keychain. The file reader covers file-backed profiles.
+See [Claude Code commands](https://code.claude.com/docs/en/commands),
+[login and credential storage](https://code.claude.com/docs/en/authentication),
+and [Claude Code refresh path evidence](https://github.com/anthropics/claude-code/issues/95822).
 
-## Read interface
+### Codex ChatGPT subscription
 
-A reader has two parts.
+Baton runs the seat's `codex app-server` with its `CODEX_HOME`. After
+`initialize` and `initialized` it asks for `account/rateLimits/read`.
+`rateLimits.primary` and `secondary` contain `usedPercent`,
+`windowDurationMins`, and `resetsAt` in epoch seconds. The helper converts
+reset times to milliseconds. `ordinaryUsageAllowed` and
+`rateLimitReachedType` report whether ordinary usage can proceed.
 
-1. A pure parser `def <provider>_windows_sql(+response: String) -> String`. It
-   returns one SQL `SELECT`, without a trailing semicolon, whose single value is a
-   JSON array of window objects taken from the provider's response text:
+The app server uses the native auth manager when getting the rate limits. The
+manager refreshes credentials due for renewal and saves them to the configured
+login store. In file mode that is `$CODEX_HOME/auth.json`. Codex coordinates
+writes with `auth.lock` and renames the completed replacement. The same
+manager can use the OS credential store. An operator can run
+`codex login status` and `codex login` with the affected `CODEX_HOME`.
+See [the app-server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md),
+[the usage handler](https://github.com/openai/codex/blob/main/codex-rs/app-server/src/request_processors/account_processor.rs),
+[the auth manager](https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/manager.rs),
+and [the login store](https://github.com/openai/codex/blob/main/codex-rs/login/src/auth/storage.rs).
 
-   ```json
-   {"window":"5-hour","usedPercent":3,"resetsAt":1792820715847,"exhausted":false}
-   ```
+### Muse Code
 
-   `window` is the provider's window name normalized to `5-hour`, `7-day`,
-   `monthly` or `balance`. A window that limits only some models carries the model
-   scope after a colon, for example `7-day:opus`; it holds only seats whose recorded
-   model contains the scope. `usedPercent` is the provider's number, or null.
-   `resetsAt` is the provider's reset instant in UTC milliseconds, or null.
-   Convert seconds to milliseconds in the parser. `exhausted` is the provider's
-   own statement where one exists (Codex `rateLimitReachedType`, a balance at or
-   below zero), otherwise `usedPercent >= 100`. The core uses `exhausted` as the
-   exhaustion decision, including an explicit `false` at 100 percent. A focused
-   fixture runs the parser through the sqlite host over a recorded response. A second function
-   `<provider>_problem_sql(+response)` answers the reason a response cannot be read,
-   or the empty text.
+Baton starts the seat's `muse serve --no-session-log` with the profile's
+`XDG_CONFIG_HOME`. It enables experimental methods at initialization and
+calls `usage/refresh`, which asks the native client for a fresh subscription
+snapshot. The installed client exports the exact protocol with
+`muse schema generate-json-schema --experimental --out DIR`.
+`usage.window` carries `usedPercent`, `resetsAtMs` and
+`windowDurationMins`. `usage.weekly` carries `usedPercent` and
+`resetsAtMs`. `subscriptionActive` identifies the plan state.
 
-2. The effect. `usage-read PROVIDER CREDENTIAL_REF` (`bend2/harness/usage-read.bend`)
-   is a native helper that is installed beside `api-key-exec`. Each provider is one
-   branch of `read_provider`. It performs one read and prints one JSON line, built
-   with `UR.read_document_sql` and `UR.unreadable_document` from
-   `bend2/src/coordinator/usage-reads.bend`:
+Muse opens its configured API key or browser sign-in store and handles its own
+authentication. Sign in through `/login` in the selected profile when the
+client cannot resolve the subscription. See
+[the Muse Code protocol entry point](https://dev.meta.ai/docs/muse-code),
+[the Muse Code changelog](https://dev.meta.ai/docs/muse-code/changelog), and
+[authentication and billing](https://dev.meta.ai/docs/muse-code/auth).
 
-   ```json
-   {"schema":"baton2-usage-read-v1","provider":"zai","source":"GET https://api.z.ai/api/monitor/usage/quota/limit","observedAt":1792812155000,"state":"read","windows":[...]}
-   {"schema":"baton2-usage-read-v1","provider":"muse","source":"...","observedAt":1792812155000,"state":"unreadable","reason":"..."}
-   ```
+### z.ai GLM Coding Plan
 
-   The helper reads the credential from the named reference inside the request
-   and never prints it. `CREDENTIAL_REF` forms: `omp-models:BLOCK` (the `apiKey`
-   field of provider block `BLOCK` in `~/.omp/agent/models.yml`), `omp-auth:PROVIDER`
-   (the `key` field of the provider's newest enabled row in `~/.omp/agent/agent.db`
-   table `auth_credentials`, opened read-only; a disabled row answers its
-   `disabled_cause`), `claude-oauth:PATH` (`claudeAiOauth.accessToken` of a Claude Code
-   credentials file, `~/.claude/.credentials.json` when `PATH` is empty; an expired
-   token is reported and never refreshed, because a refresh writes the account's
-   credentials. The account's own Claude Code login renews the token, and the
-   unreadable report names it. Until then the read is unknown and the seat is not
-   held), `file:PATH` (the first line of `PATH`) and
-   `codex-home:PATH` (Codex app-server
-   `account/rateLimits/read` with that `CODEX_HOME`; an empty `PATH` inherits the
-   environment). The coordinator chooses the reference: an `accounts` row with
-   `api_key` funding passes its `secret_ref`, a Codex subscription account passes
-   `codex-home:` with its store, a Claude Code subscription account passes
-   `claude-oauth:` with the store's `.credentials.json`, and otherwise the provider's
-   default applies (`zai` and `kimi-code` use `omp-models:` with the provider name,
-   `deepseek` uses `omp-auth:deepseek`, `codex` uses `codex-home:` and `claude` uses
-   `claude-oauth:`).
+The OMP z.ai client uses
+`GET https://api.z.ai/api/monitor/usage/quota/limit` with the plan key as a
+Bearer credential. `data.limits` contains `TOKENS_LIMIT` entries with
+`percentage` and `nextResetTime` in epoch milliseconds. Unit 3 with a count
+of 5 corresponds to the 5-hour window. Unit 6 corresponds to the weekly
+window. `TIME_LIMIT` is the tool-call quota.
 
-   An HTTP reader plugs into the helper as four functions: `source()`, `request(key)`
-   (one `Http.request` with the credential in its headers), `windows_sql(response)`
-   (whose value is NULL for a response it cannot read) and `problem_sql(response)`.
-   `read_http` in the helper resolves the credential, makes the request, checks the
-   HTTP status and builds the document. The helper answers unreadable for an
-   Anthropic API-credit account (no documented endpoint for the remaining API credit
-   balance was found) and for Muse (no authenticated usage endpoint was identified
-   for the configured API key). A transport failure, an HTTP status other than 2xx, or a
-   response the parser cannot read prints `state:"unreadable"` with the exact
-   reason. A failed wall-clock read prints `state:"unreadable"` with
-   `"observedAt":null` and makes no provider request, because a read without its
-   observation time cannot be ordered against the account's other reads. The
-   helper exits 0 for both states and exits 2 only for a bad invocation.
+Baton reads the key from the chosen OMP store's `models.yml` key or uses the
+recorded OMP client under that store if the key is absent. An expired or
+revoked API key needs a new key in the selected native profile. See
+[the OMP z.ai reader](https://github.com/can1357/oh-my-pi/blob/main/packages/ai/src/usage/zai.ts)
+and [the GLM Coding Plan quota FAQ](https://docs.z.ai/devpack/faq).
 
-The schema name and the document builders are in
-`bend2/src/coordinator/usage-reads.bend`.
+### Kimi Code
 
-## Recording and the hold decision
+Kimi Code reads `GET https://api.kimi.com/coding/v1/usages` with a Bearer
+credential. `usages.limit_5h` and `usages.limit_7d` contain `used_ratio`
+as a fraction and `reset_time` as an ISO 8601 string. The client source
+also identifies monthly quota fields. Baton normalizes the two windows it
+uses for the existing Kimi routes.
 
-Each read inserts one `usage_reads` row: the provider, the account label, the seat
-whose event started it, the trigger, the state (`read` or `unreadable`), the source,
-the reason of an unreadable read, and the helper's document. The windows stay in the
-document. `observed_at` records the helper's `observedAt` clock; a helper failure
-without a document records the coordinator clock. Reads are serialized per provider
-and account through the physical database lock. Each decision orders observations
-by `observed_at`, then row identity. A read insert failure and a hold, unreadable
-or release announcement insert failure propagate their database cause and end the
-decision. A row never expires.
+A seat can use a coding key in its selected OMP store. Replace a revoked key
+there. When a seat uses an OAuth login in OMP, Baton delegates the quota read
+to the recorded OMP client in the original store. The Kimi Code client also
+supports OAuth and renews its own stored login through its OAuth manager.
+See [the Kimi Code usage client](https://github.com/MoonshotAI/kimi-code/blob/main/packages/oauth/src/managed-usage.ts),
+[the Kimi OAuth manager](https://github.com/MoonshotAI/kimi-code/blob/main/packages/oauth/src/oauth-manager.ts)
+and [the OMP Kimi client](https://github.com/can1357/oh-my-pi/blob/main/packages/ai/src/usage/kimi.ts).
 
-The seat's gate derives its state from these rows for the seat's provider and
-account:
+### Additional OMP subscription routes
 
-- `Held` when the newest `read` row has an exhausted window that applies to the
-  seat's model. An `unreadable` row
-  after it keeps the hold, because only a readable read releases it;
-- `Unknown` when the newest row is `unreadable` and no hold stands. The input is
-  admitted and the orchestrator receives the reason. Baton does not hold on an
-  unknown;
-- `Open` otherwise.
+Baton's OMP model catalogue comes from the installed client and its provider
+store. For other provider names, Baton uses
+`omp usage --json --redact --no-extensions --provider PROVIDER`, with
+`PI_CODING_AGENT_DIR` set to the selected profile if specified. The client
+reads and renews logins in that store. One account report supplies the
+`limits` array. A limit can provide an explicit `status`, a used fraction
+or amount, `window.resetsAt` in milliseconds, and `scope.modelId`. When a
+store returns several accounts for the same provider, Baton reports unknown
+until the operator selects an account-specific store. See
+[the OMP usage command](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/cli/usage-cli.ts)
+and [the OMP usage schema](https://github.com/can1357/oh-my-pi/blob/main/packages/ai/src/usage.ts).
 
-## Read triggers
+### DeepSeek API balance
 
-Live admission reads run when there is input to admit or a hold to release. Each
-qualifying event performs a fresh live read of the provider account. One read
-supplies decision input for every seat on that account: several seats on one
-z.ai plan share each read. The qualifying events are:
+The OMP and DSH DeepSeek routes use
+`GET https://api.deepseek.com/user/balance` with a Bearer API key. The reader
+uses `is_available` and `balance_infos[].total_balance` to report one
+`balance` window. DeepSeek provides no used percentage or reset time for
+this balance. A revoked key needs a replacement in the account's native
+store. A funded account is checked again after a hold on balance.
+See [Get User Balance](https://api-docs.deepseek.com/api/get-user-balance/).
 
-- a provider exhaustion terminal (a 429, a quota message or a balance error) reads
-  the refused account at once;
-- an admission with input to admit or a hold to release reads the seat's own
-  provider and account;
-- a held wake starts a detached continuation when the provider reports a reset of
-  the held window strictly in the future. It sleeps until that instant and enters
-  the wake path, which reads the provider again. A passed or absent reset is
-  reported to the orchestrator with the owed message; the orchestrator can request
-  `usage-window-refresh` or deliver further input;
-- an explicit `usage-window-refresh SESSION`.
+## Stored observations
 
-## Announcements and admission
+`usage_reads.document` carries `rawResponse` with the usage body or client
+reply, plus the normalized `windows` when readable. The HTTP reader removes
+the Bearer credential from the body before retaining it. Login endpoint
+responses stay within the renewal path. JSON-RPC errors report their code and
+a client-specific repair step. The row identifies the provider, account, seat,
+trigger, source, read state and observation time.
 
-A hold episode starts at the first exhausted readable read after the last open one.
-When a seat's gate finds the seat `Held`, Baton reports the hold to the seat's
-orchestrator and, as a second message, to the root of the seat's parent chain:
-`usage-read:EPISODE:hold:SEAT` and the same identity with `:root`. An unreadable
-episode starts with the first unreadable observation after the latest readable
-one. It is reported as `usage-read:EPISODE:unreadable:SEAT` and the same identity
-with `:root`. Repeated unreadable observations keep that announcement identity
-until a readable observation intervenes.
+An unreadable episode starts with the first failed read after the latest
+successful read. Baton produces one report for that provider and account in
+the orchestra and shows `usage unknown since <time>` on each affected seat in
+`baton seats`. A successful read ends the episode. A previously observed
+hold can still apply until its provider reset. Hold and release reports name
+the window and its account or model scope. On release, Baton wakes the seats
+with owed input.
 
-A read that ends a hold reports `usage-read:EPISODE:release:SEAT` for every seat that
-reported that hold on the provider and account being read. It launches each other
-seat's first owed input through the wake entry in a detached process before
-recording the release. A failed launch reports its cause and leaves the hold
-eligible for another release attempt. A crash after launch can repeat the wake.
-The input is admitted on its retained assignment (#1020). A seat whose gate finds
-no hold also reports any of its holds on that account that have no release, so a crash between the read and the announcement is repaired at the seat's
-next gate. The identities derive from the read rows and the seat, so a repeated gate
-adds no second message.
+## Homelab lead verification
 
-A read never stops, pauses or truncates a running agent. It only decides whether
-owed input starts a new turn.
+Install the candidate release, including its packaged `usage-read` helper,
+on the homelab seat home. In the checkout, set `BATON_CANDIDATE` to the absolute
+path of the candidate `baton` executable and `BATON_USAGE_DB` to the
+orchestra database that owns the real seats. Run this block as the seat-home
+user. The Claude selection checks account `b` from #1527.
 
-## Provider readers
+```bash
+set -euo pipefail
+evidence="$PWD/.git/batonusage-evidence/live"
+mkdir -p "$evidence"
+"$BATON_CANDIDATE" "$BATON_USAGE_DB" seats > "$evidence/seats.json"
+failed=0
+for provider in $(jq -r 'map(.provider | select(length > 0)) | unique[]' "$evidence/seats.json"); do
+  if ! seat=$(jq -er --arg provider "$provider" '
+    first(.[] | select(.provider == $provider and
+      ($provider != "claude" or .account == "b")) | .id)
+  ' "$evidence/seats.json"); then
+    printf '%s\n' "No selected seat for $provider" >&2
+    failed=1
+    continue
+  fi
+  if ! "$BATON_CANDIDATE" "$BATON_USAGE_DB" usage-window-refresh "$seat" |
+    jq -e '
+      .reads |= map(del(.rawResponse)) |
+      if .reads[0].state == "read" then .
+      else ., error("provider read remained unreadable") end
+    ' > "$evidence/$provider.json"; then
+    failed=1
+  fi
+done
+exit "$failed"
+```
 
-| Provider | Live usage API | Owner |
-|---|---|---|
-| z.ai | `GET https://api.z.ai/api/monitor/usage/quota/limit`, Bearer key. `data.limits[]` with `type` `TOKENS_LIMIT`, `unit` 3 (5-hour, `number` 5) and 6 (weekly), `percentage`, `nextResetTime` (UTC ms). Also `TIME_LIMIT` unit 5 for tool calls (`usage`, `currentValue`, `remaining`). `data.level` names the plan. | lead |
-| Codex | `codex app-server` JSON-RPC `account/rateLimits/read` after `initialize`. `rateLimits.primary` and `secondary` carry `usedPercent`, `windowDurationMins` (10080 = 7-day, 300 = 5-hour) and `resetsAt` (Unix seconds). Also `rateLimitReachedType`, `ordinaryUsageAllowed`, `credits` and `rateLimitResetCredits.availableCount`. | lead |
-| DeepSeek | `GET https://api.deepseek.com/user/balance`, Bearer key from `omp-auth:deepseek`. `is_available` and `balance_infos[].total_balance`; one `balance` window, exhausted when unavailable or every balance is zero. | provider seat |
-| Kimi Code | `GET https://api.kimi.com/coding/v1/usages`, Bearer key from `omp-models:kimi-code`. `usages.limit_5h` and `usages.limit_7d` with `used_ratio` and `reset_time`. | provider seat |
-| Claude Max | `GET https://api.anthropic.com/api/oauth/usage` with the OAuth access token and `anthropic-beta: oauth-2025-04-20`. `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet` with `utilization` and `resets_at`. | provider seat |
-| Claude API credit | No documented endpoint for the remaining API credit balance was found; unreadable. | helper |
-| Muse | No authenticated usage endpoint was identified for the configured API key; unreadable. | helper |
+Use the same command on the seat for any additional subscription provider in
+`seats.json`. For #1055, inspect the recorded Claude response field names and
+reset formats through the database without printing any login data. Confirm
+whether the response includes model windows while their utilization is below
+100 percent.
