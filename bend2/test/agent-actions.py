@@ -817,6 +817,21 @@ class AgentActions(unittest.TestCase):
         self.assertTrue(self.completion('worker-a')['ended'])
         self.assertEqual(self.stop_rows(), [])
 
+    def test_operator_confirmation_ends_a_principal_without_delivering_another_turn(self):
+        self.legacy('attach', 'operator', 'operator', '', '')
+        self.legacy('role', 'operator', 'operator')
+        self.legacy('message', 'operator-task', 'operator', 'root', 'task', 'Do the work.')
+        self.action('root', 'read', 'operator-task')
+        requested = self.action('root', 'completion-request', '--text', 'Work complete.')[0]
+        self.action('operator', 'read', requested['id'])
+        delivered = self.endpoint_output()
+        confirmed = self.action('operator', 'completion-confirmed', '--to', 'root')[0]
+        self.assertEqual(confirmed['delivery']['body'], requested['id'])
+        self.assertEqual(self.endpoint_output(), delivered)
+        session = self.legacy('session', 'root')
+        self.assertTrue(session['taskCompletion']['ended'])
+        self.assertEqual(session['wake']['pending'], 0)
+
     def test_confirmation_with_next_assignment_is_one_transaction_and_continues(self):
         request = self.requested('worker-a')
         text = 'Next bounded assignment.\nλ🙂'

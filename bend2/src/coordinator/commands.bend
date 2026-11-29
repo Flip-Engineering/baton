@@ -354,7 +354,7 @@ def task_ended_sql(+session: String) -> String:
 # assignment closes new native admission only while no owed input came from an
 # operator. A newer coordinator assignment makes the assignment not ended.
 def task_closed_sql(+session: String) -> String:
-  "(" ++ task_confirmed_sql(session) ++ " AND NOT " ++ stopped_session_sql(session) ++ " AND NOT EXISTS(SELECT 1 FROM messages operator_input WHERE operator_input.recipient=" ++ session ++ " AND " ++ owed_sql("operator_input") ++ " AND EXISTS(SELECT 1 FROM session_roles operator_role WHERE operator_role.session=operator_input.sender AND operator_role.role='operator')))"
+  "(" ++ task_confirmed_sql(session) ++ " AND NOT " ++ stopped_session_sql(session) ++ " AND NOT EXISTS(SELECT 1 FROM messages operator_input WHERE operator_input.recipient=" ++ session ++ " AND operator_input.kind<>'completion-confirmed' AND " ++ owed_sql("operator_input") ++ " AND EXISTS(SELECT 1 FROM session_roles operator_role WHERE operator_role.session=operator_input.sender AND operator_role.role='operator')))"
 
 # Wake and ownership projection shared by every session surface. Pending input
 # uses the continuation count: owed (delivered, not yet read) input on an
