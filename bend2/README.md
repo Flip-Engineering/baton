@@ -579,7 +579,12 @@ state, blocked cause, newest message to the operator and since when operator
 input waits unread. Status rows carry `state` (ended, asks-to-end, blocked,
 working or waiting), `operatorLatest`, `operatorWaitingSince` and
 `inputWaitingSince` (the oldest unread input of any sender); message rows carry
-`committedAt`. After a seat runs `blocked --text WHAT_IT_NEEDS`, its row has
+`committedAt`. The seat list also shows `ended` when the current attempt has a
+retained exit status and its database row still says `working`.
+`baton seats retire --database DATABASE` records explicit stops for the
+database's open seats and waits for its owner to exit. The database and
+transcripts remain at their recorded paths.
+After a seat runs `blocked --text WHAT_IT_NEEDS`, its row has
 state `blocked`, `blockedCause` `blocked-report` and the message in
 `blockedReport`, and the end of its turn queues no continuation, until its
 coordinator sends it new input or it sends a completion request. A dispatch to
