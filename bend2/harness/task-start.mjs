@@ -269,13 +269,13 @@ export function startTask(executable, database, argv) {
   const native = (...args) => call([database, ...args]);
   const selectContext = () => {
     let recordedWorkspace = null;
-    if (options?.session && !options.new && !options.project && !options.workspace && explicitDatabase) {
-      const recorded = native('session', options.session);
-      if (typeof recorded.workspace !== 'string' || !recorded.workspace) {
+    if (options?.session && !options.new && !options.project && !options.workspace && explicitDatabase && existsSync(database)) {
+      const recorded = native('status').find((session) => session.id === options.session);
+      if (recorded && !recorded.workspace) {
         fail('taskWorkspaceMissing', `Session ${options.session} has no recorded working directory.`,
           'Record its working directory with receiver SESSION COMMAND LOG CWD, then retry.');
       }
-      recordedWorkspace = recorded.workspace;
+      recordedWorkspace = recorded?.workspace;
     }
     projectPath = realpathSync(resolve(options?.project ?? options?.workspace ?? recordedWorkspace ?? process.cwd()));
     resolution = projectResolution(projectPath);
@@ -438,7 +438,7 @@ export function startTask(executable, database, argv) {
     const command = options.command ?? receiver?.command ?? (!selected ? executableInPath(route.harness) : undefined);
     result.command = { executable: command ?? null,
       source: options.command !== undefined ? 'explicit' : receiver ? 'recorded-receiver' : selected ? 'recorded-endpoint' : 'PATH' };
-    if (command && !executableAvailable(command)) {
+    if (command && (selected || sender !== 'operator') && !executableAvailable(command)) {
       const next = selected
         ? `Re-register the receiver with baton receiver ${sessionId} COMMAND LOG ${workspace}, then retry this dispatch.`
         : 'Install the selected harness or pass --command with an executable path.';

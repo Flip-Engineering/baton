@@ -47,7 +47,9 @@ class TaskStart(unittest.TestCase):
         self.environment.pop('CODEX_THREAD_ID', None)
         for directory, name in (('harness', 'task-start.mjs'),
                                 ('harness', 'project-settings.mjs'),
-                                ('scripts', 'mcp-conductor.mjs')):
+                                ('scripts', 'mcp-conductor.mjs'),
+                                ('scripts', 'dsh-worker.mjs'),
+                                ('scripts', 'omp-completion.mjs')):
             source = controls.ROOT / 'bend2' / directory / name
             copy = self.prefix / 'libexec/baton2' / name
             shutil.copy2(source, copy)
@@ -58,6 +60,8 @@ class TaskStart(unittest.TestCase):
         fixture = self.fixture.read_text()
         fixture = fixture.replace("'apiKeyVariablesPresent':",
                                   "'codexHome':os.environ.get('CODEX_HOME'),'apiKeyVariablesPresent':", 1)
+        fixture = fixture.replace("        reply({'read':ident})",
+                                  "        reply({'read':ident,'body':json.loads(read['stdout'])[0]['delivery']['body']})", 1)
         self.fixture.write_text(fixture)
         self.root()
         self.call('project', self.repo)
@@ -130,7 +134,7 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(request['request']['messageId'], result['task'])
         self.assertEqual(request['request']['session'], result['session'])
         self.assertEqual(request['result'], result)
-        saved = self.call('delivery', result['task'])
+        saved, = self.rows('SELECT body,recipient FROM messages WHERE id=?', (result['task'],))
         self.assertEqual(saved['body'], body)
         self.assertEqual(saved['recipient'], result['session'])
         self.assertEqual(result['inspect']['input'], [str(self.binary.resolve()), str(self.db), 'input', result['task']])
@@ -154,7 +158,8 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(native['prompt'].count(prefix), 1)
         self.assertEqual((pathlib.Path(initial['attempt']) / 'prompt.txt').read_bytes(),
                          native['prompt'].encode())
-        self.assertEqual(self.call('delivery', result['task'])['body'], body)
+        saved, = self.rows('SELECT body FROM messages WHERE id=?', (result['task'],))
+        self.assertEqual(saved['body'], body)
         return initial['seed']
 
     def failed_turn(self, session, stream, report):
@@ -193,6 +198,12 @@ class TaskStart(unittest.TestCase):
                          (session, state['parent'] or 'operator', 'report', turn['reportBody']))
         self.eventually(lambda: self.call('session', session)['blockedCause'] == 'provider-failure')
         return turn
+
+    def assert_native_input(self, stream, native, ident, body):
+        prompt = native['prompt']
+        retained = f'[id: {ident}] retained {len(body.encode())} bytes; read the complete body with baton read {ident}.'
+        self.assertIn(retained, prompt)
+        self.assertEqual(self.action(stream, read_message=ident), {'read': ident, 'body': body})
 
     def test_complete_text_stdin_and_utf8_file_use_owned_setup_and_transcripts(self):
         body = '\ufeffTask λ🙂\nReview "quotes" and the entire input.\n' * 2000
@@ -500,6 +511,7 @@ class TaskStart(unittest.TestCase):
                     self.assert_retained_input(result, body)
                     stream, native = self.accept(session)
                     self.assertIn(body, native['prompt'])
+                    self.eventually(lambda: self.call('session', session)['native'] == native['native'])
                     self.failed_turn(session, stream, 'Complete ' + label + ' literal ' + body + ' fixture result.')
 
     def test_explicit_database_dispatch_preserves_executable_at_non_git_project_pointer(self):
@@ -514,7 +526,7 @@ class TaskStart(unittest.TestCase):
         self.route(session)
         before = self.call('session', session)
         body = '\ufeffComplete database dispatch λ🙂\nPreserve every input line.\n' * 2000
-        result = self.task_call('--to', session, '--stdin', '--command', self.fixture,
+        result = self.task_call('--project', self.directory, '--to', session, '--stdin', '--command', self.fixture,
                                 stdin=body.encode(), database=True, project=self.directory,
                                 environment=environment)
         self.assertEqual(result['status'], 'admitted')
@@ -723,7 +735,8 @@ class TaskStart(unittest.TestCase):
             result = self.task_call('--sender', 'root', '--to', session,
                                     '--effort', 'high', '--text', body)
             self.assert_retained_input(result, body)
-            self.assertEqual(self.call('delivery', result['task'])['kind'], 'task-continuation')
+            saved, = self.rows('SELECT kind FROM messages WHERE id=?', (result['task'],))
+            self.assertEqual(saved['kind'], 'task-continuation')
             current = result['currentSession']
             for field in ('native', 'parent', 'workspace', 'branch', 'base', 'endpointArgv'):
                 self.assertEqual(current[field], before[field])
@@ -734,8 +747,9 @@ class TaskStart(unittest.TestCase):
         stream, native = self.accept(session)
         self.assertEqual(native['native'], 'recorded-native-continuation')
         self.assertIn('model_reasoning_effort="high"', native['args'])
-        for text in (body, 'Original owed task λ.', 'Preserve this pending note.'):
-            self.assertIn(text, native['prompt'])
+        self.assertIn('Original owed task λ.', native['prompt'])
+        self.assert_native_input(stream, native, result['task'], body)
+        self.assert_native_input(stream, native, 'prior-pending', 'Preserve this pending note.')
         self.finish(stream, 'The immediate fixture coordinator confirms the assigned work.')
         self.exited(session)
         completion = self.call('session', session)['taskCompletion']
@@ -770,16 +784,17 @@ class TaskStart(unittest.TestCase):
         self.assert_retained_input(result, body)
         stream, native = self.accept(session)
         self.assertEqual(native['cwd'], assignment['workspace'])
-        self.assertIn(body, native['prompt'])
+        self.assert_native_input(stream, native, result['task'], body)
         self.eventually(lambda: self.call('session', session)['native'] == native['native'])
         self.finish(stream, 'The repaired receiver delivered the continued task.')
         self.exited(session)
 
     def test_stopped_session_and_explicit_new_assignment_leave_owned_state_unchanged(self):
         self.call('join', 'stopped', 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
-        self.pending_input('owed-original', 'root', 'stopped', 'task', 'Retain the stopped task.')
-        open_result = self.task_call('--session', 'stopped', '--new', '--text', 'A fresh session is required.', ok=False)
-        self.assertEqual(open_result['error']['reason'], 'taskSessionExists')
+        with self.held_session('stopped'):
+            self.pending_input('owed-original', 'root', 'stopped', 'task', 'Retain the stopped task.')
+            open_result = self.task_call('--session', 'stopped', '--new', '--text', 'A fresh session is required.', ok=False)
+            self.assertEqual(open_result['error']['reason'], 'taskSessionExists')
         self.call('stop', 'stopped', 'explicit-stop', 'The operator stopped this session.')
         before = self.rows('SELECT * FROM sessions ORDER BY id'), self.rows('SELECT * FROM messages ORDER BY seq')
         stopped = self.task_call('--session', 'stopped', '--continue', '--text', 'Retain this refusal.', ok=False)
@@ -799,7 +814,8 @@ class TaskStart(unittest.TestCase):
             self.pending_input('operator-original', 'operator', session, 'task', 'Retain the operator task.')
             before = self.call('session', session)
             result = self.task_call('--session', session, '--text', 'Continue the operator task λ🙂.')
-            self.assertEqual(self.call('delivery', result['task'])['kind'], 'task-continuation')
+            saved, = self.rows('SELECT kind FROM messages WHERE id=?', (result['task'],))
+            self.assertEqual(saved['kind'], 'task-continuation')
             self.assertEqual(result['currentSession']['taskCompletion']['assignmentId'], 'operator-original')
             for field in ('native', 'parent', 'workspace', 'branch', 'base', 'endpointArgv'):
                 self.assertEqual(result['currentSession'][field], before[field])
@@ -807,7 +823,7 @@ class TaskStart(unittest.TestCase):
         stream, native = self.accept(session)
         self.assertEqual(native['native'], 'recorded-principal-native')
         self.assertIn('Retain the operator task.', native['prompt'])
-        self.assertIn('Continue the operator task λ🙂.', native['prompt'])
+        self.assert_native_input(stream, native, result['task'], 'Continue the operator task λ🙂.')
         self.failed_turn(session, stream, 'Retain the unfinished operator task and its provider cause.')
 
     def test_project_selection_rejects_an_unrelated_recorded_session(self):
@@ -815,12 +831,13 @@ class TaskStart(unittest.TestCase):
         subprocess.run(['git', 'clone', '--quiet', '--shared', str(self.repo), str(unrelated)],
                        env=self.environment, check=True, capture_output=True)
         self.call('join', 'foreign', 'root', 'codex', 'gpt-6-astra', 'low', unrelated)
-        self.pending_input('foreign-task', 'root', 'foreign', 'task', 'Retain the other project task.')
-        before = self.rows('SELECT * FROM sessions ORDER BY id'), self.rows('SELECT * FROM messages ORDER BY seq')
-        result = self.task_call('--session', 'foreign', '--continue', '--text', 'No cross-project selection.', ok=False)
-        self.assertEqual(result['error']['reason'], 'taskProjectSessionConflict')
-        self.assertEqual((self.rows('SELECT * FROM sessions ORDER BY id'),
-                          self.rows('SELECT * FROM messages ORDER BY seq')), before)
+        with self.held_session('foreign'):
+            self.pending_input('foreign-task', 'root', 'foreign', 'task', 'Retain the other project task.')
+            before = self.rows('SELECT * FROM sessions ORDER BY id'), self.rows('SELECT * FROM messages ORDER BY seq')
+            result = self.task_call('--session', 'foreign', '--continue', '--text', 'No cross-project selection.', ok=False)
+            self.assertEqual(result['error']['reason'], 'taskProjectSessionConflict')
+            self.assertEqual((self.rows('SELECT * FROM sessions ORDER BY id'),
+                              self.rows('SELECT * FROM messages ORDER BY seq')), before)
 
     def test_registered_database_and_git_common_directory_preserve_trailing_spaces(self):
         controls.shutdown_fixture_owner(self)
@@ -908,6 +925,7 @@ class TaskStart(unittest.TestCase):
         self.call('receiver', 'plain', self.fixture, self.directory / 'plain.jsonl', workspace)
         stream, native = self.accept('plain')
         self.assertEqual(native['cwd'], str(workspace.resolve()))
+        self.eventually(lambda: self.call('session', 'plain')['native'] == native['native'])
         self.finish(stream)
         self.exited('plain')
         refused = self.task_call('--project', project, '--workspace', adjacent, '--harness', 'codex',
@@ -926,7 +944,7 @@ class TaskStart(unittest.TestCase):
                         'effort': 'high', 'profile': 'primary'}],
                       [{'harness': 'codex', 'label': 'primary', 'store': str(store)}])
         profile_path = pathlib.Path(str(self.db) + '.profile-' + session.encode().hex())
-        profile_path.mkdir()
+        profile_path.touch(mode=0o400)
         body = 'Keep complete task text after a physical profile write failure.\nλ🙂'
         result = self.task_call('--session', session, '--route', 'profile', '--text', body, ok=False)
         self.assertEqual(result['error']['reason'], 'taskOperationFailed')

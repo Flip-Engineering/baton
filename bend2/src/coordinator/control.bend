@@ -624,7 +624,7 @@ def log_directory_step(+rest: String, +current: String, +last: String) -> String
 def recruitment_log(+db: String, +session: String) -> IO(String):
   do IO<String>:
     database : String <- IO.try(String,Lock.SessionLock.canonical(db))
-    recorded : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT log FROM log_files WHERE session=" ++ C.q(session) ++ " AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT log FROM log_files WHERE session=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ") AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT CASE WHEN json_valid(endpoint) THEN json_extract(endpoint,'$[#-1]') END FROM sessions WHERE id=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ")), '');"))
+    recorded : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT log FROM log_files WHERE session=" ++ C.q(session) ++ " AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT log FROM log_files WHERE session=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ") AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT CASE WHEN json_valid(endpoint) THEN CASE WHEN json_extract(endpoint,'$[#-7]')='receive' AND json_extract(endpoint,'$[#-6]')=id THEN json_extract(endpoint,'$[#-1]') END END FROM sessions WHERE id=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ")), '');"))
     +directory : String = log_directory_step(Tx.trim_nl(recorded),"","")
     IO.pure(String,Bool.pick(String,String.is_empty(directory),log_directory_step(database,"",""),directory) ++ session ++ ".native.jsonl")
 

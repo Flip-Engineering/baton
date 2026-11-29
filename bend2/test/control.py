@@ -61,9 +61,10 @@ if muse and resume:
 if omp:
     print(json.dumps({'type':'ready','protocolVersion':1,'supported':[1,2],
                       'maxFrameBytes':1048576,'maxReassembled':67108864}),flush=True)
-    filter_frame=sys.stdin.readline()
-    if not filter_frame.strip(): sys.exit(0)
-    json.loads(filter_frame)
+    interrupt_frame=sys.stdin.readline()
+    if not interrupt_frame.strip(): sys.exit(0)
+    assert json.loads(interrupt_frame)['type']=='set_interrupt_mode',interrupt_frame
+    assert json.loads(sys.stdin.readline())['type']=='set_event_filter'
     state=json.loads(sys.stdin.readline())
     prompt=json.loads(sys.stdin.readline())['message']
     storage=pathlib.Path(args[args.index('--session-dir')+1])
