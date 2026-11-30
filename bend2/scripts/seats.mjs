@@ -6,7 +6,7 @@
 // baton2/orchestra.db beside it. Each database is read with the coordinator's
 // own status command, so a row has the shape status gives it, plus database.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -19,9 +19,11 @@ when operator input waits unread. Operator rows are left out.
 `;
 
 function commonDirectory(checkout) {
-  const run = spawnSync('git', ['-C', checkout, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+  const run = spawnSync('git', ['-C', checkout, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'],
     { encoding: 'utf8' });
-  return run.status === 0 ? run.stdout.trim() : null;
+  if (run.status !== 0) return null;
+  const [worktree, common] = run.stdout.trimEnd().split('\n');
+  return worktree === realpathSync(checkout) ? common : null;
 }
 
 function projectDatabase(common) {
@@ -52,6 +54,55 @@ export function seatDatabases(roots, databases = []) {
     }
   }
   return found;
+}
+
+// A checkout can exist before its Git directory or Baton database. Follow
+// those directory entries so a new seat can subscribe before the next timer.
+export function watchSeatHomes(roots, change) {
+  const watchers = new Map();
+  function refresh() {
+    const paths = new Set();
+    function observe(path, names) {
+      paths.add(path);
+      if (watchers.has(path)) return;
+      try {
+        const watcher = watch(path, (event, name) => {
+          if (!names || !name || (event === 'rename' && names.includes(name))
+              || (event === 'change' && name === 'database')) change();
+        });
+        watcher.on('error', () => {
+          watcher.close();
+          watchers.delete(path);
+        });
+        watchers.set(path, watcher);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    for (const root of roots) {
+      observe(root, null);
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const checkout = join(root, entry.name);
+        // Attach the parent before inspecting the child so a creation during
+        // this refresh is either visible now or generates another refresh.
+        observe(checkout, ['.git']);
+        const dotGit = join(checkout, '.git');
+        const marker = statSync(dotGit, { throwIfNoEntry: false });
+        const common = marker?.isDirectory() ? dotGit : marker && commonDirectory(checkout);
+        if (common) {
+          observe(common, ['baton2']);
+          observe(join(common, 'baton2'), ['orchestra.db', 'database']);
+        }
+      }
+    }
+    for (const [path, watcher] of watchers) {
+      if (paths.has(path)) continue;
+      watcher.close();
+      watchers.delete(path);
+    }
+  }
+  return { refresh, close: () => { for (const watcher of watchers.values()) watcher.close(); } };
 }
 
 export function seatRows(coordinator, databases) {

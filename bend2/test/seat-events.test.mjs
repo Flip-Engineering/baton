@@ -48,6 +48,7 @@ async function fixture(t) {
   writeFileSync(coordinator, `#!${process.execPath}
 const [database, verb] = process.argv.slice(2);
 if (verb === 'status') {
+  require('fs').appendFileSync(database + '.status-calls', 'status\\n');
   const db = new (require('node:sqlite').DatabaseSync)(database, { readOnly: true });
   process.stdout.write(db.prepare('SELECT coalesce((SELECT value FROM fake_status WHERE id=1),?) AS value').get('[]').value);
   db.close();
@@ -282,4 +283,24 @@ test('a follower with --root reports a native that ended before it found the sea
   const ended = events().filter((event) => event.event === 'native-ended');
   assert.deepEqual(ended.map((event) => [event.database, event.seat, event.attempt, event.phase, event.status]),
     [[realpathSync(delta.path), 'seat-d', 'attempt-d', 'exited', 'exit 0']]);
+});
+
+test('the deadline timer skips quiet databases until a committed change or a due event', { timeout: 20000 }, async (t) => {
+  const f = await fixture(t);
+  const [alpha, beta] = f.databases;
+  f.status(alpha, [seat('seat-a', { state: 'waiting' })]);
+  f.status(beta, [seat('seat-b', { state: 'waiting', operatorWaitingSince: ago(1) })]);
+  const calls = database => (existsSync(database.path + '.status-calls')
+    ? readFileSync(database.path + '.status-calls', 'utf8').trim().split('\n').length : 0);
+  const pause = () => new Promise(resolve => setTimeout(resolve, 75));
+  const run = f.start(['--follow', '--untaken-seconds', '4']);
+  await f.ready(2);
+  while ([alpha, beta].some(database => calls(database) < 2)) await pause();
+  const baseline = calls(alpha);
+  while (!run.output().includes('operator-input-untaken')) await pause();
+  assert.equal(calls(alpha), baseline);
+  // This update changes the WAL without a subscription frame.
+  f.status(alpha, [seat('seat-a', { state: 'blocked', blockedCause: 'provider-failure' })]);
+  while (!run.output().includes('provider-failure')) await pause();
+  assert.equal(calls(alpha), baseline + 1);
 });

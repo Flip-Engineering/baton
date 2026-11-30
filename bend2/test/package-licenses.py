@@ -178,8 +178,9 @@ class PackageLicenses(unittest.TestCase):
         shutil.copyfile(ROOT / 'bend2/harness/task-start.mjs', helpers / 'task-start.mjs')
         for name in ('mcp-conductor.mjs', 'codex-root-relay.mjs', 'root-channel-config.mjs',
                      'root-notice.mjs', 'seat-events.mjs', 'seats.mjs', 'agent-summary-check.mjs',
-                     'no-agent-summary.js'):
+                     'no-agent-summary.js', 'mcp-seat-home.mjs'):
             shutil.copyfile(ROOT / 'bend2/scripts' / name, helpers / name)
+        shutil.copytree(ROOT / '.claude/skills/baton-operator', prefix / 'share/baton2/skills/baton-operator')
         LAYOUT.FINALIZE.finalize(prefix)
         output = self.home / 'unusable-runtime-check'
         output.mkdir()
@@ -292,9 +293,11 @@ class PackageLicenses(unittest.TestCase):
                       'context-query-artifact.mjs', 'context-worktree-capture.mjs',
                       'dsh-worker.mjs', 'dsh-baton-hooks.mjs', 'omp-completion.mjs',
                       'no-agent-summary.js', 'agent-summary-check.mjs',
-                      'codex-root-relay.mjs', 'root-channel-config.mjs', 'root-notice.mjs', 'seat-events.mjs', 'seats.mjs'))
+                      'codex-root-relay.mjs', 'root-channel-config.mjs', 'root-notice.mjs', 'seat-events.mjs',
+                      'seats.mjs', 'mcp-seat-home.mjs'))
         for name in names:
             shutil.copyfile(ROOT / 'bend2/scripts' / name, scripts / name)
+        shutil.copytree(ROOT / '.claude/skills/baton-operator', self.source / '.claude/skills/baton-operator')
         harness = self.source / 'bend2/harness'
         harness.mkdir(parents=True)
         for name in ('git-series.mjs', 'native-history.mjs', 'project-settings.mjs', 'task-start.mjs'):
@@ -329,6 +332,8 @@ class PackageLicenses(unittest.TestCase):
             path = 'libexec/baton2/' + name
             data = (ROOT / 'bend2/scripts' / name).read_bytes()
             self.assertEqual((prefix / path).read_bytes(), data)
+        self.assertEqual((prefix / 'share/baton2/skills/baton-operator/SKILL.md').read_bytes(),
+                         (ROOT / '.claude/skills/baton-operator/SKILL.md').read_bytes())
         # The agent_summary preload is pinned by SHA-256 (#1338).
         self.assertEqual(hashlib.sha256((prefix / 'libexec/baton2/no-agent-summary.js').read_bytes()).hexdigest(),
                          'f95df896a998653ee86e7320ae9a29a547add4addd50cf631491dffaa6040b40')

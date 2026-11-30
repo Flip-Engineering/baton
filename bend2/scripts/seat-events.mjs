@@ -32,7 +32,7 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { seatDatabases } from './seats.mjs';
+import { seatDatabases, watchSeatHomes } from './seats.mjs';
 
 export const DEFAULT_PERIOD_SECONDS = 900;
 
@@ -65,16 +65,51 @@ function outputSeconds(directory) {
   try { return Math.floor(statSync(join(directory, 'stdout')).mtimeMs / 1000); } catch { return null; }
 }
 
+// A commit writes the WAL file and a checkpoint writes the database file.
+function fileSignature(database) {
+  return ['', '-wal'].map(suffix => {
+    try {
+      const file = statSync(database + suffix, { bigint: true });
+      return `${file.ino}:${file.size}:${file.mtimeNs}`;
+    } catch { return '-'; }
+  }).join('/');
+}
+
+function unchanged(database, entry, now) {
+  return typeof entry.file === 'string' && !entry.found && (entry.due === null || now < entry.due)
+    && entry.file === fileSignature(database);
+}
+
 function seconds(instant) {
   const value = Date.parse(instant);
   return Number.isNaN(value) ? null : Math.floor(value / 1000);
 }
 
+function completeMessage(db, event, directory) {
+  if (event.kind === 'question' && event.id.endsWith(':notice') && !event.knowledge) {
+    let reference;
+    try { reference = JSON.parse(event.body); } catch { return; }
+    if (reference?.author !== event.seat || `${reference.finding}:notice` !== event.id) return;
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='knowledge' AND type='table'").get()) return;
+    const knowledge = db.prepare('SELECT id,kind,claim,evidence,limits FROM knowledge WHERE id=? AND author=?')
+      .get(reference.finding, event.seat);
+    if (knowledge) event.knowledge = knowledge;
+  }
+  if (event.kind === 'completion-request' && directory && !event.outputPath) {
+    event.outputPath = join(directory, 'stdout');
+  }
+}
+
 // The events one database has now, given its cursor entry. The entry is updated
 // with the facts seen; events go to entry.pending.
 export function evaluate({ database, coordinator, session, entry, now, periods, fresh }) {
+  // Read the signature first so a concurrent commit remains visible on the next check.
+  const file = fileSignature(database);
+  delete entry.file;
   const db = new DatabaseSync(database, { readOnly: true });
   const events = [];
+  let due = null;
+  const dueAt = at => { due = due === null ? at : Math.min(due, at); };
   const baseline = fresh && entry.through === undefined;
   try {
     const start = entry.through ?? db.prepare('SELECT coalesce(max(seq),0) AS seq FROM messages').get().seq;
@@ -85,15 +120,7 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
     for (const row of messages) {
       const message = { event: 'message', key: 'message:' + row.id, seat: row.sender, seq: row.seq, id: row.id,
         kind: row.kind, body: row.body, committedAt: committed(row.id) };
-      if (row.kind === 'question' && row.id.endsWith(':notice')) {
-        const knowledge = db.prepare('SELECT id,kind,claim,evidence,limits FROM knowledge WHERE id=? AND author=?')
-          .get(row.id.slice(0, -':notice'.length), row.sender);
-        if (knowledge) message.knowledge = knowledge;
-      }
-      if (row.kind === 'completion-request') {
-        const directory = executions.get(row.sender)?.directory;
-        if (directory) message.outputPath = join(directory, 'stdout');
-      }
+      completeMessage(db, message, executions.get(row.sender)?.directory);
       events.push(message);
     }
     const seats = entry.seats ?? (entry.seats = {});
@@ -121,7 +148,7 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
         const key = `operator-input-untaken:${row.id}:${row.operatorWaitingSince}`;
         if (!reported[key]) events.push({ event: 'operator-input-untaken', key, seat: row.id,
           since: row.operatorWaitingSince, seconds: now - waiting });
-      }
+      } else if (waiting !== null) dueAt(waiting + periods.untaken);
       const request = row.taskCompletion?.requestId;
       if (request && row.state === 'asks-to-end') {
         const at = committed(request);
@@ -129,21 +156,26 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
         const key = `completion-unconfirmed:${row.id}:${request}`;
         if (age !== null && age >= periods.unconfirmed && !reported[key]) {
           events.push({ event: 'completion-unconfirmed', key, seat: row.id, request, committedAt: at, seconds: age });
-        }
+        } else if (age !== null && age < periods.unconfirmed) dueAt(now - age + periods.unconfirmed);
       }
       const output = phase === 'running' ? outputSeconds(execution?.directory) : null;
       if (output !== null && now - output >= periods.silent) {
         const key = `silent:${row.id}:${execution.id}:${output}`;
         if (!reported[key]) events.push({ event: 'silent', key, seat: row.id, attempt: execution.id,
           lastOutputAt: new Date(output * 1000).toISOString(), seconds: now - output });
-      }
+        // Output changes outside the SQLite update stream.
+        dueAt(now);
+      } else if (output !== null) dueAt(output + periods.silent);
+      else if (phase === 'running') dueAt(now);
     }
     entry.through = messages.length ? messages[messages.length - 1].seq : start;
     delete entry.found;
+    entry.file = file;
+    entry.due = due;
   } finally { db.close(); }
   for (const item of events) {
     if (!item.event.startsWith('message') && !['blocked', 'native-ended'].includes(item.event)) entry.reported[item.key] = true;
-    if (baseline) continue;
+    if (baseline && item.event !== 'message') continue;
     entry.pending = [...(entry.pending ?? []).filter((pending) => pending.key !== item.key),
       { type: 'baton-seat-event', database, at: new Date(now * 1000).toISOString(), ...item }];
   }
@@ -188,10 +220,35 @@ export async function seatEvents(options, output = process.stdout) {
     unconfirmed: options.unconfirmedSeconds ?? DEFAULT_PERIOD_SECONDS };
   const cursor = readCursor(options.cursor);
   const databases = [...options.databases];
+  const channel = options.channel;
+  let discovery;
+  if (channel && cursor.initialized) {
+    for (const database of databases) cursor.databases[database] ??= { through: 0, found: true };
+    // The previous follower's cursor and unread log can contain reference-only
+    // messages. Resolve them from the same committed rows on first replay.
+    for (const [database, entry] of Object.entries(cursor.databases)) {
+      const retained = (entry.pending ?? []).filter(event =>
+        (event.kind === 'question' && !event.knowledge) || (event.kind === 'completion-request' && !event.outputPath));
+      if (!retained.length || !existsSync(database)) continue;
+      const db = new DatabaseSync(database, { readOnly: true });
+      try {
+        const execution = db.prepare('SELECT directory FROM executions WHERE session=?');
+        for (const event of retained) completeMessage(db, event, execution.get(event.seat)?.directory);
+      } finally { db.close(); }
+    }
+  }
   const children = [];
   let finished = false;
   let resolveDone;
   const done = new Promise((resolve) => { resolveDone = resolve; });
+  const acknowledge = (database, key) => {
+    const entry = cursor.databases[database];
+    const event = entry?.pending?.find((item) => item.key === key);
+    if (!event) return;
+    entry.pending = entry.pending.filter((item) => item !== event);
+    writeCursor(options.cursor, cursor);
+    output.write(JSON.stringify(deliveredLine(event)) + '\n');
+  };
   const env = { ...process.env };
   for (const name of ['BATON_SESSION', 'BATON_DATABASE', 'BATON_ATTEMPT_DIRECTORY', 'BATON_MCP_INPUT']) delete env[name];
   // Databases under the roots that the watcher does not follow yet. Each starts
@@ -199,7 +256,10 @@ export async function seatEvents(options, output = process.stdout) {
   const discover = () => {
     if (!options.roots?.length) return;
     let found;
-    try { found = seatDatabases(options.roots); }
+    try {
+      discovery?.refresh();
+      found = seatDatabases(options.roots);
+    }
     catch (error) { process.stderr.write(`seat-events: the seat home was not read: ${error.message}\n`); return; }
     for (const database of found) {
       if (databases.includes(database)) continue;
@@ -215,12 +275,21 @@ export async function seatEvents(options, output = process.stdout) {
     const found = [];
     for (const database of scan ? databases : selected) {
       const entry = cursor.databases[database] ?? (cursor.databases[database] = {});
+      if (scan && unchanged(database, entry, now)) continue;
       try {
         found.push(...evaluate({ database, coordinator: options.coordinator, session: options.session,
           entry, now, periods, fresh: options.fresh }));
       } catch (error) {
         process.stderr.write(`seat-events: ${database} was not read: ${error.message}\n`);
       }
+    }
+    if (channel) {
+      cursor.initialized = true;
+      writeCursor(options.cursor, cursor);
+      for (const entry of Object.values(cursor.databases)) {
+        for (const event of entry.pending ?? []) channel.emit('event', event);
+      }
+      return;
     }
     if (!options.follow) {
       if (!found.length) { writeCursor(options.cursor, cursor); return; }
@@ -248,17 +317,26 @@ export async function seatEvents(options, output = process.stdout) {
   // ready is compared with that baseline.
   check();
   for (const database of databases) subscribe(database);
+  if (channel && options.roots?.length) {
+    // A directory notification only discovers databases. Their own committed
+    // frames trigger evaluation once their subscription becomes ready.
+    discovery = watchSeatHomes(options.roots, discover);
+    discover();
+  }
   const interval = setInterval(() => check(databases, true), Math.max(1, Math.min(60, Math.floor(Math.min(periods.silent, periods.untaken, periods.unconfirmed) / 4))) * 1000);
   // A stopped watcher ends its subscriptions too; a signal would otherwise
   // leave each ui-subscribe child running without a reader.
   const stop = () => { finished = true; resolveDone(); };
+  channel?.on('receipt', acknowledge);
   process.once('SIGTERM', stop);
   process.once('SIGINT', stop);
   try { await done; }
   finally {
     clearInterval(interval);
+    discovery?.close();
     process.removeListener('SIGTERM', stop);
     process.removeListener('SIGINT', stop);
+    channel?.off('receipt', acknowledge);
     for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
   }
 }
