@@ -304,6 +304,7 @@ def legacy_args_selected(+session: String, verb: String, +options: List<&2,D.Opt
     case "session": native_flags(["--pretty"],options,["session",D.value(options,"--id",target)])
     case "player": native_flags(["--pretty"],options,["player",D.value(options,"--id",target)])
     case "players": native_flags(["--pretty"],options,["players"])
+    case "seats": ["seats"]
     case "assignment": native_flags(["--pretty"],options,["session",D.value(options,"--id",target)])
     case "completion-request": contextual_args(session,"completion-request",options)
     case "completion-confirmed": contextual_args(session,"completion-confirmed",options)

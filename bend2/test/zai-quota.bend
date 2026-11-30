@@ -40,7 +40,7 @@ def main() -> IO(Unit):
     +readable : String <- run(Zai.zai_problem_sql(response("20")))
     three : Unit <- expect("live-shape-readable",String.is_empty(readable))
     +refused : String <- run(Zai.zai_problem_sql(failure()))
-    four : Unit <- expect("provider-failure-reason",String.eq(refused,"z.ai answered code 1001: Authentication failed"))
+    four : Unit <- expect("provider-failure-reason",String.eq(refused,"z.ai answered code 1001. Verify the GLM Coding Plan key in the selected profile."))
     +empty : String <- run(Zai.zai_problem_sql("{\"code\":200,\"success\":true,\"data\":{\"limits\":[]}}"))
     five : Unit <- expect("no-token-window-reason",String.eq(empty,"the z.ai quota response has no TOKENS_LIMIT window for unit 3 or 6"))
     missing : Unit <- invalid_case("","missing-percentage-unreadable")

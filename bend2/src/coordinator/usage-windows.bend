@@ -21,9 +21,9 @@ import ../git/text.bend as Tx
 import ../git/types.bend as T
 import ../git/process.bend as Process
 import ../host/sqlite.bend as DB
+import ../host/text.bend as Text
 import ../host/control.bend as Host
 import ../host/session-lock.bend as Lock
-import ../host/text.bend as Text
 import ./store.bend as Store
 import ./usage-reads.bend as UR
 
@@ -249,62 +249,49 @@ def default_credential_ref(+provider: String) -> String:
     case "deepseek": "omp-auth:deepseek"
     case "codex": "codex-home:"
     case "claude": "claude-oauth:"
+    case "muse": "muse-home:"
     case _: ""
 
-def credential_ref_sql(+account: String) -> String:
-  "SELECT coalesce((SELECT CASE WHEN funding='api_key' THEN secret_ref WHEN harness='codex' THEN 'codex-home:'||secret_ref WHEN harness='claude-code' THEN 'claude-oauth:'||secret_ref||'/.credentials.json' ELSE '' END FROM accounts WHERE id=" ++ C.q(account) ++ "),'');"
+def store_ref(+provider: String, +store: String) -> String:
+  match provider:
+    case "codex": "codex-home:" ++ store
+    case "claude": "claude-oauth:" ++ store ++ "/.credentials.json"
+    case "muse": "muse-home:" ++ store
+    case _: store
 
-# A project-settings subscription binds its store through the seat's profile
-# record (db.profile-HEX, written by profile-bind) and records no accounts row.
-# The record's last non-empty line is the profile in force: ' HARNESS LABEL STORE',
-# or the legacy 'LABEL STORE'; the store is the rest of the line. The answer is
-# the store when that line names this account label for the seat's harness.
-def profile_record_path_sql(+db: String, +session: String) -> String:
-  "SELECT " ++ C.q(db ++ ".profile-") ++ " || lower(hex(" ++ C.q(session) ++ "));"
+def account_provider_sql(+expression: String) -> String:
+  "CASE " ++ expression ++ " WHEN 'claude' THEN 'anthropic' WHEN 'codex' THEN 'openai' ELSE " ++ expression ++ " END"
 
-def profile_store_sql(+text: String, +harness: String, +label: String) -> String:
-  "WITH RECURSIVE lines(n,line,rest) AS (SELECT 0,'',replace(" ++ C.q(text) ++ ",char(13),'')||char(10) UNION ALL SELECT n+1,substr(rest,1,instr(rest,char(10))-1),substr(rest,instr(rest,char(10))+1) FROM lines WHERE rest<>''),"
-  ++ " current(line) AS (SELECT line FROM lines WHERE trim(line)<>'' ORDER BY n DESC LIMIT 1),"
-  ++ " marked(h,rest) AS (SELECT CASE WHEN substr(line,1,1)=' ' THEN substr(ltrim(line),1,instr(ltrim(line),' ')-1) ELSE '' END,CASE WHEN substr(line,1,1)=' ' THEN substr(ltrim(line),instr(ltrim(line),' ')+1) ELSE line END FROM current),"
-  ++ " fields(h,label,store) AS (SELECT h,substr(rest,1,instr(rest,' ')-1),substr(rest,instr(rest,' ')+1) FROM marked WHERE instr(rest,' ')>0)"
-  ++ " SELECT coalesce((SELECT store FROM fields WHERE label=" ++ C.q(label) ++ " AND label<>'' AND store<>'' AND (h='' OR h=" ++ C.q(harness) ++ ")),'');"
+def credential_ref_sql(+harness: String, +provider: String, +account: String) -> String:
+  "SELECT coalesce((SELECT CASE WHEN a.funding='api_key' THEN a.secret_ref WHEN a.harness='codex' THEN 'codex-home:'||a.secret_ref WHEN a.harness='claude-code' THEN 'claude-oauth:'||a.secret_ref||'/.credentials.json' WHEN a.harness='muse' THEN 'muse-home:'||a.secret_ref WHEN a.harness='omp' THEN a.secret_ref ELSE '' END"
+  ++ " FROM accounts a WHERE a.harness=" ++ C.q(harness) ++ " AND a.id=" ++ C.q(account)
+  ++ " AND (" ++ account_provider_sql("a.provider") ++ ")=(" ++ account_provider_sql(C.q(provider)) ++ ")),'');"
 
-# The provider credential inside a bound store: the Claude Code credentials file
-# under CLAUDE_CONFIG_DIR and the Codex home under CODEX_HOME.
-def store_credential_ref(+provider: String, +store: String) -> String:
-  Bool.pick(String,String.is_empty(store),"",
-    Bool.pick(String,String.eq(provider,"claude"),"claude-oauth:" ++ store ++ "/.credentials.json",
-      Bool.pick(String,String.eq(provider,"codex"),"codex-home:" ++ store,"")))
-
-def profile_text(read: Result<&1,&1,U32 & String,String>) -> String:
-  match read:
-    case Done{+text}: text
+def reference_text(found: Result<&1,&1,U32 & String,String>) -> String:
+  match found:
     case Fail{error}: ""
+    case Done{+value}: Tx.trim_nl(value)
 
-def profile_credential_ref(+db: String, +session: String, +provider: String, +account: String) -> IO(String):
+# Profile rows carry a harness, an account label and a store path. A session's
+# legacy profile row has only the account label and store path.
+def profile_store_sql(+list: String, +binding: String, +harness: String, +account: String) -> String:
+  "WITH RECURSIVE lines(scope,n,line,rest) AS (VALUES('list',0,''," ++ C.q(list) ++ "||char(10)),('bound',0,''," ++ C.q(binding) ++ "||char(10)) UNION ALL SELECT scope,n+1,substr(rest,1,instr(rest,char(10))-1),substr(rest,instr(rest,char(10))+1) FROM lines WHERE rest<>''), fields AS (SELECT scope,n,CASE WHEN scope='list' OR line GLOB ' *' THEN substr(ltrim(line),1,instr(ltrim(line),' ')-1) ELSE " ++ C.q(harness) ++ " END AS harness,CASE WHEN scope='list' OR line GLOB ' *' THEN ltrim(substr(ltrim(line),instr(ltrim(line),' ')+1)) ELSE line END AS body FROM lines WHERE trim(line)<>''), stores AS (SELECT scope,n,harness,substr(body,1,instr(body,' ')-1) AS label,ltrim(substr(body,instr(body,' ')+1)) AS store FROM fields) SELECT coalesce((SELECT store FROM stores WHERE (scope='list' OR n=(SELECT max(n) FROM fields WHERE scope='bound')) AND (harness=" ++ C.q(harness) ++ " OR (harness='claude' AND " ++ C.q(harness) ++ "='claude-code')) AND label=" ++ C.q(account) ++ " AND store<>'' ORDER BY scope,n LIMIT 1),'');"
+
+def profile_credential(+db: String, +session: String, +provider: String, +account: String) -> IO(String):
   do IO<String>:
-    +path : String <- IO.try(String,DB.Sql.read(db,profile_record_path_sql(db,session)))
-    read : Result<&1,&1,U32 & String,String> <- Text.Text.read(Tx.trim_nl(path))
-    +harness : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ "),'');"))
-    +store : String <- IO.try(String,DB.Sql.read(":memory:",profile_store_sql(profile_text(read),Tx.trim_nl(harness),account)))
-    IO.pure(String,store_credential_ref(provider,Tx.trim_nl(store)))
+    +harness : String <- IO.try(String,DB.Sql.read(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
+    +binding_path : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ C.q(db ++ ".profile-") ++ "||lower(hex(" ++ C.q(session) ++ "));"))
+    listed : Result<&1,&1,U32 & String,String> <- Text.Text.read(db ++ ".profiles")
+    bound : Result<&1,&1,U32 & String,String> <- Text.Text.read(Tx.trim_nl(binding_path))
+    +store : String <- IO.try(String,DB.Sql.read(db,profile_store_sql(reference_text(listed),reference_text(bound),Tx.trim_nl(harness),account)))
+    IO.pure(String,Bool.pick(String,String.is_empty(Tx.trim_nl(store)),Bool.pick(String,String.is_empty(account),default_credential_ref(provider),"missing-profile:" ++ account),store_ref(provider,Tx.trim_nl(store))))
 
-def credential_ref_chosen(+fallback: String, recorded: Result<&1,&1,U32 & String,String>) -> String:
-  match recorded:
-    case Fail{error}: fallback
-    case Done{+text}: Bool.pick(String,String.is_empty(Tx.trim_nl(text)),fallback,Tx.trim_nl(text))
-
-def credential_ref_of(+provider: String, +profile: String, recorded: Result<&1,&1,U32 & String,String>) -> String:
-  credential_ref_chosen(Bool.pick(String,String.is_empty(profile),default_credential_ref(provider),profile),recorded)
-
-# The credential reference of the account record, else the seat's bound profile
-# store, else the provider's default reference. db is the database path the
-# profile record was written beside; canonical holds the accounts table.
 def credential_ref(+db: String, +canonical: String, +session: String, +provider: String, +account: String) -> IO(String):
   do IO<String>:
-    recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.read(canonical,credential_ref_sql(account))
-    +profile : String <- Bool.pick(IO(String),String.is_empty(account),IO.pure(String,""),profile_credential_ref(db,session,provider,account))
-    IO.pure(String,credential_ref_of(provider,profile,recorded))
+    +harness : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ "),'');"))
+    recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.read(canonical,credential_ref_sql(Tx.trim_nl(harness),provider,account))
+    +ref : String = reference_text(recorded)
+    Bool.pick(IO(String),String.is_empty(ref),profile_credential(db,session,provider,account),IO.pure(String,ref))
 
 def drop_last(parts: List<String>) -> List<String>:
   match parts:
@@ -354,25 +341,21 @@ def run_outcome(outcome: T.RunRes) -> String & String:
     case T.RRun{T.SSignal{num},out}: ("","the usage-read helper ended by signal " ++ U32.show(num))
     case T.RSpawn{detail}: ("","the usage-read helper did not start: " ++ detail)
 
-# The codex executable recorded for a Codex seat: the harness command in its receiver
-# endpoint, at the positions Usage.harness_command_sql reads. Another seat's harness
-# records no codex command, so it answers ''.
-def recorded_codex_sql(+session: String) -> String:
-  "SELECT coalesce((SELECT CASE WHEN harness='codex' AND json_valid(endpoint) THEN CASE json_array_length(endpoint) WHEN 9 THEN coalesce(json_extract(endpoint,'$[4]'),'') WHEN 17 THEN coalesce(json_extract(endpoint,'$[12]'),'') WHEN 19 THEN coalesce(json_extract(endpoint,'$[14]'),'') ELSE '' END ELSE '' END FROM sessions WHERE id=" ++ C.q(session) ++ "),'');"
+# The receiver endpoint carries the command used by the seat. Use only a
+# matching native client or the OMP client that owns the provider store.
+def recorded_client_sql(+session: String, +provider: String) -> String:
+  "SELECT coalesce((SELECT CASE json_array_length(endpoint) WHEN 9 THEN json_extract(endpoint,'$[4]') WHEN 17 THEN json_extract(endpoint,'$[12]') WHEN 19 THEN json_extract(endpoint,'$[14]') END FROM sessions WHERE id=" ++ C.q(session)
+  ++ " AND json_valid(endpoint) AND (harness='omp' OR (harness IN ('codex','muse') AND harness=" ++ C.q(provider) ++ "))), '');"
 
 def recorded_text(found: Result<&1,&1,U32 & String,String>) -> String:
   match found:
     case Fail{error}: ""
     case Done{+text}: Tx.trim_nl(text)
 
-def recorded_codex(+db: String, +session: String) -> IO(String):
-  do IO<String>:
-    found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,recorded_codex_sql(session))
-    IO.pure(String,recorded_text(found))
-
-# The executable passed to the helper for a Codex read, or '' for another provider.
 def read_executable(+db: String, +session: String, +provider: String) -> IO(String):
-  Bool.pick(IO(String),String.eq(provider,"codex"),recorded_codex(db,session),IO.pure(String,""))
+  do IO<String>:
+    found : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,recorded_client_sql(session,provider))
+    IO.pure(String,recorded_text(found))
 
 def read_argv(+helper: String, +provider: String, +ref: String, +executable: String) -> List<String>:
   Bool.pick(List<String>,String.is_empty(executable),[helper,provider,ref],[helper,provider,ref,executable])
@@ -405,7 +388,7 @@ def iso_sql(+ms: String) -> String:
 
 # The windows of one read as text: window, used percent, provider reset.
 def windows_text_sql(+read: String) -> String:
-  "coalesce((SELECT group_concat(coalesce(json_extract(w.value,'$.window'),'unnamed') || ' ' || coalesce(CAST(json_extract(w.value,'$.usedPercent') AS TEXT),'unreported') || '% used, resets ' || coalesce(" ++ iso_sql("CAST(json_extract(w.value,'$.resetsAt') AS INTEGER)") ++ ",'unreported') || CASE WHEN " ++ window_exhausted_sql("w") ++ " THEN ' (exhausted)' ELSE '' END,'; ') FROM usage_reads r, json_each(r.document,'$.windows') w WHERE r.id=" ++ read ++ "),'no windows')"
+  "coalesce((SELECT group_concat(coalesce(json_extract(w.value,'$.window'),'unnamed') || coalesce(' ' || CAST(json_extract(w.value,'$.usedPercent') AS TEXT) || '% used',': percent not reported') || ', ' || coalesce('resets ' || " ++ iso_sql("CAST(json_extract(w.value,'$.resetsAt') AS INTEGER)") ++ ",'reset time not reported') || CASE WHEN " ++ window_exhausted_sql("w") ++ " THEN ' (exhausted)' ELSE '' END,'; ') FROM usage_reads r, json_each(r.document,'$.windows') w WHERE r.id=" ++ read ++ "),'no windows')"
 
 def read_text_sql(+read: String) -> String:
   "('live read ' || " ++ read ++ " || ' of ' || (SELECT source FROM usage_reads WHERE id=" ++ read ++ ") || ' at ' || " ++ iso_sql("(SELECT observed_at FROM usage_reads WHERE id=" ++ read ++ ")") ++ " || ': ' || " ++ windows_text_sql(read) ++ ")"
@@ -416,33 +399,40 @@ def scope_text(+provider: String, +account: String) -> String:
 def hold_sql(+seat: String, +provider: String, +account: String, +model: String) -> String:
   +episode = episode_sql(provider,account,model)
   +latest = latest_readable_sql(provider,account)
-  announce_sql("'usage-read:'||" ++ episode ++ "||':hold:'||" ++ C.q(seat),C.q(seat),"'usage hold: seat " ++ C.escaped(seat) ++ " (model " ++ C.escaped(model) ++ ") on " ++ C.escaped(scope_text(provider,account)) ++ " is held by window ' || " ++ field_sql(held_window_sql(provider,account,model,"json_extract(w.value,'$.window')")) ++ " || '. ' || " ++ read_text_sql(latest) ++ " || '. Owed input stays queued. Only a live read releases the hold; Baton reads this provider account again at admission, at a future reported reset time and on usage-window-refresh.'",episode ++ " IS NOT NULL")
+  announce_sql("'usage-read:'||" ++ episode ++ "||':hold:'||" ++ C.q(seat),C.q(seat),"'usage hold: seat " ++ C.escaped(seat) ++ " (model " ++ C.escaped(model) ++ ") on " ++ C.escaped(scope_text(provider,account)) ++ " is held by window ' || " ++ field_sql(held_window_sql(provider,account,model,"json_extract(w.value,'$.window')")) ++ " || '. ' || " ++ read_text_sql(latest) ++ " || '. Owed input stays queued. Baton reads this account again at admission, at the provider reset and on usage-window-refresh. A window with no reset is checked in one hour.'",episode ++ " IS NOT NULL")
 
 def unknown_sql(+seat: String, +provider: String, +account: String) -> String:
+  +episode = unknown_episode_sql(provider,account)
   +latest = latest_read_sql(provider,account)
-  announce_sql("'usage-read:'||" ++ unknown_episode_sql(provider,account) ++ "||':unreadable:'||" ++ C.q(seat),C.q(seat),"'usage read unreadable: seat " ++ C.escaped(seat) ++ " on " ++ C.escaped(scope_text(provider,account)) ++ ". ' || (SELECT source FROM usage_reads WHERE id=" ++ latest ++ ") || ': ' || (SELECT reason FROM usage_reads WHERE id=" ++ latest ++ ") || '. The current provider-window state is unknown. The usage read and its reason are retained.'","(SELECT state FROM usage_reads WHERE id=" ++ latest ++ ")='unreadable'")
+  +recipient = "coalesce(" ++ C.report_recipient("s.id") ++ "," ++ root_sql("s.id") ++ ")"
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT 'usage-read:'||e.id||':unreadable',s.id," ++ recipient ++ ",'report',"
+  ++ C.q("usage read unreadable for " ++ scope_text(provider,account) ++ ". ") ++ "||coalesce(nullif(r.source,'')||': ','')||r.reason||'. Run usage-window-refresh '||s.id||' after correcting the cause.'"
+  ++ " FROM usage_reads e,usage_reads r,sessions s WHERE e.id=" ++ episode ++ " AND r.id=" ++ latest ++ " AND s.id=" ++ C.q(seat)
+  ++ " AND r.state='unreadable' AND " ++ recipient ++ " IS NOT NULL AND NOT EXISTS(SELECT 1 FROM messages old WHERE old.id GLOB 'usage-read:'||e.id||':unreadable:*');"
 
 # The seat's hold announcements without a release, each answered with a release that
 # keeps the hold's recipient. The id prefix lets the read use the unique id index.
-def release_sql(+seat: String, +provider: String, +account: String) -> String:
+def release_sql(+seat: String, +provider: String, +account: String, +model: String) -> String:
   +latest = latest_readable_sql(provider,account)
-  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT replace(h.id,':hold:',':release:'),h.sender,h.recipient,'report','usage hold released: seat " ++ C.escaped(seat) ++ " on " ++ C.escaped(scope_text(provider,account)) ++ ". ' || coalesce(" ++ read_text_sql(latest) ++ ",'No readable read is recorded for this provider and account') || '. Owed input is admitted.' FROM messages h, usage_reads e WHERE h.id GLOB 'usage-read:'||e.id||':hold:*' AND " ++ scope_sql("e.",provider,account) ++ " AND h.sender=" ++ C.q(seat) ++ " AND h.kind='report' AND NOT EXISTS(SELECT 1 FROM messages x WHERE x.id=replace(h.id,':hold:',':release:'));SELECT changes();"
+  +scope = "(SELECT w.value->>'$.window' FROM json_each(e.document,'$.windows') w WHERE " ++ window_holds_sql("w",model) ++ " ORDER BY (w.value->>'$.resetsAt') IS NULL DESC,w.value->>'$.resetsAt' DESC LIMIT 1)"
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT replace(h.id,':hold:',':release:'),h.sender,h.recipient,'report','usage hold released: seat " ++ C.escaped(seat) ++ " on " ++ C.escaped(scope_text(provider,account)) ++ "' || coalesce(', window '||" ++ scope ++ ",'') || '. ' || coalesce(" ++ read_text_sql(latest) ++ ",'No readable read is recorded for this provider and account') || '. Owed input is admitted.' FROM messages h, usage_reads e WHERE h.id GLOB 'usage-read:'||e.id||':hold:*' AND " ++ scope_sql("e.",provider,account) ++ " AND h.sender=" ++ C.q(seat) ++ " AND h.kind='report' AND NOT EXISTS(SELECT 1 FROM messages x WHERE x.id=replace(h.id,':hold:',':release:'));SELECT changes();"
 
 # A hold row is what held_seats_sql reads to wake the seat on release, so a failed
 # announcement insert propagates its database cause and ends the decision.
-def announce(+db: String, +seat: String, +provider: String, +account: String, +model: String, gate: Gate) -> IO(Unit):
+def announce_gate(+db: String, +seat: String, +provider: String, +account: String, +model: String, gate: Gate) -> IO(Unit):
   match gate:
     case GateHeld{window,resets_at,source,receipt}: do IO<Unit>:
-      held : String <- IO.try(String,DB.Sql.query(db,hold_sql(seat,provider,account,model)))
-      unread : String <- IO.try(String,DB.Sql.query(db,unknown_sql(seat,provider,account)))
+      saved : String <- IO.try(String,DB.Sql.query(db,hold_sql(seat,provider,account,model)))
       IO.pure(Unit,Unit{})
-    case GateUnknown{source,reason,receipt}: do IO<Unit>:
-      unread : String <- IO.try(String,DB.Sql.query(db,unknown_sql(seat,provider,account)))
-      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account)))
+    case other: do IO<Unit>:
+      saved : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model)))
       IO.pure(Unit,Unit{})
-    case GateNone{}: do IO<Unit>:
-      released : String <- IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account)))
-      IO.pure(Unit,Unit{})
+
+def announce(+db: String, +seat: String, +provider: String, +account: String, +model: String, gate: Gate) -> IO(Unit):
+  do IO<Unit>:
+    state : Unit <- announce_gate(db,seat,provider,account,model,gate)
+    unread : String <- IO.try(String,DB.Sql.query(db,unknown_sql(seat,provider,account)))
+    IO.pure(Unit,Unit{})
 
 # --- the seat -------------------------------------------------------------------------
 
@@ -489,18 +479,19 @@ def wake_head(+db: String, +self: String, +canonical: String, +seat: String, +he
     launched : Result<&1,&1,U32 & String,String> <- Host.Control.launch(Tx.enc_argv(wake_argv(self,canonical,head)),db,head ++ ":usage-read-release")
     wake_result(db,seat,head,launched))
 
-def release_open(+db: String, +self: String, +canonical: String, +seat: String, +provider: String, +account: String) -> IO(Unit):
+def release_open(+db: String, +self: String, +canonical: String, +seat: String, +provider: String, +account: String, +model: String) -> IO(Unit):
   do IO<Unit>:
     +head : String <- IO.try(String,DB.Sql.read(db,owed_head_sql(seat)))
     launched : Bool <- wake_head(db,self,canonical,seat,Tx.trim_nl(head))
-    released : String <- Bool.pick(IO(String),launched,IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account))),IO.pure(String,""))
+    released : String <- Bool.pick(IO(String),launched,IO.try(String,DB.Sql.query(db,release_sql(seat,provider,account,model))),IO.pure(String,""))
     IO.pure(Unit,Unit{})
 
 def release_seat(+db: String, +self: String, +canonical: String, +seat: String, +provider: String, +account: String) -> IO(Unit):
   do IO<Unit>:
     +model : String <- seat_model_io(db,seat)
-    gate : Gate <- decide(db,provider,account,model)
-    Bool.pick(IO(Unit),gate_held(gate),IO.pure(Unit,Unit{}),release_open(db,self,canonical,seat,provider,account))
+    raw : Gate <- decide(db,provider,account,model)
+    gate : Gate <- current_gate(db,raw)
+    Bool.pick(IO(Unit),gate_held(gate),IO.pure(Unit,Unit{}),release_open(db,self,canonical,seat,provider,account,model))
 
 def release_seats(+db: String, +self: String, +canonical: String, seats: List<String>, +provider: String, +account: String) -> IO(Unit):
   match seats:
@@ -545,7 +536,7 @@ def read_with(+db: String, +session: String, +provider: String, +account: String
     +canonical : String <- IO.try(String,Lock.SessionLock.canonical(db))
     lock : U32 <- IO.try(U32,Lock.SessionLock.wait_acquire(canonical,"usage-read:" ++ J.string_literal(provider) ++ ":" ++ J.string_literal(account)))
     +ref : String <- credential_ref(db,canonical,session,provider,account)
-    +executable : String <- read_executable(canonical,session,provider)
+    +executable : String <- read_executable(db,session,provider)
     answer : String & String <- run_read(helper,provider,ref,executable)
     recorded : Unit <- record_document(canonical,session,provider,account,trigger,answer)
     released : Unit <- IO.try(Unit,Lock.SessionLock.release(lock))
@@ -601,7 +592,7 @@ def schedule_delay_sql(+resets_at: String) -> String:
 
 def schedule_launch(+db: String, +message: String, +delay_s: String, +self: String) -> IO(Unit):
   do IO<Unit>:
-    launched : Result<&1,&1,U32 & String,String> <- Host.Control.launch(Tx.enc_argv(schedule_argv(self,db,message,delay_s)),db,message ++ ":usage-window-wake")
+    launched : String <- IO.try(String,Host.Control.launch(Tx.enc_argv(schedule_argv(self,db,message,delay_s)),db,message ++ ":usage-window-wake"))
     IO.pure(Unit,Unit{})
 
 def schedule_wake(+db: String, +message: String, +resets_at: String, +self: String) -> IO(Unit):
@@ -615,15 +606,19 @@ def schedule_held(+db: String, +message: String, +delay_s: String) -> IO(Unit):
     +canonical : String <- IO.try(String,Lock.SessionLock.canonical(db))
     schedule_launch(canonical,message,delay_s,self)
 
-# A held wake schedules a future reset read or reports the owed message and the
-# absence of a future reset to its orchestrator.
-def held(+db: String, +session: String, +message: String, +trigger: String, gate: Gate) -> IO(Unit):
+# A held wake reads again at the provider reset. An exhausted window with
+# no reset (for example a zero DeepSeek balance) is checked again in one hour.
+def held_delay(+db: String, +resets_at: String) -> IO(String):
+  do IO<String>:
+    +saved : String <- IO.try(String,DB.Sql.read(db,schedule_delay_sql(resets_at)))
+    +delay : String = Tx.trim_nl(saved)
+    IO.pure(String,Bool.pick(String,String.is_empty(delay),Bool.pick(String,String.is_empty(resets_at),"3600","0"),delay))
+
+def held(+db: String, session: String, +message: String, trigger: String, gate: Gate) -> IO(Unit):
   match gate:
-    case GateHeld{+window,+resets_at,+source,+receipt}: Bool.pick(IO(Unit),String.is_empty(message),IO.pure(Unit,Unit{}),do IO<Unit>:
-      +delay : String <- IO.try(String,DB.Sql.read(db,schedule_delay_sql(resets_at)))
-      Bool.pick(IO(Unit),String.is_empty(Tx.trim_nl(delay)),
-        window_report(db,session,receipt ++ ":" ++ message,"usage-hold-needs-read","usage hold: " ++ trigger ++ " for seat " ++ session ++ " keeps message " ++ message ++ " owed. Window " ++ window ++ " from " ++ source ++ " has no future provider reset. Its orchestrator can request usage-window-refresh or deliver further input to read the provider again."),
-        schedule_held(db,message,Tx.trim_nl(delay))))
+    case GateHeld{window,+resets_at,source,receipt}: Bool.pick(IO(Unit),String.is_empty(message),IO.pure(Unit,Unit{}),do IO<Unit>:
+      +delay : String <- held_delay(db,resets_at)
+      schedule_held(db,message,delay))
     case other: IO.pure(Unit,Unit{})
 
 # --- the commands ---------------------------------------------------------------------
@@ -640,9 +635,19 @@ def hold_name(gate: Gate) -> String:
     case GateNone{}: "open"
 
 # The seat's hold state, its recent reads and its recent refusal evidence.
+def seat_usage_sql(+session: String, +provider: String, +account: String) -> String:
+  +latest = latest_read_sql(provider,account)
+  +episode = unknown_episode_sql(provider,account)
+  "SELECT json_object('id',s.id,'harness',s.harness,'model',s.model,'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account)
+  ++ ",'usage',CASE WHEN r.state='unreadable' THEN 'usage unknown since '||"
+  ++ iso_sql("(SELECT observed_at FROM usage_reads WHERE id=" ++ episode ++ ")")
+  ++ " WHEN r.state='read' THEN 'usage reported' ELSE 'usage not read' END,"
+  ++ "'usageObservedAt',r.observed_at,'windows',CASE WHEN r.state='read' THEN json_extract(r.document,'$.windows') END)"
+  ++ " FROM sessions s LEFT JOIN usage_reads r ON r.id=" ++ latest ++ " WHERE s.id=" ++ C.q(session) ++ ";"
+
 def query_answer_sql(+session: String, +provider: String, +account: String, +hold: String) -> String:
   "SELECT json_object('schema','baton2-usage-windows-v2','session'," ++ C.q(session) ++ ",'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account) ++ ",'hold'," ++ C.q(hold)
-  ++ ",'reads',coalesce((SELECT json_group_array(json(item)) FROM (SELECT json_object('read',r.id,'observedAt',r.observed_at,'trigger',r.trigger,'state',r.state,'source',r.source,'reason',nullif(r.reason,''),'windows',CASE WHEN r.state='read' THEN json_extract(r.document,'$.windows') END) AS item FROM usage_reads r WHERE " ++ scope_sql("r.",provider,account) ++ " ORDER BY r.observed_at DESC,r.id DESC LIMIT 10)),'[]')"
+  ++ ",'reads',coalesce((SELECT json_group_array(json(item)) FROM (SELECT json_object('read',r.id,'observedAt',r.observed_at,'trigger',r.trigger,'state',r.state,'source',r.source,'reason',nullif(r.reason,''),'rawResponse',CASE WHEN json_valid(r.document) THEN json_extract(r.document,'$.rawResponse') END,'windows',CASE WHEN r.state='read' THEN json_extract(r.document,'$.windows') END) AS item FROM usage_reads r WHERE " ++ scope_sql("r.",provider,account) ++ " ORDER BY r.observed_at DESC,r.id DESC LIMIT 10)),'[]')"
   ++ ",'refusals',coalesce((SELECT json_group_array(json(item)) FROM (SELECT json_object('recordedAt',u.recorded_at,'window',u.window,'source',u.reset_source,'receipt',u.receipt,'message',nullif(u.message,'')) AS item FROM usage_windows u, sessions s WHERE s.id=" ++ C.q(session) ++ " AND u.harness=s.harness AND u.provider=" ++ model_provider_sql("s.model") ++ " AND u.account=" ++ C.q(account) ++ " ORDER BY u.id DESC LIMIT 10)),'[]'));"
 
 def query_print(+db: String, +session: String, +provider: String, +account: String, gate: Gate) -> IO(Unit):

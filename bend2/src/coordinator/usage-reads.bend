@@ -19,10 +19,20 @@ import ../json/canonical.bend as J
 def read_schema() -> String:
   "baton2-usage-read-v1"
 
-# The readable document for one read. windows is a parser's SELECT.
-def read_document_sql(+provider: String, +source: String, +observed_at: String, +windows: String) -> String:
-  "SELECT json_object('schema'," ++ C.q(read_schema()) ++ ",'provider'," ++ C.q(provider) ++ ",'source'," ++ C.q(source) ++ ",'observedAt',CAST(" ++ C.q(observed_at) ++ " AS INTEGER),'state','read','windows',json(coalesce((" ++ windows ++ "),'[]')));"
+def read_document_expr(+provider: String, +source: String, +observed_at: String, +windows: String) -> String:
+  "json_object('schema'," ++ C.q(read_schema()) ++ ",'provider'," ++ C.q(provider) ++ ",'source'," ++ C.q(source) ++ ",'observedAt',CAST(" ++ C.q(observed_at) ++ " AS INTEGER),'state','read','windows',json(coalesce((" ++ windows ++ "),'[]')))"
 
-# The unreadable document: the exact reason the provider could not be read.
+def read_document_sql(+provider: String, +source: String, +observed_at: String, +windows: String) -> String:
+  "SELECT " ++ read_document_expr(provider,source,observed_at,windows) ++ ";"
+
+def read_response_sql(+provider: String, +source: String, +observed_at: String, +windows: String, +raw: String) -> String:
+  "SELECT json_set(" ++ read_document_expr(provider,source,observed_at,windows) ++ ",'$.rawResponse'," ++ C.q(raw) ++ ");"
+
+def unreadable_fields(+provider: String, +source: String, +observed_at: String, +reason: String) -> String:
+  "{\"schema\":" ++ J.string_literal(read_schema()) ++ ",\"provider\":" ++ J.string_literal(provider) ++ ",\"source\":" ++ J.string_literal(source) ++ ",\"observedAt\":" ++ observed_at ++ ",\"state\":\"unreadable\",\"reason\":" ++ J.string_literal(reason)
+
 def unreadable_document(+provider: String, +source: String, +observed_at: String, +reason: String) -> String:
-  "{\"schema\":" ++ J.string_literal(read_schema()) ++ ",\"provider\":" ++ J.string_literal(provider) ++ ",\"source\":" ++ J.string_literal(source) ++ ",\"observedAt\":" ++ observed_at ++ ",\"state\":\"unreadable\",\"reason\":" ++ J.string_literal(reason) ++ "}"
+  unreadable_fields(provider,source,observed_at,reason) ++ "}"
+
+def unreadable_response(+provider: String, +source: String, +observed_at: String, +reason: String, +raw: String) -> String:
+  unreadable_fields(provider,source,observed_at,reason) ++ ",\"rawResponse\":" ++ J.string_literal(raw) ++ "}"

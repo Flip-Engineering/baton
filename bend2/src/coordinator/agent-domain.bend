@@ -40,7 +40,7 @@ def member(+value: String, values: List<String>) -> Bool:
     case +head <> rest: Bool.or(String.eq(value,head),member(value,rest))
 
 def known(verb: String) -> Bool:
-  member(verb,Tx.split_spaces("session player players assignment completion-request completion-confirmed guide blocked status pending orchestra role ensemble ensemble-member section section-member attempt attempts outbox receiver configure account resume stop force-stop clear-stop recover-observer continue-task succeed turn receive profile-bind connect bind report ask native-reply dispatch recruit join worktree land push remote-tip knowledge project context models observed-usage logs harness-inventory"))
+  member(verb,Tx.split_spaces("session player players seats assignment completion-request completion-confirmed guide blocked status pending orchestra role ensemble ensemble-member section section-member attempt attempts outbox receiver configure account resume stop force-stop clear-stop recover-observer continue-task succeed turn receive profile-bind connect bind report ask native-reply dispatch recruit join worktree land push remote-tip knowledge project context models observed-usage logs harness-inventory"))
 
 def names_lookup(entries: List<NameSet>, +verb: String) -> List<String>:
   match entries:
@@ -267,6 +267,7 @@ def help(action: String) -> String:
   match action:
     case "session": "session [--session SESSION | --id SESSION] [--pretty]\nRead the selected complete session in a named action batch. Omitted target selects the current actor. The single positional form session [SESSION] retains its existing JSON output.\n"
     case "player": "player [--session SESSION | --id SESSION] [--pretty]\nRead the selected complete Player in a named action batch. Omitted target selects the current actor. The single positional form player SESSION retains its existing JSON output.\n"
+    case "seats": "seats\nShow the active account and usage state for each seat.\n"
     case "players": "players [--pretty]\nRead the current Players projection as an independent action in a mixed batch.\n"
     case "assignment": "assignment [--session SESSION | --id SESSION] [--pretty]\nRead the selected session and its retained assignment and task-completion state in a mixed batch. Omitted target selects the current actor.\n"
     case "completion-request": "completion-request (--text TEXT | --file PATH) [--id ID]\nSend the complete request to the current actor's coordinator (its recorded parent while the parent is not over) through the existing contextual completion handler. Baton generates the identity when --id is omitted. An explicit --id must name the actor's current recorded request for its open assignment; an unrecorded or older ID is refused and stores nothing. Supports mixed and or --and batches.\n"

@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef CID_HTTP_REQUEST
+#if defined(CID_HTTP_REQUEST) || defined(CID_HTTP_REQUEST_TIMED)
 typedef struct {
   char *method;
   char *url;
@@ -20,6 +20,7 @@ typedef struct {
   char *response;
   size_t response_length;
   long status;
+  long timeout;
   int error;
   char detail[256];
 } BatonHttpRequest;
@@ -71,6 +72,8 @@ static void br_http_call(IoWork *w) {
   /* curl_easy_setopt is variadic and libcurl reads CURLOPT_WRITEDATA as void *. */
   if (!call->error) call->error = curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)call) != CURLE_OK;
   if (!call->error) call->error = curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, call->detail) != CURLE_OK;
+  if (!call->error && call->timeout)
+    call->error = curl_easy_setopt(curl, CURLOPT_TIMEOUT, call->timeout) != CURLE_OK;
   if (!call->error && call->body_length)
     call->error = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, call->body) != CURLE_OK ||
       curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)call->body_length) != CURLE_OK;
@@ -106,7 +109,7 @@ static Term br_http_pack(Env e, IoWork *w) {
   return result;
 }
 
-static Term br_http_request(Env e, Term *f, IoWork *w) {
+static Term br_http_start(Env e, Term *f, IoWork *w, long timeout) {
   BatonHttpRequest *call = calloc(1, sizeof(*call));
   if (!call) return io_fail(e, ENOMEM, NULL);
   u64 method_length = 0, url_length = 0, body_length = 0;
@@ -115,6 +118,7 @@ static Term br_http_request(Env e, Term *f, IoWork *w) {
   call->headers = io_cstr(e, f[2], &call->headers_length);
   call->body = io_cstr(e, f[3], &body_length);
   call->body_length = body_length;
+  call->timeout = timeout;
   if (!call->method || strlen(call->method) != method_length) call->error = EINVAL;
   if (!call->url || strlen(call->url) != url_length) call->error = EINVAL;
   if (!call->headers) call->error = EINVAL;
@@ -124,9 +128,21 @@ static Term br_http_request(Env e, Term *f, IoWork *w) {
   return io_work(w, br_http_call, br_http_pack);
 }
 
+#ifdef CID_HTTP_REQUEST
+static Term br_http_request(Env e, Term *f, IoWork *w) { return br_http_start(e, f, w, 0); }
+#endif
+#ifdef CID_HTTP_REQUEST_TIMED
+static Term br_http_request_timed(Env e, Term *f, IoWork *w) { return br_http_start(e, f, w, (u32)f[4]); }
+#endif
+
 static void __attribute__((constructor)) br_http_use(void) {
   curl_global_init(CURL_GLOBAL_DEFAULT);
+#ifdef CID_HTTP_REQUEST
   io_eff(CID_HTTP_REQUEST, br_http_request, 0);
+#endif
+#ifdef CID_HTTP_REQUEST_TIMED
+  io_eff(CID_HTTP_REQUEST_TIMED, br_http_request_timed, 0);
+#endif
 }
 #endif
 
