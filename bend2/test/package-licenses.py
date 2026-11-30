@@ -177,7 +177,8 @@ class PackageLicenses(unittest.TestCase):
         helpers = prefix / 'libexec/baton2'
         shutil.copyfile(ROOT / 'bend2/harness/task-start.mjs', helpers / 'task-start.mjs')
         for name in ('mcp-conductor.mjs', 'codex-root-relay.mjs', 'root-channel-config.mjs',
-                     'agent-summary-check.mjs', 'no-agent-summary.js'):
+                     'root-notice.mjs', 'seat-events.mjs', 'seats.mjs', 'agent-summary-check.mjs',
+                     'no-agent-summary.js'):
             shutil.copyfile(ROOT / 'bend2/scripts' / name, helpers / name)
         LAYOUT.FINALIZE.finalize(prefix)
         output = self.home / 'unusable-runtime-check'
@@ -190,11 +191,11 @@ class PackageLicenses(unittest.TestCase):
         actual_run = subprocess.run
 
         def run(argv, **kwargs):
-            if argv[-1] == 'register-receiver':
+            if argv[2:3] == ['attach']:
                 probe = pathlib.Path(kwargs['cwd'])
                 self.assertEqual(probe.parent, output)
                 self.assertEqual(argv, [str(probe / 'baton'), str(probe / 'unused.sqlite'),
-                                        'register-receiver'])
+                                        'attach', 'operator', 'operator', '', ''])
                 return subprocess.CompletedProcess(
                     argv, 78, stdout='', stderr='baton: focused receiver is missing or not '
                     'executable. Install the complete Baton package.\n')
@@ -291,7 +292,7 @@ class PackageLicenses(unittest.TestCase):
                       'context-query-artifact.mjs', 'context-worktree-capture.mjs',
                       'dsh-worker.mjs', 'dsh-baton-hooks.mjs', 'omp-completion.mjs',
                       'no-agent-summary.js', 'agent-summary-check.mjs',
-                      'codex-root-relay.mjs', 'root-channel-config.mjs'))
+                      'codex-root-relay.mjs', 'root-channel-config.mjs', 'root-notice.mjs', 'seat-events.mjs', 'seats.mjs'))
         for name in names:
             shutil.copyfile(ROOT / 'bend2/scripts' / name, scripts / name)
         harness = self.source / 'bend2/harness'

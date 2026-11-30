@@ -738,8 +738,11 @@ jobs:
               check_environment['BATON2_STOP_HOOK_FIXTURE'] = str(hook_fixture)
           # The prompt statements exist only where the target production modules provide them.
           # The fixture is built beside the stop-hook entry, and the tests that need it fail when it is absent.
-          record('target-prompt-status-build', ['sh', 'bend2/scripts/build-native.sh',
-                 'bend2/test/prompt-status-entry.bend', str(target / '.scratch/bend2/prompt-status-entry-target')])
+          prompt_fixture = target / '.scratch/bend2/prompt-status-entry-target'
+          status = record('target-prompt-status-build', ['sh', 'bend2/scripts/build-native.sh',
+                          'bend2/test/prompt-status-entry.bend', str(prompt_fixture)])
+          if status == 0:
+              check_environment['BATON2_PROMPT_STATUS_FIXTURE'] = str(prompt_fixture)
           for name in selected:
               record('target-' + name, ['python3', 'bend2/test/' + name, '-v'])
           outcomes = {name: json.loads((evidence / 'selected' / (name + '.json')).read_text()) for name in selected}

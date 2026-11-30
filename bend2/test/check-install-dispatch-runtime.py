@@ -28,6 +28,10 @@ class DispatchRuntimeGuard(unittest.TestCase):
         self.helper = self.prefix / 'libexec/baton2/task-start.mjs'
         self.helper.parent.mkdir(parents=True)
         self.helper.write_text('fixture dispatch operation\n')
+        self.waiter = self.prefix / 'libexec/baton2/root-notice.mjs'
+        self.waiter.write_text('fixture operator wait command\n')
+        for name in ('seat-events.mjs', 'seats.mjs'):
+            (self.prefix / 'libexec/baton2' / name).write_text('fixture operator wait helper\n')
 
     def runtime(self, relative):
         path = self.prefix / relative
@@ -39,6 +43,12 @@ class DispatchRuntimeGuard(unittest.TestCase):
     def test_missing_dispatch_operation_is_refused(self):
         self.helper.unlink()
         with self.assertRaisesRegex(RuntimeError, 'lacks the dispatch operation'):
+            CHECK.verify_dispatch_runtime(self.prefix)
+
+    def test_missing_operator_wait_command_is_refused(self):
+        self.runtime('bin/node')
+        self.waiter.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'lacks the operator wait command'):
             CHECK.verify_dispatch_runtime(self.prefix)
 
     def test_missing_runtime_is_refused(self):
@@ -178,7 +188,7 @@ class ReceiverRouterGuard(unittest.TestCase):
         self.binary.chmod(0o755)
 
     def test_router_reaches_missing_sibling_before_opening_database(self):
-        self.executable('''test "$2" = register-receiver || exit 11
+        self.executable('''test "$2" = attach || exit 11
 test ! -e "$(dirname "$0")/baton-focused" || exit 12
 test -z "${BATON2_NODE+x}${BATON_PROJECT+x}" || exit 13
 printf '%s\\n' 'baton: focused receiver is missing or not executable. Install the complete Baton package.' >&2

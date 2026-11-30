@@ -65,12 +65,33 @@ def repository_remote(result: T.GitOut) -> String:
       Bool.pick(String, U32.is_eq(code, 0), without_git_suffix(repository_url(Tx.trim_nl(out))), "")
     case T.GBroken{detail}: ""
 
+# git remote lists the remote names and writes nothing to stderr. The URL is
+# read only for a listed origin, so a repository without one gets no Git error
+# text in the setup output.
+def origin_named(names: List<String>) -> Bool:
+  match names:
+    case Nil{}: False{}
+    case +name <> rest: Bool.or(String.eq(Tx.trim_nl(name),"origin"),origin_named(rest))
+
+def origin_listed(result: T.GitOut) -> Bool:
+  match result:
+    case T.GRun{code, out}: Bool.and(U32.is_eq(code, 0), origin_named(Tx.split_lines(out)))
+    case T.GBroken{detail}: False{}
+
+def origin_repository(+workspace: String, listed: Bool) -> IO(String):
+  match listed:
+    case False{}: IO.pure(String,"")
+    case True{}: do IO<String>:
+      result : T.GitOut <- Process.runGit(workspace, ["remote","get-url","origin"])
+      IO.pure(String, repository_remote(result))
+
 def workspace_repository(workspace: String) -> IO(String):
   match workspace:
     case SNil{}: IO.pure(String,"")
     case SCon{head, tail}: do IO<String>:
-      result : T.GitOut <- Process.runGit(SCon{head, tail}, ["remote","get-url","origin"])
-      IO.pure(String, repository_remote(result))
+      +selected : String = SCon{head, tail}
+      names : T.GitOut <- Process.runGit(selected, ["remote"])
+      origin_repository(selected, origin_listed(names))
 
 def receiver_args(executable: String, db: String, session: String, cmd: String, log: String) -> List<String>:
   [executable,db,"receive",session,cmd,"","","",log]
@@ -603,7 +624,7 @@ def log_directory_step(+rest: String, +current: String, +last: String) -> String
 def recruitment_log(+db: String, +session: String) -> IO(String):
   do IO<String>:
     database : String <- IO.try(String,Lock.SessionLock.canonical(db))
-    recorded : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT log FROM log_files WHERE session=" ++ C.q(session) ++ " AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT log FROM log_files WHERE session=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ") AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT CASE WHEN json_valid(endpoint) THEN json_extract(endpoint,'$[#-1]') END FROM sessions WHERE id=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ")), '');"))
+    recorded : String <- IO.try(String,DB.Sql.read(db,"SELECT coalesce((SELECT log FROM log_files WHERE session=" ++ C.q(session) ++ " AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT log FROM log_files WHERE session=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ") AND log<>'' ORDER BY rowid DESC LIMIT 1),(SELECT CASE WHEN json_valid(endpoint) THEN CASE WHEN json_extract(endpoint,'$[#-7]')='receive' AND json_extract(endpoint,'$[#-6]')=id THEN json_extract(endpoint,'$[#-1]') END END FROM sessions WHERE id=(SELECT parent FROM sessions WHERE id=" ++ C.q(session) ++ ")), '');"))
     +directory : String = log_directory_step(Tx.trim_nl(recorded),"","")
     IO.pure(String,Bool.pick(String,String.is_empty(directory),log_directory_step(database,"",""),directory) ++ session ++ ".native.jsonl")
 

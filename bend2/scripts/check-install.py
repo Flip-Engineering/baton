@@ -125,6 +125,10 @@ def verify_dispatch_runtime(prefix):
     helper = prefix / 'libexec/baton2/task-start.mjs'
     require(helper.is_file() and not helper.is_symlink() and os.access(helper, os.R_OK),
             'The installation lacks the dispatch operation libexec/baton2/task-start.mjs')
+    for name in ('root-notice.mjs', 'seat-events.mjs', 'seats.mjs'):
+        waiter = prefix / 'libexec/baton2' / name
+        require(waiter.is_file() and not waiter.is_symlink() and os.access(waiter, os.R_OK),
+                'The installation lacks the operator wait command libexec/baton2/' + name + ' that dispatch names')
     runtimes = [prefix / 'bin/node', prefix / 'libexec/baton2/repl/bun']
     require(any(path.is_file() and not path.is_symlink() and os.access(path, os.X_OK)
                 for path in runtimes),
@@ -149,7 +153,7 @@ def verify_agent_summary_preload(prefix):
 
 
 def verify_receiver_router(prefix, output):
-    """Exercise the full entry's receiver route in a private directory without helpers."""
+    """Run a database command through the full entry without its receiver."""
     binary = prefix / 'bin/baton'
     record = {'binary_sha256': archive_digest(binary)}
     with tempfile.TemporaryDirectory(prefix='receiver-router-', dir=output) as directory:
@@ -157,7 +161,7 @@ def verify_receiver_router(prefix, output):
         probe = directory / 'baton'
         shutil.copy2(binary, probe)
         database = directory / 'unused.sqlite'
-        argv = [str(probe), str(database), 'register-receiver']
+        argv = [str(probe), str(database), 'attach', 'operator', 'operator', '', '']
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith('BATON')}
         try:

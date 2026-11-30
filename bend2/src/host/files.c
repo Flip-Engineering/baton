@@ -528,12 +528,7 @@ typedef struct {
 static int baton_group_directory_mode(int fd) {
   struct stat info;
   if(fstat(fd,&info))return errno;
-  if(!S_ISDIR(info.st_mode))return EPERM;
-  if((info.st_mode&07777)!=02770) {
-    if(fchmod(fd,02770))return errno;
-    if(fstat(fd,&info))return errno;
-  }
-  if(!S_ISDIR(info.st_mode) || (info.st_mode&07777)!=02770)return EPERM;
+  if(!S_ISDIR(info.st_mode) || (info.st_mode&0777)!=0770)return EPERM;
   return 0;
 }
 

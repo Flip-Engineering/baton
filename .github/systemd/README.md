@@ -15,3 +15,19 @@ entries.
 
 Run `systemctl daemon-reload` after installing these files. Runner services do
 not need to restart while the ACL service is installed.
+
+## Linux compile queue permissions
+
+Each runner needs membership in the group that can write the shared queue.
+For a new queue root on a filesystem with POSIX ACLs, provision its access
+and default ACLs before bootstrapping the queue client.
+
+```sh
+install -d -g baton-compile -m 0770 "$queue_root"
+setfacl -m g:baton-compile:rwx,d:g:baton-compile:rwx "$queue_root"
+```
+
+The default ACL grants the compile group the requested permissions on new
+shared queue directories and files when runners have different primary groups.
+Existing queue directories with inherited setgid permissions also work with
+`RestrictSUIDSGID=yes`.
