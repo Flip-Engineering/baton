@@ -1605,7 +1605,9 @@ else:
         self.call('connect', 'legacy-muse', native, '')
         self.call('message', 'owed-legacy-input', 'root', 'legacy-muse', 'task',
                   'Continue the original conversation.')
-        self.assertIsNone(self.call('delivery', 'owed-legacy-input')['receipt'])
+        self.assertEqual(self.rows('SELECT receipt FROM messages WHERE id=?', ('owed-legacy-input',)),
+                         [{'receipt': None}])
+        self.assertEqual(self.read_count('owed-legacy-input', 'legacy-muse'), 0)
         replay = subprocess.Popen([str(EXE), str(self.db), 'turn', 'legacy-muse',
                                    'completed-legacy-turn', str(self.fixture),
                                    'legacy-muse', 'low', assignment['workspace'],
