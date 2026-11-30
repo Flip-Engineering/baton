@@ -1018,6 +1018,7 @@ class Control(unittest.TestCase):
         self.dispatch('dispatch-file', 'completed-task', 'root', 'completed', 'task', self.task)
         stream, first = self.accept('completed')
         self.assertEqual(first['cwd'], str(workspace))
+        self.eventually(lambda: self.call('session', 'completed')['native'] == first['native'])
         self.finish(stream, 'Completed contribution is ready to integrate.')
         self.exited('completed')
         shutdown_fixture_owner(self)
