@@ -148,9 +148,12 @@ class RootChannelGuard(unittest.TestCase):
         self.prefix = pathlib.Path(self.temp.name)
         self.directory = self.prefix / 'libexec/baton2'
         self.directory.mkdir(parents=True)
-        self.names = ('mcp-conductor.mjs', 'codex-root-relay.mjs', 'root-channel-config.mjs')
+        self.names = ('mcp-conductor.mjs', 'codex-root-relay.mjs', 'root-channel-config.mjs', 'mcp-seat-home.mjs')
         for name in self.names:
             (self.directory / name).write_text('fixture root channel helper\n')
+        self.skill = self.prefix / 'share/baton2/skills/baton-operator/SKILL.md'
+        self.skill.parent.mkdir(parents=True)
+        self.skill.write_text('fixture skill\n')
 
     def test_complete_root_channel_is_accepted(self):
         CHECK.verify_root_channel(self.prefix)
@@ -170,6 +173,11 @@ class RootChannelGuard(unittest.TestCase):
         path.unlink()
         path.symlink_to(self.directory / 'mcp-conductor.mjs')
         with self.assertRaisesRegex(RuntimeError, 'codex-root-relay.mjs'):
+            CHECK.verify_root_channel(self.prefix)
+
+    def test_missing_operator_skill_is_refused(self):
+        self.skill.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'operator skill'):
             CHECK.verify_root_channel(self.prefix)
 
 

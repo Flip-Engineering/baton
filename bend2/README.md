@@ -837,6 +837,9 @@ decisions retain the coordinator's task review.
 
 ### Root on another host
 
+An operator for multiple seat worktrees can attach one Claude Code channel to
+the seat home. See [Live operator seat events](../docs/bend2/operator-live-events.md).
+
 The conductor server runs on the host that holds the orchestra database. Its
 delivery socket is created beside that database, and report writers on that
 host connect to it. A Claude Code session on another machine reaches the

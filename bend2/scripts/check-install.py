@@ -115,10 +115,12 @@ BINARY_LAYOUT = (
 
 def verify_root_channel(prefix):
     directory = prefix / 'libexec/baton2'
-    for name in ('mcp-conductor.mjs', 'codex-root-relay.mjs', 'root-channel-config.mjs'):
+    for name in ('mcp-conductor.mjs', 'codex-root-relay.mjs', 'root-channel-config.mjs', 'mcp-seat-home.mjs'):
         helper = directory / name
         require(helper.is_file() and not helper.is_symlink() and os.access(helper, os.R_OK),
                 'The installation lacks the root channel helper libexec/baton2/' + name)
+    require((prefix / 'share/baton2/skills/baton-operator/SKILL.md').is_file(),
+            'The installation lacks the Baton operator skill')
 
 
 def verify_dispatch_runtime(prefix):

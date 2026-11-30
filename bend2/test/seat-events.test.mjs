@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,6 +20,7 @@ function seatDatabase(t, name, path) {
     CREATE TABLE messages(seq INTEGER PRIMARY KEY,id TEXT,sender TEXT,recipient TEXT,kind TEXT,body TEXT);
     CREATE TABLE message_reads(message TEXT,recipient TEXT,native TEXT);
     CREATE TABLE executions(session TEXT PRIMARY KEY,id TEXT,mode TEXT,directory TEXT,phase TEXT,status TEXT);
+    CREATE TABLE knowledge(id TEXT PRIMARY KEY,author TEXT,claim TEXT,evidence TEXT,limits TEXT,kind TEXT);
     CREATE TABLE native_changes(change_id INTEGER PRIMARY KEY,recorded_at TEXT,entity TEXT,entity_id TEXT,operation TEXT);
     CREATE TRIGGER stamp AFTER INSERT ON messages BEGIN INSERT INTO native_changes(recorded_at,entity,entity_id,operation)
       VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),'message',NEW.id,'insert'); END;
@@ -41,19 +42,19 @@ async function fixture(t, { readyNotice = true } = {}) {
     clients.push(socket);
     if (readyNotice) socket.write('{"kind":"ready"}\n');
   });
-  server.listen(join(dir, 'events.sock'));
+  server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { for (const client of clients) client.destroy(); server.close(); });
   const coordinator = join(dir, 'baton');
   writeFileSync(coordinator, `#!${process.execPath}
 const [database, verb] = process.argv.slice(2);
 if (verb === 'status') {
-  require('node:fs').appendFileSync(database + '.status-calls', 'status\\n');
+  require('fs').appendFileSync(database + '.status-calls', 'status\\n');
   const db = new (require('node:sqlite').DatabaseSync)(database, { readOnly: true });
   process.stdout.write(db.prepare('SELECT coalesce((SELECT value FROM fake_status WHERE id=1),?) AS value').get('[]').value);
   db.close();
 } else {
-  const socket = require('net').createConnection(${JSON.stringify(join(dir, 'events.sock'))});
+  const socket = require('net').createConnection(${server.address().port}, '127.0.0.1');
   socket.pipe(process.stdout);
   socket.on('error', (error) => { console.error(error.message); process.exitCode = 1; });
 }
@@ -81,6 +82,52 @@ function seat(id, fields = {}) {
 }
 
 const ago = (seconds) => new Date(Date.now() - seconds * 1000).toISOString();
+
+test('a knowledge question carries its full fields and a completion carries the attempt output path', { timeout: 20000 }, async (t) => {
+  const f = await fixture(t);
+  const [alpha] = f.databases;
+  const run = f.start([]);
+  await f.ready(2);
+  const directory = join(f.dir, 'attempt');
+  const claim = 'Which remote owns the release?\n' + 'λ🙂'.repeat(400);
+  alpha.db.prepare('INSERT INTO knowledge VALUES(?,?,?,?,?,?)')
+    .run('knowledge-record:x', 'seat-a', claim, 'A retained error.\nSecond line.', 'Only the sandbox.', 'question');
+  alpha.db.prepare('INSERT INTO executions VALUES(?,?,?,?,?,?)')
+    .run('seat-a', 'attempt-a', 'retained', directory, 'running', '');
+  const message = alpha.db.prepare('INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)');
+  message.run('knowledge-record:x:notice', 'seat-a', 'operator', 'question',
+    JSON.stringify({ finding: 'knowledge-record:x', author: 'seat-a' }));
+  message.run('done', 'seat-a', 'operator', 'completion-request', 'Summary.\nReport: /seat/report.md');
+  f.commit();
+  const result = await run.ended;
+  assert.equal(result.code, 0, result.error);
+  const [question, completion] = JSON.parse(result.out).events;
+  assert.deepEqual(question.knowledge, { id: 'knowledge-record:x', kind: 'question', claim,
+    evidence: 'A retained error.\nSecond line.', limits: 'Only the sandbox.' });
+  assert.equal(completion.body, 'Summary.\nReport: /seat/report.md');
+  assert.equal(completion.outputPath, join(directory, 'stdout'));
+});
+
+test('a fresh root baseline suppresses old seats while retaining a new report and a private cursor', { timeout: 20000 }, async (t) => {
+  const f = await fixture(t);
+  const [alpha] = f.databases;
+  const message = alpha.db.prepare('INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)');
+  message.run('old-request', 'seat-a', 'operator', 'completion-request', 'Old work.');
+  alpha.db.prepare('UPDATE native_changes SET recorded_at=? WHERE entity_id=?').run(ago(1200), 'old-request');
+  f.status(alpha, [seat('seat-a', { state: 'asks-to-end', taskCompletion: { requestId: 'old-request' } })]);
+  const cursor = join(f.dir, 'cursor.json');
+  const run = f.start(['--follow', '--new', '--cursor', cursor]);
+  await f.ready(2);
+  message.run('new-report', 'seat-a', 'operator', 'report', 'Current work.');
+  f.commit();
+  const read = () => run.output().split('\n').filter(Boolean).map(JSON.parse);
+  while (!read().some((event) => event.id === 'new-report')) await new Promise((resolve) => setTimeout(resolve, 25));
+  run.child.kill();
+  const result = await run.ended;
+  assert.equal(result.code, 0, result.error);
+  assert.deepEqual(read().map((event) => event.id), ['new-report']);
+  assert.equal(statSync(cursor).mode & 0o777, 0o600);
+});
 
 test('one wait over two databases returns the first message for the operator from either', { timeout: 20000 }, async (t) => {
   const f = await fixture(t);
@@ -166,7 +213,7 @@ test('follow runs the notify command per event, retries a failed delivery and ke
   f.commit();
   await new Promise((resolve) => setTimeout(resolve, 300));
   f.commit();
-  while (!existsSync(received)) await new Promise((resolve) => setTimeout(resolve, 100));
+  while (!run.output().includes('baton-seat-event-delivered')) await new Promise((resolve) => setTimeout(resolve, 100));
   const delivered = readFileSync(received, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(delivered.map((event) => event.id), ['blocked-question']);
   run.child.kill();

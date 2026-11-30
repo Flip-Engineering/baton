@@ -27,13 +27,13 @@ async function fixture(t) {
     clients.push(socket);
     socket.write('{"kind":"ready"}\n');
   });
-  server.listen(join(dir, 'events.sock'));
+  server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { for (const client of clients) client.destroy(); server.close(); });
   const coordinator = join(dir, 'baton');
   writeFileSync(coordinator, `#!${process.execPath}
 require('fs').appendFileSync(${JSON.stringify(join(dir, 'calls'))},JSON.stringify(process.argv.slice(2))+'\\n');
-const socket=require('net').createConnection(${JSON.stringify(join(dir, 'events.sock'))});
+const socket=require('net').createConnection(${server.address().port}, '127.0.0.1');
 socket.pipe(process.stdout);
 socket.on('error',error=>{console.error(error.message);process.exitCode=1;});
 `, { mode: 0o755 });
