@@ -235,6 +235,24 @@ class McpSeatHome(unittest.TestCase):
         event = root.receive()
         self.assertIn('After the follower restarted.', event['params']['content'])
 
+    def test_native_ends_are_replayed_after_the_attempt_changes_during_a_restart(self):
+        database = self.seat('alpha')
+        with sqlite3.connect(database) as db:
+            db.execute("INSERT INTO executions VALUES('alpha-live','first','retained','','running','')")
+        stop_follower = self.follow()
+        stop_follower()
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE executions SET phase='exited',status='exit 7'")
+            db.execute("UPDATE executions SET id='second',phase='running',status=''")
+        self.follow()
+        root = self.start()
+        event = root.receive()
+        self.assertIn('native-ended', event['params']['content'])
+        self.assertIn('exit 7', event['params']['content'])
+        self.record(event)
+        with self.assertRaises(TimeoutError):
+            root.receive(0.5)
+
     @unittest.skipUnless(os.environ.get('BATON_SEAT_TEST_CLAUDE_CONFIG'), 'requires a logged-in Claude Code test route')
     def test_two_real_native_seats_deliver_once_to_a_resumed_claude_operator(self):
         spec = importlib.util.spec_from_file_location('native_root', ROOT / 'bend2/scripts/accept-root-day.py')

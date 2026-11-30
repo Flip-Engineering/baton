@@ -9,6 +9,8 @@ inside the follower.
 
 A first start with an empty cursor records the existing seat positions. A restart
 resumes the retained cursor, including events produced while the operator was away.
+The follower recovers committed native ends from the database change history
+when a later attempt already replaced the ended attempt.
 The follower sends events over a private Unix socket. The local Baton MCP bridge
 opens that socket through SSH stdio and emits Claude Code Channel notifications.
 Claude wakes when an event arrives while the session is idle. A busy session

@@ -100,9 +100,37 @@ function completeMessage(db, event, directory) {
   }
 }
 
+// A subscription may resume after an ended attempt has already been replaced.
+// The native change rows retain the phase and status of each committed end.
+function nativeEnds(db, entry, executions, events) {
+  const start = entry.nativeThrough ?? (entry.found ? 0
+    : db.prepare("SELECT coalesce(max(change_id),0) AS id FROM native_changes WHERE entity='execution'").get().id);
+  const changes = db.prepare(`SELECT change_id, entity_id, recorded_at, operation, summary FROM native_changes
+    WHERE entity='execution' AND change_id>? AND NOT EXISTS
+    (SELECT 1 FROM session_roles r WHERE r.session=entity_id AND r.role='operator') ORDER BY change_id`).all(start);
+  const latest = new Map(changes.map(change => [change.entity_id, change.change_id]));
+  const states = new Map();
+  for (const change of changes) {
+    const seat = change.entity_id;
+    const before = states.get(seat) ?? entry.seats?.[seat];
+    const separator = change.summary.indexOf(' ');
+    const phase = change.summary.slice(0, separator);
+    const status = change.summary.slice(separator + 1);
+    const current = latest.get(seat) === change.change_id ? executions.get(seat) : null;
+    const attempt = current?.phase === phase ? current.id
+      : before?.phase === 'running' && phase === 'exited' ? before.attempt : null;
+    if (phase === 'exited' && change.operation !== 'delete' && before?.phase !== 'exited') {
+      events.push({ event: 'native-ended', key: `native-ended:${seat}:change:${change.change_id}`,
+        seat, attempt: attempt ?? null, phase, status, committedAt: change.recorded_at });
+    }
+    states.set(seat, { phase, attempt });
+  }
+  return changes.at(-1)?.change_id ?? start;
+}
+
 // The events one database has now, given its cursor entry. The entry is updated
 // with the facts seen; events go to entry.pending.
-export function evaluate({ database, coordinator, session, entry, now, periods, fresh }) {
+export function evaluate({ database, coordinator, session, entry, now, periods, fresh, recordedEnds }) {
   // Read the signature first so a concurrent commit remains visible on the next check.
   const file = fileSignature(database);
   delete entry.file;
@@ -117,6 +145,7 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
     const messages = db.prepare('SELECT seq,id,sender,recipient,kind,body FROM messages WHERE recipient=? AND seq>? ORDER BY seq').all(session, start);
     const executions = new Map(db.prepare('SELECT session,id,phase,status,directory FROM executions').all()
       .map((row) => [row.session, row]));
+    const nativeThrough = recordedEnds ? nativeEnds(db, entry, executions, events) : null;
     for (const row of messages) {
       const message = { event: 'message', key: 'message:' + row.id, seat: row.sender, seq: row.seq, id: row.id,
         kind: row.kind, body: row.body, committedAt: committed(row.id) };
@@ -138,11 +167,11 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
         events.push({ event: 'blocked', key: `blocked:${row.id}:${cause}:${now}`, seat: row.id, cause,
           refusal: row.refusal ?? null });
       }
-      if (before && before.phase === 'running' && phase !== 'running') {
+      if (!recordedEnds && before && before.phase === 'running' && phase !== 'running') {
         events.push({ event: 'native-ended', key: `native-ended:${row.id}:${execution?.id ?? ''}`, seat: row.id,
           attempt: execution?.id ?? null, phase, status: execution?.status ?? null });
       }
-      seats[row.id] = { cause, phase };
+      seats[row.id] = { cause, phase, attempt: execution?.id ?? null };
       const waiting = seconds(row.operatorWaitingSince);
       if (waiting !== null && now - waiting >= periods.untaken) {
         const key = `operator-input-untaken:${row.id}:${row.operatorWaitingSince}`;
@@ -169,6 +198,7 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
       else if (phase === 'running') dueAt(now);
     }
     entry.through = messages.length ? messages[messages.length - 1].seq : start;
+    if (recordedEnds) entry.nativeThrough = nativeThrough;
     delete entry.found;
     entry.file = file;
     entry.due = due;
@@ -278,7 +308,7 @@ export async function seatEvents(options, output = process.stdout) {
       if (scan && unchanged(database, entry, now)) continue;
       try {
         found.push(...evaluate({ database, coordinator: options.coordinator, session: options.session,
-          entry, now, periods, fresh: options.fresh }));
+          entry, now, periods, fresh: options.fresh, recordedEnds: Boolean(channel) }));
       } catch (error) {
         process.stderr.write(`seat-events: ${database} was not read: ${error.message}\n`);
       }
