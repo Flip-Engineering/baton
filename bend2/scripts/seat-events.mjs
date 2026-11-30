@@ -48,7 +48,7 @@ function readCursor(path) {
 function writeCursor(path, cursor) {
   if (!path) return;
   const temporary = path + '.tmp-' + process.pid;
-  writeFileSync(temporary, JSON.stringify(cursor) + '\n');
+  writeFileSync(temporary, JSON.stringify(cursor) + '\n', { mode: 0o600 });
   renameSync(temporary, path);
 }
 
@@ -72,20 +72,30 @@ function seconds(instant) {
 
 // The events one database has now, given its cursor entry. The entry is updated
 // with the facts seen; events go to entry.pending.
-export function evaluate({ database, coordinator, session, entry, now, periods }) {
+export function evaluate({ database, coordinator, session, entry, now, periods, fresh }) {
   const db = new DatabaseSync(database, { readOnly: true });
   const events = [];
+  const baseline = fresh && entry.through === undefined;
   try {
     const start = entry.through ?? db.prepare('SELECT coalesce(max(seq),0) AS seq FROM messages').get().seq;
     const committed = (id) => db.prepare("SELECT recorded_at FROM native_changes WHERE entity='message' AND entity_id=? AND operation='insert' ORDER BY change_id LIMIT 1").get(id)?.recorded_at ?? null;
     const messages = db.prepare('SELECT seq,id,sender,recipient,kind,body FROM messages WHERE recipient=? AND seq>? ORDER BY seq').all(session, start);
-    for (const row of messages) {
-      events.push({ event: 'message', key: 'message:' + row.id, seat: row.sender, seq: row.seq, id: row.id,
-        kind: row.kind, body: row.body, committedAt: committed(row.id) });
-    }
-    entry.through = messages.length ? messages[messages.length - 1].seq : start;
     const executions = new Map(db.prepare('SELECT session,id,phase,status,directory FROM executions').all()
       .map((row) => [row.session, row]));
+    for (const row of messages) {
+      const message = { event: 'message', key: 'message:' + row.id, seat: row.sender, seq: row.seq, id: row.id,
+        kind: row.kind, body: row.body, committedAt: committed(row.id) };
+      if (row.kind === 'question' && row.id.endsWith(':notice')) {
+        const knowledge = db.prepare('SELECT id,kind,claim,evidence,limits FROM knowledge WHERE id=? AND author=?')
+          .get(row.id.slice(0, -':notice'.length), row.sender);
+        if (knowledge) message.knowledge = knowledge;
+      }
+      if (row.kind === 'completion-request') {
+        const directory = executions.get(row.sender)?.directory;
+        if (directory) message.outputPath = join(directory, 'stdout');
+      }
+      events.push(message);
+    }
     const seats = entry.seats ?? (entry.seats = {});
     const reported = entry.reported ?? (entry.reported = {});
     for (const row of statusRows(coordinator, database)) {
@@ -128,10 +138,12 @@ export function evaluate({ database, coordinator, session, entry, now, periods }
           lastOutputAt: new Date(output * 1000).toISOString(), seconds: now - output });
       }
     }
+    entry.through = messages.length ? messages[messages.length - 1].seq : start;
     delete entry.found;
   } finally { db.close(); }
   for (const item of events) {
     if (!item.event.startsWith('message') && !['blocked', 'native-ended'].includes(item.event)) entry.reported[item.key] = true;
+    if (baseline) continue;
     entry.pending = [...(entry.pending ?? []).filter((pending) => pending.key !== item.key),
       { type: 'baton-seat-event', database, at: new Date(now * 1000).toISOString(), ...item }];
   }
@@ -204,7 +216,8 @@ export async function seatEvents(options, output = process.stdout) {
     for (const database of scan ? databases : selected) {
       const entry = cursor.databases[database] ?? (cursor.databases[database] = {});
       try {
-        found.push(...evaluate({ database, coordinator: options.coordinator, session: options.session, entry, now, periods }));
+        found.push(...evaluate({ database, coordinator: options.coordinator, session: options.session,
+          entry, now, periods, fresh: options.fresh }));
       } catch (error) {
         process.stderr.write(`seat-events: ${database} was not read: ${error.message}\n`);
       }
