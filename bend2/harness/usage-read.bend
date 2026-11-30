@@ -14,6 +14,7 @@ import ../src/coordinator/deepseek-usage.bend as Deepseek
 import ../src/coordinator/kimi-usage.bend as Kimi
 import ../src/coordinator/claude-usage.bend as Claude
 import ./claude-login.bend as ClaudeLogin
+import ./usage-response.bend as Response
 import ../src/coordinator/codex-rate-limits.bend as Codex
 import ../src/coordinator/muse-usage.bend as Muse
 import ../src/coordinator/omp-usage.bend as Omp
@@ -228,17 +229,21 @@ def http_body(+provider: String, +source: String, +observed: String, windows: St
   Bool.pick(IO(Unit),status_ok(status),response_parsed(provider,source,observed,windows(body),problem(body),body),
     response_unreadable(provider,source,observed,provider ++ " answered HTTP " ++ Tx.trim_nl(status) ++ http_next(provider,Tx.trim_nl(status)),body))
 
-def http_redacted(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +status: String, clean: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+def filtered(+provider: String, +source: String, +observed: String, use: String -> IO(Unit), clean: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match clean:
     case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the response could not be checked for credentials: " ++ U32.show(code))
-    case Done{+value}: http_body(provider,source,observed,windows,problem,status,String.take(value,Nat.sub(String.length(value),1n)))
+    case Done{+value}: use(String.take(value,Nat.sub(String.length(value),1n)))
+
+def filter_response(+provider: String, +source: String, +observed: String, +body: String, +key: String, use: String -> IO(Unit)) -> IO(Unit):
+  do IO<Unit>:
+    clean : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",Response.safe_sql(body,source,provider,key))
+    filtered(provider,source,observed,use,clean)
 
 def http_respond(+provider: String, +source: String, +observed: String, windows: String -> String, problem: String -> String, +key: String, result: Result<&1,&1,U32 & String,String & String>) -> IO(Unit):
   match result:
     case Fail{(code,detail)}: print_unreadable(provider,source,observed,"the " ++ provider ++ " request failed: " ++ U32.show(code))
-    case Done{(+status,+body)}: do IO<Unit>:
-      clean : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:","SELECT replace(" ++ C.q(body) ++ "," ++ C.q(key) ++ ",'[redacted]');")
-      http_redacted(provider,source,observed,windows,problem,status,clean)
+    case Done{(+status,+body)}:
+      filter_response(provider,source,observed,body,key,clean => http_body(provider,source,observed,windows,problem,status,clean))
 
 def http_resolved(+provider: String, +source: String, +observed: String, request: String -> IO(Result<&1,&1,U32 & String,String & String>), windows: String -> String, problem: String -> String, resolved: Result<&1,&1,String,String>) -> IO(Unit):
   match resolved:
@@ -308,7 +313,7 @@ def rpc_read_request(+provider: String) -> String:
     ++ J.string_literal(Bool.pick(String,String.eq(provider,"muse"),"usage/refresh","account/rateLimits/read")) ++ ",\"params\":{}}\n"
 
 def rpc_line_sql(+line: String) -> String:
-  "WITH frame(j) AS (VALUES(" ++ C.q(line) ++ ")) SELECT CASE WHEN NOT json_valid(j) THEN 'other' WHEN coalesce(json_extract(j,'$.id'),0) NOT IN (1,2) THEN 'other' WHEN json_type(j,'$.error') IS NOT NULL THEN 'error'||char(31)||coalesce(CAST(CASE WHEN json_type(j,'$.error.code')='integer' THEN json_extract(j,'$.error.code') END AS TEXT),'unreported') WHEN json_extract(j,'$.id')=1 THEN 'initialized' ELSE 'result'||char(31)||coalesce(json_extract(j,'$.result'),'null') END FROM frame;"
+  "WITH frame(j) AS (VALUES(" ++ C.q(line) ++ ")) SELECT CASE WHEN NOT json_valid(j) THEN 'other' WHEN coalesce(json_extract(j,'$.id'),0) NOT IN (1,2) THEN 'other' WHEN json_type(j,'$.error') IS NOT NULL THEN 'error'||char(31)||coalesce(CAST(CASE WHEN json_type(j,'$.error.code')='integer' THEN json_extract(j,'$.error.code') END AS TEXT),'unreported') WHEN json_extract(j,'$.id')=1 THEN 'initialized' ELSE 'result' END FROM frame;"
 
 @unsafe
 def rpc_drain_lines(+handle: U32, line: Result<&1,&1,U32 & String,Maybe<String>>) -> IO(Unit):
@@ -342,23 +347,39 @@ def rpc_ended(+provider: String, +handle: U32, +observed: String) -> IO(Unit):
     waited : Result<&1,&1,U32 & String,String> <- P.ProcessChild.wait(handle)
     print_unreadable(provider,rpc_source(provider),observed,"the client exited before answering (" ++ wait_text(waited) ++ ")" ++ rpc_next(provider))
 
-def rpc_result(+provider: String, +observed: String, +result: String, +raw: String) -> IO(Unit):
+def rpc_windows(+provider: String, +observed: String, +raw: String, +result: String) -> IO(Unit):
   match provider:
     case "muse": response_parsed(provider,Muse.muse_source(),observed,Muse.muse_windows_sql(result),Muse.muse_problem_sql(result),raw)
     case _: response_parsed(provider,Codex.codex_source(),observed,Codex.codex_windows_sql(result),Codex.codex_problem_sql(result),raw)
 
+def rpc_result(+provider: String, +observed: String, +raw: String, found: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+  match found:
+    case Fail{(code,detail)}: print_unreadable(provider,rpc_source(provider),observed,"the response parser failed: " ++ U32.show(code))
+    case Done{+result}: rpc_windows(provider,observed,raw,result)
+
+def rpc_extract(+provider: String, +observed: String, +raw: String) -> IO(Unit):
+  do IO<Unit>:
+    result : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:","SELECT coalesce(json_extract(" ++ C.q(raw) ++ ",'$.result'),'null');")
+    rpc_result(provider,observed,raw,result)
+
+def role_text(classified: Result<&1,&1,U32 & String,String>) -> String:
+  match classified:
+    case Fail{error}: ""
+    case Done{+role}: Tx.trim_nl(role)
+
 def rpc_classified(+provider: String, +handle: U32, +observed: String, +raw: String, fields: List<&2,String>) -> IO(Bool):
   match fields:
-    case "result" <> +result <> Nil{}: do IO<Bool>:
+    case "result" <> Nil{}: do IO<Bool>:
       finished : Unit <- rpc_finish(handle)
-      printed : Unit <- rpc_result(provider,observed,result,raw)
+      printed : Unit <- filter_response(provider,rpc_source(provider),observed,raw,"",clean => rpc_extract(provider,observed,clean))
       IO.pure(Bool,True{})
     case "initialized" <> Nil{}: do IO<Bool>:
       wrote : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.write(handle,rpc_read_request(provider))
       IO.pure(Bool,False{})
     case "error" <> +code <> Nil{}: do IO<Bool>:
       finished : Unit <- rpc_finish(handle)
-      printed : Unit <- print_unreadable(provider,rpc_source(provider),observed,"the client returned JSON-RPC error " ++ code ++ rpc_next(provider))
+      printed : Unit <- filter_response(provider,rpc_source(provider),observed,raw,"",clean =>
+        response_unreadable(provider,rpc_source(provider),observed,"the client returned JSON-RPC error " ++ code ++ rpc_next(provider),clean))
       IO.pure(Bool,True{})
     case other: IO.pure(Bool,False{})
 
@@ -373,8 +394,8 @@ def rpc_lines(+provider: String, +handle: U32, +observed: String, line: Result<&
         case None{}: rpc_ended(provider,handle,observed)
         case Some{+text}: do IO<Unit>:
           +raw : String = Tx.trim_nl(text)
-          +role : String <- IO.try(String,DB.Sql.query(":memory:",rpc_line_sql(raw)))
-          +done : Bool <- rpc_classified(provider,handle,observed,raw,String.split(Tx.trim_nl(role),Char.from_u32(31)))
+          role : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",rpc_line_sql(raw))
+          +done : Bool <- rpc_classified(provider,handle,observed,raw,String.split(role_text(role),Char.from_u32(31)))
           next : Result<&1,&1,U32 & String,Maybe<String>> <- Bool.pick(IO(Result<&1,&1,U32 & String,Maybe<String>>),done,IO.pure(Result<&1,&1,U32 & String,Maybe<String>>,Done{None{}}),P.ProcessChild.read_line(handle))
           Bool.pick(IO(Unit),done,IO.pure(Unit,Unit{}),rpc_lines(provider,handle,observed,next))
 
@@ -413,9 +434,12 @@ def read_muse(+observed: String, +reference: String, +recorded: String) -> IO(Un
 def omp_next(+provider: String) -> String:
   "; run omp usage --provider " ++ provider ++ " in the selected profile to verify its login"
 
+def omp_response(+provider: String, +observed: String, +clean: String) -> IO(Unit):
+  response_parsed(provider,Omp.source(),observed,Omp.windows_sql(provider,clean),Omp.problem_sql(provider,clean),clean)
+
 def omp_capture(+provider: String, +observed: String, +status: String, +out: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.eq(status,"exit 0"),
-    response_parsed(provider,Omp.source(),observed,Omp.windows_sql(provider,out),Omp.problem_sql(provider,out),out),
+    filter_response(provider,Omp.source(),observed,out,"",clean => omp_response(provider,observed,clean)),
     print_unreadable(provider,Omp.source(),observed,"OMP usage ended with " ++ status ++ omp_next(provider)))
 
 def omp_output(+provider: String, +observed: String, result: Result<&1,&1,U32 & String,H.Capture>) -> IO(Unit):

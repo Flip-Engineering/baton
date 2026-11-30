@@ -7,6 +7,11 @@ window holds its account's owed input. The provider clock ends that hold and
 Baton reads again. A hold with no reported reset is checked again in one hour.
 Unrelated accounts and models remain eligible to start.
 
+Admission reads the account before starting the seat. Codex can report that
+ordinary usage is unavailable while a displayed percentage is below 100.
+Claude reports each window's utilization and reset. Baton applies its Claude
+hold when the provider reports 100 percent for an applicable window.
+
 ## Provider sources
 
 ### Claude Pro and Max
@@ -31,11 +36,24 @@ rename.
 Claude Code 2.1.332 uses directory locks at `<config>/.oauth_refresh.lock` and
 `<config>.lock` for refresh. Its credential-store writer takes
 `<config>/.storage-write.lock`. Baton takes the same locks, rereads the file
-under the locks, and releases them after saving. A rejected refresh asks the
-operator to run `claude auth login` for that config directory. The credential
-store on macOS can use Keychain. The file reader covers file-backed profiles.
+under the locks, and checks their inode and age before sending the grant and
+publishing the file. An abandoned empty lock becomes eligible for recovery
+after the client's stale interval. A replacement lock belongs to its new
+owner. The file reader requires the actual regular credential file in the
+selected profile directory. A symlink on the final filename needs a profile
+binding to the directory that owns the file.
+
+If the exchange is rejected, run `claude auth login` with
+`CLAUDE_CONFIG_DIR` set to that profile. A lost or invalid reply, or a failed
+local save, can leave the token service with a newer login than the file.
+Renew the login in Claude Code before doing another manual usage read.
+The Linux writer uses an unnamed staging file when the filesystem supports
+it. A later locked renewal clears any owner-only staging file left by an
+interruption before rename. The credential store on macOS can use Keychain.
+The file reader covers file-backed profiles.
 See [Claude Code commands](https://code.claude.com/docs/en/commands),
 [login and credential storage](https://code.claude.com/docs/en/authentication),
+[the directory lock protocol](https://github.com/moxystudio/node-proper-lockfile/blob/master/lib/lockfile.js),
 and [Claude Code refresh path evidence](https://github.com/anthropics/claude-code/issues/95822).
 
 ### Codex ChatGPT subscription
@@ -133,12 +151,15 @@ See [Get User Balance](https://api-docs.deepseek.com/api/get-user-balance/).
 
 ## Stored observations
 
-`usage_reads.document` carries `rawResponse` with the usage body or client
-reply, plus the normalized `windows` when readable. The HTTP reader removes
-the Bearer credential from the body before retaining it. Login endpoint
-responses stay within the renewal path. JSON-RPC errors report their code and
-a client-specific repair step. The row identifies the provider, account, seat,
-trigger, source, read state and observation time.
+`usage_reads.document` carries `rawResponse` with the original usage fields
+and their wire values, plus the normalized `windows` when readable. The reader
+keeps a usage body or client reply byte for byte when its fields fit the usage
+schema. For other JSON replies it keeps the recognized usage fields and
+numeric error codes. Malformed bodies record the read failure with an empty
+`rawResponse`. Login endpoint responses stay within the renewal path.
+JSON-RPC errors report their code and a client-specific repair step. The row
+identifies the provider, account, seat, trigger, source, read state and
+observation time.
 
 An unreadable episode starts with the first failed read after the latest
 successful read. Baton produces one report for that provider and account in

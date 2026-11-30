@@ -4,6 +4,7 @@ whose wall-clock read fails."""
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import signal
 import subprocess
@@ -37,7 +38,9 @@ def run_helper(environment, pid_file):
                 kill_group(int(pid_file.read_text()))
             kill_group(child.pid)
             child.wait()
-    assert child.returncode == 0, (child.returncode, err)
+    assert child.returncode == 0, child.returncode
+    if "FIXTURE_REPLY_SECRET" in environment:
+        assert environment["FIXTURE_REPLY_SECRET"] not in out + err
     return json.loads(out)
 
 
@@ -52,11 +55,12 @@ print(json.dumps({'id': 1, 'result': {}}), flush=True)
 sys.stdin.readline()
 sys.stdin.readline()
 if os.environ['FIXTURE_CODEX_REPLY'] == 'error':
-    reply = {'id': 2, 'error': {'code': -32603, 'message': 'fixture read error'}}
+    reply = {'id': 2, 'error': {'code': -32603, 'message': os.environ['FIXTURE_REPLY_SECRET']}}
 elif os.environ['FIXTURE_CODEX_REPLY'] == 'exhausted':
     reply = {'id': 2, 'result': {'ordinaryUsageAllowed': False, 'rateLimits': {'primary': {'usedPercent': 100, 'windowDurationMins': 300, 'resetsAt': 1793382116}}}}
 else:
     reply = {'id': 2, 'result': {'ordinaryUsageAllowed': True, 'rateLimits': {'primary': {'usedPercent': 15, 'windowDurationMins': 300, 'resetsAt': 1793382116}}}}
+    reply['result']['options'] = {'session': os.environ['FIXTURE_REPLY_SECRET']}
 print(json.dumps(reply), flush=True)
 sys.stdin.read()
 for _ in range(4096):
@@ -65,14 +69,17 @@ sys.stdout.flush()
 """)
     fake.chmod(0o755)
     for reply in ("result", "error"):
-        document = run_helper(dict(os.environ, BATON_CODEX_BIN=str(fake), FIXTURE_CODEX_REPLY=reply),
+        document = run_helper(dict(os.environ, BATON_CODEX_BIN=str(fake), FIXTURE_CODEX_REPLY=reply,
+                                   FIXTURE_REPLY_SECRET=secrets.token_hex(24)),
                               Path(temporary) / "codex.pid")
         assert document["state"] == ("read" if reply == "result" else "unreadable"), document
         if reply == "result":
             assert document["windows"][0]["usedPercent"] == 15, document
-            assert json.loads(document["rawResponse"])["id"] == 2, document
+            saved = json.loads(document["rawResponse"])
+            assert saved["id"] == 2 and "options" not in saved["result"], document
         else:
             assert "-32603" in document["reason"] and "codex login" in document["reason"], document
+            assert json.loads(document["rawResponse"]) == {"id": 2, "error": {"code": -32603}}, document
         print(f"codex-shutdown-{reply}: ok", flush=True)
 
     # The reader's observedAt orders this read against the account's other reads. With

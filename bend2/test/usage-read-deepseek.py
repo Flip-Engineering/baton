@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 helper = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / ".scratch/bend2/usage-read").resolve()
 SOURCE = "GET https://api.deepseek.com/user/balance"
-KEY = "fixture-deepseek-key"
+KEY = secrets.token_hex(24)
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -31,7 +32,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         Fixture.requests.append({"method": self.command, "path": self.path,
-                                 "authorization": self.headers.get("Authorization")})
+                                 "authorized": self.headers.get("Authorization") == "Bearer " + KEY})
         status, body = Fixture.answer
         data = body.encode()
         self.send_response(status)
@@ -48,7 +49,8 @@ def read(environment, reference):
     # The helper's exit is the completion signal.
     completed = subprocess.run([str(helper), "deepseek", reference], env=environment,
                                capture_output=True, text=True)
-    assert completed.returncode == 0, (completed.returncode, completed.stderr)
+    assert completed.returncode == 0, completed.returncode
+    assert KEY not in completed.stdout + completed.stderr
     return json.loads(completed.stdout)
 
 
@@ -81,7 +83,7 @@ def main():
                 {"currency": "USD", "total_balance": "9.75", "granted_balance": "0.00", "topped_up_balance": "9.75"}]}))
             document = read(environment, reference)
             assert Fixture.requests == [{"method": "GET", "path": "/user/balance",
-                                         "authorization": "Bearer " + KEY}], Fixture.requests
+                                         "authorized": True}], Fixture.requests
             assert record.read_text().splitlines() == ["https://api.deepseek.com/user/balance"], record.read_text()
             assert (document["provider"], document["source"], document["state"]) == ("deepseek", SOURCE, "read"), document
             assert isinstance(document["observedAt"], int) and document["observedAt"] > 0, document
@@ -106,18 +108,18 @@ def main():
             assert document["rawResponse"] == Fixture.answer[1], document
             print("deepseek-reader-unavailable: ok", flush=True)
 
-            Fixture.answer = (200, "not json")
+            Fixture.answer = (200, "not json " + KEY)
             document = read(environment, reference)
             assert document["state"] == "unreadable", document
             assert "not JSON" in document["reason"], document
-            assert document["rawResponse"] == Fixture.answer[1], document
+            assert document["rawResponse"] == "", document
             print("deepseek-reader-malformed: ok", flush=True)
 
             Fixture.answer = (401, json.dumps({"error": {"message": "Authentication Fails", "echo": KEY}}))
             document = read(environment, reference)
             assert document["state"] == "unreadable", document
             assert "deepseek answered HTTP 401" in document["reason"], document
-            assert document["rawResponse"] == Fixture.answer[1].replace(KEY, "[redacted]"), document
+            assert json.loads(document["rawResponse"]) == {"error": {}}, document
             print("deepseek-reader-http-error: ok", flush=True)
 
             # Every request in the cases above set only options the shim reads with

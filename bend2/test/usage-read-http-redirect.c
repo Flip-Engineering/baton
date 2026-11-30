@@ -24,6 +24,7 @@
 #define _GNU_SOURCE
 #include <curl/curl.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,16 @@
 #undef curl_easy_setopt
 
 typedef CURLcode (*setopt_function)(CURL *, CURLoption, ...);
+
+int rename(const char *from, const char *to) {
+  int (*library)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
+  const char *failed = getenv("BATON2_TEST_FAIL_RENAME");
+  if (failed && !strcmp(failed, to)) {
+    errno = EIO;
+    return -1;
+  }
+  return library(from, to);
+}
 
 static setopt_function library_setopt(void) {
   static setopt_function library;

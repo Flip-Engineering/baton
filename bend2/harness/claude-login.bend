@@ -1,6 +1,7 @@
 import Base
 import ../src/coordinator/commands.bend as C
 import ../src/git/text.bend as Tx
+import ../src/host/credential-file.bend as CF
 import ../src/host/files.bend as F
 import ../src/host/http.bend as Http
 import ../src/host/sqlite.bend as DB
@@ -12,25 +13,11 @@ def reauthenticate(+path: String) -> String:
 def unavailable(+path: String, +reason: String) -> IO(Result<&1,&1,U32 & String,String>):
   IO.pure(Result<&1,&1,U32 & String,String>,Fail{(1,reason ++ "; renew the Claude Code login" ++ reauthenticate(path))})
 
-# Claude Code uses proper-lockfile directory locks. The second refresh lock
-# also coordinates with versions that use the legacy config-directory lock.
-def unlocked(+path: String, +lock: String, result: Result<&1,&1,U32 & String,String>, released: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
-  match released:
-    case Done{unit}: IO.pure(Result<&1,&1,U32 & String,String>,result)
-    case Fail{(code,detail)}: unavailable(path,"could not release Claude Code's lock " ++ lock ++ " (" ++ detail ++ ")")
+type Lease is Data:
+  Held{directory: String, oauth: U32, legacy: U32, storage: U32}
 
-def lock_acquired(+path: String, +lock: String, work: Unit -> IO(Result<&1,&1,U32 & String,String>), acquired: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
-  match acquired:
-    case Fail{(code,detail)}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,"could not take Claude Code's lock " ++ lock ++ " (" ++ detail ++ "); retry the usage read when the account's login operation finishes")})
-    case Done{unit}: do IO<Result<&1,&1,U32 & String,String>>:
-      result : Result<&1,&1,U32 & String,String> <- work(Unit{})
-      released : Result<&1,&1,U32 & String,Unit> <- F.Files.rmdir(lock)
-      unlocked(path,lock,result,released)
-
-def locked(+path: String, +lock: String, work: Unit -> IO(Result<&1,&1,U32 & String,String>)) -> IO(Result<&1,&1,U32 & String,String>):
-  do IO<Result<&1,&1,U32 & String,String>>:
-    acquired : Result<&1,&1,U32 & String,Unit> <- F.Files.mkdir_mode(lock,448)
-    lock_acquired(path,lock,work,acquired)
+def uncertain(+path: String, +reason: String) -> IO(Result<&1,&1,U32 & String,String>):
+  unavailable(path,reason ++ " and the token service may have already rotated the login at " ++ path)
 
 def login_sql(+text: String) -> String:
   "WITH raw(t) AS (VALUES(" ++ C.q(text) ++ ")), login(j) AS (SELECT CASE WHEN json_valid(t) THEN json_extract(t,'$.claudeAiOauth') END FROM raw) SELECT CASE WHEN json_type(j,'$.accessToken')='text' AND json_type(j,'$.expiresAt') IN ('integer','real') AND json_extract(j,'$.expiresAt')>CAST(round((julianday('now')-2440587.5)*86400000) AS INTEGER) THEN json_extract(j,'$.accessToken') ELSE '' END FROM login;"
@@ -43,40 +30,56 @@ def refreshed_sql(+before: String, +response: String) -> String:
 
 def written(+path: String, +updated: String, result: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
   match result:
-    case Fail{(code,detail)}: unavailable(path,"could not replace " ++ path ++ " (" ++ detail ++ ")")
+    case Fail{(code,detail)}: uncertain(path,"Baton could not save the renewed credentials (" ++ U32.show(code) ++ ")")
     case Done{unit}: DB.Sql.query(":memory:",login_sql(updated))
 
-def publish(+path: String, result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+def save(+path: String, +updated: String, lease: Lease) -> IO(Result<&1,&1,U32 & String,String>):
+  match lease:
+    case Held{+directory,oauth,legacy,storage}: do IO<Result<&1,&1,U32 & String,String>>:
+      saved : Result<&1,&1,U32 & String,Unit> <- CF.CredentialFile.publish(path,directory,updated ++ "\n",oauth,legacy,storage)
+      written(path,updated,saved)
+
+def publish(+path: String, lease: Lease, result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match result:
-    case Fail{error}: unavailable(path,"Claude returned an invalid token response")
+    case Fail{error}: uncertain(path,"Claude returned an invalid token response")
     case Done{+value}:
       +updated = Tx.trim_nl(value)
-      Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(updated),unavailable(path,"Claude returned an invalid token response"),
-        do IO<Result<&1,&1,U32 & String,String>>:
-          saved : Result<&1,&1,U32 & String,Unit> <- F.Files.replace_private(path,updated ++ "\n")
-          written(path,updated,saved))
+      Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(updated),uncertain(path,"Claude returned an invalid token response"),save(path,updated,lease))
 
-def refresh_reply(+path: String, +before: String, result: Result<&1,&1,U32 & String,String & String>) -> IO(Result<&1,&1,U32 & String,String>):
+def refresh_reply(+path: String, +before: String, lease: Lease, result: Result<&1,&1,U32 & String,String & String>) -> IO(Result<&1,&1,U32 & String,String>):
   match result:
-    case Fail{(code,detail)}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,"Claude Code login renewal for " ++ path ++ " failed to reach the token service; retry the usage read")})
+    case Fail{(code,detail)}: uncertain(path,"Baton could not finish reading Claude's token response")
     case Done{(+status,+reply)}:
-      Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(status,"200"),
-        do IO<Result<&1,&1,U32 & String,String>>:
+      match status:
+        case "200": do IO<Result<&1,&1,U32 & String,String>>:
           updated : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",refreshed_sql(before,reply))
-          publish(path,updated),
-        unavailable(path,"Claude Code login renewal for " ++ path ++ " answered HTTP " ++ status))
+          publish(path,lease,updated)
+        case "400": unavailable(path,"Claude rejected the login renewal for " ++ path ++ " (HTTP 400)")
+        case "401": unavailable(path,"Claude rejected the login renewal for " ++ path ++ " (HTTP 401)")
+        case +other: uncertain(path,"Claude's token service returned HTTP " ++ other)
+
+def exchange(+path: String, +before: String, +request: String, lease: Lease, prepared: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
+  match prepared:
+    case Fail{(code,detail)}: unavailable(path,"could not prepare the locked credentials file " ++ path ++ " (" ++ U32.show(code) ++ ")")
+    case Done{unit}: do IO<Result<&1,&1,U32 & String,String>>:
+      reply : Result<&1,&1,U32 & String,String & String> <- Http.Http.request_timed("POST","https://platform.claude.com/v1/oauth/token","Content-Type: application/json\nAccept: application/json\n",request,10)
+      refresh_reply(path,before,lease,reply)
 
 # Claude Code treats the credential writer lock as stale at 15 seconds.
-# The token exchange deadline leaves time to publish and release the lock.
-def send_refresh(+path: String, +before: String, result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+# Check the locks before sending the grant and again before publishing the file.
+def prepared_refresh(+path: String, +before: String, +request: String, lease: Lease) -> IO(Result<&1,&1,U32 & String,String>):
+  match lease:
+    case Held{+directory,+oauth,+legacy,+storage}: do IO<Result<&1,&1,U32 & String,String>>:
+      prepared : Result<&1,&1,U32 & String,Unit> <- CF.CredentialFile.prepare(path,directory,oauth,legacy,storage)
+      exchange(path,before,request,Held{directory,oauth,legacy,storage},prepared)
+
+def send_refresh(+path: String, +before: String, lease: Lease, result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match result:
     case Fail{error}: unavailable(path,"could not read renewal fields from " ++ path)
     case Done{+value}:
       +request = Tx.trim_nl(value)
       Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(request),unavailable(path,"no refresh token in " ++ path),
-        do IO<Result<&1,&1,U32 & String,String>>:
-          reply : Result<&1,&1,U32 & String,String & String> <- Http.Http.request_timed("POST","https://platform.claude.com/v1/oauth/token","Content-Type: application/json\nAccept: application/json\n",request,10)
-          refresh_reply(path,before,reply))
+        prepared_refresh(path,before,request,lease))
 
 def current_key(+path: String, +text: String, renew: String -> IO(Result<&1,&1,U32 & String,String>), key: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match key:
@@ -85,29 +88,48 @@ def current_key(+path: String, +text: String, renew: String -> IO(Result<&1,&1,U
 
 def file_read(+path: String, renew: String -> IO(Result<&1,&1,U32 & String,String>), read: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match read:
-    case Fail{(code,detail)}: unavailable(path,"could not read " ++ path ++ " (" ++ U32.show(code) ++ ")")
+    case Fail{(code,detail)}: unavailable(path,"could not open " ++ path ++ " as a regular credentials file (" ++ U32.show(code) ++ "). Select the profile directory that contains the actual credentials file")
     case Done{+text}: do IO<Result<&1,&1,U32 & String,String>>:
       key : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",login_sql(text))
       current_key(path,text,renew,key)
 
 def read_file(+path: String, renew: String -> IO(Result<&1,&1,U32 & String,String>)) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
-    read : Result<&1,&1,U32 & String,String> <- Text.Text.read(path)
+    read : Result<&1,&1,U32 & String,String> <- Text.Text.read_regular(path)
     file_read(path,renew,read)
 
-def request_refresh(+path: String, +before: String) -> IO(Result<&1,&1,U32 & String,String>):
+def request_refresh(+path: String, +before: String, lease: Lease) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     request : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",refresh_sql(before))
-    send_refresh(path,before,request)
+    send_refresh(path,before,lease,request)
 
-def refresh_file(+path: String) -> IO(Result<&1,&1,U32 & String,String>):
-  read_file(path,before => request_refresh(path,before))
+def unlocked(+path: String, result: Result<&1,&1,U32 & String,String>, released: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,String>):
+  match result:
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
+    case Done{+token}:
+      match released:
+        case Fail{(code,detail)}: unavailable(path,"could not release a Claude Code credential lock for " ++ path ++ " (" ++ U32.show(code) ++ ")")
+        case Done{unit}: IO.pure(Result<&1,&1,U32 & String,String>,Done{token})
+
+def renew_locked(+path: String, +directory: String, +oauth: U32, +legacy: U32, +storage: U32) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    result : Result<&1,&1,U32 & String,String> <- read_file(path,before => request_refresh(path,before,Held{directory,oauth,legacy,storage}))
+    released : Result<&1,&1,U32 & String,Unit> <- CF.CredentialFile.release(directory,oauth,legacy,storage)
+    unlocked(path,result,released)
+
+def lock_acquired(+path: String, +directory: String, acquired: Result<&1,&1,U32 & String,U32 & (U32 & U32)>) -> IO(Result<&1,&1,U32 & String,String>):
+  match acquired:
+    case Fail{(code,+detail)}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,"could not take the Claude Code credential locks for " ++ directory ++ " (" ++ detail ++ "); retry when the account's login operation finishes")})
+    case Done{leases}:
+      (oauth,others) = leases
+      (legacy,storage) = others
+      renew_locked(path,directory,oauth,legacy,storage)
 
 def login_directory(+path: String, +directory: String) -> IO(Result<&1,&1,U32 & String,String>):
   read_file(path,before =>
-    locked(path,directory ++ "/.oauth_refresh.lock",u =>
-      locked(path,directory ++ ".lock",v =>
-        locked(path,directory ++ "/.storage-write.lock",w => refresh_file(path)))))
+    do IO<Result<&1,&1,U32 & String,String>>:
+      acquired : Result<&1,&1,U32 & String,U32 & (U32 & U32)> <- CF.CredentialFile.acquire(directory)
+      lock_acquired(path,directory,acquired))
 
 def from_directory(+path: String, +filename: String, actual: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match actual:

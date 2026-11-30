@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ assert json.loads(sys.stdin.readline())["method"] == "initialized"
 assert json.loads(sys.stdin.readline())["method"] == "usage/refresh"
 reply = {"id": 2, "result": {"subscriptionActive": False}}
 if os.environ["FIXTURE_ACTIVE"] == "yes":
-    reply["result"] = {"subscriptionActive": True, "usage": {"tier": "fixture",
+    reply["result"] = {"subscriptionActive": True, "usage": {"tier": os.environ["FIXTURE_REPLY_SECRET"],
         "observedAtMs": 1796000000000,
         "window": {"windowDurationMins": 300, "usedPercent": 100, "resetsAtMs": 1796003600000},
         "weekly": {"usedPercent": 37, "resetsAtMs": 1796518400000}}}
@@ -38,9 +39,12 @@ assert sys.stdin.read() == ""
             fake.chmod(0o700)
 
             def read(active):
+                secret = secrets.token_hex(24)
                 result = subprocess.run([HELPER, "muse", f"muse-home:{profile}", fake],
-                                        env=dict(os.environ, FIXTURE_ACTIVE=active, EXPECTED_PROFILE=str(profile)),
+                                        env=dict(os.environ, FIXTURE_ACTIVE=active, EXPECTED_PROFILE=str(profile),
+                                                 FIXTURE_REPLY_SECRET=secret),
                                         capture_output=True, text=True, check=True)
+                self.assertTrue(secret not in result.stdout + result.stderr)
                 return json.loads(result.stdout)
 
             document = read("yes")
