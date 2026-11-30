@@ -254,10 +254,12 @@ export function startTask(executable, database, argv) {
   let actorAttempted = false;
   let sender = null;
   let result = { status: 'refused', steps };
-  const call = (args, input, recordStep = true) => {
+  const call = (args, input, recordStep = true, allowMissingSession = false) => {
     const run = spawnSync(executable, args, { encoding: 'utf8', input, maxBuffer: Infinity });
     const step = { argv: [executable, ...args], exitCode: run.status, signal: run.signal,
       stdout: run.stdout ?? '', stderr: run.stderr ?? '', error: run.error?.message ?? null };
+    if (allowMissingSession && !run.error && !run.signal && run.status === 1 && !step.stdout.trim()
+      && step.stderr.trimEnd().endsWith('No matching session or message; inspect status and the requested ID.')) return null;
     if (recordStep) steps.push(step);
     if (run.error || run.signal || run.status !== 0) {
       fail('taskOperationFailed', JSON.stringify(step),
@@ -267,10 +269,11 @@ export function startTask(executable, database, argv) {
     catch { fail('taskOperationOutputInvalid', step.stdout, 'Inspect the complete native command output.'); }
   };
   const native = (...args) => call([database, ...args]);
+  const findSession = (id) => call([database, 'session', id], undefined, false, true);
   const selectContext = () => {
     let recordedWorkspace = null;
     if (options?.session && !options.new && !options.project && !options.workspace && explicitDatabase && existsSync(database)) {
-      const recorded = native('status').find((session) => session.id === options.session);
+      const recorded = findSession(options.session);
       if (recorded && !recorded.workspace) {
         fail('taskWorkspaceMissing', `Session ${options.session} has no recorded working directory.`,
           'Record its working directory with receiver SESSION COMMAND LOG CWD, then retry.');
@@ -360,12 +363,11 @@ export function startTask(executable, database, argv) {
     if (!body.length) fail('taskInputEmpty', 'The supplied task is empty.', 'Supply dispatch text with --text, --stdin or --file.');
     const id = result.task;
     const sessionId = result.session;
-    const sessions = existsSync(database) ? native('project-sessions', projectPath).sessions : [];
+    const sessions = existsSync(database) ? call([database, 'project-sessions', projectPath], undefined, false).sessions : [];
     let selected = sessions.find((session) => session.id === sessionId);
     if (options.session && !selected) {
       // A session in another project is never an unused new identity.
-      const all = existsSync(database) ? native('status') : [];
-      if (all.some((session) => session.id === sessionId)) {
+      if (existsSync(database) && findSession(sessionId)) {
         fail('taskProjectSessionConflict', `Session ${sessionId} belongs to another project.`,
           'Select a session from project-sessions PATH or create a fresh session.');
       }

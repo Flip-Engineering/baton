@@ -524,6 +524,12 @@ class TaskStart(unittest.TestCase):
                     self.failed_turn(session, stream, 'Complete ' + label + ' literal ' + body + ' fixture result.')
 
     def test_explicit_database_dispatch_preserves_executable_at_non_git_project_pointer(self):
+        self.dispatch_from_collision(explicit_project=True)
+
+    def test_database_dispatch_uses_the_named_workspace_from_a_non_git_directory(self):
+        self.dispatch_from_collision(explicit_project=False)
+
+    def dispatch_from_collision(self, *, explicit_project):
         collision = self.directory / 'baton2'
         shutil.copy2(self.binary, collision)
         digest = hashlib.sha256(collision.read_bytes()).hexdigest()
@@ -532,16 +538,22 @@ class TaskStart(unittest.TestCase):
                        'GIT_CEILING_DIRECTORIES': str(self.directory.parent)}
         session = 'explicit-database-child'
         self.call('join', session, 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
+        unrelated = 'unrelated-seat-with-private-status'
+        self.call('join', unrelated, 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
         self.route(session)
         before = self.call('session', session)
         body = '\ufeffComplete database dispatch λ🙂\nPreserve every input line.\n' * 2000
-        result = self.task_call('--project', self.directory, '--to', session, '--stdin', '--command', self.fixture,
+        project_args = ('--project', self.directory) if explicit_project else ()
+        result = self.task_call(*project_args, '--to', session, '--stdin', '--command', self.fixture,
                                 stdin=body.encode(), database=True, project=self.directory,
                                 environment=environment)
         self.assertEqual(result['status'], 'admitted')
         self.assertEqual(result['database'], str(self.db.resolve()))
-        self.assertEqual(result['projectKey'], str(self.directory.resolve()))
-        self.assertEqual(result['projectResolution']['rule'], 'path-prefix')
+        project, key, rule = (self.directory, self.directory, 'path-prefix') if explicit_project else (
+            self.repo, self.repo / '.git', 'common-dir')
+        self.assertEqual(result['project'], str(project.resolve()))
+        self.assertEqual(result['projectKey'], str(key.resolve()))
+        self.assertEqual(result['projectResolution']['rule'], rule)
         self.assertEqual(result['actor'], {'id': 'root', 'source': 'agent-launch-context'})
         for field in ('id', 'parent', 'workspace', 'harness', 'model', 'effort'):
             self.assertEqual(result['currentSession'][field], before[field])
@@ -572,6 +584,25 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(refused['input']['body'], body)
         self.assertEqual(hashlib.sha256(collision.read_bytes()).hexdigest(), digest)
         self.assertEqual(collision.stat().st_mode, mode)
+        self.assertNotIn(unrelated, json.dumps(result))
+
+    def test_recruitment_uses_the_recorded_parent_receiver_log_directory(self):
+        parent_log = self.directory / 'parent-logs' / 'root.jsonl'
+        parent_log.parent.mkdir()
+        for label, expected in (('plain', self.db.parent), ('receiver', parent_log.parent)):
+            with self.subTest(parent=label):
+                parent = 'root'
+                if label == 'receiver':
+                    parent = 'registered-parent'
+                    self.call('join', parent, 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
+                    receiver = self.call('receiver', parent, self.fixture, parent_log)
+                    self.assertEqual(receiver['endpoint'][-1], str(parent_log))
+                session = 'log-child-' + label
+                checkout = self.directory / session
+                self.call('recruit', session, parent, 'codex', 'gpt-6-astra', 'low',
+                          self.repo, session, checkout, 'HEAD')
+                recorded = self.call('session', session)
+                self.assertEqual(recorded['endpointArgv'][-1], str(expected / (session + '.native.jsonl')))
 
     def test_explicit_database_dispatch_preserves_readable_project_pointer_conflict(self):
         pointer = self.repo / '.git/baton2/database'
