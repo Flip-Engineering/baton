@@ -74,6 +74,22 @@ def succeed(+db: String, +successor: String, +predecessor: String) -> IO(Unit):
     woken : Result<&1,&1,U32 & String,Unit> <- Wake.drive_id(db,Tx.trim_nl(first))
     print_result(result)
 
+def seat_usage_rows(+db: String, sessions: List<String>) -> IO(List<String>):
+  match sessions:
+    case Nil{}: IO.pure(List<String>,Nil{})
+    case +session <> rest: do IO<List<String>>:
+      +provider : String <- UsageWindows.seat_provider_io(db,session)
+      +account : String <- Accounts.handoff_label_io(db,session)
+      row : String <- IO.try(String,DB.Sql.read(db,UsageWindows.seat_usage_sql(session,provider,account)))
+      rows : List<String> <- seat_usage_rows(db,rest)
+      IO.pure(List<String>,Con{Tx.trim_nl(row),rows})
+
+def seats(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    +sessions : String <- IO.try(String,DB.Sql.read(db,"SELECT s.id FROM sessions s WHERE " ++ C.assigned_role("s.id") ++ "<>'operator' ORDER BY s.id;"))
+    rows : List<String> <- seat_usage_rows(db,Tx.split_lines(sessions))
+    IO.print("[" ++ Tx.join(",",rows) ++ "]")
+
 def read_command(+db: String, +command: C.Command) -> IO(Unit):
   do IO<Unit>:
     result : String <- IO.try(String,Store.read(db,command))
@@ -174,6 +190,7 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
     case C.Players{}: do IO<Unit>:
       +rows : String <- PlayerRows.players(db)
       AgentInput.command_output(db,C.Players{},rows ++ "\n")
+    case C.Seats{}: seats(db)
     case C.LegacySubordinates{}: read_command(db,C.LegacySubordinates{})
     case C.PlayerRead{id}: read_command(db,C.PlayerRead{id})
     case C.SectionRead{ensemble,id}: read_command(db,C.SectionRead{ensemble,id})

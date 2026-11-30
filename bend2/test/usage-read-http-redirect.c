@@ -1,5 +1,5 @@
 /* Preloaded into the usage-read helper by usage-read-deepseek.py. When the helper
-   sets a request URL that starts with BATON2_TEST_HTTP_FROM, the URL is rewritten
+   sets a request URL that starts with BATON2_TEST_HTTP_FROM or _FROM_ALT, it is rewritten
    to start with BATON2_TEST_HTTP_TO and the original URL is appended to
    BATON2_TEST_HTTP_RECORD. Every other option, the request headers and the
    transfer go to libcurl unchanged.
@@ -15,7 +15,7 @@
        type of br_http_write
      CURLOPT_WRITEDATA                                void *
      CURLOPT_FOLLOWLOCATION, CURLOPT_NOSIGNAL,
-       CURLOPT_POSTFIELDSIZE                          long
+       CURLOPT_TIMEOUT, CURLOPT_POSTFIELDSIZE         long
    Each value is forwarded to libcurl with the same type. Any other option is not
    read: the call records it as unsupported and returns CURLE_UNKNOWN_OPTION, so
    a transport that sets a new option fails the test. With
@@ -24,6 +24,7 @@
 #define _GNU_SOURCE
 #include <curl/curl.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,16 @@
 #undef curl_easy_setopt
 
 typedef CURLcode (*setopt_function)(CURL *, CURLoption, ...);
+
+int rename(const char *from, const char *to) {
+  int (*library)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
+  const char *failed = getenv("BATON2_TEST_FAIL_RENAME");
+  if (failed && !strcmp(failed, to)) {
+    errno = EIO;
+    return -1;
+  }
+  return library(from, to);
+}
 
 static setopt_function library_setopt(void) {
   static setopt_function library;
@@ -52,8 +63,11 @@ static void record_option(CURLoption option, const char *type, const char *value
 static CURLcode redirected_url(CURL *handle, char *url) {
   const char *from = getenv("BATON2_TEST_HTTP_FROM");
   const char *to = getenv("BATON2_TEST_HTTP_TO");
-  if (!url || !from || !to || strncmp(url, from, strlen(from)) != 0)
-    return library_setopt()(handle, CURLOPT_URL, url);
+  if (!url || !from || !to) return CURLE_URL_MALFORMAT;
+  if (strncmp(url, from, strlen(from)) != 0) {
+    from = getenv("BATON2_TEST_HTTP_FROM_ALT");
+    if (!from || strncmp(url, from, strlen(from)) != 0) return CURLE_URL_MALFORMAT;
+  }
   const char *record = getenv("BATON2_TEST_HTTP_RECORD");
   if (record) {
     FILE *file = fopen(record, "a");
@@ -112,6 +126,7 @@ CURLcode curl_easy_setopt(CURL *handle, CURLoption option, ...) {
     }
     case CURLOPT_FOLLOWLOCATION:
     case CURLOPT_NOSIGNAL:
+    case CURLOPT_TIMEOUT:
     case CURLOPT_POSTFIELDSIZE: {
       long value = va_arg(arguments, long);
       char text[32];

@@ -11,7 +11,8 @@ def forms() -> List<&2,Form>:
    ReferenceForm{"claude-oauth","claude-oauth:","claude-oauth:PATH",True{}},
    ReferenceForm{"file","file:","file:PATH",False{}},
    ReferenceForm{"keychain","keychain:","keychain:SERVICE/ACCOUNT",False{}},
-   ReferenceForm{"codex-home","codex-home:","codex-home:PATH",True{}}]
+   ReferenceForm{"codex-home","codex-home:","codex-home:PATH",True{}},
+   ReferenceForm{"muse-home","muse-home:","muse-home:PATH",True{}}]
 
 def safe_text(text: String) -> Bool:
   match text:
