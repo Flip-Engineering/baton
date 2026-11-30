@@ -1431,6 +1431,7 @@ class AgentActions(unittest.TestCase):
     def test_replayed_confirmation_cannot_dispatch_a_new_task_past_an_explicit_stop(self):
         self.legacy('recruit', 'replay-worker', 'root', 'omp', 'model', 'low',
                     str(self.repo), 'replay-branch', str(self.directory / 'replay'), 'HEAD')
+        self.legacy('connect', 'replay-worker', '', self.endpoint)
         request = self.requested('replay-worker')
         plain = self.action('root', 'completion-confirmed', '--to', 'replay-worker',
                             '--id', 'plain-decision')
