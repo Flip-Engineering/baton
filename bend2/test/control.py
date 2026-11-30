@@ -1003,6 +1003,7 @@ class Control(unittest.TestCase):
 
     def test_completed_player_moves_to_shared_checkout_and_resumes_after_task_retirement(self):
         self.root()
+        self.assertEqual(self.call('account', 'read', *[''] * 8)['accounts'], [])
         assignment = self.recruit('completed', 'muse')
         workspace = pathlib.Path(assignment['workspace'])
         configuration = self.directory / 'fixture.json'
