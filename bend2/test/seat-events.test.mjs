@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { evaluate, unchanged } from '../scripts/seat-events.mjs';
+import { seatEvents } from '../scripts/seat-events.mjs';
 
 const script = resolve('bend2/scripts/root-notice.mjs');
 
@@ -31,7 +31,7 @@ function seatDatabase(t, name, path) {
 
 // Two seat databases, a fake coordinator whose status answer each test writes,
 // and a commit notice the test sends to every subscription.
-async function fixture(t) {
+async function fixture(t, { readyNotice = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'seat-events-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const databases = ['alpha', 'beta'].map((name) => seatDatabase(t, name, join(dir, name + '.db')));
@@ -39,7 +39,7 @@ async function fixture(t) {
   const server = createServer((socket) => {
     socket.on('error', () => {});
     clients.push(socket);
-    socket.write('{"kind":"ready"}\n');
+    if (readyNotice) socket.write('{"kind":"ready"}\n');
   });
   server.listen(join(dir, 'events.sock'));
   await once(server, 'listening');
@@ -240,29 +240,38 @@ test('a follower with --root reports a native that ended before it found the sea
 });
 
 test('an interval evaluation skips a database that did not change and has no timed event due', { timeout: 30000 }, async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { readyNotice: false });
   const [alpha, beta] = f.databases;
-  const start = Math.floor(Date.now() / 1000);
-  const waitingSince = new Date((start - 1) * 1000).toISOString();
+  const start = Date.UTC(2026, 10, 26);
+  const waitingSince = new Date(start - 1000).toISOString();
   f.status(alpha, [seat('seat-a', { state: 'waiting' })]);
   f.status(beta, [seat('seat-b', { state: 'waiting', operatorWaitingSince: waitingSince })]);
   const calls = (database) => existsSync(database.path + '.status-calls')
     ? readFileSync(database.path + '.status-calls', 'utf8').split('\n').filter(Boolean).length : 0;
-  const entries = new Map([[alpha, {}], [beta, {}]]);
-  const periods = { untaken: 4, unconfirmed: 900, silent: 900 };
-  const interval = (now) => [...entries].flatMap(([database, entry]) =>
-    unchanged(database.path, entry, now) ? [] : evaluate({ database: database.path,
-      coordinator: join(f.dir, 'baton'), session: 'operator', entry, now, periods }));
-  assert.deepEqual(interval(start), []);
-  assert.deepEqual(interval(start + 1), []);
-  assert.deepEqual(interval(start + 2), []);
-  assert.deepEqual([calls(alpha), calls(beta)], [1, 1]);
-  assert.deepEqual(interval(start + 3).map(({ event, seat }) => [event, seat]),
-    [['operator-input-untaken', 'seat-b']]);
-  assert.deepEqual(interval(start + 4), []);
-  assert.deepEqual([calls(alpha), calls(beta)], [1, 2]);
-  f.status(alpha, [seat('seat-a', { state: 'blocked', blockedCause: 'provider-failure' })]);
-  assert.deepEqual(interval(start + 5).map(({ event, seat }) => [event, seat]), [['blocked', 'seat-a']]);
-  assert.deepEqual(interval(start + 6), []);
-  assert.deepEqual([calls(alpha), calls(beta)], [2, 2]);
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: start });
+  const events = [];
+  const following = seatEvents({ databases: [alpha.path, beta.path], coordinator: join(f.dir, 'baton'),
+    session: 'operator', follow: true, untakenSeconds: 4 }, {
+    write(line) { events.push(JSON.parse(line)); },
+  });
+  try {
+    await f.ready(2);
+    t.mock.timers.tick(1000);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(events, []);
+    assert.deepEqual([calls(alpha), calls(beta)], [1, 1]);
+    t.mock.timers.tick(1000);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(events.map(({ event, seat }) => [event, seat]), [['operator-input-untaken', 'seat-b']]);
+    assert.deepEqual([calls(alpha), calls(beta)], [1, 2]);
+    f.status(alpha, [seat('seat-a', { state: 'blocked', blockedCause: 'provider-failure' })]);
+    t.mock.timers.tick(1000);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(events.map(({ event, seat }) => [event, seat]),
+      [['operator-input-untaken', 'seat-b'], ['blocked', 'seat-a']]);
+    assert.deepEqual([calls(alpha), calls(beta)], [2, 2]);
+  } finally {
+    process.emit('SIGTERM');
+    await following;
+  }
 });
