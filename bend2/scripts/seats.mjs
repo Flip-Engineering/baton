@@ -8,8 +8,13 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+
+const runningInBun = Boolean(process.versions.bun);
+const SeatDatabase = runningInBun
+  ? (await import('bun:sqlite')).Database
+  : (await import('node:sqlite')).DatabaseSync;
+const readOnly = runningInBun ? { readonly: true } : { readOnly: true };
 
 export const help = `usage: baton seats [--root SEAT_HOME]... [--database DATABASE]... [--table]
        baton seats retire --database DATABASE
@@ -89,7 +94,7 @@ function terminalWait(directory) {
 function showNativeEnds(database, rows) {
   const working = rows.filter((row) => row.state === 'working');
   if (!working.length) return;
-  const stored = new DatabaseSync(database, { readOnly: true });
+  const stored = new SeatDatabase(database, readOnly);
   try {
     const execution = stored.prepare("SELECT directory FROM executions WHERE session=? AND phase='running'");
     for (const row of working) {
