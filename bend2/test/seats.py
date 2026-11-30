@@ -103,6 +103,31 @@ class Seats(unittest.TestCase):
         self.assertEqual(self.call('seats', '--database', database)[0]['state'], 'ended')
         self.assertEqual(self.call(database, 'session', 'seat')['taskCompletion']['open'], True)
 
+    def test_retained_exit_corrects_a_stale_attempt_in_blocked_and_review_states(self):
+        database = self.seat_project('stale-blocked', 'blocked', 'claude-code', json.dumps(['/bin/true']))
+        self.call(database, 'as', 'blocked', 'read', 'blocked-task')
+        self.call(database, 'as', 'blocked', 'blocked', '--text', 'Waiting for the remote.')
+        self.call(database, 'attach', 'review', 'claude-code', '', json.dumps(['/bin/true']))
+        self.call(database, 'role', 'review', 'principal-conductor')
+        self.call(database, 'message', 'review-task', 'operator', 'review', 'task', 'Review the changes.')
+        self.call(database, 'as', 'review', 'read', 'review-task')
+        request = self.call(database, 'as', 'review', 'completion-request', '--text', 'Review ready.')[0]['id']
+        for seat in ('blocked', 'review'):
+            attempt = self.directory / seat
+            attempt.mkdir()
+            (attempt / 'status').write_text('0\n')
+            with sqlite3.connect(database) as db:
+                db.execute('INSERT INTO executions(session,id,mode,directory,phase,status) VALUES(?,?,?,?,?,?)',
+                           (seat, seat + '-attempt', 'retained', str(attempt), 'exited', 'exit 0'))
+        self.assertEqual([row['state'] for row in self.call('seats', '--database', database)],
+                         ['blocked', 'asks-to-end'])
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE executions SET phase='running',status=''")
+        rows = self.call('seats', '--database', database)
+        self.assertEqual([row['state'] for row in rows], ['ended', 'ended'])
+        self.assertEqual(rows[0]['blockedReport']['body'], 'Waiting for the remote.')
+        self.assertEqual(rows[1]['taskCompletion']['requestId'], request)
+
     def test_retirement_preserves_input_and_drains_the_database_owner(self):
         database = self.seat_project('retiring', 'seat', 'claude-code', json.dumps(['/bin/true']))
         self.call(database, 'as', 'seat', 'read', 'seat-task')

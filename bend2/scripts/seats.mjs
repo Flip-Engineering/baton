@@ -92,12 +92,12 @@ function terminalWait(directory) {
 }
 
 function showNativeEnds(database, rows) {
-  const working = rows.filter((row) => row.state === 'working');
-  if (!working.length) return;
+  const open = rows.filter((row) => row.role !== 'operator' && row.state !== 'ended');
+  if (!open.length) return;
   const stored = new SeatDatabase(database, readOnly);
   try {
     const execution = stored.prepare("SELECT directory FROM executions WHERE session=? AND phase='running'");
-    for (const row of working) {
+    for (const row of open) {
       if (terminalWait(execution.get(row.id)?.directory)) row.state = 'ended';
     }
   } finally { stored.close(); }
