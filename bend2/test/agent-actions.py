@@ -1534,12 +1534,17 @@ class AgentActions(unittest.TestCase):
         sender, kind = ('worker-a', 'report') if recipient == 'root' else ('root', 'guidance')
         body = f'Complete input for {recipient}.\nSecond line λ.\n'
         self.legacy('message', label, sender, recipient, kind, body)
+        foreign = label + '-foreign'
+        self.legacy('message', foreign, recipient, sender,
+                    'guidance' if sender == 'worker-a' else 'report', 'Input for the other recipient.')
         actual = self.invoke(*args, cwd=cwd, environment=environment)
         self.assertEqual(len(actual), 1, actual)
         row = actual[0]
         self.assertEqual((row['id'], row['sender'], row['recipient'], row['kind'], row['body']),
                          (label, sender, recipient, kind, body))
         self.assertTrue(receive_fixture.read_recorded(self.db, label, recipient))
+        self.assertFalse(receive_fixture.read_recorded(self.db, foreign, sender))
+        self.action(sender, 'read', foreign)
 
     def test_inbox_uses_named_session_and_selected_project(self):
         registered = self.legacy('project', self.repo)
