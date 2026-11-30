@@ -25,7 +25,7 @@ HARNESS = r"""
 #include <unistd.h>
 static int fchmod_calls;
 #ifdef DENY_FCHMOD
-static int strip_sgid_fchmod(int fd, mode_t mode) {
+static int __attribute__((unused)) strip_sgid_fchmod(int fd, mode_t mode) {
   fchmod_calls++;
   return (int)syscall(SYS_fchmod, fd, mode & ~S_ISGID);
 }
@@ -131,16 +131,17 @@ class QueueGroupDirectoryMode(unittest.TestCase):
             self.assertIn(f"gid={compile_gid}", output)
             self.assertIn("fchmod_calls=0", output)
 
-    def test_local_group_directory_still_gets_required_mode(self):
+    def test_local_group_directory_works_without_setting_setgid(self):
         with tempfile.TemporaryDirectory(prefix="baton-queue-local-group-") as temp:
             parent = Path(temp) / "local"
             parent.mkdir(mode=0o700)
             child = self.create_child(parent, "key")
             before = child.stat()
             self.assertEqual(before.st_mode & 0o7777, 0o770)
-            output = self.run_probe("normal", child)
-            self.assertIn("mode=2770", output)
+            output = self.run_probe("strip-sgid", child)
+            self.assertIn("mode=0770", output)
             self.assertIn(f"gid={os.getegid()}", output)
+            self.assertIn("fchmod_calls=0", output)
 
 
 if __name__ == "__main__":
