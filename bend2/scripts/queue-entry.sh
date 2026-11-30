@@ -59,7 +59,8 @@ if [ ! -f "$queue_adapter" ] || [ -z "$queue_client" ] || [ ! -x "$queue_client"
   printf '%s\n' \
     "queue-entry: the shared compilation queue is not installed at $queue_state." \
     "Install it once per host:" \
-    "  install -d -m 2775 $queue_state" \
+    "  install -d -m 0770 $queue_state" \
+    "  For Linux runners that share the queue, provision its ACLs as described in .github/systemd/README.md." \
     "  BATON_COMPILE_QUEUE_ROOT=$queue_state sh $root/bend2/scripts/bootstrap-compile-queue.sh $queue_state/compile-queue-runner" \
     "Then rerun this command. An explicit BATON2_NATIVE_QUEUE or BATON2_NATIVE_QUEUE_DRIVER overrides this selection." >&2
   exit 2

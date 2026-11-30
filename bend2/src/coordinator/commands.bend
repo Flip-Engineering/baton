@@ -309,10 +309,13 @@ def task_blocked_sql(+session: String, +column: String) -> String:
 # The current request is the worker's latest request to a coordinator with no
 # assignment after it; a confirmation of it by a coordinator or the operator
 # confirms the assignment.
-def task_confirmed_sql(+session: String) -> String:
+def current_confirmation_sql(+session: String, condition: String) -> String:
   "EXISTS(" ++ coordinator_closure_cte(session) ++ "SELECT 1 FROM messages c JOIN messages r ON r.id=c.body WHERE c.recipient=" ++ session ++ " AND c.sender IN (SELECT id FROM coordinator_authors) AND c.kind='completion-confirmed' AND c.seq>r.seq AND r.sender=" ++ session ++ " AND r.kind='completion-request' AND " ++ task_addressee_in_sql("r")
   ++ " AND NOT EXISTS(SELECT 1 FROM messages later WHERE later.sender=" ++ session ++ " AND later.kind='completion-request' AND later.seq>r.seq AND " ++ task_addressee_in_sql("later") ++ ")"
-  ++ " AND NOT EXISTS(SELECT 1 FROM messages a JOIN sessions assigned_worker ON assigned_worker.id=a.recipient WHERE a.seq>r.seq AND " ++ task_assigned_sql("a","assigned_worker",session) ++ "))"
+  ++ " AND NOT EXISTS(SELECT 1 FROM messages a JOIN sessions assigned_worker ON assigned_worker.id=a.recipient WHERE a.seq>r.seq AND " ++ task_assigned_sql("a","assigned_worker",session) ++ ")" ++ condition ++ ")"
+
+def task_confirmed_sql(session: String) -> String:
+  current_confirmation_sql(session,"")
 
 # A session is over when it has an explicit stop or its current completion
 # request is confirmed by one of its coordinators (the same authority and the
@@ -350,11 +353,10 @@ def blocked_owner_sql(+session: String) -> String:
 def task_ended_sql(+session: String) -> String:
   "(" ++ task_confirmed_sql(session) ++ " AND NOT " ++ stopped_session_sql(session) ++ ")"
 
-# Operator input to an ended assignment stays effective, so a confirmed
-# assignment closes new native admission only while no owed input came from an
-# operator. A newer coordinator assignment makes the assignment not ended.
+# An operator input committed after confirmation can wake the seat again. An
+# earlier input stays in the database when the coordinator ends the assignment.
 def task_closed_sql(+session: String) -> String:
-  "(" ++ task_confirmed_sql(session) ++ " AND NOT " ++ stopped_session_sql(session) ++ " AND NOT EXISTS(SELECT 1 FROM messages operator_input WHERE operator_input.recipient=" ++ session ++ " AND " ++ owed_sql("operator_input") ++ " AND EXISTS(SELECT 1 FROM session_roles operator_role WHERE operator_role.session=operator_input.sender AND operator_role.role='operator')))"
+  "(NOT " ++ stopped_session_sql(session) ++ " AND " ++ current_confirmation_sql(session," AND NOT EXISTS(SELECT 1 FROM messages operator_input WHERE operator_input.recipient=" ++ session ++ " AND operator_input.seq>c.seq AND operator_input.kind<>'completion-confirmed' AND " ++ owed_sql("operator_input") ++ " AND EXISTS(SELECT 1 FROM session_roles operator_role WHERE operator_role.session=operator_input.sender AND operator_role.role='operator'))") ++ ")"
 
 # Wake and ownership projection shared by every session surface. Pending input
 # uses the continuation count: owed (delivered, not yet read) input on an

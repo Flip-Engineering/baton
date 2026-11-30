@@ -313,6 +313,7 @@ static int clear_stop_public_args(int argc,char **argv) {
 
 #ifdef BATON2_NATIVE_RECEIVER_ROUTER
 static int native_receiver_route(int argc, char **argv) {
+  if(argc<2) return -1;
   if(native_help_request(argc,argv) && !clear_stop_public_args(argc,argv)) return -1;
   int native_input=argc>2 && !strcmp(argv[2],"agent-native-input");
   int recovery=(argc>1 && (!strcmp(argv[1],"--recover-observer") ||
@@ -333,7 +334,7 @@ static int native_receiver_route(int argc, char **argv) {
   if(recruitment_args(argc,argv)) focused_verb=1;
   if(codex_inbox_args(argc,argv)) focused_verb=1;
   if(worker_context_args(argc,argv)) focused_verb=1;
-  if(!native_input && !focused_verb && !clear_stop_public_args(argc,argv)) return -1;
+  int delegate=native_input || focused_verb || clear_stop_public_args(argc,argv);
   char *full=application_executable();
   char *directory=full?strdup(full):NULL;
   char *slash=directory?strrchr(directory,'/'):NULL;
@@ -351,6 +352,9 @@ static int native_receiver_route(int argc, char **argv) {
                     : "baton: focused receiver is missing or not executable. Install the complete Baton package.\n",stderr);
     free(focused);free(full);return 78;
   }
+  /* Full commands can start a database owner through this executable. Check
+     its receiver before the owner launcher begins waiting for its socket. */
+  if(!delegate) {free(focused);free(full);return -1;}
   char **next=calloc((size_t)argc+2,sizeof(*next));
   if(!next) {free(focused);free(full);perror("baton receiver arguments");return 1;}
   next[0]=focused;

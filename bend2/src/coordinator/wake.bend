@@ -12,6 +12,7 @@ import ../git/text.bend as Tx
 # by the receive-side driver.
 def admitted_message_id(command: C.Command) -> String:
   match command:
+    case C.Message{id,sender,recipient,"completion-confirmed",body}: ""
     case C.Message{id,sender,recipient,kind,body}: id
     case C.Report{id,sender,body}: id
     case C.Ask{id,player,body}: id

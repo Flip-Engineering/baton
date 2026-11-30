@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { seatEvents } from '../scripts/seat-events.mjs';
 
 const script = resolve('bend2/scripts/root-notice.mjs');
 
@@ -31,7 +32,7 @@ function seatDatabase(t, name, path) {
 
 // Two seat databases, a fake coordinator whose status answer each test writes,
 // and a commit notice the test sends to every subscription.
-async function fixture(t) {
+async function fixture(t, { readyNotice = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'seat-events-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const databases = ['alpha', 'beta'].map((name) => seatDatabase(t, name, join(dir, name + '.db')));
@@ -39,7 +40,7 @@ async function fixture(t) {
   const server = createServer((socket) => {
     socket.on('error', () => {});
     clients.push(socket);
-    socket.write('{"kind":"ready"}\n');
+    if (readyNotice) socket.write('{"kind":"ready"}\n');
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -285,22 +286,39 @@ test('a follower with --root reports a native that ended before it found the sea
     [[realpathSync(delta.path), 'seat-d', 'attempt-d', 'exited', 'exit 0']]);
 });
 
-test('the deadline timer skips quiet databases until a committed change or a due event', { timeout: 20000 }, async (t) => {
-  const f = await fixture(t);
+test('an interval evaluation skips a database that did not change and has no timed event due', { timeout: 30000 }, async (t) => {
+  const f = await fixture(t, { readyNotice: false });
   const [alpha, beta] = f.databases;
+  const start = Date.UTC(2026, 10, 26);
+  const waitingSince = new Date(start - 1000).toISOString();
   f.status(alpha, [seat('seat-a', { state: 'waiting' })]);
-  f.status(beta, [seat('seat-b', { state: 'waiting', operatorWaitingSince: ago(1) })]);
-  const calls = database => (existsSync(database.path + '.status-calls')
-    ? readFileSync(database.path + '.status-calls', 'utf8').trim().split('\n').length : 0);
-  const pause = () => new Promise(resolve => setTimeout(resolve, 75));
-  const run = f.start(['--follow', '--untaken-seconds', '4']);
-  await f.ready(2);
-  while ([alpha, beta].some(database => calls(database) < 2)) await pause();
-  const baseline = calls(alpha);
-  while (!run.output().includes('operator-input-untaken')) await pause();
-  assert.equal(calls(alpha), baseline);
-  // This update changes the WAL without a subscription frame.
-  f.status(alpha, [seat('seat-a', { state: 'blocked', blockedCause: 'provider-failure' })]);
-  while (!run.output().includes('provider-failure')) await pause();
-  assert.equal(calls(alpha), baseline + 1);
+  f.status(beta, [seat('seat-b', { state: 'waiting', operatorWaitingSince: waitingSince })]);
+  const calls = (database) => existsSync(database.path + '.status-calls')
+    ? readFileSync(database.path + '.status-calls', 'utf8').split('\n').filter(Boolean).length : 0;
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: start });
+  const events = [];
+  const following = seatEvents({ databases: [alpha.path, beta.path], coordinator: join(f.dir, 'baton'),
+    session: 'operator', follow: true, untakenSeconds: 4 }, {
+    write(line) { events.push(JSON.parse(line)); },
+  });
+  try {
+    await f.ready(2);
+    t.mock.timers.tick(1000);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(events, []);
+    assert.deepEqual([calls(alpha), calls(beta)], [1, 1]);
+    t.mock.timers.tick(1000);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(events.map(({ event, seat }) => [event, seat]), [['operator-input-untaken', 'seat-b']]);
+    assert.deepEqual([calls(alpha), calls(beta)], [1, 2]);
+    f.status(alpha, [seat('seat-a', { state: 'blocked', blockedCause: 'provider-failure' })]);
+    t.mock.timers.tick(1000);
+    t.mock.timers.tick(1000);
+    assert.deepEqual(events.map(({ event, seat }) => [event, seat]),
+      [['operator-input-untaken', 'seat-b'], ['blocked', 'seat-a']]);
+    assert.deepEqual([calls(alpha), calls(beta)], [2, 2]);
+  } finally {
+    process.emit('SIGTERM');
+    await following;
+  }
 });

@@ -579,7 +579,14 @@ state, blocked cause, newest message to the operator and since when operator
 input waits unread. Status rows carry `state` (ended, asks-to-end, blocked,
 working or waiting), `operatorLatest`, `operatorWaitingSince` and
 `inputWaitingSince` (the oldest unread input of any sender); message rows carry
-`committedAt`. After a seat runs `blocked --text WHAT_IT_NEEDS`, its row has
+`committedAt`. The seat list shows `ended` when the current attempt has a
+retained exit status and its execution row still says `running`. Once the
+execution row records the exit, the seat list shows the assignment state,
+including open blocked reports and completion requests.
+`baton seats retire --database DATABASE` records explicit stops for the
+database's open seats and waits for its owner to exit. The database and
+transcripts remain at their recorded paths.
+After a seat runs `blocked --text WHAT_IT_NEEDS`, its row has
 state `blocked`, `blockedCause` `blocked-report` and the message in
 `blockedReport`, and the end of its turn queues no continuation, until its
 coordinator sends it new input or it sends a completion request. A dispatch to
@@ -612,7 +619,11 @@ copy of what the command stored. With `--root`, each interval
 evaluation (at most 60 seconds apart) reads the seat home again; a seat
 database found then is followed from its first message, and its first
 evaluation reports each `blocked` cause and `native-ended` attempt that the
-database already has.
+database already has. A commit notice from a database evaluates that database.
+An interval evaluation runs `status` only on a database whose file or WAL file
+changed since its last evaluation, or whose untaken, unconfirmed or silent
+event is due; a working seat with no output yet or with a reported silence is
+evaluated at every interval.
 
 Project settings may name the notify command:
 `"notify": {"argv": ["/path/to/notifier"], "untakenSeconds": 900}`, with the

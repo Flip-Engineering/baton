@@ -43,9 +43,8 @@ def observation_kind( +record: String) -> String:
 
 def mode_valid( +record: String) -> Bool:
   +mode = number(at(String.split(record,Char.from_u32(9)),1))
-  Bool.and(U32.is_eq(U32.mod(U32.div(mode,1024),2),1),
-    Bool.and(U32.is_eq(U32.mod(U32.div(mode,16),2),1),
-      U32.is_eq(U32.mod(U32.div(mode,2),2),0)))
+  Bool.and(U32.is_eq(U32.mod(U32.div(mode,8),8),7),
+    U32.is_eq(U32.mod(U32.div(mode,2),2),0))
 
 def check_directory(observed: Result<&1,&1,U32 & String,String>, +leaf: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match observed:

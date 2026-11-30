@@ -4,18 +4,27 @@
 // directory of a seat user). Each checkout's project database is found the way
 // dispatch finds it: the git common directory's baton2/database pointer, else
 // baton2/orchestra.db beside it. Each database is read with the coordinator's
-// own status command, so a row has the shape status gives it, plus database.
+// own status command and the current attempt's retained exit record.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+const runningInBun = Boolean(process.versions.bun);
+const SeatDatabase = runningInBun
+  ? (await import('bun:sqlite')).Database
+  : (await import('node:sqlite')).DatabaseSync;
+const readOnly = runningInBun ? { readonly: true } : { readOnly: true };
+
 export const help = `usage: baton seats [--root SEAT_HOME]... [--database DATABASE]... [--table]
+       baton seats retire --database DATABASE
 Reads every seat database under each SEAT_HOME (its checkouts' project
 databases) and each named DATABASE, and prints their status rows as one JSON
 array, each row with its database. --table prints one short line per seat:
 database, seat, state, blocked cause, newest message to the operator and since
 when operator input waits unread. Operator rows are left out.
+Retirement records a stop for each open seat, drains its owner, and keeps the
+database and transcripts at their current paths.
 `;
 
 function commonDirectory(checkout) {
@@ -105,22 +114,86 @@ export function watchSeatHomes(roots, change) {
   return { refresh, close: () => { for (const watcher of watchers.values()) watcher.close(); } };
 }
 
+function coordinatorRun(coordinator, args) {
+  const env = { ...process.env };
+  for (const name of ['BATON_SESSION', 'BATON_DATABASE', 'BATON_ATTEMPT_DIRECTORY', 'CODEX_THREAD_ID']) delete env[name];
+  return spawnSync(coordinator, args, { encoding: 'utf8', env, maxBuffer: Infinity });
+}
+
+function errorDetail(run) {
+  return (run.stderr || run.stdout || run.error?.message || '').trim();
+}
+
+function terminalWait(directory) {
+  if (!directory) return false;
+  const path = join(directory, 'status');
+  let text;
+  try {
+    const file = lstatSync(path);
+    // Custody writes a decimal signed C int followed by one newline.
+    if (!file.isFile() || file.size > String(0x7fffffff).length + 1) return false;
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!/^\d+\n$/.test(text)) return false;
+  const status = Number(text);
+  return status <= 0x7fffffff && (status & 0x7f) !== 0x7f && status !== 0xffff;
+}
+
+function showNativeEnds(database, rows) {
+  const open = rows.filter((row) => row.role !== 'operator' && row.state !== 'ended');
+  if (!open.length) return;
+  const stored = new SeatDatabase(database, readOnly);
+  try {
+    const execution = stored.prepare("SELECT directory FROM executions WHERE session=? AND phase='running'");
+    for (const row of open) {
+      if (terminalWait(execution.get(row.id)?.directory)) row.state = 'ended';
+    }
+  } finally { stored.close(); }
+}
+
 export function seatRows(coordinator, databases) {
   const rows = [];
   for (const database of databases) {
-    const env = { ...process.env };
-    for (const name of ['BATON_SESSION', 'BATON_DATABASE', 'BATON_ATTEMPT_DIRECTORY']) delete env[name];
-    const run = spawnSync(coordinator, [database, 'status'], { encoding: 'utf8', env, maxBuffer: Infinity });
+    const run = coordinatorRun(coordinator, [database, 'status']);
     let listed = null;
     try { listed = run.status === 0 ? JSON.parse(run.stdout) : null; } catch { listed = null; }
     if (!Array.isArray(listed)) {
       rows.push({ database, error: { exitCode: run.status, signal: run.signal,
-        detail: (run.stderr || run.stdout || run.error?.message || '').trim() } });
+        detail: errorDetail(run) } });
       continue;
     }
+    showNativeEnds(database, listed);
     for (const row of listed) if (row.role !== 'operator') rows.push({ database, ...row });
   }
   return rows;
+}
+
+function retireDatabase(coordinator, database) {
+  function run(...args) {
+    const result = coordinatorRun(coordinator, args);
+    if (result.status !== 0) throw new Error(errorDetail(result));
+    return JSON.parse(result.stdout);
+  }
+  const seats = run(database, 'status').filter((row) => row.role !== 'operator');
+  for (const seat of seats) {
+    if (seat.stop?.status === 'custody-missing') {
+      throw new Error(`Could not verify that ${seat.id} stopped. ${seat.stop.controlError}`);
+    }
+    if (!seat.taskCompletion?.ended && !seat.stop) {
+      const [outcome] = run(database, 'as', 'operator', 'stop', '--session', seat.id,
+        '--reason', 'Operator retired the seat database.');
+      if (outcome.status !== 'completed') throw new Error(`Could not stop ${seat.id}. ${outcome.cause || outcome.stderr}`);
+      const stop = JSON.parse(outcome.stdout);
+      if (stop.status === 'custody-missing') throw new Error(`Could not verify that ${seat.id} stopped. ${stop.controlError}`);
+    }
+  }
+  let owner = run('--instance-shutdown', database);
+  if (owner.state !== 'absent') owner = run('--instance-wait', database);
+  if (owner.state !== 'absent') throw new Error(`A successor owns ${database}. ${JSON.stringify(owner)}`);
+  return { database, state: 'retired' };
 }
 
 function cell(value) {
@@ -139,7 +212,8 @@ function parse(argv) {
   const options = { roots: [], databases: [], table: false, coordinator: null };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
-    if (flag === '--table') options.table = true;
+    if (flag === 'retire' && i === 2) options.retire = true;
+    else if (flag === '--table') options.table = true;
     else if (flag === '--help') options.help = true;
     else if (['--root', '--database', '--coordinator'].includes(flag)) {
       const value = argv[++i];
@@ -148,6 +222,9 @@ function parse(argv) {
       else if (flag === '--database') options.databases.push(value);
       else options.coordinator = value;
     } else throw new Error('Unknown option: ' + flag + '\n' + help);
+  }
+  if (options.retire && !options.help && (options.roots.length || options.table || options.databases.length !== 1)) {
+    throw new Error('Retirement requires one --database DATABASE.');
   }
   if (!options.help && !options.roots.length && !options.databases.length) {
     throw new Error('Name at least one --root SEAT_HOME or --database DATABASE.\n' + help);
@@ -160,6 +237,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
   try {
     const options = parse(process.argv.slice(2));
     if (options.help) process.stdout.write(help);
+    else if (options.retire) {
+      const database = realpathSync(options.databases[0]);
+      process.stdout.write(JSON.stringify(retireDatabase(options.coordinator, database)) + '\n');
+    }
     else {
       const rows = seatRows(options.coordinator, seatDatabases(options.roots, options.databases));
       process.stdout.write(options.table ? seatTable(rows) : JSON.stringify(rows) + '\n');

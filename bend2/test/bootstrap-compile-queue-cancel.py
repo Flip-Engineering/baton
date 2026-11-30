@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check bootstrap cancellation keeps the shared lock until its child exits."""
 import fcntl
+import grp
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,16 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def queue_group():
+    try:
+        shared = grp.getgrnam('baton-compile').gr_gid
+    except KeyError:
+        return os.getegid()
+    if shared in os.getgroups():
+        return shared
+    return os.getegid()
 
 
 def starttime(pid):
@@ -47,7 +59,11 @@ class BootstrapCancellation(unittest.TestCase):
         for directory in (scripts, entry.parent, state, fake_compiler.parent,
                           fake_toolchain / 'bend2'):
             directory.mkdir(parents=True, exist_ok=True)
-        state.chmod(0o2770)
+        group = queue_group()
+        state.chmod(0o770)
+        subprocess.run(['setfacl', '-m', f'g:{group}:--x', evidence], check=True)
+        subprocess.run(['setfacl', '-m', f'g:{group}:rwx,d:g:{group}:rwx', state], check=True)
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o770)
         entry.write_text('fixture compiler input\n')
         for name in ('bootstrap-compile-queue.sh', 'bend-lineage-guard.sh'):
             shutil.copyfile(ROOT / 'bend2/scripts' / name, scripts / name)
@@ -127,6 +143,11 @@ raise SystemExit(143)
             lock = state / 'heavy.lock'
             self.assertEqual(lock_path, str(lock))
             self.assertEqual(lock_identity, f'{lock.stat().st_dev}:{lock.stat().st_ino}')
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o660)
+            lock_acl = subprocess.check_output(['getfacl', '-pcen', lock], text=True)
+            effective = f'group:{group}:rwx #effective:rw-'
+            self.assertIn(effective, [' '.join(line.split()) for line in lock_acl.splitlines()])
+            self.assertEqual(stat.S_IMODE(record_root.stat().st_mode), 0o770)
             self.assertEqual(starttime(int(child_pid)), child_starttime)
             self.assert_lock_busy(lock, evidence)
 

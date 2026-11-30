@@ -192,11 +192,11 @@ class PackageLicenses(unittest.TestCase):
         actual_run = subprocess.run
 
         def run(argv, **kwargs):
-            if argv[-1] == 'register-receiver':
+            if argv[2:3] == ['attach']:
                 probe = pathlib.Path(kwargs['cwd'])
                 self.assertEqual(probe.parent, output)
                 self.assertEqual(argv, [str(probe / 'baton'), str(probe / 'unused.sqlite'),
-                                        'register-receiver'])
+                                        'attach', 'operator', 'operator', '', ''])
                 return subprocess.CompletedProcess(
                     argv, 78, stdout='', stderr='baton: focused receiver is missing or not '
                     'executable. Install the complete Baton package.\n')

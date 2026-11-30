@@ -61,9 +61,10 @@ if muse and resume:
 if omp:
     print(json.dumps({'type':'ready','protocolVersion':1,'supported':[1,2],
                       'maxFrameBytes':1048576,'maxReassembled':67108864}),flush=True)
-    filter_frame=sys.stdin.readline()
-    if not filter_frame.strip(): sys.exit(0)
-    json.loads(filter_frame)
+    interrupt_frame=sys.stdin.readline()
+    if not interrupt_frame.strip(): sys.exit(0)
+    assert json.loads(interrupt_frame)['type']=='set_interrupt_mode',interrupt_frame
+    assert json.loads(sys.stdin.readline())['type']=='set_event_filter'
     state=json.loads(sys.stdin.readline())
     prompt=json.loads(sys.stdin.readline())['message']
     storage=pathlib.Path(args[args.index('--session-dir')+1])
@@ -342,8 +343,9 @@ class Control(unittest.TestCase):
         connection.sendall((json.dumps(value) + '\n').encode())
         return json.loads(stream.readline())
 
-    def finish(self, stream, body='Fixture native task completed.', fail=False):
-        self.assertEqual(self.action(stream, finish=body, fail=fail), {'terminal_written': True})
+    def finish(self, stream, body='Fixture native task completed.', fail=False, *, complete_task=True):
+        self.assertEqual(self.action(stream, finish=body, fail=fail, complete_task=complete_task),
+                         {'terminal_written': True})
         self.assertEqual(stream.readline(), b'')
 
     def finish_project_resume(self, child, session, evidence, evidence_path):
@@ -396,6 +398,13 @@ class Control(unittest.TestCase):
                              (ident,))[0]['n']
         return self.rows('SELECT count(*) AS n FROM message_reads WHERE message=? AND recipient=?',
                          (ident, recipient))[0]['n']
+
+    def assert_unread(self, ident, recipient):
+        self.assertEqual(self.rows('SELECT receipt FROM messages WHERE id=?', (ident,)), [{'receipt': None}])
+        self.assertEqual(self.read_count(ident, recipient), 0)
+
+    def initialize_empty_accounts(self):
+        self.assertEqual(self.call('account', 'read', *[''] * 8)['accounts'], [])
 
     def eventually(self, observation):
         while True:
@@ -550,6 +559,9 @@ class Control(unittest.TestCase):
                 self.assertEqual(readiness['selected_owner'][field], readiness['owner_after_readiness'][field])
 
     def test_start_detaches_native_subscription_and_operator_report(self):
+        self.call('attach', 'operator', 'operator', '', '')
+        self.call('role', 'operator', 'operator')
+        self.initialize_empty_accounts()
         for harness in ('codex', 'omp'):
             with self.subTest(harness=harness):
                 name = 'principal-' + harness
@@ -557,6 +569,7 @@ class Control(unittest.TestCase):
                 launched = self.dispatch('start', name, harness, self.fixture, name, 'low',
                                          self.repo, log, name + '-task', self.task)
                 stream, native = self.accept(name)
+                self.eventually(lambda: self.call('session', name)['native'] == native['native'])
                 self.assertEqual(os.getpgid(launched['deliveryPid']), launched['deliveryPid'])
                 self.assertEqual(native['cwd'], str(self.repo.resolve()))
                 self.assertIn(self.task.read_text(), native['prompt'])
@@ -582,19 +595,20 @@ class Control(unittest.TestCase):
                 self.exited(name)
                 turns = self.eventually(lambda: self.call('turns', name))
                 self.assertEqual(len(turns), 1)
+                inbox = self.call('inbox', 'operator')
+                self.assertEqual(next(row for row in inbox if row['id'] == turns[0]['id'])['body'], report)
                 saved = self.call('delivery', turns[0]['id'])
                 self.assertEqual((saved['sender'], saved['recipient'], saved['kind'], saved['body']),
                                  (name, 'operator', 'report', report))
                 self.assertEqual(turns[0]['reportBody'], report)
                 self.assertIsNone(saved['receipt'])
-                inbox = self.call('inbox', 'operator')
-                self.assertEqual(next(row for row in inbox if row['id'] == saved['id'])['body'], report)
                 self.call('as', 'operator', 'read', saved['id'])
                 self.assertGreater(self.read_count(saved['id'], 'operator'), 0)
                 self.assertGreater(self.read_count(name + '-task', name), 0)
 
     def test_start_upgrades_compatible_parentless_assignment_and_resumes_saved_native(self):
         self.call('attach', 'principal', 'codex', 'saved-native', '')
+        self.initialize_empty_accounts()
         launched = self.dispatch('start', 'principal', 'codex', self.fixture, 'principal', 'low',
                                  self.repo, self.directory / 'principal.jsonl', 'start-task', self.task)
         stream, native = self.accept('principal')
@@ -783,6 +797,7 @@ class Control(unittest.TestCase):
 
     def test_project_resume_continues_read_task_after_native_failure(self):
         self.root()
+        self.initialize_empty_accounts()
         self.call('project', self.repo)
         for harness in ('omp', 'muse', 'codex', 'claude-code'):
             with self.subTest(harness=harness):
@@ -792,6 +807,7 @@ class Control(unittest.TestCase):
                 task_id = session + '-task'
                 self.dispatch('dispatch-file', task_id, 'root', session, 'task', self.task)
                 stream, first = self.accept(session)
+                self.eventually(lambda: self.call('session', session)['native'] == first['native'])
                 self.assertEqual(self.action(stream, read_prompt=True), {'read': True})
                 unfinished = pathlib.Path(assignment['workspace']) / 'unfinished.txt'
                 unfinished.write_text('Source retained before a provider error.\n')
@@ -1002,6 +1018,7 @@ class Control(unittest.TestCase):
 
     def test_completed_player_moves_to_shared_checkout_and_resumes_after_task_retirement(self):
         self.root()
+        self.initialize_empty_accounts()
         assignment = self.recruit('completed', 'muse')
         workspace = pathlib.Path(assignment['workspace'])
         configuration = self.directory / 'fixture.json'
@@ -1016,6 +1033,7 @@ class Control(unittest.TestCase):
         self.dispatch('dispatch-file', 'completed-task', 'root', 'completed', 'task', self.task)
         stream, first = self.accept('completed')
         self.assertEqual(first['cwd'], str(workspace))
+        self.eventually(lambda: self.call('session', 'completed')['native'] == first['native'])
         self.finish(stream, 'Completed contribution is ready to integrate.')
         self.exited('completed')
         shutdown_fixture_owner(self)
@@ -1086,10 +1104,12 @@ class Control(unittest.TestCase):
 
     def test_detached_file_dispatch_uses_recorded_route_and_live_omp_guidance(self):
         self.root()
+        self.initialize_empty_accounts()
         assignment = self.recruit('leaf')
         log = self.receiver('leaf')
         self.dispatch('dispatch-file', 'leaf-task', 'root', 'leaf', 'task', self.task)
         stream, native = self.accept('leaf')
+        self.eventually(lambda: self.call('session', 'leaf')['native'] == native['native'])
         self.assertEqual(native['cwd'], assignment['workspace'])
         self.assertEqual(native['args'][native['args'].index('--thinking') + 1], 'low')
         self.assertEqual(self.action(stream, read_prompt=True), {'read': True})
@@ -1098,7 +1118,7 @@ class Control(unittest.TestCase):
         self.dispatch('dispatch-file', 'leaf-guidance', 'root', 'leaf', 'guidance', guidance)
         accepted = self.action(stream, read_steer=True)['steer']
         self.assertIn(guidance.read_text(), accepted['message'])
-        self.assertIsNone(self.call('delivery', 'leaf-guidance')['receipt'])
+        self.assert_unread('leaf-guidance', 'leaf')
         self.assertEqual(
             self.action(stream, read_message='leaf-guidance'),
             {'read': 'leaf-guidance'},
@@ -1116,6 +1136,7 @@ class Control(unittest.TestCase):
 
     def test_independent_players_overlap_and_large_output_uses_regular_dispatch_streams(self):
         self.root()
+        self.initialize_empty_accounts()
         streams = []
         for name, harness in (('omp-leaf', 'omp'), ('codex-leaf', 'codex')):
             self.recruit(name, harness)
@@ -1505,15 +1526,15 @@ else:
                                 (session + '-pending-second', 'Finish the second pending task 🙂.')]
                     for message, body in messages:
                         self.call('message', message, 'root', session, 'task', body)
-                        self.assertIsNone(self.call('delivery', message)['receipt'])
-                    self.finish(stream, 'The initial direct turn ended.')
+                        self.assert_unread(message, session)
+                    self.finish(stream, 'The initial direct turn ended.', complete_task=False)
                     continued, resumed = self.accept(session)
                     self.assertEqual(resumed['native'], native)
                     self.assertEqual(resumed['cwd'], assignment['workspace'])
                     for message, body in messages:
                         self.assertIn('[id: ' + message + ']', resumed['prompt'])
                         self.assertIn(body, resumed['prompt'])
-                        self.assertIsNone(self.call('delivery', message)['receipt'])
+                        self.assert_unread(message, session)
                     self.finish(continued, 'Both pending tasks were handled.')
                     self.exited(session)
                     for message, _ in messages:
@@ -1543,6 +1564,7 @@ else:
 
     def test_receiver_registration_wakes_already_owed_muse_input(self):
         self.root()
+        self.initialize_empty_accounts()
         for registration in ('receiver', 'configure'):
             with self.subTest(registration=registration):
                 session = 'registered-' + registration
@@ -1553,7 +1575,7 @@ else:
                 body = 'Handle the input already pending before receiver registration.'
                 self.call('message', message, 'root', session, 'task', body)
                 self.assertEqual(self.call('session', session)['endpoint'], '')
-                self.assertIsNone(self.call('delivery', message)['receipt'])
+                self.assert_unread(message, session)
                 self.assertEqual(self.rows('SELECT * FROM executions WHERE session=?', (session,)), [])
 
                 log = self.directory / (session + '.jsonl')
@@ -1576,7 +1598,7 @@ else:
                 self.assertEqual(start['cwd'], assignment['workspace'])
                 self.assertIn('[id: ' + message + ']', start['prompt'])
                 self.assertIn(body, start['prompt'])
-                self.assertIsNone(self.call('delivery', message)['receipt'])
+                self.assert_unread(message, session)
                 self.finish(stream, 'The input present before registration is complete.')
                 self.exited(session)
                 self.assertGreater(self.read_count(message, session), 0)
@@ -1603,7 +1625,7 @@ else:
         self.call('connect', 'legacy-muse', native, '')
         self.call('message', 'owed-legacy-input', 'root', 'legacy-muse', 'task',
                   'Continue the original conversation.')
-        self.assertIsNone(self.call('delivery', 'owed-legacy-input')['receipt'])
+        self.assert_unread('owed-legacy-input', 'legacy-muse')
         replay = subprocess.Popen([str(EXE), str(self.db), 'turn', 'legacy-muse',
                                    'completed-legacy-turn', str(self.fixture),
                                    'legacy-muse', 'low', assignment['workspace'],

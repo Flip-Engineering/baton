@@ -822,6 +822,9 @@ def clean_stale_active(keydir: String) -> IO(Unit):
     start : String <- IO.pure(String, field(text, "starttime"))
     clean_stale_active_pid(U32.read(pid_text), active, start)
 
+def remove_work(+attempt: String) -> IO(Unit):
+  IO.try(Unit, L.CompileQueueLifecycle.remove_tree(attempt ++ "/work"))
+
 def write_failure_stage(+attempt: String, +keydir: String, status: String, code: U32,
                         kind: String, key: String, started: String, detail: String,
                         stage: String, +names: List<&2,String>) -> IO(Unit):
@@ -830,6 +833,7 @@ def write_failure_stage(+attempt: String, +keydir: String, status: String, code:
     wrote : Unit <- IO.try(Unit, Result.CompileQueueResult.write_with_stage(attempt ++ "/result", status, U32.show(code), kind, key, started,
       finished, attempt, attempt ++ "/work", attempt ++ "/stdout", attempt ++ "/stderr",
       detail, stage, artifact_paths_text(names)))
+    cleared : Unit <- remove_work(attempt)
     removed : Unit <- IO.try(Unit, L.CompileQueueLifecycle.remove(keydir ++ "/active"))
     IO.pure(Unit, Unit{})
 
@@ -853,6 +857,7 @@ def finish_success(+attempt: String, +keydir: String, +kind: String, +key: Strin
     copied_err : Unit <- IO.try(Unit, L.CompileQueueLifecycle.copy_file(attempt ++ "/stderr", cache ++ "/stderr"))
     renamed : Unit <- IO.try(Unit, F.Files.rename(cache, keydir ++ "/completed"))
     copied_result : Unit <- IO.try(Unit, L.CompileQueueLifecycle.copy_file(keydir ++ "/completed/result", attempt ++ "/result"))
+    cleared : Unit <- remove_work(attempt)
     removed : Unit <- IO.try(Unit, L.CompileQueueLifecycle.remove(keydir ++ "/active"))
     IO.pure(Unit, Unit{})
 

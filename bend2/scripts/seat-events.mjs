@@ -27,6 +27,12 @@
 // seat made after the watcher started is reported like the others. Its first
 // evaluation reports a blocked cause the seat already has and a native attempt
 // that already ended.
+//
+// An interval evaluation skips a database whose file and WAL file have the same
+// inode, size and modification time as at its last evaluation, while no timed
+// event of it is due. Every event but silent derives from the database alone; a
+// running attempt with no output yet or an already reported silence is due at
+// every interval, because its stdout file is outside the database.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -66,8 +72,8 @@ function outputSeconds(directory) {
 }
 
 // A commit writes the WAL file and a checkpoint writes the database file.
-function fileSignature(database) {
-  return ['', '-wal'].map(suffix => {
+export function fileSignature(database) {
+  return ['', '-wal'].map((suffix) => {
     try {
       const file = statSync(database + suffix, { bigint: true });
       return `${file.ino}:${file.size}:${file.mtimeNs}`;
@@ -75,7 +81,8 @@ function fileSignature(database) {
   }).join('/');
 }
 
-function unchanged(database, entry, now) {
+// A scan can skip a database until its files change or a timed event is due.
+export function unchanged(database, entry, now) {
   return typeof entry.file === 'string' && !entry.found && (entry.due === null || now < entry.due)
     && entry.file === fileSignature(database);
 }

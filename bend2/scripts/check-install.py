@@ -155,7 +155,7 @@ def verify_agent_summary_preload(prefix):
 
 
 def verify_receiver_router(prefix, output):
-    """Exercise the full entry's receiver route in a private directory without helpers."""
+    """Run a database command through the full entry without its receiver."""
     binary = prefix / 'bin/baton'
     record = {'binary_sha256': archive_digest(binary)}
     with tempfile.TemporaryDirectory(prefix='receiver-router-', dir=output) as directory:
@@ -163,7 +163,7 @@ def verify_receiver_router(prefix, output):
         probe = directory / 'baton'
         shutil.copy2(binary, probe)
         database = directory / 'unused.sqlite'
-        argv = [str(probe), str(database), 'register-receiver']
+        argv = [str(probe), str(database), 'attach', 'operator', 'operator', '', '']
         environment = {key: value for key, value in os.environ.items()
                        if not key.startswith('BATON')}
         try:
