@@ -261,9 +261,7 @@ def drain_pending(+db: String, +player: String, +handle: U32, +attempt: String, 
 def awake_pending(+db: String, player: String, handle: U32, +attempt: String, +cursor: String, woke: Bool) -> IO(String):
   match woke:
     case False{}: IO.pure(String,cursor)
-    case True{}: do IO<String>:
-      start : String <- replay_cursor(db,attempt,cursor)
-      drain_pending(db,player,handle,attempt,start)
+    case True{}: drain_pending(db,player,handle,attempt,cursor)
 
 def terminal_sql(+value: String) -> String:
   "SELECT CASE WHEN " ++ C.terminal(value) ++ " THEN 1 ELSE 0 END;"
