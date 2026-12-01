@@ -5538,19 +5538,22 @@ class Receive(unittest.TestCase):
         self.action(control, stdout_fragment=fragment)
         self.assertEqual(json.loads(control.readline()), {'fragment_written': fragment})
         self.action(control, read_steer=True, signal_steer_wait=True,
-                    check_steer_read=True, finish_fragment='-completed"}')
+                    finish_fragment='-completed"}')
         self.assertEqual(json.loads(control.readline()), {'waiting_for_steer': True})
         body = 'Guidance received during the silent wait λ.'
+        self.assertFalse(read_recorded(self.db, 'silent-guidance'))
         self.message('silent-guidance', 'parent', body)
         accepted = json.loads(control.readline())['steer_received']
         self.assertEqual((accepted['type'], accepted['id'], accepted['message']),
-                         ('steer', 'silent-guidance', body))
+                         ('steer', 'silent-guidance',
+                          f'Message (guidance) from root [id: silent-guidance]:\n{body}'))
         marker = 'silent guidance accepted before recipient handling'
         self.action(control, progress=marker)
         self.assertEqual(json.loads(control.readline()), {'progress_written': marker})
         self.eventually(lambda: marker in self.output_log('parent').read_text(),
                         'the observer did not read past the steer response')
-        self.assertFalse(read_recorded(self.db, 'silent-guidance'))
+        reads = message_reads(self.db, 'silent-guidance', 'parent')
+        self.assertEqual([row['native'] for row in reads], [started['native']])
         self.assert_no_start()
         self.action(control, body=body)
         self.finish(observer)
