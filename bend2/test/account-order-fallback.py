@@ -168,6 +168,7 @@ class AccountOrderFallback(unittest.TestCase):
     def test_a_deactivated_bound_account_moves_at_the_launch_gate(self):
         self.record_order()
         self.bind('claude-max-incognito')
+        self.hold_credit_accounts()
         self.windows('max-incognito', OPEN)
         self.windows('max-primary', OPEN)
         deactivated = self.entry('account', 'deactivate', 'claude-max-incognito', '', '', '', '', '', '', '')
