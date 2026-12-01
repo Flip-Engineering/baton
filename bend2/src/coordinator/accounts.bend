@@ -1240,6 +1240,14 @@ def account_by_label(+db: String, +label: String, +harness: String) -> IO(Maybe<
     +accounts : List<&2,AccountRecord> <- IO.pure(List<&2,AccountRecord>,account_lines(Tx.split_lines(rows),Nil{}))
     IO.pure(Maybe<&2,AccountRecord>,named_account(accounts,label,harness))
 
+def label_inactive_sql(+label: String) -> String:
+  "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=" ++ C.q(label) ++ " AND state='inactive');"
+
+def label_inactive(+db: String, +label: String) -> IO(Bool):
+  do IO<Bool>:
+    found : String <- IO.try(String,DB.Sql.read(db,label_inactive_sql(label)))
+    IO.pure(Bool,String.eq(Tx.trim_nl(found),"1"))
+
 def bind(+db: String, +id: String, +session: String) -> IO(Unit):
   do IO<Unit>:
     harness_row : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
@@ -1704,14 +1712,6 @@ def order_move_scan(+db: String, +session: String, +harness: String, +label: Str
 # Before a launch, a seat whose current account is held by a live read or
 # deactivated by the operator moves to the first available active entry. Returns
 # whether it moved. A selected move that fails exits with its retained failure.
-def label_inactive_sql(+label: String) -> String:
-  "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=" ++ C.q(label) ++ " AND state='inactive');"
-
-def label_inactive(+db: String, +label: String) -> IO(Bool):
-  do IO<Bool>:
-    found : String <- IO.try(String,DB.Sql.read(db,label_inactive_sql(label)))
-    IO.pure(Bool,String.eq(Tx.trim_nl(found),"1"))
-
 def move_reason(+label: String, +receipt: String, +inactive: Bool) -> String:
   Bool.pick(String,Bool.not(String.is_empty(receipt)),"current account, held by live read " ++ receipt,
     Bool.pick(String,inactive,"current account " ++ label ++ ", deactivated by the operator",""))
