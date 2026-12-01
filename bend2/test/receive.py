@@ -455,9 +455,12 @@ if config.get('early_failure'):
     sys.exit(1)
 native='native-'+model
 if omp:
-    json.loads(sys.stdin.readline())
-    state=json.loads(sys.stdin.readline())
-    prompt=json.loads(sys.stdin.readline())['message']
+    interrupt, event_filter, state, initial = [json.loads(sys.stdin.readline()) for _ in range(4)]
+    assert interrupt['type'] == 'set_interrupt_mode', interrupt
+    assert event_filter['type'] == 'set_event_filter', event_filter
+    assert state['type'] == 'get_state', state
+    assert initial['type'] == 'prompt', initial
+    prompt=initial['message']
     storage=pathlib.Path(args[args.index('--session-dir')+1])
     storage.mkdir(parents=True,exist_ok=True)
     if resume:
