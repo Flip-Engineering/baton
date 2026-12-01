@@ -72,8 +72,8 @@ class AccountOrderFallback(unittest.TestCase):
         # read can be held, open or unreadable per test.
         return 'file:' + str(pathlib.Path(self.store(label)) / 'key')
 
-    def record_order(self):
-        for priority, (label, funding, secret) in enumerate(ORDER, start=1):
+    def record_order(self, order=ORDER):
+        for priority, (label, funding, secret) in enumerate(order, start=1):
             reference = self.credit_reference(label) if funding == 'api_key' else self.store(secret)
             completed = self.entry('account', 'record', label, 'anthropic', 'claude-code', funding, reference, '', '', '')
             self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -166,9 +166,8 @@ class AccountOrderFallback(unittest.TestCase):
             self.assertIn(text, moves[0][1])
 
     def test_a_deactivated_bound_account_moves_at_the_launch_gate(self):
-        self.record_order()
+        self.record_order(ORDER[2:])
         self.bind('claude-max-incognito')
-        self.hold_credit_accounts()
         self.windows('max-incognito', OPEN)
         self.windows('max-primary', OPEN)
         deactivated = self.entry('account', 'deactivate', 'claude-max-incognito', '', '', '', '', '', '', '')
