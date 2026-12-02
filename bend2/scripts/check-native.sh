@@ -26,6 +26,7 @@ BATON2_STOP_HOOK_FIXTURE="$root/.scratch/bend2/stop-hook-entry" \
 BATON2_PROMPT_STATUS_FIXTURE="$root/.scratch/bend2/prompt-status-entry" \
   "$PYTHON3" bend2/test/stop-hook-entry.py
 sh bend2/scripts/build-native.sh
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/model-discovery-cli.py
 sh bend2/scripts/build-native.sh bend2/src/host/compile-queue.bend .scratch/bend2/compile-queue-test
 BATON_ROOT_TEST_BINARY="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/root-inbox-delivery.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/harness-update.py

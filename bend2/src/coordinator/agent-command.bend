@@ -2,6 +2,7 @@ import Base
 import ./agent-actions.bend as A
 import ./agent-route.bend as Route
 import ./agent-native.bend as Native
+import ./model-discovery.bend as ModelDiscovery
 import ./agent-input.bend as AgentInput
 import ../coordinator/message-status.bend as MessageStatus
 import ./branching.bend as Branching
@@ -434,6 +435,9 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
     case A.Players{}: do IO<Unit>:
       saved : String <- PlayerRows.players(db)
       IO.write(saved ++ "\n")
+    case A.Models{}: do IO<Unit>:
+      saved : String <- ModelDiscovery.models(db)
+      IO.print(saved)
     case A.Assignment{+id}: do IO<Unit>:
       target : String = Bool.pick(String,String.is_empty(id),session,id)
       saved : String <- IO.try(String,Store.read(db,C.Session{target}))
@@ -562,12 +566,23 @@ def prepare_valid(source: ContextSource, action: A.Action) -> IO(PreparedRequest
     context : String & String <- resolve_source(source)
     IO.pure(PreparedRequest,prepared_context(context,action))
 
+def project_database(source: ContextSource) -> IO(String):
+  match source:
+    case Direct{db,session}: IO.pure(String,db)
+    case Registered{path,session}: Project.database(path)
+    case Current{session}: implicit_database(".",False{})
+    case Implicit{path,registered}: implicit_database(path,registered)
+    case Database{db}: IO.pure(String,db)
+
 def prepare_parsed(parsed: ParsedRequest) -> IO(PreparedRequest):
   match parsed:
     case Parsed{source,action}:
       match action:
         case A.Help{action}: IO.pure(PreparedRequest,Prepared{"","",A.Help{action}})
         case A.Invalid{cause}: IO.pure(PreparedRequest,Prepared{"","",A.Invalid{cause}})
+        case A.Models{}: do IO<PreparedRequest>:
+          db : String <- project_database(source)
+          IO.pure(PreparedRequest,Prepared{db,"",A.Models{}})
         case valid: prepare_valid(source,valid)
 
 def prepare_request(request: Route.Context) -> IO(PreparedRequest):
