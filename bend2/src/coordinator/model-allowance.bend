@@ -47,13 +47,14 @@ def balance_windows() -> String:
 
 # Read failures can fall back to the last observation for this account. The
 # caller gets a projection of named fields rather than provider or helper text.
-def observation_sql(+provider: String, +account: String, +document: String) -> String:
+def observation_sql_with_history(+provider: String, +account: String, +document: String, previous: Bool) -> String:
   "WITH wire(d) AS (VALUES(" ++ C.q(document) ++ ")),"
   ++ " current(d,cause) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END,"
   ++ " CASE WHEN json_valid(d) THEN 'providerReadUnavailable' ELSE 'helperUnavailable' END FROM wire),"
   ++ " live(d) AS (SELECT d FROM current WHERE " ++ Windows.readable_document_sql(provider) ++ "),"
   ++ " previous(d) AS (SELECT document FROM usage_reads WHERE provider=" ++ C.q(provider)
   ++ " AND account=" ++ C.q(account) ++ " AND state='read' AND NOT EXISTS(SELECT 1 FROM live)"
+  ++ Bool.pick(String,previous,""," AND 0")
   ++ " ORDER BY observed_at DESC,id DESC LIMIT 1),"
   ++ " choice(d,state) AS (SELECT d,'fresh' FROM live UNION ALL SELECT d,'stale' FROM previous),"
   ++ " raw(d,state,body) AS (SELECT d,state,d->>'$.rawResponse' FROM choice),"
@@ -71,13 +72,16 @@ def observation_sql(+provider: String, +account: String, +document: String) -> S
   ++ " SELECT coalesce((SELECT result FROM observed),"
   ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]'),'cause',(SELECT cause FROM current)))"
 
-def read_document(+db: String, +provider: String, +account: String, answer: String & String) -> IO(String):
+def observation_sql(provider: String, account: String, document: String) -> String:
+  observation_sql_with_history(provider,account,document,True{})
+
+def read_document(+db: String, +provider: String, +account: String, previous: Bool, answer: String & String) -> IO(String):
   (document,cause)=answer
   do IO<String>:
-    +observed : String <- IO.try(String,DB.Sql.read(db,observation_sql(provider,account,document)))
+    +observed : String <- IO.try(String,DB.Sql.read(db,observation_sql_with_history(provider,account,document,previous)))
     IO.pure(String,Tx.trim_nl(observed))
 
-def read(+db: String, helper: String, +provider: String, +account: String, reference: String, executable: String) -> IO(String):
+def read(+db: String, helper: String, +provider: String, +account: String, reference: String, executable: String, previous: Bool) -> IO(String):
   do IO<String>:
     answer : String & String <- Windows.run_read(helper,provider,reference,executable)
-    read_document(db,provider,account,answer)
+    read_document(db,provider,account,previous,answer)
