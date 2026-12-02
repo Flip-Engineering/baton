@@ -1,251 +1,364 @@
-<p><img src=".github/assets/logo.svg" alt="Baton" width="72"></p>
-
 # Baton
 
-**Coordinate coding agents across native clients, models, and Git worktrees.**
+**Native coding agents, coordinated through review and Git integration.**
 
-Baton assigns work to agent sessions, delivers their reports and questions,
-and continues their saved conversations. A coordinating agent can recruit
-other agents, delegate coordination, review committed changes, and integrate
-accepted work. SQLite retains tasks, messages, session relationships, and
-execution results.
+![Recorded Conductor, implementation, test, and review conversations in the Orchestra view](.github/assets/orchestra-demo.png)
 
-[Install](#install) · [Start a task](#start-a-task) · [Coordinate a team](#coordinate-a-team) · [Documentation](#documentation) · [Contribute](#development-and-contributions)
+A Conductor assigned a URL-label normalizer to separate implementation and test
+Players. The tests exposed the original implementation's handling of punctuation,
+Unicode, and non-string inputs. An independent reviewer checked the combined
+change in its saved conversation. Checked landings produced a `main` tree that
+matched the reviewed candidate, and the Conductor verified its publication to
+the fixture's local Git remote.
 
-## What you can do
+The result turns `"  Hello, Baton!  "` into `"hello-baton"`, returns an empty
+string for punctuation-only input, and raises `TypeError` for non-strings.
+Those behaviors are covered by independently written regression tests.
 
-- **Delegate implementation and review.** Run independent agents concurrently,
-  select each agent's native client, model, and effort, and give each source
-  contribution its own branch and worktree.
-- **Continue work in the same conversation.** Send further task input or
-  guidance, read complete reports, and resume delivery to a recorded session.
-- **Coordinate several levels of work.** An agent can supervise its own team,
-  review its members' results, and report to its coordinator.
-- **Review and integrate changes.** Inspect contributions, compare selected
-  checks on the target and candidate, land accepted commits, and publish to an
-  explicit Git remote.
-- **Share findings with evidence.** Record observations and decisions, retrieve
-  scoped knowledge, and promote reviewed findings to another agent or team.
-- **Inspect activity.** Read assignments, messages, turns, and workspaces through
-  the CLI, MCP tools, or the optional [Orchestra browser view](bend2/ui/orchestra/README.md).
+Baton supplies the coordination behind that workflow: complete assignments and
+reports in SQLite, recorded parent and review relationships, native conversation
+continuation, and Git workspaces for separate contributions. Agents use their
+installed coding clients and authenticated accounts. Conductors decide what to
+assign, what needs correction, and which contributions are ready to integrate.
 
-Baton runs agent processes on one host with that user's filesystem access.
-Native clients provide model access, authentication, and conversation storage.
-The Codex adapter uses ChatGPT subscription login; other routes use their
-client's configured account or provider credentials. Model availability and
-usage terms follow those accounts. See [harness setup](docs/bend2/harness-setup.md)
-for authentication, subscription profiles, and executable configuration.
+[Run a task](#run-a-complete-task) · [Architecture](#architecture) · [Compare alternatives](#compare-alternative-implementations) · [Install](#installation-and-native-clients) · [Contribute](#development-and-contributions)
 
-## Install
+## Independent work, combined review
 
-### Published release
+In the demonstration, the implementation Player owned `slug.py`. The test Player
+received the contract and the original base commit and owned `test_slug.py`.
+Its worktree still contained the original implementation, so its failing tests
+identified the missing behavior directly. Independent source review ran
+concurrently with the test work. The reviewer then continued its native
+conversation to inspect and execute the composed candidate.
 
-[Baton 2.0.0](https://github.com/Flip-Engineering/baton/releases/tag/baton2-v2.0.0)
-provides a prebuilt **Darwin arm64** archive, a source/build manifest, and
-`SHA256SUMS`. Its source is `e6a56295f0f407ee6993d9d99ba158696d28f7be`.
-Use the [2.0.0 installation instructions](https://github.com/Flip-Engineering/baton/blob/e6a56295f0f407ee6993d9d99ba158696d28f7be/docs/bend2/installation.md#install-or-update-a-published-release)
-to download, verify, and extract the complete package into a versioned directory,
-then install the `baton` and `baton2` command links.
-
-To download and verify the archive with [GitHub CLI](https://cli.github.com/):
-
-```sh
-gh release download baton2-v2.0.0 --repo Flip-Engineering/baton \
-  --pattern '*.tar.gz' --pattern manifest.json --pattern SHA256SUMS \
-  --dir "$HOME/Downloads/baton2-2.0.0"
-(cd "$HOME/Downloads/baton2-2.0.0" && shasum -a 256 -c SHA256SUMS)
+```mermaid
+flowchart TD
+    C["Conductor<br/>assignment and original base"]
+    I["Implementation Player<br/>slug.py · separate worktree"]
+    T["Test Player<br/>test_slug.py · separate worktree"]
+    LI["Selected target/candidate checks<br/>implementation landing"]
+    P["Composed candidate<br/>both committed contributions"]
+    R["Independent reviewer<br/>continue saved conversation"]
+    LT["Selected target/candidate checks<br/>tests landing"]
+    M["main<br/>same source tree as reviewed candidate"]
+    C -->|dispatch| I
+    C -->|dispatch| T
+    I --> LI
+    I --> P
+    T --> P
+    P --> R
+    LI --> LT
+    R -->|review report| LT
+    LT --> M
+    classDef agent fill:#edf5ff,stroke:#496d96,color:#172c45
+    classDef source fill:#f4f0e8,stroke:#897650,color:#342a18
+    class C,I,T,R agent
+    class LI,P,LT,M source
 ```
 
-Complete extraction and command setup using the version-specific instructions
-above. Keep the full extracted directory and previous versions used by running
-receivers. Store mutable databases, logs, and native conversations outside the
-installation directory.
-
-Before dispatching work, install and authenticate at least one native client
-under the account running Baton. Git supplies repository and worktree
-operations. Node.js 22.15 or later supports the packaged adapters and Git
-identity helper. The installation procedure uses Python 3 for manifest checks.
-
-### Current source and development packages
-
-This README describes `main`. The published archive and a package built from
-current source have separate feature and dependency scopes:
-
-| Version | Native clients and installation |
-| --- | --- |
-| Published 2.0.0 | Codex, Claude Code, OMP (Oh My Pi), and Muse. Use the release-specific installer above. |
-| Current `main` | Adds DeepSeek Harness and Antigravity CLI adapters. The [current installation guide](docs/bend2/installation.md) covers source staging and development packages, including the required Bend2 REPL compiler, bundled Bun runtime, and host compiler/SQLite prerequisites. |
-
-The archive's [release notes](https://github.com/Flip-Engineering/baton/releases/tag/baton2-v2.0.0)
-state its qualification and remaining limits. Each native workflow and recovery
-result applies to its recorded source, host, and clients. Linux and other
-architectures use source builds and platform-specific qualification. Full
-working-day and host-restart acceptance remain open in the
-[qualification record](docs/bend2/readiness.md).
-
-## Start a task
-
-The dispatch and follow-up examples in this section work with 2.0.0 and `main`.
-After installation, choose a model available in your authenticated client.
-This example uses Codex and a fresh logical session named `review`. Replace
-`MODEL` and the absolute repository path; the repository must already exist.
+The Conductor used the ordinary agent command interface. With `REPO` and `CHECK`
+set to the fixture repository and its absolute check-script path, the final
+landing was:
 
 ```sh
-baton dispatch 'Inspect this repository and report its main entry points and test commands.' \
-  --project /absolute/path/to/repository --to review --new \
-  --harness codex --model MODEL --effort high
+baton land --session tests-codex --repo "$REPO" --target main \
+  --check "$CHECK" --files test_slug.py
 ```
 
-Baton registers the project database, configures a receiver, and delivers the
-complete task to the native session. The JSON result includes the session,
-input request, setup outcomes, and commands for inspecting them. Read its
-actual admission and delivery results before continuing. `--command` selects
-an explicit client executable. `--stdin` accepts piped task text; `--route NAME`
-selects saved project settings.
+The command returned a completed action with `waitStatus: "exit 0"`. Its retained
+`stdout` was:
 
-From an operator terminal, inspect the session and read reports:
+```json
+{"status":"landed","target":"main","commit":"ae027cbeda34927ea5b6fecaffa9be1f62c68473"}
+```
+
+The independent review passed on candidate `4d751d2`. The final unittest run
+passed, and the reviewed and published source trees were identical. These are
+separate observations: a Player's completion request, a review decision, a
+checked landing, and an advertised remote ref each have their own result.
+
+<details>
+<summary>About the demonstration and capture</summary>
+
+The image is an unmodified Orchestra hierarchy captured from a fresh,
+public-safe fixture on a Linux runner. Successful implementation, test, and
+review work used native Codex sessions. The test task was reassigned to an
+available Codex Player; its original base and independent ownership were
+preserved. Requested Codex model settings were recorded separately from its
+native events, which supplied no observed model name.
+
+The run used an installed source distribution with source tree
+`ea43d073b84e35ef434fe6f0f6beb0c7ba630c69`. Implementation commit `96ea16f` and
+test commit `1459362` were composed for review; final fixture commit `ae027cb`
+was pushed to a local bare remote. The source, native outputs, messages, complete
+reads, review, and landing results were retained. This demonstration has its own source and runtime scope. Its complete
+engineering receipts accompany the README pull request.
+
+</details>
+
+## Architecture
+
+Baton runs the coordinating processes and native agents on one host. A native
+client supplies the model connection, account configuration, tools, and saved
+conversation. Baton associates that conversation with a logical Player, its
+workspace, assignment, parent, and recorded execution.
+
+```mermaid
+flowchart LR
+    A["Conductor<br/>native conversation"]
+    B["Baton commands<br/>CLI / MCP"]
+    S[("SQLite<br/>tasks · messages · reads<br/>assignments · native identities")]
+    O["Session receiver<br/>process owner and observer"]
+    N["Native coding client<br/>start / resume / steer"]
+    W["Player worktree<br/>source and commits"]
+    G["Git operations<br/>selected checks · landing · push"]
+    A -->|semantic actions| B
+    B -->|transaction| S
+    B -->|wake after commit| O
+    O --> N
+    N -->|inbox / report / completion request| B
+    N -->|edit and commit| W
+    O -->|native events and result| B
+    B -->|wake recorded coordinator| A
+    B --> G
+    G -->|inspect and integrate| W
+    classDef native fill:#edf5ff,stroke:#496d96,color:#172c45
+    classDef runtime fill:#eef5ee,stroke:#557b5a,color:#203d24
+    class A,N,W native
+    class B,S,O,G runtime
+```
+
+The Bend coordinator implements message routing, assignment decisions, retained
+execution state, and Git integration. Host bindings perform SQLite, filesystem,
+and process operations. The JavaScript dispatch frontend resolves project
+settings and native setup through coordinator commands; packaged adapters and
+the browser view provide additional client interfaces. A complete installation
+includes these helpers and their recorded dependencies.
+
+### Native conversations and recorded lineage
+
+A Player's logical identity connects its task, parent, worktree, native
+conversation, and reports. Requested harness/model/effort and observed native
+values have separate fields. A Conductor can inspect those records before
+continuing a session or changing its route.
+
+An agent supplies actions such as `inbox`, `report`, `guide`, and
+`completion-request`. Baton resolves the current project, Player, coordinator,
+assignment, and review request from recorded context and generates new action
+identities. Explicit selectors support intentional inspection and integrations.
+Named actions return the actual arguments, complete streams, and process status.
+
+A **Principal Conductor** coordinates the overall task. An **Associate
+Conductor** coordinates delegated work and can recruit its own Players. An
+**Ensemble** records a team and its communication policy; a **Section** groups
+its members by capability. One coordination database represents an **Orchestra**.
+The [command guide](docs/bend2/agent-commands.md) explains these controls.
+
+### Durable input and live process ownership
+
+Dispatch stores complete input and setup results. Message admission commits
+before Baton invokes the recipient's recorded endpoint. A complete owned read
+records the receiving native attempt and conversation; successful native
+settlement records handling and delivers the turn report to its coordinator.
+The report remains available for review after that turn ends.
+
+SQLite serializes coordination writes while independent native sessions execute
+concurrently. Per-session ownership serializes turns within one conversation.
+The retained owner and observer paths preserve native output, process results,
+and pending input through the supported recovery operations. A crash can repeat
+a wake or delivery; owed work is derived from the database's retained records.
+
+`resume --session PLAYER` retries delivery through that Player's recorded
+receiver. New task text sent with `dispatch --to PLAYER` continues an open
+assignment. Explicit stops remain effective. Recovery also depends on retaining
+the native client's conversation storage, database companion files, logs, and
+recorded workspaces. [Recovery](docs/bend2/receive-recovery-example.md) and
+[qualification boundaries](docs/bend2/readiness.md) describe the measured cases.
+
+### Git isolation and checked landing
+
+`recruit` creates a branch and worktree from a selected base; `join` registers an
+existing workspace. Separate worktrees give contributors independent source
+state. Each process still has its service user's filesystem permissions.
+
+A checked landing prepares a candidate and runs the selected check files on
+both target and candidate. Failure identities include the file, test, failure type, and semantic code. A new candidate failure blocks the landing; incomplete results retain their
+cause and evidence. A target movement requires checking against the current tip.
+The Conductor chooses the check program and selection.
+
+Landing updates the integration branch. Publication to a named Git remote is an
+explicit operation with its own result. Player branches, worktrees, native
+conversations, and retained reports remain available after integration. See the
+[Git command reference](bend2/README.md#low-level-coordinator-storage).
+
+## Run a complete task
+
+[Install Baton](#installation-and-native-clients), authenticate Codex, and choose
+a model available to that account. The example below starts a Conductor on an
+existing repository. Replace `MODEL` and the absolute project path. Dispatch
+accepts complete text, standard input, or an existing UTF-8 file.
+
+```sh
+baton dispatch --stdin --project /absolute/path/to/repository \
+  --to slug-demo --new --harness codex --model MODEL --effort high <<'TASK'
+Implement a string-only URL-label slug function. Strip whitespace, lowercase,
+replace each run outside ASCII a-z and 0-9 with one hyphen, and trim boundary
+hyphens. Empty or punctuation-only strings produce ''. Non-strings raise TypeError.
+Delegate implementation and contract tests to separate Players and worktrees
+from the original base. Use this Conductor's authenticated Codex route for them.
+Run independent read-only review concurrently with test work, then continue that
+reviewer to check the composed candidate. Commit the contributions and use
+checked landing into main with test_slug.py and the repository's absolute
+check-unittest.sh path. Verify the final suite and report the commits, review,
+landing results, and remaining work. Publish only to the fixture's local origin.
+TASK
+```
+
+The JSON dispatch result includes its actual setup and admission outcomes and
+commands for inspecting the recorded input, session, and turns. An operator reads
+complete reports with:
 
 ```sh
 baton --project /absolute/path/to/repository as operator inbox
-baton --project /absolute/path/to/repository as operator session review
-baton --project /absolute/path/to/repository as operator attempts --session review
 ```
 
-`inbox` returns complete owed messages. Within a launched agent session, Baton
-resolves the current database and actor from its launch context:
+Within the launched native sessions, `baton inbox` reads owed input,
+`baton report --text TEXT` sends findings to the recorded coordinator, and a
+subordinate uses `baton completion-request --text SUMMARY` when ready for review.
+The coordinator reviews the report and changes, then confirms the current request
+or sends concrete guidance. The [agent command guide](docs/bend2/agent-commands.md)
+contains the full interface and named batch syntax.
+
+<details>
+<summary>Create a small repository for this workflow</summary>
+
+Use a fresh directory on the agent host, with Git identity configured and Python
+3 available. This creates the original implementation, its smoke test, the
+canonical selected-test runner, and a local bare publication target:
 
 ```sh
-baton inbox
-baton report --text 'The entry points and test commands are listed in this report.'
+mkdir baton-slug-demo
+cd baton-slug-demo
+git init -b main
+printf 'def slug(value):\n    return str(value).strip().lower()\n' > slug.py
+cat > test_slug.py <<'PY'
+import unittest
+from slug import slug
+
+class SlugTests(unittest.TestCase):
+    def test_lowercase(self):
+        self.assertEqual(slug('Baton'), 'baton')
+PY
+printf '__pycache__/\n' > .gitignore
+curl -fsSL https://raw.githubusercontent.com/Flip-Engineering/baton/49f62863d5bd142099f0b434a9e4a6d6e19765c5/bend2/scripts/check-unittest.sh \
+  -o check-unittest.sh
+git add slug.py test_slug.py .gitignore check-unittest.sh
+git commit -m 'Add label normalization fixture'
+git init --bare ../baton-slug-origin.git
+git remote add origin ../baton-slug-origin.git
+git push -u origin main
 ```
 
-Agents read their inbox as work continues. Baton records complete reads and
-native turn results. The [agent command guide](docs/bend2/agent-commands.md)
-describes reporting, task review, and the optional explicit selectors.
+Use this directory's absolute path in the dispatch command. Inspect the returned
+reports and the final `python3 -m unittest -v test_slug.py` result. Model-authored
+commits and reports vary; the function's contract supplies the acceptance cases.
 
-### Follow up and resume
+</details>
 
-Send another instruction to the recorded conversation:
+## Compare alternative implementations
 
-```sh
-baton dispatch 'Check which documented test command the CI workflow runs.' \
-  --project /absolute/path/to/repository --to review
-```
+An Ensemble can evaluate several solutions to the same task. `branch start`
+snapshots a settled Player's workspace, creates separate worktrees and fresh
+native conversations, and records the task inputs and selected knowledge at that
+boundary. Each alternative retains its own configuration and evaluation results.
 
-An open assignment receives continuation input automatically. To retry delivery
-of already queued input through the recorded receiver:
+The evaluator returns an acceptance decision and numeric score. `branch evaluate`
+records its complete output and process status. `branch select` can choose the
+unique accepted best score after every branch settles successfully, or record
+an explicit Player selection and reason. `branch continue` resumes the selected
+Player's existing conversation and workspace. The other branches remain
+available for inspection.
 
-```sh
-baton --project /absolute/path/to/repository as operator resume --session review
-```
+Ensembles use loose coupling for hierarchy messaging and can enable tight
+coupling for direct peer messages. The [branching guide](docs/bend2/branching-ensembles.md)
+covers evaluator arguments, snapshot boundaries, selection, and recovery.
 
-`resume` preserves explicit stops. `resume --session review --lift-stop`
-explicitly clears a stop and resumes pending input. Preserve the database and
-its companion files, native conversation storage, logs, and recorded worktree
-paths for recovery. The [recovery guide](docs/bend2/receive-recovery-example.md)
-explains the retained process and observer behavior.
+## Share findings with their evidence
 
-## Coordinate a team
+A finding records its author, claim, evidence, and limits. Named, typed relations
+connect findings to source and reports. Holdings make sharing explicit at the
+Individual, Ensemble, and Orchestra levels; the destination owner reviews and
+admits a promotion into its scope.
 
-Every agent session is a **Player**. A **Principal Conductor** coordinates the
-overall task; an **Associate Conductor** coordinates delegated work. A database
-represents an **Orchestra**. **Ensembles** record teams and their communication
-policy; **Sections** group members by capability.
+The demo produced a useful detail: lowercase **before** ASCII filtering. The
+Kelvin sign lowercases to ASCII `k`; a dotted capital I lowercases to `i` plus a
+combining mark, which the filter then handles. The reviewer read the retained
+report supporting that behavior, admitted the promoted finding into its own
+holding, and followed its `SupportedBy` relation back to the complete report.
 
-One possible assignment structure is:
+`knowledge read` retrieves scoped holdings. `knowledge record`, `relate`, and
+`promote` retain authored content and sharing decisions in the same coordination
+database. The [knowledge command interface](docs/bend2/agent-commands.md#knowledge-and-project-reads)
+and [knowledge design](docs/bend2/knowledge-context-2026-09-29.md) describe fields,
+visibility, and destination-owner notification.
 
-```text
-operator
-└── lead (Principal Conductor, Codex)
-    ├── implementation (Associate Conductor, OMP)
-    │   ├── parser (Player, Muse)
-    │   └── tests (Player, Codex)
-    └── review (Player, Claude Code)
-```
+## Installation and native clients
 
-A Conductor can create a subordinate worktree, register its receiver, and
-assign work from its launched session. The example below creates the `tests`
-Player under the current Conductor. Replace the paths, model, and `BASE_COMMIT`
-with an existing repository, an unused branch and worktree, an authenticated
-Codex executable, and the intended starting commit:
+This README describes `main`. Select an installation by its source and host:
 
-```sh
-baton recruit --session tests --harness codex --model MODEL --effort high \
-  --repo /absolute/path/to/repository --branch agent/parser-tests \
-  --path /absolute/path/to/worktrees/parser-tests --base BASE_COMMIT
-baton receiver --session tests --command /absolute/path/to/codex \
-  --output-log /absolute/path/to/logs/parser-tests.jsonl
-baton dispatch --to tests --text 'Add parser regression tests. Commit the change and report the checks and remaining work.'
-```
-
-`recruit` records the current agent as parent and creates the selected branch
-and worktree. `join` registers a Player in an existing shared workspace.
-Independent Players run concurrently; turns within one logical session are
-serialized. Subordinate reports and questions reach their coordinator. Tight
-Ensemble membership permits peer communication; the [messaging guide](docs/bend2/messaging.md)
-describes the routes.
-
-After committing its contribution and collecting check results, the `tests`
-Player requests review from its launched session:
-
-```sh
-baton completion-request --text 'The parser tests are committed. The report includes the commit, check results, and remaining work.'
-```
-
-After reviewing that request and the committed change, its coordinator can
-confirm the work:
-
-```sh
-baton completion-confirmed --to tests
-```
-
-To request a correction, the coordinator sends guidance:
-
-```sh
-baton guide --to tests --text 'Include the failing input and the command output in the report.'
-```
-
-Confirmation ends the assignment;
-Git integration is a separate operation. [Checked landing](bend2/README.md#low-level-coordinator-storage)
-runs selected checks against the target and candidate and reports their
-comparison. Contributions retain their branch and worktree after landing.
-
-## Documentation
-
-| Task | Guide |
+| Installation | Scope and instructions |
 | --- | --- |
-| Configure native clients and subscription profiles | [Harness setup](docs/bend2/harness-setup.md) |
-| Find CLI commands, context selection, and batch syntax | [Agent commands](docs/bend2/agent-commands.md) and [command reference](bend2/README.md) |
-| Understand message delivery and review | [Messaging](docs/bend2/messaging.md) |
-| Record and share findings | [Shared knowledge](docs/bend2/knowledge-context-2026-10-01.md) |
-| Compare alternative implementations in separate worktrees | [Branching Ensembles](docs/bend2/branching-ensembles.md) |
-| Inspect agents and messages in a browser | [Orchestra live view](bend2/ui/orchestra/README.md) |
-| Use checked expressions and saved context | [Bend2 REPL](docs/bend2/repl.md) |
-| Understand implementation and recovery boundaries | [Architecture](docs/bend2/architecture.md) and [terminology](docs/bend2/terminology.md) |
-| Package and qualify a source build | [Native artifacts](docs/bend2/native-artifacts.md) |
+| [Published Baton 2.0.0](https://github.com/Flip-Engineering/baton/releases/tag/baton2-v2.0.0) | Darwin arm64 archive, manifest, and `SHA256SUMS`; source `e6a56295`. Use the [matching release installer](https://github.com/Flip-Engineering/baton/blob/e6a56295f0f407ee6993d9d99ba158696d28f7be/docs/bend2/installation.md#install-or-update-a-published-release). |
+| Current source and development packages | The [installation guide](docs/bend2/installation.md) covers the receiver layout, package checks, required REPL compiler and bundled Bun runtime, and host compiler/SQLite prerequisites. Linux and other architectures use source builds and platform-specific qualification. |
+
+The public 2.0.0 package supports Codex, Claude Code, OMP (Oh My Pi), and Muse.
+Current `main` also includes DeepSeek Harness and Antigravity CLI adapters.
+The native client supplies its model access and saved conversations. The Codex
+adapter enforces ChatGPT subscription login; other clients use their configured
+subscription or provider credentials. Available models and usage terms follow
+those accounts. [Harness setup](docs/bend2/harness-setup.md) covers executable
+selection, authentication, account profiles, and client-specific protocols.
+
+Git supplies repository operations. Node.js 22.15 or later supports the packaged
+adapters and Git identity helper. Release installation uses Python 3 for manifest
+checks. Retain each complete versioned installation used by running receivers;
+keep databases, native conversations, and mutable logs at their recorded paths.
+The [release notes](https://github.com/Flip-Engineering/baton/releases/tag/baton2-v2.0.0)
+state the archive's qualification scope.
 
 ## Development and contributions
 
-The native coordinator is written in Bend. Source development uses `main`.
-Read [AGENTS.md](AGENTS.md) for repository rules and
-[CONTRIBUTING.md](CONTRIBUTING.md) for setup, validation, and publication.
+The native coordinator is written in Bend. Develop on `main`, read
+[AGENTS.md](AGENTS.md) for source and prose rules, and follow
+[CONTRIBUTING.md](CONTRIBUTING.md) for environment setup and publication.
 
 Build dependencies include Bend 2.0.25 with its libraries, clang, SQLite
-development headers and libraries, Python 3, Node.js, and Git. Compilation,
-builds, and tests run on remote validation runners. On a prepared runner:
+development headers and libraries, Python 3, Node.js, and Git. Run compilation,
+builds, and tests on remote validation runners. On a prepared runner:
 
 ```sh
-git clone https://github.com/Flip-Engineering/baton.git
-cd baton
 BEND=/absolute/path/to/bend sh bend2/scripts/build-native.sh
 BEND=/absolute/path/to/bend sh bend2/scripts/check-native.sh
 ```
 
 Select checks for the affected behavior and retain the exact source and
-toolchain, complete output, and process exit results. Open a pull request with
-the change and validation evidence. Use [GitHub issues](https://github.com/Flip-Engineering/baton/issues)
-for defects and proposed work; follow [SECURITY.md](SECURITY.md) for security
-reports.
+toolchain, complete output, and actual exit status. Pull requests carry the
+change and its validation evidence. The
+[generated package-command reference](docs/bend2/native-artifacts.md#package-command-options)
+comes from the command's own help. Regenerate source-backed documentation with
+`uv run --no-project docs/source_docs.py` on the runner; the
+[source documentation workflow](.github/workflows/source-docs.yml) checks it.
+
+| Further reading | Contents |
+| --- | --- |
+| [Architecture](docs/bend2/architecture.md) | Coordinator modules, native protocols, ownership, and recovery boundaries. |
+| [Orchestra view](bend2/ui/orchestra/README.md) | Live agents, activity, complete messages, and scoped knowledge in a browser. |
+| [Messaging](docs/bend2/messaging.md) | Hierarchy and peer routes, reads, handling, and retry behavior. |
+| [Native artifacts](docs/bend2/native-artifacts.md) | Packaging, exact-source qualification, and extracted use. |
+
+Use [GitHub issues](https://github.com/Flip-Engineering/baton/issues) for defects
+and proposed work, and [SECURITY.md](SECURITY.md) for security reports.
 
 ## License
 
