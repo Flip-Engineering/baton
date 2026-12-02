@@ -43,7 +43,7 @@ for authentication, subscription profiles, and executable configuration.
 [Baton 2.0.0](https://github.com/Flip-Engineering/baton/releases/tag/baton2-v2.0.0)
 provides a prebuilt **Darwin arm64** archive, a source/build manifest, and
 `SHA256SUMS`. Its source is `e6a56295f0f407ee6993d9d99ba158696d28f7be`.
-Use the [2.0.0 installation instructions](https://github.com/Flip-Engineering/baton/blob/baton2-v2.0.0/docs/bend2/installation.md#install-or-update-a-published-release)
+Use the [2.0.0 installation instructions](https://github.com/Flip-Engineering/baton/blob/e6a56295f0f407ee6993d9d99ba158696d28f7be/docs/bend2/installation.md#install-or-update-a-published-release)
 to download, verify, and extract the complete package into a versioned directory,
 then install the `baton` and `baton2` command links.
 
@@ -73,7 +73,7 @@ current source have separate feature and dependency scopes:
 
 | Version | Native clients and installation |
 | --- | --- |
-| Published 2.0.0 | Codex, Claude Code, OMP (Oh My Pi), and Muse. Use the tag-specific installer above. |
+| Published 2.0.0 | Codex, Claude Code, OMP (Oh My Pi), and Muse. Use the release-specific installer above. |
 | Current `main` | Adds DeepSeek Harness and Antigravity CLI adapters. The [current installation guide](docs/bend2/installation.md) covers source staging and development packages, including the required Bend2 REPL compiler, bundled Bun runtime, and host compiler/SQLite prerequisites. |
 
 The archive's [release notes](https://github.com/Flip-Engineering/baton/releases/tag/baton2-v2.0.0)
@@ -117,14 +117,11 @@ resolves the current database and actor from its launch context:
 ```sh
 baton inbox
 baton report --text 'The entry points and test commands are listed in this report.'
-baton completion-request --text 'The repository review is ready.'
 ```
 
 Agents read their inbox as work continues. Baton records complete reads and
-native turn results. A completion request asks the coordinator to review the
-assignment; the coordinator can confirm it or send guidance for remaining work.
-The [agent command guide](docs/bend2/agent-commands.md) describes these decisions
-and the optional explicit selectors.
+native turn results. The [agent command guide](docs/bend2/agent-commands.md)
+describes reporting, task review, and the optional explicit selectors.
 
 ### Follow up and resume
 
@@ -188,8 +185,15 @@ serialized. Subordinate reports and questions reach their coordinator. Tight
 Ensemble membership permits peer communication; the [messaging guide](docs/bend2/messaging.md)
 describes the routes.
 
-After reviewing a Player's completion request and committed change, its
-coordinator can confirm the work:
+After committing its contribution and collecting check results, the `tests`
+Player requests review from its launched session:
+
+```sh
+baton completion-request --text 'The parser tests are committed. The report includes the commit, check results, and remaining work.'
+```
+
+After reviewing that request and the committed change, its coordinator can
+confirm the work:
 
 ```sh
 baton completion-confirmed --to tests
