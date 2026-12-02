@@ -3,22 +3,10 @@
 # ///
 """Regenerate source-backed sections in Markdown guides added to Git."""
 import argparse
-import html
 import os
 from pathlib import Path
 import subprocess
 import sys
-
-
-def table(headings, rows):
-    def row(values):
-        cells = []
-        for value in values:
-            cell = html.escape(str(value), quote=False).replace("\\", "\\\\").replace("|", "\\|")
-            cells.append("<br>".join(cell.splitlines()))
-        return "| " + " | ".join(cells) + " |"
-
-    return "\n".join([row(headings), row(["---"] * len(headings)), *(row(values) for values in rows)])
 
 
 def main():
