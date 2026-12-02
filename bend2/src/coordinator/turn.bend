@@ -1709,10 +1709,7 @@ def vibe_bound_arguments(+prefix: String, args: List<String>, account: Maybe<&2,
   (binding,reason)=launch_credit
   match binding:
     case Some{entries}: Done{prefix ++ P.argv(Con{"/usr/bin/env",List.append(&1,String,entries,args)})}
-    case None{}:
-      match account:
-        case None{}: Done{prefix ++ P.argv(args)}
-        case Some{record}: Fail{(2,reason)}
+    case None{}: Bool.pick(Result<&1,&1,U32 & String,String>,Accounts.account_present(account),Fail{(2,reason)},Done{prefix ++ P.argv(args)})
 
 def retained_identity_result(identity: Result<&1,&1,U32 & String,String & String>, next: String & String -> IO(Result<&1,&1,U32 & String,RetainedLaunch>)) -> IO(Result<&1,&1,U32 & String,RetainedLaunch>):
   match identity:
