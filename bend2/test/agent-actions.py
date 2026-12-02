@@ -963,6 +963,46 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(self.legacy('input', 'updated-job')['message']['body'], full_text)
         self.assertEqual(self.legacy('child-roster', 'grandchild'), [])
 
+    def test_same_native_successor_sees_its_existing_and_inherited_direct_assignments(self):
+        self.associate('outgoing')
+        self.associate('successor', harness='claude-code')
+        self.legacy('connect', 'successor', 'native-successor', self.endpoint)
+        self.associate('intermediate', 'outgoing')
+        for seat, parent in [('existing', 'successor'), ('inherited', 'outgoing'), ('grandchild', 'intermediate')]:
+            self.legacy('recruit', seat, parent, 'fixture', 'model', 'low', self.repo, seat + '-branch',
+                        self.directory / seat, 'HEAD')
+            self.legacy('connect', seat, '', self.endpoint)
+            self.legacy('message', seat + '-task', parent, seat, 'task-assignment', 'Complete ' + seat)
+
+        def roster(text):
+            line = next(line for line in text.splitlines() if line.startswith('Direct child seats'))
+            return {row['seat']: row for row in json.loads(line[line.index('['):])}
+
+        initial_argv = [str(EXE), str(self.db), 'native-attachment-input', 'successor', 'initial-task']
+        initial = subprocess.run(initial_argv, input='Coordinate current work.', capture_output=True,
+                                 text=True, check=True).stdout
+        self.assertEqual(roster(initial)['existing']['assignment'], 'existing-task')
+        self.stop_session('intermediate', 'stop-intermediate')
+        self.stop_session('outgoing', 'stop-outgoing')
+        result = self.action('successor', 'succeed', '--from', 'outgoing')[0]
+        handoff = json.loads(result['stdout'])
+        self.assertEqual({row['seat'] for row in handoff['openAssignments']}, {'existing', 'inherited', 'grandchild'})
+
+        adapter = ['node', str(ROOT / 'bend2/scripts/mcp-conductor.mjs'), str(self.db), str(EXE),
+                   '--session', 'successor']
+        initialize = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}) + '\n'
+        reply = subprocess.run(adapter, input=initialize, capture_output=True, text=True, check=True)
+        prompt = next(json.loads(line)['result']['instructions'] for line in reply.stdout.splitlines()
+                      if json.loads(line).get('id') == 1)
+        rows = roster(prompt)
+        self.assertEqual(set(rows), {'existing', 'inherited', 'intermediate'})
+        self.assertEqual(rows['existing']['assignment'], 'existing-task')
+        self.assertEqual(rows['inherited']['assignment'], 'inherited-task')
+        self.assertEqual(rows['intermediate']['state'], 'stopped')
+        replay = subprocess.run(initial_argv, input='Coordinate current work.', capture_output=True,
+                                text=True, check=True).stdout
+        self.assertEqual(initial, replay)
+
     def test_succeed_transfers_authority_and_forwards_unresolved_input(self):
         self.associate('cond-a')
         self.associate('cond-b', harness='fixture')
