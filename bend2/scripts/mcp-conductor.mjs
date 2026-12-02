@@ -959,7 +959,9 @@ function pendingConductorMessage(messageId = null) {
   }
 }
 
-import { childRoster } from './child-roster.mjs';
+import { childRoster, rosterText } from './child-roster.mjs';
+
+let rosterDelivery = null;
 
 function rootNoticeContent(message, readInstruction = 'Baton records the read after the Codex root thread returns this complete input.') {
   const review = message.kind === 'completion-request'
@@ -1022,7 +1024,17 @@ function notifyPending(messageId = null) {
   const notice = rootNoticeContent(message, rootHarness === 'codex'
     ? 'Baton records the read after the Codex root thread returns this complete input.'
     : `Baton records the read when you call baton2_delivery ${JSON.stringify({ id: message.id })}.`);
-  const roster = childRoster(dbPath, coordinatorExe, sessionId, openDb());
+  const db = openDb();
+  let prior = [];
+  if (rosterDelivery?.native === message.native) {
+    const read = db.prepare('SELECT 1 FROM message_reads WHERE recipient=? AND message=? AND native=?').get(sessionId, rosterDelivery.id, message.native);
+    prior = read ? rosterDelivery.rows : rosterDelivery.prior;
+  }
+  if (rosterDelivery?.id !== message.id || rosterDelivery.native !== message.native) {
+    const rows = childRoster(dbPath, coordinatorExe, sessionId, db);
+    rosterDelivery = {native: message.native, id: message.id, rows, prior, text: rosterText(rows, prior)};
+  }
+  const roster = rosterDelivery.text;
   sendNotification('notifications/claude/channel', {
     content: rootHarness === 'codex' || !roster ? notice : notice + '\n\n' + roster,
     meta: { recipient: sessionId, ...(rootHarness === 'codex' && roster ? { roster } : {}), messageIds: JSON.stringify([message.id]),

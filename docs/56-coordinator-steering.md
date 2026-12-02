@@ -54,7 +54,7 @@ The three strings are replaced. The rest of `instructions()` is unchanged.
 
 ### 3.2 Coordinator wakes and succession
 
-Every coordinator wake includes a concise roster of all its direct child seats. The roster shows the seat, its state and its current assignment. When the assignment changes, that row shows the new assignment. A grandchild appears on its own coordinator’s roster. A seat with no children receives the ordinary wake text.
+Every coordinator wake includes the name and state of each direct child. The first roster shows the current assignments. Subsequent rosters include an assignment reference and first-line preview for a child that joined, changed state or received a new assignment. An unchanged child occupies one row with its name and state. A grandchild appears on its own coordinator’s roster. A seat with no children receives the ordinary wake text.
 
 Each assignment reference opens its complete retained body with `baton DATABASE input ASSIGNMENT_ID`. A first-line preview of up to 96 characters keeps the wake compact. `baton DATABASE child-roster SESSION` reads the current roster. On successful takeover, `succeed` also returns the open assignments for which it is now the effective coordinator under `openAssignments`, including work that fell through an ended intermediate coordinator. Succession preserves the recorded parent and grants the successor the established inherited authority.
 

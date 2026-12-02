@@ -127,15 +127,24 @@ class McpContract(unittest.TestCase):
 
     def test_attachment_replay_retains_roster_and_new_input_reads_the_current_assignment(self):
         self.coord('message', 'job-one', 'root', 'w1', 'task-assignment', 'First job')
+        directory = pathlib.Path(self.temp.name)
+        self.coord('recruit', 'unchanged-child', 'root', 'omp', 'model', 'low',
+                   str(directory / 'repository'), 'unchanged-branch', str(directory / 'worktrees' / 'unchanged-child'), 'HEAD')
+        self.coord('message', 'job-unchanged', 'root', 'unchanged-child', 'task-assignment', 'Ongoing assignment')
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}
         first = self.mcp(request)[0]['result']['instructions']
         self.assertIn('Direct child seats', first)
         self.assertIn('"assignment":"job-one"', first)
+        self.assertIn('"assignment":"job-unchanged"', first)
         self.coord('message', 'job-two', 'root', 'w1', 'task-assignment', 'Second job')
         self.assertEqual(self.mcp(request)[0]['result']['instructions'], first)
         fresh = self.coord('native-attachment-input', 'root', 'initial-task', input='Read the update').stdout
         self.assertIn('"assignment":"job-two"', fresh)
         self.assertNotIn('job-one', fresh)
+        self.assertIn('{"seat":"unchanged-child","state":"open"}', fresh)
+        self.assertNotIn('Ongoing assignment', fresh)
+        self.assertNotIn('job-unchanged', fresh)
+        self.assertEqual(fresh, self.coord('native-attachment-input', 'root', 'initial-task', input='Read the update').stdout)
 
     def test_initialize_retains_complete_guidance_and_shares_the_native_seed(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}

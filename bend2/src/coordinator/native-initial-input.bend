@@ -10,14 +10,20 @@ import ../context/raw.bend as Raw
 def instruction() -> String:
   "Ideate briefly on the abstract qualities of the random seed above, and use those qualities to guide your interpretation of the task below. Apply the task's explicit requirements and evidence."
 
-def schema() -> String:
-  "CREATE TABLE IF NOT EXISTS native_initial_inputs (attempt TEXT PRIMARY KEY NOT NULL,session TEXT NOT NULL REFERENCES sessions(id),turn TEXT NOT NULL,seed TEXT NOT NULL,instruction TEXT NOT NULL,guidance TEXT NOT NULL);"
+# Keep the observed roster with the input that actually used it. Old inputs have
+# no observation. A newly attached native conversation starts with a full roster.
+def roster_ctes(+session: String, +native: String, input_seq: String) -> String:
+  "wake_snapshot AS MATERIALIZED (SELECT " ++ C.child_roster_sql(session,False{}) ++ " AS seats," ++ native ++ " AS native," ++ input_seq ++ " AS input_seq),"
+  ++ " prior AS MATERIALIZED (SELECT p.roster FROM native_initial_inputs p,wake_snapshot s WHERE p.session=" ++ session ++ " AND json_extract(p.roster,'$.native')=s.native AND (json_extract(p.roster,'$.input') IS NULL OR EXISTS(SELECT 1 FROM messages m JOIN message_reads r ON r.message=m.id AND r.recipient=m.recipient AND r.native=s.native WHERE m.seq=json_extract(p.roster,'$.input') AND m.recipient=p.session)) ORDER BY p.rowid DESC LIMIT 1),"
+  ++ " prior_seats AS MATERIALIZED (SELECT json_extract(j.value,'$.seat') AS seat,j.value AS item FROM prior,json_each(prior.roster,'$.seats') j),"
+  ++ " wake AS MATERIALIZED (SELECT json_object('native',s.native,'input',s.input_seq,'seats',json(s.seats)) AS snapshot,CASE WHEN s.seats='[]' THEN '' ELSE char(10)||'Direct child seats (use baton DATABASE child-roster SESSION for current assignments): '||(SELECT json_group_array(json(CASE WHEN p.item=j.value THEN json_object('seat',json_extract(j.value,'$.seat'),'state',json_extract(j.value,'$.state')) ELSE j.value END)) FROM json_each(s.seats) j LEFT JOIN prior_seats p ON p.seat=json_extract(j.value,'$.seat')) END AS suffix FROM wake_snapshot s) "
 
 # The execution identity joins fresh and profile retries to their original seed.
 # Each native attempt retains the complete guidance it actually receives.
 def record_sql(+session: String, +attempt: String, guidance: String, +predecessor: String) -> String:
-  "BEGIN IMMEDIATE;" ++ schema()
-  ++ "INSERT INTO native_initial_inputs(attempt,session,turn,seed,instruction,guidance) SELECT " ++ C.q(attempt) ++ ",e.session,e.id,coalesce((SELECT seed FROM native_initial_inputs WHERE session=e.session AND turn=e.id ORDER BY rowid LIMIT 1),(SELECT seed FROM native_initial_inputs WHERE session=e.session AND attempt=" ++ C.q(predecessor) ++ "),lower(hex(randomblob(64))))," ++ C.q(instruction()) ++ "||" ++ C.roster_instruction_sql(C.q(session)) ++ "," ++ C.q(guidance) ++ " FROM executions e WHERE e.session=" ++ C.q(session) ++ " AND e.directory=" ++ C.q(attempt) ++ " AND (NOT EXISTS(SELECT 1 FROM native_initial_inputs WHERE attempt=" ++ C.q(predecessor) ++ ") OR EXISTS(SELECT 1 FROM native_initial_inputs WHERE session=e.session AND attempt=" ++ C.q(predecessor) ++ ")) ON CONFLICT(attempt) DO NOTHING;"
+  +native : String = "(SELECT coalesce(nullif(s.native,''),'execution:'||e.id) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ ")"
+  "BEGIN IMMEDIATE;WITH " ++ roster_ctes(C.q(session),native,"NULL")
+  ++ "INSERT INTO native_initial_inputs(attempt,session,turn,seed,instruction,guidance,roster) SELECT " ++ C.q(attempt) ++ ",e.session,e.id,coalesce((SELECT seed FROM native_initial_inputs WHERE session=e.session AND turn=e.id ORDER BY rowid LIMIT 1),(SELECT seed FROM native_initial_inputs WHERE session=e.session AND attempt=" ++ C.q(predecessor) ++ "),lower(hex(randomblob(64))))," ++ C.q(instruction()) ++ "||wake.suffix," ++ C.q(guidance) ++ ",wake.snapshot FROM executions e CROSS JOIN wake WHERE e.session=" ++ C.q(session) ++ " AND e.directory=" ++ C.q(attempt) ++ " AND (NOT EXISTS(SELECT 1 FROM native_initial_inputs WHERE attempt=" ++ C.q(predecessor) ++ ") OR EXISTS(SELECT 1 FROM native_initial_inputs WHERE session=e.session AND attempt=" ++ C.q(predecessor) ++ ")) ON CONFLICT(attempt) DO NOTHING;"
   ++ "SELECT hex(n.seed || char(10,10) || n.instruction || char(10,10) || n.guidance) FROM native_initial_inputs n JOIN executions e ON e.session=n.session AND e.id=n.turn AND e.directory=n.attempt WHERE n.session=" ++ C.q(session) ++ " AND n.attempt=" ++ C.q(attempt) ++ ";COMMIT;"
 
 def decoded_scalar(scalar: Req.Scalar) -> IO(Result<&1,&1,U32 & String,String>):
@@ -36,11 +42,11 @@ def prepare(+db: String, session: String, attempt: String, guidance: String, pre
 
 # Managed Codex admissions retain their complete prompting and share the
 # recorded native conversation's seed. Each admission keeps its actual guidance.
-def managed_sql(+session: String, +thread: String, input_seq: String, guidance: String) -> String:
+def managed_sql(+session: String, +thread: String, +input_seq: String, guidance: String) -> String:
   +turn : String = "'codex-inbox:'||hex(" ++ C.q(thread) ++ ")"
   attempt : String = "'codex-inbox:'||hex(" ++ C.q(session) ++ ")||':'||hex(" ++ C.q(thread) ++ ")||':'||" ++ C.q(input_seq) ++ "||':'||lower(hex(randomblob(16)))"
-  "BEGIN IMMEDIATE;" ++ schema()
-  ++ "INSERT INTO native_initial_inputs(attempt,session,turn,seed,instruction,guidance) SELECT " ++ attempt ++ "," ++ C.q(session) ++ "," ++ turn ++ ",coalesce((SELECT seed FROM native_initial_inputs WHERE session=" ++ C.q(session) ++ " AND turn=" ++ turn ++ " ORDER BY rowid LIMIT 1),lower(hex(randomblob(64))))," ++ C.q(instruction()) ++ "||" ++ C.roster_instruction_sql(C.q(session)) ++ "," ++ C.q(guidance) ++ ";"
+  "BEGIN IMMEDIATE;WITH " ++ roster_ctes(C.q(session),C.q(thread),"CAST(" ++ C.q(input_seq) ++ " AS INTEGER)")
+  ++ "INSERT INTO native_initial_inputs(attempt,session,turn,seed,instruction,guidance,roster) SELECT " ++ attempt ++ "," ++ C.q(session) ++ "," ++ turn ++ ",coalesce((SELECT seed FROM native_initial_inputs WHERE session=" ++ C.q(session) ++ " AND turn=" ++ turn ++ " ORDER BY rowid LIMIT 1),lower(hex(randomblob(64))))," ++ C.q(instruction()) ++ "||wake.suffix," ++ C.q(guidance) ++ ",wake.snapshot FROM wake;"
   ++ "SELECT hex(seed||char(10,10)||instruction||char(10,10)||guidance) FROM native_initial_inputs WHERE rowid=last_insert_rowid();COMMIT;"
 
 def managed_recorded(result: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
@@ -58,8 +64,9 @@ def managed(+db: String, session: String, thread: String, input_seq: String, gui
 def attachment_sql(+session: String, +component: String, +guidance: String) -> String:
   +owner : String = "WITH owner AS (SELECT s.id AS session,CASE WHEN n.attempt IS NOT NULL THEN 'execution:'||hex(e.directory) ELSE 'native:'||hex(s.native) END AS identity,CASE WHEN n.attempt IS NOT NULL THEN e.id ELSE 'attachment:'||hex(s.native) END AS turn,n.seed AS seed FROM sessions s LEFT JOIN executions e ON e.session=s.id AND e.phase IN('starting','running') LEFT JOIN native_initial_inputs n ON n.session=e.session AND n.turn=e.id AND n.attempt=e.directory WHERE s.id=" ++ C.q(session) ++ " AND s.harness='claude-code' AND (n.attempt IS NOT NULL OR s.native<>'') AND NOT " ++ C.stopped_session_sql("s.id") ++ ") "
   +key : String = "'attachment:'||hex(o.session)||':'||o.identity||':'||hex(" ++ C.q(component) ++ ")"
-  "BEGIN IMMEDIATE;" ++ schema()
-  ++ owner ++ "INSERT INTO native_initial_inputs(attempt,session,turn,seed,instruction,guidance) SELECT " ++ key ++ ",o.session,o.turn,coalesce(o.seed,(SELECT seed FROM native_initial_inputs WHERE session=o.session AND turn=o.turn ORDER BY rowid LIMIT 1),lower(hex(randomblob(64))))," ++ C.q(instruction()) ++ "||" ++ C.roster_instruction_sql(C.q(session)) ++ "," ++ C.q(guidance) ++ " FROM owner o WHERE 1 ON CONFLICT(attempt) DO NOTHING;"
+  +native : String = "(SELECT coalesce(nullif(s.native,''),o.identity) FROM sessions s JOIN owner o ON s.id=o.session)"
+  "BEGIN IMMEDIATE;" ++ owner ++ "," ++ roster_ctes(C.q(session),native,"NULL")
+  ++ "INSERT INTO native_initial_inputs(attempt,session,turn,seed,instruction,guidance,roster) SELECT " ++ key ++ ",o.session,o.turn,coalesce(o.seed,(SELECT seed FROM native_initial_inputs WHERE session=o.session AND turn=o.turn ORDER BY rowid LIMIT 1),lower(hex(randomblob(64))))," ++ C.q(instruction()) ++ "||wake.suffix," ++ C.q(guidance) ++ ",wake.snapshot FROM owner o CROSS JOIN wake WHERE 1 ON CONFLICT(attempt) DO NOTHING;"
   ++ owner ++ "SELECT hex(n.seed||char(10,10)||n.instruction||char(10,10)||n.guidance) FROM native_initial_inputs n JOIN owner o ON n.session=o.session WHERE n.attempt=" ++ key ++ " AND n.turn=o.turn AND n.guidance=" ++ C.q(guidance) ++ ";COMMIT;"
 
 def attachment_body(+db: String, session: String, component: String, guidance: String) -> IO(Unit):
