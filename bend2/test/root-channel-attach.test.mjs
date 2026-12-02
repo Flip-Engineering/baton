@@ -910,7 +910,8 @@ test('a reconnected native conversation gets compact rows after a confirmed root
   assert.deepEqual(roster(notice.params.meta.roster), rows);
   const claim = { id: 'm1', thread: 'thread-1', content: notice.params.content, turn: 't1', item: 'i1' };
   const read = await rootDelivery(first.channel, 'first-read', claim,
-    { thread: 'thread-1', turn: 't1', item: 'i1', type: 'userMessage', text: notice.params.content });
+    { thread: 'thread-1', turn: 't1', item: 'i1', type: 'userMessage',
+      text: notice.params.content + '\n\n' + notice.params.meta.roster });
   assert.equal(read.isError, undefined);
   const exited = once(first.channel.child, 'exit');
   first.channel.child.kill();
@@ -922,5 +923,22 @@ test('a reconnected native conversation gets compact rows after a confirmed root
   }, args, false, null, { database: first.database, rows });
   second.channel.activate();
   await second.channel.until(() => second.channel.notes().length === 1, 'notice after reconnect');
-  assert.deepEqual(roster(second.channel.notes()[0].params.meta.roster), [{ seat: 'lead', state: 'open' }]);
+  const secondNotice = second.channel.notes()[0];
+  assert.deepEqual(roster(secondNotice.params.meta.roster), [{ seat: 'lead', state: 'open' }]);
+  const secondClaim = { id: 'm2', thread: 'thread-1', content: secondNotice.params.content, turn: 't2', item: 'i2' };
+  const secondRead = await rootDelivery(second.channel, 'second-read', secondClaim, {
+    thread: 'thread-1', turn: 't2', item: 'i2', type: 'userMessage',
+    text: secondNotice.params.content + '\n\n' + secondNotice.params.meta.roster
+  });
+  assert.equal(secondRead.isError, undefined);
+  const secondExit = once(second.channel.child, 'exit');
+  second.channel.child.kill();
+  await secondExit;
+
+  const third = await attach(t, 'operator', db => {
+    db.prepare("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('succession:old:operator','operator','old','succession','{}'),('m3','lead','operator','forwarded-input','handoff')").run();
+  }, args, false, null, { database: first.database, rows });
+  third.channel.activate();
+  await third.channel.until(() => third.channel.notes().length === 1, 'handoff notice');
+  assert.deepEqual(roster(third.channel.notes()[0].params.meta.roster), rows);
 });

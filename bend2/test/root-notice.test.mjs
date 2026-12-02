@@ -122,6 +122,14 @@ test('a root wake contains current child assignment references alongside retaine
   const stopped = JSON.parse(last.out).content;
   assert.ok(stopped.includes('"state":"stopped","assignment":"new-assignment"'));
   assert.ok(!stopped.includes('New work'));
+
+  f.db.exec("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('succession:old:operator','operator','old','succession','{}'),('m4','child','operator','forwarded-input','handoff')");
+  const inherited = await f.start('codex-root', false, false, false, ['--after', String(JSON.parse(last.out).through)]).ended;
+  const handoff = JSON.parse(inherited.out);
+  assert.ok(handoff.content.includes('New work'));
+  f.db.exec("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m5','child','operator','report','ordinary')");
+  const settled = await f.start('codex-root', false, false, false, ['--after', String(handoff.through)]).ended;
+  assert.ok(!JSON.parse(settled.out).content.includes('New work'));
 });
 
 test('the SSH adapter forwards retained complete input and leaves it unread', async t => {

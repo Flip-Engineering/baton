@@ -3,12 +3,22 @@ import { execFileSync } from 'node:child_process';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 
 export function childRoster(database, coordinator, session, db) {
-  if (!db.prepare("SELECT EXISTS(SELECT 1 FROM sessions WHERE parent=?) OR EXISTS(SELECT 1 FROM messages WHERE sender=? AND kind='succession') AS possible").get(session, session).possible) return [];
-  return JSON.parse(execFileSync(coordinator, [database, 'child-roster', session], { encoding: 'utf8', maxBuffer: Infinity }));
+  const { children, succession } = db.prepare(`SELECT EXISTS(SELECT 1 FROM sessions WHERE parent=?) AS children,
+    coalesce((SELECT max(seq) FROM messages WHERE sender=? AND kind='succession'
+      AND id='succession:'||recipient||':'||sender),0) AS succession`).get(session, session);
+  const rows = children || succession
+    ? JSON.parse(execFileSync(coordinator, [database, 'child-roster', session], { encoding: 'utf8', maxBuffer: Infinity }))
+    : [];
+  return {rows, succession};
 }
 
-export function rosterText(rows, previous = []) {
-  const before = new Map(previous.map(row => [row.seat, row]));
+export function rosterText({rows, succession}, previous) {
+  // Existing watcher cursors stored only the rows, before there was a succession marker.
+  const previousRows = Array.isArray(previous) ? previous : previous?.rows ?? [];
+  const before = new Map();
+  if (succession === (previous?.succession ?? 0)) {
+    for (const row of previousRows) before.set(row.seat, row);
+  }
   const visible = rows.map(row => {
     const last = before.get(row.seat);
     return row.assignment == null || (last && last.state === row.state && last.assignment === row.assignment && last.summary === row.summary)

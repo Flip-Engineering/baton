@@ -34,9 +34,9 @@ function noticeRoster(path, session, native, senders, messages, current) {
   for (const record of recentRosterReceipts(path, 'root-notice-written')) {
     if (record.recipient !== session || record.native !== native || record.senders !== senders || !record.roster) continue;
     if (record.through === messages.at(-1).seq && record.messages[0] === messages[0].id) return record.roster;
-    if (record.through < messages[0].seq) return {rows: current, text: rosterText(current, record.roster.rows)};
+    if (record.through < messages[0].seq) return {...current, text: rosterText(current, record.roster)};
   }
-  return {rows: current, text: rosterText(current)};
+  return {...current, text: rosterText(current)};
 }
 
 export async function rootNotice({ database, coordinator, session, native = null, fresh = false, index = false, after = null, afterMessage = null, from = [] }, output = process.stdout) {

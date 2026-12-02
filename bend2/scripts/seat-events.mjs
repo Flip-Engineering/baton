@@ -207,11 +207,11 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
     }
     entry.through = messages.length ? messages[messages.length - 1].seq : start;
     if (events.length) {
-      const rows = childRoster(database, coordinator, session, db);
+      const current = childRoster(database, coordinator, session, db);
       for (const event of events) {
-        const roster = rosterText(rows, entry.roster);
+        const roster = rosterText(current, entry.roster);
         if (roster) event.roster = roster;
-        entry.roster = rows;
+        entry.roster = current;
       }
     }
     if (recordedEnds) entry.nativeThrough = nativeThrough;

@@ -965,40 +965,41 @@ let rosterDelivery = null;
 
 function initialRoster(db, native) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('native_initial_inputs') WHERE name='roster'").get()) return [];
-  const row = db.prepare(`SELECT json_extract(n.roster,'$.seats') AS seats FROM native_initial_inputs n
+  const row = db.prepare(`SELECT json_extract(n.roster,'$.seats') AS seats,
+    coalesce(json_extract(n.roster,'$.succession'),0) AS succession FROM native_initial_inputs n
     WHERE n.session=? AND json_extract(n.roster,'$.native')=? AND
       (json_extract(n.roster,'$.input') IS NULL OR EXISTS (
         SELECT 1 FROM messages m JOIN message_reads r ON r.message=m.id AND r.recipient=m.recipient
         WHERE m.seq=json_extract(n.roster,'$.input') AND m.recipient=n.session AND r.native=?))
     ORDER BY n.rowid DESC LIMIT 1`).get(sessionId, native, native);
-  return row ? JSON.parse(row.seats) : [];
+  return row ? {rows: JSON.parse(row.seats), succession: row.succession} : null;
 }
 
 function selectRoster(message) {
   const { id, native } = message;
   if (rosterDelivery?.id === id && rosterDelivery.native === native) return rosterDelivery;
   const db = openDb();
-  const rows = childRoster(dbPath, coordinatorExe, sessionId, db);
+  const current = childRoster(dbPath, coordinatorExe, sessionId, db);
   const path = dbPath + '.root.log';
   const type = 'root-channel-roster';
   let prior;
-  if (rows.length || rosterDelivery?.rows.length) {
+  if (current.rows.length || rosterDelivery?.rows.length) {
     const read = db.prepare('SELECT 1 FROM message_reads WHERE recipient=? AND message=? AND native=?');
     if (rosterDelivery?.native === native && read.get(sessionId, rosterDelivery.id, native)) {
-      prior = rosterDelivery.rows;
+      prior = rosterDelivery;
     } else {
       // A reconnect to the same conversation can repeat an outstanding notice.
       // Only a native read makes that notice the baseline for a subsequent input.
       for (const record of recentRosterReceipts(path, type)) {
         if (record.recipient !== sessionId || record.native !== native) continue;
         if (record.id === id) return record;
-        if (read.get(sessionId, record.id, native)) { prior = record.rows; break; }
+        if (read.get(sessionId, record.id, native)) { prior = record; break; }
       }
       prior ??= initialRoster(db, native);
     }
   }
-  const record = { type, recipient: sessionId, native, id, rows, text: rosterText(rows, prior) };
-  if (rows.length || prior?.length) appendFileSync(path, JSON.stringify(record) + '\n');
+  const record = { type, recipient: sessionId, native, id, ...current, text: rosterText(current, prior) };
+  if (current.rows.length || prior?.rows?.length) appendFileSync(path, JSON.stringify(record) + '\n');
   return record;
 }
 
