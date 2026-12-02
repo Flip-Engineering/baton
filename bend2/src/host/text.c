@@ -8,8 +8,25 @@
 typedef struct {
   char *path, *text;
   size_t length;
-  int error, append;
+  int error, append, regular;
 } BatonRead;
+
+static FILE *baton_read_regular(const char *path) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  struct stat info;
+  int error = 0;
+  if (fstat(fd, &info)) error = errno;
+  else if (!S_ISREG(info.st_mode)) error = EINVAL;
+  else {
+    FILE *file = fdopen(fd, "rb");
+    if (file) return file;
+    error = errno;
+  }
+  close(fd);
+  errno = error;
+  return NULL;
+}
 
 static void baton_read_call(IoWork *w) {
   BatonRead *call = (BatonRead *)w->data;
@@ -20,7 +37,8 @@ static void baton_read_call(IoWork *w) {
     if(fclose(file) && !call->error) call->error=errno;
     return;
   }
-  FILE *file = strcmp(call->path, "-") == 0 ? stdin : fopen(call->path, "rb");
+  FILE *file = call->regular ? baton_read_regular(call->path)
+    : strcmp(call->path, "-") == 0 ? stdin : fopen(call->path, "rb");
   if (!file) { call->error = errno; return; }
   size_t capacity = 4096;
   call->text = malloc(capacity);
@@ -53,21 +71,33 @@ static Term baton_read_pack(Env e, IoWork *w) {
   return result;
 }
 
-#ifdef CID_TEXT_READ
-static Term baton_read_run(Env e, Term *f, IoWork *w) {
+#if defined(CID_TEXT_READ) || defined(CID_TEXT_READ_REGULAR)
+static Term baton_read_start(Env e, Term *f, IoWork *w, int regular) {
   BatonRead *call = calloc(1, sizeof(*call));
   if (!call) return io_fail(e, ENOMEM, NULL);
   u64 length = 0;
   call->path = io_cstr(e, f[0], &length);
-  if (strlen(call->path) != length) {
+  if (!call->path || strlen(call->path) != length) {
     free(call->path); free(call);
     return io_fail(e, EINVAL, "path contains NUL");
   }
+  call->regular = regular;
   w->data = (char *)call;
   return io_work(w, baton_read_call, baton_read_pack);
 }
+#endif
+
+#ifdef CID_TEXT_READ
+static Term baton_read_run(Env e, Term *f, IoWork *w) { return baton_read_start(e, f, w, 0); }
 static void __attribute__((constructor)) baton_read_use(void) {
   io_eff(CID_TEXT_READ, baton_read_run, 0);
+}
+#endif
+
+#ifdef CID_TEXT_READ_REGULAR
+static Term baton_read_regular_run(Env e, Term *f, IoWork *w) { return baton_read_start(e, f, w, 1); }
+static void __attribute__((constructor)) baton_read_regular_use(void) {
+  io_eff(CID_TEXT_READ_REGULAR, baton_read_regular_run, 0);
 }
 #endif
 

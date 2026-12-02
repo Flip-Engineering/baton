@@ -528,12 +528,7 @@ typedef struct {
 static int baton_group_directory_mode(int fd) {
   struct stat info;
   if(fstat(fd,&info))return errno;
-  if(!S_ISDIR(info.st_mode))return EPERM;
-  if((info.st_mode&07777)!=02770) {
-    if(fchmod(fd,02770))return errno;
-    if(fstat(fd,&info))return errno;
-  }
-  if(!S_ISDIR(info.st_mode) || (info.st_mode&07777)!=02770)return EPERM;
+  if(!S_ISDIR(info.st_mode) || (info.st_mode&0777)!=0770)return EPERM;
   return 0;
 }
 
@@ -752,12 +747,11 @@ static void baton_data_work(IoWork *work) {
     if(call->error) unlink(temporary);
     free(temporary);
   } else if(call->operation==9) {
-    size_t length=strlen(call->first)+48;
+    size_t length=strlen(call->first)+sizeof(".tmp.XXXXXXXX");
     char *temporary=malloc(length);
     if(!temporary) {call->error=ENOMEM;return;}
-    snprintf(temporary,length,"%s.tmp.%u",call->first,(unsigned)getpid());
-    unlink(temporary);
-    int fd=open(temporary,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0640);
+    snprintf(temporary,length,"%s.tmp.XXXXXXXX",call->first);
+    int fd=mkstemp(temporary);
     if(fd<0) {call->error=errno;free(temporary);return;}
     if(fchmod(fd,0640)) call->error=errno;
     if(!call->error) call->error=baton_data_write(fd,call->second,call->length);

@@ -79,7 +79,7 @@ def answer(+path: String, +document: String) -> IO(Unit):
 def setup(+db: String, +answer_path: String) -> IO(Unit):
   do IO<Unit>:
     made : Unit <- query(db,C.schema())
-    sessions : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('root',NULL,'omp','','','',''),('coord','root','omp','','','',''),('a','coord','omp','zai/glm-5.3','high','',''),('b','coord','omp','zai/glm-5.3','high','',''),('k','coord','codex','gpt-6-astra','high','',''),('opus','coord','claude-code','claude-opus-5-5','high','',''),('sonnet','coord','claude-code','claude-sonnet-5-5','high','','');")
+    sessions : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('root',NULL,'omp','','','',''),('coord','root','omp','','','',''),('a','coord','omp','zai/glm-5.3','high','',''),('b','coord','omp','zai/glm-5.3','high','',''),('k','coord','codex','gpt-6-astra','high','',''),('k2','root','codex','gpt-6-astra','high','',''),('opus','coord','claude-code','claude-opus-5-5','high','',''),('sonnet','coord','claude-code','claude-sonnet-5-5','high','','');")
     accounts : Unit <- query(db,"CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY NOT NULL,provider TEXT NOT NULL,harness TEXT NOT NULL,funding TEXT NOT NULL,secret_ref TEXT NOT NULL,organization TEXT NOT NULL DEFAULT '',verified_at TEXT NOT NULL DEFAULT '');INSERT INTO accounts(id,provider,harness,funding,secret_ref) VALUES('acct-zai','zai','omp','api_key'," ++ C.q("file:" ++ answer_path) ++ "),('acct-codex','codex','codex','api_key'," ++ C.q("file:" ++ answer_path) ++ "),('acct-claude','claude','claude-code','api_key'," ++ C.q("file:" ++ answer_path) ++ ");")
     owed : Unit <- query(db,"INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m-b','coord','b','guidance','owed input for b');")
     marks : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_marks(message TEXT NOT NULL);")
@@ -127,7 +127,7 @@ def unreadable_held_case(+db: String, +helper: String, +path: String) -> IO(Unit
     gate : UW.Gate <- UW.window_gate_with(db,"a","acct-zai",helper)
     held : Unit <- expect("unreadable-read-keeps-hold",String.eq(gate_class(gate),"held"))
     reason : Unit <- expect_read(db,"SELECT state||'|'||reason FROM usage_reads WHERE id=4;","unreadable|HTTP 503 from the provider\n","unreadable-reason-recorded")
-    expect_read(db,"SELECT recipient FROM messages WHERE id='usage-read:4:unreadable:a';","coord\n","unreadable-announced")
+    expect_read(db,"SELECT recipient FROM messages WHERE id='usage-read:4:unreadable';","coord\n","unreadable-announced")
 
 # An exhausted window whose recorded reset is not in the future is elapsed
 # (UW.current_gate), so the seat's gate is open and the next read decides any hold.
@@ -167,18 +167,19 @@ def unknown_case(+db: String, +helper: String, +path: String) -> IO(Unit):
     unknown : Unit <- expect("unreadable-provider-is-unknown",String.eq(gate_class(gate),"unknown"))
     reason : Unit <- expect("unknown-carries-reason",Tx.starts_with(gate_detail(gate),"no usage reader for provider codex in this fixture|usage-read:"))
     no_hold : Unit <- expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:hold:k*';","0\n","unknown-does-not-hold")
-    expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable:k';","1\n","unknown-announced")
+    expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable' AND sender='k';","1\n","unknown-announced")
 
 # A window named WINDOW:SCOPE holds only seats whose model contains SCOPE: an exhausted
 # Opus weekly window holds the Opus seat and leaves the Sonnet seat on the same account
-# open.
-def model_scope_case(+db: String, +helper: String, +path: String) -> IO(Unit):
+# open. The exhausted window resets at FUTURE, an hour after the run starts, because a
+# held window whose reported reset has passed is elapsed (UW.current_gate).
+def model_scope_case(+db: String, +helper: String, +path: String, +future: String) -> IO(Unit):
   do IO<Unit>:
-    written : Unit <- answer(path,"{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"claude\",\"source\":\"GET https://api.anthropic.com/api/oauth/usage\",\"observedAt\":1,\"state\":\"read\",\"windows\":[{\"window\":\"5-hour\",\"usedPercent\":10,\"resetsAt\":1792820715847,\"exhausted\":false},{\"window\":\"7-day:opus\",\"usedPercent\":100,\"resetsAt\":1793386764984,\"exhausted\":true}]}")
+    written : Unit <- answer(path,"{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"claude\",\"source\":\"GET https://api.anthropic.com/api/oauth/usage\",\"observedAt\":1,\"state\":\"read\",\"windows\":[{\"window\":\"5-hour\",\"usedPercent\":10,\"resetsAt\":1792820715847,\"exhausted\":false},{\"window\":\"7-day:opus\",\"usedPercent\":100,\"resetsAt\":" ++ future ++ ",\"exhausted\":true}]}")
     refused : Unit <- UW.read_refused_with(db,"opus","acct-claude","att-opus",helper)
     +opus : UW.Gate <- state_of(db,"opus","acct-claude")
     held : Unit <- expect("scoped-window-holds-its-model",String.eq(gate_class(opus),"held"))
-    named : Unit <- expect("scoped-hold-names-the-window",Tx.starts_with(gate_detail(opus),"7-day:opus|1793386764984|"))
+    named : Unit <- expect("scoped-hold-names-the-window",Tx.starts_with(gate_detail(opus),"7-day:opus|" ++ future ++ "|"))
     sonnet : UW.Gate <- state_of(db,"sonnet","acct-claude")
     open : Unit <- expect("scoped-window-leaves-other-model-open",String.eq(gate_class(sonnet),"none"))
     expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:hold:sonnet*';","0\n","other-model-not-announced")
@@ -253,10 +254,10 @@ def release_retry_case(+db: String) -> IO(Unit):
     gate : UW.Gate <- state_of(db,"b","retry")
     opened : Unit <- sample(db,"retry","2","false")
     +self : String <- IO.try(String,Lock.SessionLock.executable())
-    failed : Unit <- UW.release_open(db,"/missing/usage-release-fixture",db,"b","zai","retry")
+    failed : Unit <- UW.release_open(db,"/missing/usage-release-fixture",db,"b","zai","retry","zai/glm-5.3")
     pending : Unit <- expect_read(db,UW.held_seats_sql("zai","retry","a"),"b\n","failed-release-wake-remains-eligible")
     unannounced : Unit <- expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:release:b*';","0\n","failed-launch-keeps-release-pending")
-    retry : Unit <- UW.release_open(db,self,db,"b","zai","retry")
+    retry : Unit <- UW.release_open(db,self,db,"b","zai","retry","zai/glm-5.3")
     waited : Unit <- wait_mark(db,"m-b")
     woke : Unit <- expect_read(db,"SELECT message FROM wake_marks;","m-b\n","retried-release-launches-owed-input")
     expect_read(db,UW.held_seats_sql("zai","retry","a"),"","successful-release-finishes-eligibility")
@@ -283,6 +284,26 @@ def admission_case(+db: String, +helper: String, +path: String) -> IO(Unit):
     held : Unit <- expect("admission-reads-open-account",String.eq(gate_class(held_gate),"held"))
     expect_read(db,"SELECT count(*) FROM usage_reads WHERE account='acct-zai';","3\n","each-admission-reads-account")
 
+# A seat bound to a project-settings subscription has a profile record and no
+# accounts row. Its usage read names the credentials of the bound store: the
+# Claude Code credentials file under CLAUDE_CONFIG_DIR and the Codex home under
+# CODEX_HOME. A seat without a record keeps the default reference.
+def profile_record(+db: String, +seat: String, +line: String) -> IO(Unit):
+  do IO<Unit>:
+    +path : String <- read(db,"SELECT " ++ C.q(db ++ ".profile-") ++ " || lower(hex(" ++ C.q(seat) ++ "));")
+    answer(Tx.trim_nl(path),line ++ "\n")
+
+def profile_store_case(+db: String, +helper: String) -> IO(Unit):
+  do IO<Unit>:
+    claude : Unit <- profile_record(db,"opus"," claude-code b /stores/claude b")
+    codex : Unit <- profile_record(db,"k"," codex c /stores/codex-c")
+    read_claude : Unit <- UW.read_with(db,"opus","claude","b",helper,"admission")
+    one : Unit <- expect_read(db,"SELECT reason FROM usage_reads WHERE session='opus' ORDER BY id DESC LIMIT 1;","reference claude-oauth:/stores/claude b/.credentials.json\n","claude-profile-store-credentials-read")
+    read_codex : Unit <- UW.read_with(db,"k","codex","c",helper,"admission")
+    two : Unit <- expect_read(db,"SELECT reason FROM usage_reads WHERE session='k' ORDER BY id DESC LIMIT 1;","reference codex-home:/stores/codex-c\n","codex-profile-store-home-read")
+    read_default : Unit <- UW.read_with(db,"sonnet","claude","",helper,"admission")
+    expect_read(db,"SELECT reason FROM usage_reads WHERE session='sonnet' ORDER BY id DESC LIMIT 1;","reference claude-oauth:\n","unbound-claude-seat-default-credentials-read")
+
 def delay_case(+db: String) -> IO(Unit):
   do IO<Unit>:
     absent : Unit <- expect_read(db,UW.schedule_delay_sql(""),"\n","absent-reset-has-no-delay")
@@ -296,9 +317,11 @@ def unreadable_episode_case(+db: String, +helper: String, +path: String) -> IO(U
     written : Unit <- answer(path,UR.unreadable_document("codex","fixture","1","fixture provider unreadable"))
     first : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
     first_unknown : Unit <- expect("first-unreadable-admission-is-unknown",String.eq(gate_class(first),"unknown"))
-    second : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
+    second : UW.Gate <- UW.window_gate_with(db,"k2","acct-codex",helper)
     second_unknown : Unit <- expect("second-unreadable-admission-is-unknown",String.eq(gate_class(second),"unknown"))
-    one_pair : Unit <- expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable:k*';","2\n","unreadable-admissions-report-one-episode-pair")
+    one : Unit <- expect_read(db,"SELECT count(*) FROM messages WHERE id GLOB 'usage-read:*:unreadable';","1\n","unreadable-admissions-report-once-across-seats")
+    +seat_row : String <- read(db,UW.seat_usage_sql("k2","codex","acct-codex"))
+    since : Unit <- expect("second-seat-shows-start-of-same-episode",UW.has_sub("usage unknown since 1970-01-01T00:00:00Z",seat_row))
     +open_doc : String <- read(db,UR.read_document_sql("codex","fixture","2","SELECT json_array()"))
     available : Unit <- answer(path,Tx.trim_nl(open_doc))
     open_gate : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
@@ -306,7 +329,7 @@ def unreadable_episode_case(+db: String, +helper: String, +path: String) -> IO(U
     again : Unit <- answer(path,UR.unreadable_document("codex","fixture","3","fixture provider unreadable again"))
     new_gate : UW.Gate <- UW.window_gate_with(db,"k","acct-codex",helper)
     unknown : Unit <- expect("new-unreadable-episode-is-unknown",String.eq(gate_class(new_gate),"unknown"))
-    expect_read(db,"SELECT group_concat(id,',') FROM (SELECT id FROM messages WHERE id GLOB 'usage-read:*:unreadable:k*' ORDER BY id);","usage-read:1:unreadable:k,usage-read:1:unreadable:k:root,usage-read:4:unreadable:k,usage-read:4:unreadable:k:root\n","readable-observation-separates-unreadable-episodes")
+    expect_read(db,"SELECT group_concat(id,',') FROM (SELECT id FROM messages WHERE id GLOB 'usage-read:*:unreadable' ORDER BY id);","usage-read:1:unreadable,usage-read:4:unreadable\n","readable-observation-separates-unreadable-episodes")
 
 def record_unreadable(+db: String, +account: String, +observed: String) -> IO(Unit):
   UW.record_pair(db,"b","zai",account,"fixture",UR.unreadable_document("zai",zai_source(),observed,"fixture provider unreadable"),"")
@@ -331,58 +354,105 @@ def announce_failure_case(+db: String) -> IO(Unit):
     held : UW.Gate <- state_of(db,"b","announce")
     recorded : Unit <- expect_read(db,UW.held_seats_sql("zai","announce","a"),"b\n","accepted-hold-wakes-on-release")
     unreadable : Unit <- record_unreadable(db,"announce","2")
-    unknown : Unit <- announce_rejected(db,"unreadable","usage-read:*:unreadable:b*","announce")
+    unknown : Unit <- announce_rejected(db,"unreadable","usage-read:*:unreadable","announce")
     opened : Unit <- sample(db,"announce","3","false")
     release : Unit <- announce_rejected(db,"release","usage-read:*:release:b*","announce")
     expect_read(db,UW.held_seats_sql("zai","announce","a"),"b\n","rejected-release-keeps-hold-eligible")
+
+def unreadable_after_reset_case(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    exhausted : Unit <- UW.record_pair(db,"a","zai","acct-zai","fixture",zai_doc("100","1","true"),"")
+    failure : Unit <- UW.record_pair(db,"a","zai","acct-zai","fixture",UR.unreadable_document("zai",zai_source(),"2","HTTP 503 from the provider"),"")
+    gate : UW.Gate <- state_of(db,"a","acct-zai")
+    elapsed : Unit <- expect("elapsed-provider-reset-ends-hold",String.eq(gate_class(gate),"none"))
+    expect_read(db,"SELECT count(*) FROM messages WHERE id='usage-read:2:unreadable';","1\n","unreadable-read-after-reset-reports")
+
+def profile_reference_case(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    bound : Unit <- expect_read(db,UW.profile_store_sql("claude-code a /listed a\nclaude-code b /listed b"," claude-code b /active b","claude-code","b"),"/active b\n","usage-reads-bound-account-store")
+    next : Unit <- expect_read(db,UW.profile_store_sql("claude-code a /listed a\nclaude-code b /listed b"," claude-code a /active a","claude-code","b"),"/listed b\n","usage-reads-fallback-account-store")
+    legacy : Unit <- expect_read(db,UW.profile_store_sql("","b /legacy b","claude-code","b"),"/legacy b\n","usage-reads-legacy-account-store")
+    expect_read(db,UW.credential_ref_sql("a","zai","acct-codex"),"\n","usage-read-does-not-borrow-another-harness-account")
+
+def raw_response_case(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    seat : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('ds','coord','dsh','deepseek-flash','high','','');")
+    +raw : String = "{\"is_available\":false,\"balance_infos\":[{\"total_balance\":\"0.00\"}]}"
+    +windows : String = "SELECT json_array(json_object('window','balance','usedPercent',null,'resetsAt',null,'exhausted',json('true')))"
+    +document : String <- read(db,UR.read_response_sql("deepseek","fixture","1",windows,raw))
+    stored : Unit <- UW.record_pair(db,"ds","deepseek","balance","fixture",Tx.trim_nl(document),"")
+    fields : Unit <- expect_read(db,"SELECT state||'|'||json_extract(document,'$.rawResponse')||'|'||json_extract(document,'$.windows[0].window') FROM usage_reads;","read|" ++ raw ++ "|balance\n","raw-response-and-parsed-window-retained")
+    +row : String <- read(db,UW.seat_usage_sql("ds","deepseek","balance"))
+    projection : Unit <- expect_read(db,"SELECT json_extract(" ++ C.q(Tx.trim_nl(row)) ++ ",'$.windows[0].window');","balance\n","seat-usage-shows-latest-provider-window")
+    rendered : Unit <- expect_read(db,"SELECT " ++ UW.windows_text_sql("1") ++ ";","balance: percent not reported, reset time not reported (exhausted)\n","unreported-usage-is-readable")
+    +retry : String <- UW.held_delay(db,"")
+    expect("no-reset-hold-has-a-recheck",String.eq(retry,"3600"))
 
 def regression(+name: String, +db: String, +helper: String, +path: String) -> IO(Unit):
   match name:
     case "announce-failure": announce_failure_case(db)
     case "unreadable-episode": unreadable_episode_case(db,helper,path)
+    case "unreadable-after-reset": unreadable_after_reset_case(db)
     case "ordering": ordering_case(db)
     case "serialization": serialization_case(db,helper)
     case "persistence": persistence_case(db,helper,path)
+    case "profile-reference": profile_reference_case(db)
+    case "raw-response": raw_response_case(db)
     case "release-retry": release_retry_case(db)
     case "account-switch": account_switch_case(db)
     case "admission": admission_case(db,helper,path)
     case "delay": delay_case(db)
+    case "profile-store": profile_store_case(db,helper)
     case _: IO.die(Unit,2,"unknown usage-read regression")
-# The Codex read passes the codex command recorded in a Codex seat's receiver endpoint;
-# another seat records none.
-def recorded_codex_case(+db: String) -> IO(Unit):
+def recorded_client_case(+db: String) -> IO(Unit):
   do IO<Unit>:
-    seats : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('kx','coord','codex','gpt-6-astra','high','','[\"receive\",\"db\",\"kx\",\"x\",\"/opt/codex/0.163.0/codex\",\"\",\"\",\"\",\"log\"]');")
+    seats : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('kx','coord','codex','gpt-6-astra','high','','[\"receive\",\"db\",\"kx\",\"x\",\"/opt/codex/0.163.0/codex\",\"\",\"\",\"\",\"log\"]'),('mx','coord','muse','muse-spark-1.3-contributor','high','','[\"receive\",\"db\",\"mx\",\"x\",\"/opt/muse\",\"\",\"\",\"\",\"log\"]'),('ox','coord','omp','kimi-code/k3','high','','[\"receive\",\"db\",\"ox\",\"x\",\"/opt/omp\",\"\",\"\",\"\",\"log\"]');")
     +codex : String <- UW.read_executable(db,"kx","codex")
     one : Unit <- expect("codex-seat-passes-recorded-command",String.eq(codex,"/opt/codex/0.163.0/codex"))
     +other : String <- UW.read_executable(db,"a","codex")
     two : Unit <- expect("other-harness-records-no-codex-command",String.is_empty(other))
     +zai : String <- UW.read_executable(db,"kx","zai")
-    expect("non-codex-read-passes-nothing",String.is_empty(zai))
+    three : Unit <- expect("non-codex-read-passes-nothing",String.is_empty(zai))
+    +muse : String <- UW.read_executable(db,"mx","muse")
+    four : Unit <- expect("muse-seat-passes-recorded-command",String.eq(muse,"/opt/muse"))
+    +omp : String <- UW.read_executable(db,"ox","kimi-code")
+    expect("omp-provider-passes-recorded-omp-command",String.eq(omp,"/opt/omp"))
 
-def codex_snapshot_with_limit(+allowed: String, +used: String, +reached: String) -> String:
-  "{\"ordinaryUsageAllowed\":" ++ allowed ++ ",\"rateLimits\":{\"primary\":{\"usedPercent\":" ++ used ++ ",\"windowDurationMins\":300,\"resetsAt\":1793382116},\"secondary\":null,\"rateLimitReachedType\":" ++ reached ++ "}}"
+# The primary window resets RESETS seconds after the epoch. A held window whose
+# reported reset has passed is elapsed (UW.current_gate), so the cases pass a reset
+# an hour after the read.
+def codex_snapshot_with_limit(+allowed: String, +used: String, +reached: String, +resets: String) -> String:
+  "{\"ordinaryUsageAllowed\":" ++ allowed ++ ",\"rateLimits\":{\"primary\":{\"usedPercent\":" ++ used ++ ",\"windowDurationMins\":300,\"resetsAt\":" ++ resets ++ "},\"secondary\":null,\"rateLimitReachedType\":" ++ reached ++ "}}"
 
-def codex_snapshot(+allowed: String, +used: String) -> String:
-  codex_snapshot_with_limit(allowed,used,"null")
+def codex_snapshot(+allowed: String, +used: String, +resets: String) -> String:
+  codex_snapshot_with_limit(allowed,used,"null",resets)
+
+def codex_future_reset(+db: String) -> IO(String):
+  do IO<String>:
+    +resets : String <- read(db,"SELECT CAST(strftime('%s','now') AS INTEGER)+3600;")
+    IO.pure(String,Tx.trim_nl(resets))
 
 # The live helper timestamps each read with its observation clock.
 def codex_answer_raw(+db: String, +path: String, +raw: String) -> IO(Unit):
   do IO<Unit>:
     +clock : String <- read(db,"SELECT " ++ UW.now_ms() ++ ";")
     +observed : String = Tx.trim_nl(clock)
-    +problem : String <- read(db,Codex.codex_problem_sql(raw))
-    +document : String <- read(db,UR.read_document_sql("codex",Codex.codex_source(),observed,Codex.codex_windows_sql(raw)))
+    +fresh : String <- read(db,"SELECT json_set(" ++ C.q(raw) ++ ",'$.rateLimits.primary.resetsAt',CAST(strftime('%s','now') AS INTEGER)+3600);")
+    +problem : String <- read(db,Codex.codex_problem_sql(Tx.trim_nl(fresh)))
+    +document : String <- read(db,UR.read_document_sql("codex",Codex.codex_source(),observed,Codex.codex_windows_sql(Tx.trim_nl(fresh))))
     answer(path,Bool.pick(String,String.is_empty(Tx.trim_nl(problem)),Tx.trim_nl(document),UR.unreadable_document("codex",Codex.codex_source(),observed,Tx.trim_nl(problem))))
 
 def codex_answer(+db: String, +path: String, +allowed: String, +used: String) -> IO(Unit):
-  codex_answer_raw(db,path,codex_snapshot(allowed,used))
+  do IO<Unit>:
+    +resets : String <- codex_future_reset(db)
+    codex_answer_raw(db,path,codex_snapshot(allowed,used,resets))
 
 def codex_limit_type_case(+db: String, +helper: String, +path: String) -> IO(Unit):
   do IO<Unit>:
     initial : UW.Gate <- state_of(db,"k","acct-codex")
     unheld : Unit <- expect("codex-reported-limit-starts-unheld",Bool.not(String.eq(gate_class(initial),"held")))
-    limited : Unit <- codex_answer_raw(db,path,codex_snapshot_with_limit("null","15","\"rate_limit_reached\""))
+    +resets : String <- codex_future_reset(db)
+    limited : Unit <- codex_answer_raw(db,path,codex_snapshot_with_limit("null","15","\"rate_limit_reached\"",resets))
     refused : Unit <- UW.read_refused_with(db,"k","acct-codex","att-reported-limit",helper)
     held : UW.Gate <- state_of(db,"k","acct-codex")
     exhausted : Unit <- expect("codex-null-permission-reported-limit-holds",String.eq(gate_class(held),"held"))
@@ -392,7 +462,7 @@ def codex_limit_type_case(+db: String, +helper: String, +path: String) -> IO(Uni
     retained : UW.Gate <- state_of(db,"k","acct-codex")
     kept : Unit <- expect("codex-unreported-permission-keeps-reported-limit-hold",String.eq(gate_class(retained),"held"))
     unreadable : Unit <- expect_read(db,"SELECT state FROM usage_reads ORDER BY id DESC LIMIT 1;","unreadable\n","codex-no-limit-permission-recorded-unreadable")
-    allowed : Unit <- codex_answer_raw(db,path,codex_snapshot_with_limit("true","100","\"rate_limit_reached\""))
+    allowed : Unit <- codex_answer_raw(db,path,codex_snapshot_with_limit("true","100","\"rate_limit_reached\"",resets))
     permitted : Unit <- UW.read_refused_with(db,"k","acct-codex","att-permitted-with-limit",helper)
     released : UW.Gate <- state_of(db,"k","acct-codex")
     expect("codex-affirmative-permission-releases-with-reported-limit",String.eq(gate_class(released),"none"))
@@ -430,8 +500,8 @@ def run(+db: String, +helper: String) -> IO(Unit):
     six : Unit <- release_case(db,helper,path)
     seven : Unit <- unknown_case(db,helper,path)
     eight : Unit <- malformed_case(db,helper,path)
-    nine : Unit <- model_scope_case(db,helper,path)
-    ten : Unit <- recorded_codex_case(db)
+    nine : Unit <- model_scope_case(db,helper,path,Tx.trim_nl(future))
+    ten : Unit <- recorded_client_case(db)
     unknown_permission : Unit <- codex_unknown_permission_case(db,helper,path)
     affirmative_permission : Unit <- codex_affirmative_permission_case(db,helper,path)
     reported_limit : Unit <- codex_limit_type_case(db,helper,path)

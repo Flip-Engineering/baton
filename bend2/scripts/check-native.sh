@@ -20,12 +20,22 @@ fi
     BUN_JSC_maxPerThreadStackUsage="${BUN_JSC_maxPerThreadStackUsage:-67108864}" \
     sh bend2/scripts/check-entry.sh bend2/src/coordinator/laws.bend
 )
+sh bend2/scripts/build-native.sh bend2/test/stop-hook-entry.bend .scratch/bend2/stop-hook-entry
+sh bend2/scripts/build-native.sh bend2/test/prompt-status-entry.bend .scratch/bend2/prompt-status-entry
+BATON2_STOP_HOOK_FIXTURE="$root/.scratch/bend2/stop-hook-entry" \
+BATON2_PROMPT_STATUS_FIXTURE="$root/.scratch/bend2/prompt-status-entry" \
+  "$PYTHON3" bend2/test/stop-hook-entry.py
 sh bend2/scripts/build-native.sh
 sh bend2/scripts/build-native.sh bend2/src/host/compile-queue.bend .scratch/bend2/compile-queue-test
 BATON_ROOT_TEST_BINARY="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/root-inbox-delivery.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/harness-update.py
-sh bend2/scripts/build-native.sh bend2/test/stop-hook-entry.bend .scratch/bend2/stop-hook-entry
-sh bend2/scripts/build-native.sh bend2/test/prompt-status-entry.bend .scratch/bend2/prompt-status-entry
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seat-activity.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seats.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/mcp-seat-home.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/blocked-report.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/start-setup-remote.py
+sh bend2/scripts/build-native.sh bend2/test/sqlite-stack-entry.bend .scratch/bend2/sqlite-stack-entry
+BATON2_EXE="$root/.scratch/bend2/baton2" BATON2_SQLITE_STACK_FIXTURE="$root/.scratch/bend2/sqlite-stack-entry" "$PYTHON3" bend2/test/sqlite-old-parser.py
 "$PYTHON3" bend2/test/sqlite-read-reuse.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/stop.py \
   Stop.test_retained_dsh_stop_preserves_work_and_exits_native_and_tool \
@@ -99,6 +109,8 @@ sh bend2/scripts/build-native.sh bend2/harness/claude-credit-observe.bend .scrat
 BATON2_CREDIT_OBSERVE="$root/.scratch/bend2/claude-credit-observe" "$PYTHON3" bend2/test/claude-credit-observe.py
 sh bend2/scripts/build-native.sh bend2/harness/usage-read.bend .scratch/bend2/usage-read
 "$PYTHON3" bend2/test/usage-read-codex.py "$root/.scratch/bend2/usage-read"
+"$PYTHON3" bend2/test/usage-read-muse.py "$root/.scratch/bend2/usage-read"
+"$PYTHON3" bend2/test/usage-read-omp.py "$root/.scratch/bend2/usage-read"
 BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" BATON2_CREDIT_OBSERVE="$root/.scratch/bend2/claude-credit-observe" BATON2_USAGE_READ="$root/.scratch/bend2/usage-read" "$PYTHON3" bend2/test/native-helper-install.py
 sh bend2/scripts/build-native.sh bend2/test/zai-quota.bend .scratch/bend2/zai-quota-test
 .scratch/bend2/zai-quota-test
@@ -108,6 +120,13 @@ sh bend2/scripts/build-native.sh bend2/test/deepseek-usage.bend .scratch/bend2/d
 rm -f .scratch/bend2/deepseek-usage.db
 .scratch/bend2/deepseek-usage-test .scratch/bend2/deepseek-usage.db
 "$PYTHON3" bend2/test/usage-read-deepseek.py "$root/.scratch/bend2/usage-read"
+"$PYTHON3" bend2/test/usage-read-claude.py "$root/.scratch/bend2/usage-read"
+sh bend2/scripts/build-native.sh bend2/test/claude-usage.bend .scratch/bend2/claude-usage-test
+rm -f .scratch/bend2/claude-usage.db
+.scratch/bend2/claude-usage-test .scratch/bend2/claude-usage.db
+sh bend2/scripts/build-native.sh bend2/test/kimi-usage.bend .scratch/bend2/kimi-usage-test
+rm -f .scratch/bend2/kimi-usage.db
+.scratch/bend2/kimi-usage-test .scratch/bend2/kimi-usage.db
 sh bend2/scripts/build-native.sh bend2/test/usage-windows-store.bend .scratch/bend2/usage-windows-store-test
 rm -f .scratch/bend2/usage-windows-store.db
 .scratch/bend2/usage-windows-store-test .scratch/bend2/usage-windows-store.db
@@ -197,7 +216,6 @@ BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-play
 # The canary and the hook test use the official dsh when DSH_CLI names it or dsh is on PATH.
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-canary.py
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-hooks.py
-BATON2_STOP_HOOK_FIXTURE="$root/.scratch/bend2/stop-hook-entry" "$PYTHON3" bend2/test/stop-hook-entry.py
 sh bend2/scripts/build-native.sh bend2/test/dsh-retained.bend .scratch/bend2/dsh-retained-test
 BATON2_EXE="$root/.scratch/bend2/dsh-retained-test" "$PYTHON3" bend2/test/dsh-retained.py
 "$PYTHON3" bend2/test/dsh-worker.py

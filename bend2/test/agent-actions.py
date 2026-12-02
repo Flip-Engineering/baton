@@ -28,6 +28,11 @@ class AgentActions(unittest.TestCase):
         self.directory = pathlib.Path(self.temp.name)
         self.db = self.directory / 'state.db'
         self.addCleanup(self.shutdown_private_owner)
+        self.harness_bin = self.directory / 'harness-bin'
+        self.harness_bin.mkdir()
+        omp = self.harness_bin / 'omp'
+        omp.write_text('#!/bin/sh\nexit 1\n')
+        omp.chmod(0o700)
         self.repo = self.directory / 'repo'
         self.repo.mkdir()
         for args in [('init', '-q'), ('config', 'user.name', 'Agent actions fixture'),
@@ -50,6 +55,9 @@ class AgentActions(unittest.TestCase):
                         str(self.repo), name + '-branch',
                         str(self.directory / name), 'HEAD')
             self.legacy('connect', name, '', self.endpoint)
+
+    # The shared process table reads the run's process names from the receive fixture.
+    process_names = receive_fixture.Receive.process_names
 
     def shutdown_private_owner(self, database=None):
         database = self.db if database is None else database
@@ -74,6 +82,7 @@ class AgentActions(unittest.TestCase):
             env.pop(key, None)
         if environment:
             env.update(environment)
+        env['PATH'] = str(self.harness_bin) + os.pathsep + env.get('PATH', '')
         result = subprocess.run([str(exe or EXE), *map(str, args)], cwd=cwd,
                                 env=env, capture_output=True, text=True)
         if success:
@@ -247,10 +256,13 @@ class AgentActions(unittest.TestCase):
                                              environment=worker_env), worker)
                 self.legacy('message', label + '-task', 'root', 'worker-a',
                             'task-assignment', 'Complete this contextual task.')
+                read = self.invoke(*prefix, 'read', label + '-task', cwd=self.directory,
+                                   environment=worker_env)
+                self.assertEqual(read[0]['delivery']['body'], 'Complete this contextual task.')
                 request = self.invoke(*prefix, 'completion-request', '--text',
-                                      'Complete report with λ🙂.\n', '--id', label + '-request',
+                                      'Complete report with λ🙂.\n',
                                       cwd=self.directory, environment=worker_env)
-                self.assertEqual(request[0]['status'], 'admitted')
+                self.assertEqual(request[0]['status'], 'admitted', request)
                 self.assertEqual(request[0]['delivery']['sender'], 'worker-a')
                 self.assertEqual(request[0]['delivery']['recipient'], 'root')
                 self.assertEqual(request[0]['delivery']['body'], 'Complete report with λ🙂.\n')
@@ -814,6 +826,21 @@ class AgentActions(unittest.TestCase):
         self.assertTrue(self.completion('worker-a')['ended'])
         self.assertEqual(self.stop_rows(), [])
 
+    def test_operator_confirmation_ends_a_principal_without_delivering_another_turn(self):
+        self.legacy('attach', 'operator', 'operator', '', '')
+        self.legacy('role', 'operator', 'operator')
+        self.legacy('message', 'operator-task', 'operator', 'root', 'task', 'Do the work.')
+        self.action('root', 'read', 'operator-task')
+        requested = self.action('root', 'completion-request', '--text', 'Work complete.')[0]
+        self.action('operator', 'read', requested['id'])
+        delivered = self.endpoint_output()
+        confirmed = self.action('operator', 'completion-confirmed', '--to', 'root')[0]
+        self.assertEqual(confirmed['delivery']['body'], requested['id'])
+        self.assertEqual(self.endpoint_output(), delivered)
+        session = self.legacy('session', 'root')
+        self.assertTrue(session['taskCompletion']['ended'])
+        self.assertEqual(session['wake']['pending'], 0)
+
     def test_confirmation_with_next_assignment_is_one_transaction_and_continues(self):
         request = self.requested('worker-a')
         text = 'Next bounded assignment.\nλ🙂'
@@ -852,9 +879,13 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(rows[1]['delivery']['body'], file.read_text())
         self.assertFalse(self.completion('worker-a')['ended'])
 
+    def recruit_conductor_fixture(self, name, parent, harness, branch, checkout):
+        self.legacy('recruit', name, parent, harness, 'model', 'low', self.repo, branch, checkout, 'HEAD')
+        if harness == 'omp':
+            self.legacy('connect', name, '', '')
+
     def associate(self, name, parent='root', harness='omp'):
-        self.legacy('recruit', name, parent, harness, 'model', 'low', str(self.repo),
-                    name + '-branch', str(self.directory / name), 'HEAD')
+        self.recruit_conductor_fixture(name, parent, harness, name + '-branch', self.directory / name)
         self.legacy('role', name, 'associate-conductor')
 
     def stop_session(self, name, identity):
@@ -937,7 +968,9 @@ class AgentActions(unittest.TestCase):
         original = [row for row in self.stored_messages()
                     if row[0] in ('child-a-assignment', request, 'unread-report')]
         parent_before = self.legacy('session', 'child-a')['parent']
-        succeeded = self.invoke(self.db, 'as', 'cond-b', 'succeed', '--from', 'cond-a')
+        outcome = self.action('cond-b', 'succeed', '--from', 'cond-a')[0]
+        self.assertEqual(outcome['status'], 'completed', outcome)
+        succeeded = json.loads(outcome['stdout'])
         self.assertEqual(succeeded['record'], 'succession:cond-a:cond-b')
         stored = {row[0]: row for row in self.stored_messages()}
         self.assertEqual(stored['succession:cond-a:cond-b'][1:4],
@@ -990,7 +1023,8 @@ class AgentActions(unittest.TestCase):
         self.associate('cond-a')
         self.associate('cond-b', harness='fixture')
         before = self.stored_messages()
-        self.invoke(self.db, 'as', 'cond-b', 'succeed', '--from', 'cond-a', success=False)
+        outcome = self.action('cond-b', 'succeed', '--from', 'cond-a')[0]
+        self.assertEqual((outcome['status'], outcome['waitStatus']), ('failed', 'exit 2'), outcome)
         self.assertEqual(self.stored_messages(), before)
         self.stop_session('cond-a', 'stop-cond-a')
         before = self.stored_messages()
@@ -1177,6 +1211,28 @@ class AgentActions(unittest.TestCase):
         self.assertFalse(self.completion('top-b')['ended'])
         self.assertEqual(self.completion('top-b')['assignmentId'], exact[1]['id'])
 
+    def test_a_repeated_operator_confirmation_names_the_recorded_confirmation(self):
+        # A seat that the operator started with dispatch --new is a parentless
+        # conductor under the registered operator. The first confirmation is admitted;
+        # a repeated one names the confirmation already recorded for that request.
+        self.operator_session()
+        self.legacy('attach', 'seat', 'fixture', '', self.endpoint)
+        self.legacy('role', 'seat', 'principal-conductor')
+        self.legacy('message', 'seat-task', 'operator', 'seat', 'task', 'Do the work.')
+        sent = self.action('seat', 'completion-request', '--text', 'Done.')[0]
+        self.assertEqual((sent['status'], sent['recipient']), ('admitted', 'operator'))
+        first = self.action('operator', 'confirm', 'seat')
+        self.assertEqual(first[0]['status'], 'admitted', first)
+        self.assertTrue(self.completion('seat')['ended'])
+        before = self.stored_messages()
+        again = self.action('operator', 'confirm', 'seat')
+        self.assertEqual(again[0]['status'], 'refused', again)
+        cause = again[0]['admission']['cause']
+        self.assertIn('already confirmed', cause)
+        self.assertIn(sent['id'], cause)
+        self.assertIn(first[0]['id'], cause)
+        self.assertEqual(self.stored_messages(), before)
+
     def test_a_parentless_conductor_assignment_is_open_under_the_operator(self):
         self.operator_session()
         self.legacy('attach', 'top', 'fixture', '', self.endpoint)
@@ -1241,11 +1297,9 @@ class AgentActions(unittest.TestCase):
 
     def test_operator_confirms_a_worker_whose_ancestors_have_all_ended(self):
         self.operator_session()
-        self.legacy('recruit', 'top', 'operator', 'omp', 'model', 'low', str(self.repo),
-                    'top-branch', str(self.directory / 'top'), 'HEAD')
+        self.recruit_conductor_fixture('top', 'operator', 'omp', 'top-branch', self.directory / 'top')
         self.legacy('role', 'top', 'associate-conductor')
-        self.legacy('recruit', 'mid', 'top', 'omp', 'model', 'low', str(self.repo),
-                    'mid-branch', str(self.directory / 'mid'), 'HEAD')
+        self.recruit_conductor_fixture('mid', 'top', 'omp', 'mid-branch', self.directory / 'mid')
         self.legacy('role', 'mid', 'associate-conductor')
         self.legacy('recruit', 'leaf', 'mid', 'fixture', 'model', 'low', str(self.repo),
                     'leaf-branch', str(self.directory / 'leaf'), 'HEAD')
@@ -1285,7 +1339,7 @@ class AgentActions(unittest.TestCase):
 
     def test_successor_of_a_successor_confirms_a_request_to_the_first_predecessor(self):
         self.associate('cond-a')
-        self.associate('cond-b', harness='fixture')
+        self.associate('cond-b')
         self.associate('cond-c', harness='fixture')
         self.legacy('recruit', 'child-a', 'cond-a', 'fixture', 'model', 'low', str(self.repo),
                     'child-a-branch', str(self.directory / 'child-a'), 'HEAD')
@@ -1308,8 +1362,8 @@ class AgentActions(unittest.TestCase):
         self.legacy('recruit', 'child-a', 'cond-a', 'fixture', 'model', 'low', str(self.repo),
                     'child-a-branch', str(self.directory / 'child-a'), 'HEAD')
         self.legacy('report', 'retained-report', 'child-a', 'First body.')
-        self.assertEqual(self.stored_messages()[-1][:4],
-                         ('retained-report', 'child-a', 'cond-a', 'report'))
+        retained = [row[:4] for row in self.stored_messages() if row[0] == 'retained-report']
+        self.assertEqual(retained, [('retained-report', 'child-a', 'cond-a', 'report')])
         self.stop_session('cond-a', 'stop-cond-a')
         self.invoke(self.db, 'as', 'cond-b', 'succeed', '--from', 'cond-a')
         before = self.stored_messages()
@@ -1318,7 +1372,8 @@ class AgentActions(unittest.TestCase):
         self.legacy('report', 'retained-report', 'child-a', 'Changed body.', success=False)
         self.assertEqual(self.stored_messages(), before)
         self.legacy('report', 'new-report', 'child-a', 'Second body.')
-        self.assertEqual(self.stored_messages()[-1][:4], ('new-report', 'child-a', 'cond-b', 'report'))
+        latest = [row[:4] for row in self.stored_messages() if row[0] == 'new-report']
+        self.assertEqual(latest, [('new-report', 'child-a', 'cond-b', 'report')])
 
     def test_confirmed_conductor_reports_live_children_and_its_children_report_upward(self):
         self.associate('cond-a', harness='fixture')
@@ -1370,8 +1425,7 @@ class AgentActions(unittest.TestCase):
         self.assertFalse(state['confirmed'])
 
     def test_explicit_stop_refuses_confirmation_and_next_assignment_and_stays(self):
-        self.legacy('recruit', 'stopped-worker', 'root', 'omp', 'model', 'low',
-                    str(self.repo), 'stopped-branch', str(self.directory / 'stopped'), 'HEAD')
+        self.recruit_conductor_fixture('stopped-worker', 'root', 'omp', 'stopped-branch', self.directory / 'stopped')
         request = self.requested('stopped-worker')
         self.legacy('stop', 'stopped-worker', 'operator-stop', 'Operator holds this session.')
         stops = self.stop_rows()
@@ -1389,8 +1443,8 @@ class AgentActions(unittest.TestCase):
         self.assertFalse(self.completion('stopped-worker')['ended'])
 
     def test_replayed_confirmation_cannot_dispatch_a_new_task_past_an_explicit_stop(self):
-        self.legacy('recruit', 'replay-worker', 'root', 'omp', 'model', 'low',
-                    str(self.repo), 'replay-branch', str(self.directory / 'replay'), 'HEAD')
+        self.recruit_conductor_fixture('replay-worker', 'root', 'omp', 'replay-branch', self.directory / 'replay')
+        self.legacy('connect', 'replay-worker', '', self.endpoint)
         request = self.requested('replay-worker')
         plain = self.action('root', 'completion-confirmed', '--to', 'replay-worker',
                             '--id', 'plain-decision')
@@ -1476,56 +1530,59 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(guidance[0]['delivery']['kind'], 'guidance')
         self.assertEqual(guidance[0]['delivery']['body'], body)
 
-    def test_inbox_uses_named_session_and_selected_project(self):
-        self.legacy('message', 'worker-input', 'root', 'worker-a', 'guidance',
-                    'Work for worker-a.')
-        self.legacy('message', 'root-report', 'worker-a', 'root', 'report',
-                    'Full report for root.\nSecond line.\n')
-        root_inbox = self.legacy('inbox', 'root')
-        worker_inbox = self.legacy('inbox', 'worker-a')
-        self.assertEqual(self.action('root', 'inbox'), root_inbox)
-        self.assertEqual(self.action('worker-a', 'inbox'), worker_inbox)
-        self.assertEqual([row['id'] for row in root_inbox], ['root-report'])
-        self.assertEqual([row['id'] for row in worker_inbox], ['worker-input'])
+    def assert_inbox_route(self, label, args, recipient, cwd=None, environment=None):
+        sender, kind = ('worker-a', 'report') if recipient == 'root' else ('root', 'guidance')
+        body = f'Complete input for {recipient}.\nSecond line λ.\n'
+        self.legacy('message', label, sender, recipient, kind, body)
+        foreign = label + '-foreign'
+        self.legacy('message', foreign, recipient, sender,
+                    'guidance' if sender == 'worker-a' else 'report', 'Input for the other recipient.')
+        actual = self.invoke(*args, cwd=cwd, environment=environment)
+        self.assertEqual(len(actual), 1, actual)
+        row = actual[0]
+        self.assertEqual((row['id'], row['sender'], row['recipient'], row['kind'], row['body']),
+                         (label, sender, recipient, kind, body))
+        self.assertTrue(receive_fixture.read_recorded(self.db, label, recipient))
+        self.assertFalse(receive_fixture.read_recorded(self.db, foreign, sender))
+        self.action(sender, 'read', foreign)
 
+    def test_inbox_uses_named_session_and_selected_project(self):
         registered = self.legacy('project', self.repo)
         self.assertTrue(pathlib.Path(registered['pointer']).is_file())
         nested = self.repo / 'nested directory'
         nested.mkdir()
-        self.assertEqual(self.invoke('as', 'root', 'inbox', cwd=nested), root_inbox)
-        self.assertEqual(self.invoke('--project', nested, 'as', 'root', 'inbox',
-                                     cwd=self.directory), root_inbox)
-        self.assertEqual(self.invoke('--project', nested, 'inbox', 'root',
-                                     cwd=self.directory), root_inbox)
+        routes = (
+            ('legacy-root', (self.db, 'inbox', 'root'), 'root', None),
+            ('legacy-worker', (self.db, 'inbox', 'worker-a'), 'worker-a', None),
+            ('named-root', (self.db, 'as', 'root', 'inbox'), 'root', None),
+            ('named-worker', (self.db, 'as', 'worker-a', 'inbox'), 'worker-a', None),
+            ('nested', ('as', 'root', 'inbox'), 'root', nested),
+            ('project-actor', ('--project', nested, 'as', 'root', 'inbox'), 'root', self.directory),
+            ('project-recipient', ('--project', nested, 'inbox', 'root'), 'root', self.directory),
+        )
+        for label, args, recipient, cwd in routes:
+            with self.subTest(route=label):
+                self.assert_inbox_route(label, args, recipient, cwd=cwd)
 
     def test_implicit_context_selects_database_and_session_with_overrides(self):
-        self.legacy('message', 'implicit-report', 'worker-a', 'root', 'report',
-                    'Full report for the inferred root.\n')
-        self.legacy('message', 'other-inbox', 'root', 'worker-a', 'guidance',
-                    'Input owned by worker-a.')
-        root_inbox = self.legacy('inbox', 'root')
-        worker_inbox = self.legacy('inbox', 'worker-a')
         env = {'BATON_DATABASE': str(self.db), 'BATON_SESSION': 'root'}
-        self.assertEqual(self.invoke('inbox', cwd=self.directory,
-                                     environment=env), root_inbox)
-        self.assertEqual(self.invoke('as', 'worker-a', 'inbox', cwd=self.directory,
-                                     environment=env), worker_inbox)
-        self.assertEqual(self.invoke(self.db, 'inbox', cwd=self.directory,
-                                     environment={'BATON_SESSION': 'root',
-                                                  'BATON_DATABASE': str(self.directory / 'absent.db')}),
-                         root_inbox)
-
+        absent = {**env, 'BATON_DATABASE': str(self.directory / 'absent.db')}
         self.legacy('project', self.repo)
         nested = self.repo / 'nested'
         nested.mkdir()
-        self.assertEqual(self.invoke('inbox', cwd=nested,
-                                     environment={'BATON_SESSION': 'root'}), root_inbox)
-        self.assertEqual(self.invoke('--project', nested, 'inbox',
-                                     cwd=self.directory,
-                                     environment={'BATON_DATABASE': str(self.directory / 'absent.db'),
-                                                  'BATON_SESSION': 'root'}), root_inbox)
-        self.assertEqual(self.invoke('--project', nested, 'as', 'worker-a', 'inbox',
-                                     cwd=self.directory, environment=env), worker_inbox)
+        routes = (
+            ('implicit-root', ('inbox',), 'root', self.directory, env),
+            ('explicit-worker', ('as', 'worker-a', 'inbox'), 'worker-a', self.directory, env),
+            ('explicit-database', (self.db, 'inbox'), 'root', self.directory, absent),
+            ('nested-root', ('inbox',), 'root', nested, {'BATON_SESSION': 'root'}),
+            ('explicit-project', ('--project', nested, 'inbox'), 'root', self.directory, absent),
+            ('project-worker', ('--project', nested, 'as', 'worker-a', 'inbox'), 'worker-a', self.directory, env),
+        )
+        for label, args, recipient, cwd, environment in routes:
+            with self.subTest(route=label):
+                self.assert_inbox_route(label, args, recipient, cwd=cwd, environment=environment)
+        self.legacy('message', 'implicit-report', 'worker-a', 'root', 'report',
+                    'Full report for the inferred root.\n')
         sent = self.invoke('send', 'worker-a', '--kind', 'guidance', '--text',
                            'Sent from inferred root.', '--id', 'implicit-send',
                            cwd=self.directory, environment=env)
@@ -1553,16 +1610,18 @@ class AgentActions(unittest.TestCase):
                                      environment={**env, 'BATON_SESSION': 'root'}),
                          self.legacy('inbox', 'root'))
 
+        self.legacy('message', 'unread-context-report', 'worker-a', 'root',
+                    'report', 'Retained for the valid actor.')
         before = self.stored_messages()
         absent = self.invoke('send', 'worker-a', '--kind', 'guidance', '--text',
                              'Never admitted.', cwd=self.directory, success=False,
                              environment={'BATON_DATABASE': str(self.db)})
         self.assertTrue(absent.stderr)
-        unknown = self.invoke('read', 'context-report', cwd=self.directory, success=False,
+        unknown = self.invoke('read', 'unread-context-report', cwd=self.directory, success=False,
                               environment={'BATON_DATABASE': str(self.db),
                                            'CODEX_THREAD_ID': 'unknown-codex-thread'})
         self.assertTrue(unknown.stderr)
-        self.assertFalse(receive_fixture.read_recorded(self.db, 'context-report'))
+        self.assertFalse(receive_fixture.read_recorded(self.db, 'unread-context-report'))
         self.assertEqual(self.stored_messages(), before)
 
         self.legacy('attach', 'other-root', 'codex', native, self.endpoint)
@@ -1573,7 +1632,7 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(self.stored_messages(), before)
         self.assertEqual(self.invoke('as', 'root', 'inbox',
                                      cwd=self.directory, environment=env)[0]['id'],
-                         'context-report')
+                         'unread-context-report')
 
     def test_help_and_malformed_actions_resolve_before_implicit_context(self):
         help_result = subprocess.run([str(EXE), 'help'], cwd=self.directory,
@@ -1767,7 +1826,10 @@ class AgentActions(unittest.TestCase):
         pointer.rmdir()
         pointer.write_bytes(original)
         self.assertEqual(self.stored_messages(), before)
-        self.assertEqual(self.action('root', 'inbox'), self.legacy('inbox', 'root'))
+        inbox = self.action('root', 'inbox')
+        self.assertEqual([(row['id'], row['body']) for row in inbox],
+                         [('pointer-report', 'Retained after pointer errors.')])
+        self.assertEqual(self.legacy('inbox', 'root'), [])
 
     def test_named_domain_help_precedes_project_and_session_resolution(self):
         cases = [('attempt', '--help'), ('configure', '--help'),
@@ -2179,11 +2241,14 @@ class AgentActions(unittest.TestCase):
     def test_named_turn_stdin_keeps_complete_task_and_native_report(self):
         fixture = self.directory / 'direct-claude-fixture'
         prompt = self.directory / 'direct-prompt.txt'
-        fixture.write_text('#!' + sys.executable + '\nimport json,pathlib,sys\n'
+        fixture.write_text('#!' + sys.executable + '\nimport json,pathlib,subprocess,sys\n'
                            'text=json.loads(sys.stdin.readline())["message"]["content"]\n'
                            f'pathlib.Path({str(prompt)!r}).write_text(text,encoding="utf-8")\n'
                            'print(json.dumps({"type":"system","subtype":"init",'
                            '"session_id":"named-native","model":"model"}),flush=True)\n'
+                           f'argv={list(map(str, [EXE, self.db, "as", "worker-a", "completion-request"]))!r}\n'
+                           'request=json.loads(subprocess.check_output(argv+["--text","Named task ready."]))\n'
+                           'assert request[0]["status"]=="admitted",request\n'
                            'print(json.dumps({"type":"result","result":"Named task completed.",'
                            '"session_id":"named-native","is_error":False}),flush=True)\n')
         fixture.chmod(0o755)
@@ -2219,6 +2284,7 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(actor['native'], 'named-native')
         self.assertTrue(actor['taskCompletion']['open'])
         self.assertFalse(actor['taskCompletion']['confirmed'])
+        self.assertEqual(self.legacy('delivery', actor['taskCompletion']['requestId'])['body'], 'Named task ready.')
         self.assertIn('Named task completed.',
                       '\n'.join(row['body'] for row in self.legacy('inbox', 'root')))
 
@@ -2398,13 +2464,12 @@ class AgentActions(unittest.TestCase):
         self.legacy('message', 'legacy-input', 'root', 'worker-a', 'guidance',
                     'Legacy body.')
         before = self.legacy('session', 'root')
-        self.assertEqual(self.legacy('delivery', 'legacy-input')['body'],
-                         'Legacy body.')
         stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
                                  capture_output=True, text=True)
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertEqual(self.legacy('session', 'root'), before)
         self.assertEqual(self.action('worker-a', 'inbox')[0]['id'], 'legacy-input')
+        self.assertEqual(self.legacy('delivery', 'legacy-input')['body'], 'Legacy body.')
 
 
 if __name__ == '__main__':

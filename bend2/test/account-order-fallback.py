@@ -72,8 +72,8 @@ class AccountOrderFallback(unittest.TestCase):
         # read can be held, open or unreadable per test.
         return 'file:' + str(pathlib.Path(self.store(label)) / 'key')
 
-    def record_order(self):
-        for priority, (label, funding, secret) in enumerate(ORDER, start=1):
+    def record_order(self, order=ORDER):
+        for priority, (label, funding, secret) in enumerate(order, start=1):
             reference = self.credit_reference(label) if funding == 'api_key' else self.store(secret)
             completed = self.entry('account', 'record', label, 'anthropic', 'claude-code', funding, reference, '', '', '')
             self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -164,6 +164,20 @@ class AccountOrderFallback(unittest.TestCase):
         for text in ('from claude-max-incognito to claude-max-primary', 'entry 4 of 4',
                      '3 claude-max-incognito refused', '4 claude-max-primary open'):
             self.assertIn(text, moves[0][1])
+
+    def test_a_deactivated_bound_account_moves_at_the_launch_gate(self):
+        self.record_order(ORDER[2:])
+        self.bind('claude-max-incognito')
+        self.windows('max-incognito', OPEN)
+        self.windows('max-primary', OPEN)
+        deactivated = self.entry('account', 'deactivate', 'claude-max-incognito', '', '', '', '', '', '', '')
+        self.assertEqual(deactivated.returncode, 0, deactivated.stderr)
+        self.assertIn('moved=true', self.wake())
+        self.assertEqual(self.current('leaf'), 'claude-max-primary')
+        moves = self.query("SELECT id,recipient,body FROM messages WHERE kind='report' AND body LIKE 'account move:%'")
+        self.assertIn('root', [recipient for identifier, recipient, body in moves])
+        self.assertIn('account-inactive:claude-max-incognito', moves[0][0])
+        self.assertIn('from claude-max-incognito to claude-max-primary', moves[0][2])
 
     def test_the_last_entry_is_not_taken_on_an_unreadable_read(self):
         self.record_order()

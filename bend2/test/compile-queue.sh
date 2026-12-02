@@ -713,6 +713,46 @@ wait "$l2" || lrc=$?
 [ "$lrc" = 0 ] && pass 'surviving requester completed' || bad "survivor exit $lrc"
 [ "$(count_starts)" = 1 ] && pass 'requester loss shared one execution' || bad "loss starts=$(count_starts)"
 
+first_attempt() { # keydir: first run directory that is not an external adoption
+  for d in "$1"/runs/*/; do
+    [ -d "$d" ] || continue
+    d=${d%/}
+    case "${d##*/}" in external-*) continue ;; esac
+    printf '%s\n' "$d"
+    return 0
+  done
+  return 1
+}
+
+# A finished run keeps its records and loses only the work tree.
+: > "$LOG"
+finkey=$(cc_key workdir-finish "$T/workdir-finish")
+run_cc workdir-finish "$T/workdir-finish" \
+  && pass 'workdir-finish run completed' \
+  || bad 'workdir-finish run failed'
+finattempt=$(first_attempt "$STATE/keys/$finkey") || bad 'workdir-finish attempt missing'
+[ -n "$finattempt" ] && [ ! -e "$finattempt/work" ] \
+  && pass 'completed run removed its work tree' \
+  || bad 'completed run kept its work tree'
+[ -n "$finattempt" ] && [ -f "$finattempt/result" ] && [ -f "$finattempt/meta" ] \
+  && [ -f "$finattempt/stdout" ] && [ -f "$finattempt/stderr" ] && [ -f "$finattempt/exit_status" ] \
+  && pass 'completed run kept its attempt records' \
+  || bad 'completed run lost attempt records'
+
+if run_cc workdir-fail "$T/workdir-fail" --fail; then
+  bad 'workdir-fail run succeeded'
+else
+  pass 'workdir-fail run reported failure'
+fi
+failattempt=$(first_attempt "$STATE/keys/$(cc_key workdir-fail "$T/workdir-fail" --fail)") \
+  || bad 'workdir-fail attempt missing'
+[ -n "$failattempt" ] && [ ! -e "$failattempt/work" ] \
+  && pass 'failed run removed its work tree' \
+  || bad 'failed run kept its work tree'
+[ -n "$failattempt" ] && [ -f "$failattempt/result" ] \
+  && pass 'failed run kept its result record' \
+  || bad 'failed run lost its result record'
+
 # A live or uncertain active record refuses a fresh admission.
 : > "$LOG"
 livekey=$(cc_key live "$T/live")

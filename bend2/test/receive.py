@@ -455,9 +455,12 @@ if config.get('early_failure'):
     sys.exit(1)
 native='native-'+model
 if omp:
-    json.loads(sys.stdin.readline())
-    state=json.loads(sys.stdin.readline())
-    prompt=json.loads(sys.stdin.readline())['message']
+    interrupt, event_filter, state, initial = [json.loads(sys.stdin.readline()) for _ in range(4)]
+    assert interrupt['type'] == 'set_interrupt_mode', interrupt
+    assert event_filter['type'] == 'set_event_filter', event_filter
+    assert state['type'] == 'get_state', state
+    assert initial['type'] == 'prompt', initial
+    prompt=initial['message']
     storage=pathlib.Path(args[args.index('--session-dir')+1])
     storage.mkdir(parents=True,exist_ok=True)
     if resume:
@@ -654,7 +657,8 @@ while True:
         result=subprocess.run([config['exe'],config['db'],'promote',*action['promote']],capture_output=True,text=True)
         reply({'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
         continue
-    reference_inputs=re.findall(r'^Message \(report\) from [^\n]* \[id: ([^\]]+)\] retained [0-9]+ bytes; read the complete body with baton read \1\.$',prompt,re.M)
+    # A native reads the stored body of every input its prompt names by pointer.
+    reference_inputs=re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: ([^\]]+)\] retained [0-9]+ bytes; read the complete body with baton read \1\.$',prompt,re.M)
     read_inputs=action.get('read',reference_inputs)
     for ident in dict.fromkeys(read_inputs):
         read=coordinator('read',ident)
@@ -808,7 +812,8 @@ class Receive(unittest.TestCase):
     def process_names(self):
         """Process names of this run: the coordinator, its sibling entries and
         the executables the run writes."""
-        return {path.name[:15] for path in [*EXE.parent.iterdir(), *self.directory.iterdir()]}
+        # Native custody can also launch through /proc/self/exe on Linux.
+        return {'exe'} | {path.name[:15] for path in [*EXE.parent.iterdir(), *self.directory.iterdir()]}
 
     def owned_processes(self):
         return [{key: process[key] for key in ('pid', 'ppid', 'status', 'command')}
@@ -3345,7 +3350,8 @@ class Receive(unittest.TestCase):
         original, started = self.accept('parent')
         original_body = ('Original OMP result before observer loss.\n'
                          'The second line must reach the parent unchanged.')
-        self.action(original, body=original_body, hold_exit=True, report_input=True)
+        self.action(original, body=original_body, hold_exit=True, report_input=True,
+                    complete_task=False)
         # The fixture reports this only after reading EOF from native stdin.
         self.assertEqual(json.loads(original.readline()),
                          {'terminal_written': True, 'input_after_prompt': ''})
@@ -3381,22 +3387,28 @@ class Receive(unittest.TestCase):
         parent, notification = arrivals['root']
         self.assertFalse(any(p['pid'] == started['pid'] for p in self.owned_processes()))
         self.assertEqual(resumed['native'], started['native'])
-        self.assertIn('[id: pending-guidance]', resumed['prompt'])
         self.assertNotIn('[id: original]', resumed['prompt'])
-        self.assertIn(original_body, notification['prompt'])
+        self.assertIn(f"[id: {original_report['id']}]", notification['prompt'])
         follow_up_body = 'Pending guidance completed by the next native invocation.'
-        self.action(continuation, body=follow_up_body)
+        owed = [entry['id'] for entry in self.coord('inbox', 'parent')]
+        self.action(continuation, body=follow_up_body, read=[*owed, 'pending-guidance'])
         self.assertEqual(continuation.readline(), b'')
         self.action(parent)
         self.assertEqual(parent.readline(), b'')
         parent_again, notification = self.accept('root')
-        self.assertIn(follow_up_body, notification['prompt'])
+        result = self.coord('turns', 'parent')[-1]
+        self.assertIn(f"[id: {result['id']}]", notification['prompt'])
         self.action(parent_again)
         self.assertEqual(parent_again.readline(), b'')
         self.eventually(lambda: not self.coord('inbox', 'parent') and not self.coord('inbox', 'root'),
                         'pending guidance or its parent notification was not acknowledged')
         turns = self.coord('turns', 'parent')
         self.assertEqual([turn['reportBody'] for turn in turns], [original_body, follow_up_body])
+        self.assertTrue(read_recorded(self.db, 'pending-guidance', 'parent'))
+        retained_reads = [json.loads(line) for line in
+                          (self.directory / 'native-reads.jsonl').read_text().splitlines()]
+        guidance = [row['read'] for row in retained_reads if row['id'] == 'pending-guidance']
+        self.assertIn('Work for the next native invocation.', json.dumps(guidance))
         self.assertEqual(turns[0]['id'], original_report['id'])
         self.assertTrue(all(read_recorded(self.db, turn['id']) for turn in turns))
         self.shutdown_idle_database_owner('keeper or recovery did not exit naturally')
@@ -4194,19 +4206,21 @@ class Receive(unittest.TestCase):
         self.prepare_input('input', 'parent')
         missing = self.coord(*self.receive_args('parent', self.directory / 'missing executable'), ok=False)
         self.assertNotEqual(missing.returncode, 0)
-        self.assertEqual([m['id'] for m in self.coord('inbox', 'parent')], ['input'])
+        # inbox parent would record a read for parent; the input must stay owed.
+        self.assertFalse(read_recorded(self.db, 'input'))
         startup_report = next(m for m in self.coord('inbox', 'root') if 'without a native result (exit 127)' in m['body'])
         self.assertIn('Output: '+str(self.output_log('parent')), startup_report['body'])
         startup_stderr = pathlib.Path(startup_report['body'].split(' Stderr: ', 1)[1]).read_bytes()
         reference = self.reference_startup_stderr(self.directory / 'missing executable', 'parent')
         self.assertEqual(startup_stderr, reference)
         failed = self.spawn(*self.receive_args('parent'))
-        control, _ = self.accept('parent')
-        self.action(control, fail=True, ack=False)
+        control, _ = self.accept_child(failed, 'parent', 'the receive after the startup failure did not start the native')
+        # The failed turn reads no input, so the input stays owed for the retry.
+        self.action(control, fail=True, ack=False, read=[])
         self.finish(failed, ok=False)
         failed_report = next(m for m in self.coord('inbox', 'root') if 'fixture provider failed' in m['body'])
         retry = self.spawn(*self.receive_args('parent'))
-        control, _ = self.accept('parent')
+        control, _ = self.accept_child(retry, 'parent', 'the receive after the provider failure did not start the native')
         self.action(control)
         self.finish(retry)
         self.assertEqual(self.coord('inbox', 'parent'), [])
@@ -4215,6 +4229,25 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(startup_report['id'], failed_report['id'])
         self.assertNotEqual(failed_report['id'], success_report['id'])
         self.assertNotEqual(startup_report['id'], success_report['id'])
+
+    def test_a_provider_refusal_reaches_the_coordinator_and_the_seat_state_names_it(self):
+        # Codex ends a refused turn with turn.failed and the provider's text. The
+        # coordinator receives that text, and the seat's state names the refusal
+        # and its cause. Baton moves the seat to no other account or provider.
+        cause = 'This content was flagged for possible cybersecurity risk.'
+        self.player()
+        self.prepare_input('refused-brief', 'parent', 'The refused brief.', kind='task')
+        refused = self.spawn(*self.receive_args('parent'))
+        control, _ = self.accept('parent')
+        self.action(control, fail=True, ack=False, fail_message=cause)
+        self.finish(refused, ok=False)
+        report = next(m for m in self.coord('inbox', 'root') if cause in m['body'])
+        state = self.coord('session', 'parent')
+        self.assertEqual(state['blockedCause'], 'provider-failure')
+        self.assertEqual(state['refusal'], {'attempt': report['id'], 'cause': cause})
+        listed = next(row for row in self.coord('players') if row['id'] == 'parent')
+        self.assertEqual(listed['refusal'], state['refusal'])
+        self.assertEqual((state['harness'], state['model']), ('codex', 'parent'))
 
     def test_receive_startup_failure_notifies_parent_and_retains_input(self):
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
@@ -4240,7 +4273,13 @@ class Receive(unittest.TestCase):
         control, started = self.accept('root')
         self.assertIn('Use baton inbox to read complete input', started['prompt'])
         self.assertIn('You are session root in a Baton Orchestra.', started['prompt'])
-        self.assertNotIn(str(self.db.resolve()), started['prompt'])
+        # The prompt names the coordinator executable and this database as one argv
+        # line (receive.bend instructions), as omp-root.py and codex-root.py check.
+        prefix = 'Coordinator executable/database argv: '
+        coordinator = json.loads(next(line[len(prefix):] for line in started['prompt'].splitlines()
+                                      if line.startswith(prefix)))
+        self.assertEqual([pathlib.Path(path).resolve() for path in coordinator],
+                         [EXE.resolve(), self.db.resolve()])
         self.assertNotIn('Use acknowledge', started['prompt'])
         self.action(control)
         self.finish(first)
@@ -4248,10 +4287,12 @@ class Receive(unittest.TestCase):
         second = self.spawn(*self.receive_args('root'))
         control, started = self.accept('root')
         self.assertEqual(started['resume'], 'native-root')
-        self.action(control, fail=True, ack=False)
+        # The failed turn reads no input, so 'second' stays owed.
+        self.action(control, fail=True, ack=False, read=[])
         stdout, _ = self.finish(second, ok=False)
         self.assertIn('fixture provider failed', stdout)
-        self.assertEqual([m['id'] for m in self.coord('inbox', 'root')], ['second'])
+        # inbox root would record root's reads; the successful turn took 'first'.
+        self.assertEqual((read_recorded(self.db, 'first'), read_recorded(self.db, 'second')), (True, False))
         turns = self.coord('turns', 'root')
         self.assertEqual([(turn['player'], turn['eventType']) for turn in turns],
                          [('root', 'result'), ('root', 'result')])
@@ -4261,15 +4302,25 @@ class Receive(unittest.TestCase):
             'type': 'result', 'is_error': 1,
             'nativeEvent': {'type': 'turn.failed', 'error': {'message': 'fixture provider failed'}},
             'result': 'fixture provider failed'})
-        reports = self.coord('inbox', 'operator')
+        # outbox lists the root's messages without recording a read; inbox
+        # operator would record the operator's reads. The operator also receives
+        # the usage-read announcement of the root's provider account (#1025);
+        # every other report is a turn report.
+        listed = [message for message in self.coord('outbox', 'root')
+                  if (message['recipient'], message['kind']) == ('operator', 'report')]
+        reports = [report for report in listed if not report['id'].startswith('usage-read:')]
+        self.assertTrue(all(report['body'].startswith('usage read ') for report in listed if report not in reports))
         self.assertEqual([report['id'] for report in reports], [turn['id'] for turn in turns])
         self.assertEqual([report['body'] for report in reports], [turn['reportBody'] for turn in turns])
+        for report in listed:
+            if report not in reports:
+                self.coord('as', 'operator', 'read', report['id'])
         for report in reports:
+            # delivery prints the complete body and records that read (e317ba2b3).
+            self.assertFalse(read_recorded(self.db, report['id']))
             delivered = self.coord('delivery', report['id'])
             self.assertEqual((delivered['sender'], delivered['recipient'], delivered['kind']),
                              ('root', 'operator', 'report'))
-            self.assertFalse(read_recorded(self.db, delivered['id']))
-            self.coord('as', 'operator', 'read', report['id'])
             self.assertTrue(read_recorded(self.db, report['id']))
         self.assertEqual(self.coord('inbox', 'operator'), [])
         self.assertTrue(all(read_recorded(self.db, turn['id']) for turn in self.coord('turns', 'root')))
@@ -5495,19 +5546,22 @@ class Receive(unittest.TestCase):
         self.action(control, stdout_fragment=fragment)
         self.assertEqual(json.loads(control.readline()), {'fragment_written': fragment})
         self.action(control, read_steer=True, signal_steer_wait=True,
-                    check_steer_read=True, finish_fragment='-completed"}')
+                    finish_fragment='-completed"}')
         self.assertEqual(json.loads(control.readline()), {'waiting_for_steer': True})
         body = 'Guidance received during the silent wait λ.'
+        self.assertFalse(read_recorded(self.db, 'silent-guidance'))
         self.message('silent-guidance', 'parent', body)
         accepted = json.loads(control.readline())['steer_received']
         self.assertEqual((accepted['type'], accepted['id'], accepted['message']),
-                         ('steer', 'silent-guidance', body))
+                         ('steer', 'silent-guidance',
+                          f'Message (guidance) from root [id: silent-guidance]:\n{body}'))
         marker = 'silent guidance accepted before recipient handling'
         self.action(control, progress=marker)
         self.assertEqual(json.loads(control.readline()), {'progress_written': marker})
         self.eventually(lambda: marker in self.output_log('parent').read_text(),
                         'the observer did not read past the steer response')
-        self.assertFalse(read_recorded(self.db, 'silent-guidance'))
+        reads = message_reads(self.db, 'silent-guidance', 'parent')
+        self.assertEqual([row['native'] for row in reads], [started['native']])
         self.assert_no_start()
         self.action(control, body=body)
         self.finish(observer)

@@ -66,8 +66,8 @@ class HistoryGroupTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = pathlib.Path(self.temporary.name)
         self.state = self.root / "state"
-        self.state.mkdir(mode=0o2770)
-        self.state.chmod(0o2770)
+        self.state.mkdir()
+        self.state.chmod(0o770)
         self.log = self.root / "log"
         self.source = self.root / "main.c"
         self.entry = self.root / "entry.bend"

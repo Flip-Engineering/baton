@@ -31,6 +31,7 @@ import ./accounts.bend as Accounts
 import ./agent-command.bend as AgentCommand
 import ./agent-route.bend as AgentRoute
 import ./agent-input.bend as AgentInput
+import ./player-rows.bend as PlayerRows
 import ./agent-native.bend as AgentNative
 import ./repl.bend as Repl
 import ./task-input.bend as TaskInput
@@ -72,6 +73,22 @@ def succeed(+db: String, +successor: String, +predecessor: String) -> IO(Unit):
     first : String <- IO.try(String,DB.Sql.query(db,forwarded_wake_sql(successor,predecessor)))
     woken : Result<&1,&1,U32 & String,Unit> <- Wake.drive_id(db,Tx.trim_nl(first))
     print_result(result)
+
+def seat_usage_rows(+db: String, sessions: List<String>) -> IO(List<String>):
+  match sessions:
+    case Nil{}: IO.pure(List<String>,Nil{})
+    case +session <> rest: do IO<List<String>>:
+      +provider : String <- UsageWindows.seat_provider_io(db,session)
+      +account : String <- Accounts.handoff_label_io(db,session)
+      row : String <- IO.try(String,DB.Sql.read(db,UsageWindows.seat_usage_sql(session,provider,account)))
+      rows : List<String> <- seat_usage_rows(db,rest)
+      IO.pure(List<String>,Con{Tx.trim_nl(row),rows})
+
+def seats(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    +sessions : String <- IO.try(String,DB.Sql.read(db,"SELECT s.id FROM sessions s WHERE " ++ C.assigned_role("s.id") ++ "<>'operator' ORDER BY s.id;"))
+    rows : List<String> <- seat_usage_rows(db,Tx.split_lines(sessions))
+    IO.print("[" ++ Tx.join(",",rows) ++ "]")
 
 def read_command(+db: String, +command: C.Command) -> IO(Unit):
   do IO<Unit>:
@@ -170,7 +187,10 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
     case C.Outbox{id}: read_command(db,C.Outbox{id})
     case C.MessageIndex{inbox,condition,state}: read_command(db,C.MessageIndex{inbox,condition,state})
     case C.Status{}: read_checked(db,C.Status{})
-    case C.Players{}: read_command(db,C.Players{})
+    case C.Players{}: do IO<Unit>:
+      +rows : String <- PlayerRows.players(db)
+      AgentInput.command_output(db,C.Players{},rows ++ "\n")
+    case C.Seats{}: seats(db)
     case C.LegacySubordinates{}: read_command(db,C.LegacySubordinates{})
     case C.PlayerRead{id}: read_command(db,C.PlayerRead{id})
     case C.SectionRead{ensemble,id}: read_command(db,C.SectionRead{ensemble,id})
