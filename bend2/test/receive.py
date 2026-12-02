@@ -40,10 +40,13 @@ def require_candidate():
     return True
 
 
-def write_public_queue_codex(directory, calls):
+def write_public_queue_codex(directory, calls, native=None):
     executable = pathlib.Path(directory) / 'codex'
     executable.write_text('#!' + sys.executable + '\n' + r'''
-import base64,hashlib,json,pathlib,struct,sys
+import base64,hashlib,json,os,pathlib,struct,sys
+native=__NATIVE__
+if native and sys.argv[1:4]==['-c','forced_login_method="chatgpt"','exec']:
+    os.execv(native,[native,*sys.argv[1:]])
 if sys.argv[1:2]==['queue']:
     args=sys.argv[2:]
     thread=args[args.index('--thread')+1]
@@ -103,7 +106,7 @@ while True:
         result={'turnId':'fixture-turn'}
     else:raise AssertionError(request)
     reply({'id':request['id'],'result':result})
-'''.replace('__CALLS__', repr(str(calls))))
+'''.replace('__NATIVE__', repr(str(native) if native else None)).replace('__CALLS__', repr(str(calls))))
     executable.chmod(0o700)
 
 
@@ -4056,6 +4059,7 @@ class Receive(unittest.TestCase):
             self.assertNotIn('error', terminals[-1])
 
     def test_busy_direct_receive_drains_new_input_and_preserves_native_session(self):
+        write_public_queue_codex(self.directory, self.codex_calls, native=self.fixture)
         self.player()
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
