@@ -75,7 +75,6 @@ current source have separate feature and dependency scopes:
 | --- | --- |
 | Published 2.0.0 | Codex, Claude Code, OMP (Oh My Pi), and Muse. Use the tag-specific installer above. |
 | Current `main` | Adds DeepSeek Harness and Antigravity CLI adapters. The [current installation guide](docs/bend2/installation.md) covers source staging and development packages, including the required Bend2 REPL compiler, bundled Bun runtime, and host compiler/SQLite prerequisites. |
-| Proposed Mistral Vibe adapter | [Subscription and quota support is under review](https://github.com/Flip-Engineering/baton/pull/1550). Its branch has separate validation work. |
 
 The archive's [release notes](https://github.com/Flip-Engineering/baton/releases/tag/baton2-v2.0.0)
 state its qualification and remaining limits. Each native workflow and recovery
@@ -86,6 +85,7 @@ working-day and host-restart acceptance remain open in the
 
 ## Start a task
 
+The dispatch and follow-up examples in this section work with 2.0.0 and `main`.
 After installation, choose a model available in your authenticated client.
 This example uses Codex and a fresh logical session named `review`. Replace
 `MODEL` and the absolute repository path; the repository must already exist.
