@@ -139,7 +139,6 @@ class RootWake(unittest.TestCase):
     owned_processes = receive.Receive.owned_processes
     process_names = receive.Receive.process_names
 
-    @classmethod
     def test_managed_roster_compares_after_reading_an_offered_message(self):
         q,_=self.public_proxy()
         self.coord('attach','root','codex','native-app-root','')
@@ -172,6 +171,7 @@ class RootWake(unittest.TestCase):
         self.assertEqual(three['child']['assignment'],'updated-child-job')
         self.assertEqual(three['other'],{'seat':'other','state':'open'})
 
+    @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         cls.addClassCleanup(directory.cleanup)
