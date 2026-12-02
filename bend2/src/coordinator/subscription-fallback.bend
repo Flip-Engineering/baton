@@ -161,7 +161,9 @@ def record_fields(+label: String, +store: String) -> Maybe<&2,Profile>:
 # store with no dependence on operator data and no harness-name or slash guesswork.
 # The harness set is closed and code-defined.
 def record_harness_known(+word: String) -> Bool:
-  Bool.or(String.eq(word,"codex"),Bool.or(String.eq(word,"omp"),Bool.or(String.eq(word,"muse"),Bool.or(String.eq(word,"claude-code"),String.eq(word,"claude")))))
+  match store_variable(word):
+    case Some{variable}: True{}
+    case None{}: False{}
 
 def record_profile(+harness: String, +label: String, +store: String) -> Maybe<&2,Profile>:
   Bool.pick(Maybe<&2,Profile>,Bool.and(record_harness_known(harness),Bool.and(Bool.not(String.is_empty(label)),Bool.not(String.is_empty(store)))),Some{Pr{harness,label,store}},None{})
