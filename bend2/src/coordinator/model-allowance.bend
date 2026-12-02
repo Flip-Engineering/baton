@@ -1,6 +1,6 @@
 import Base
 import ./codex-rate-limits.bend as Codex
-import ./commands.bend as C
+import ../coordinator/commands.bend as C
 import ./usage-windows.bend as Windows
 import ../git/text.bend as Tx
 import ../host/sqlite.bend as DB

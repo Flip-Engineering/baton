@@ -29,7 +29,8 @@ def omp_label(+source: String, +provider: String) -> String:
 
 def claude_field(+provider: String) -> String:
   "(" ++ C.q(provider) ++ "='claude' AND ("
-  ++ "(key='utilization_precise' AND type IN ('integer','real') AND (fullkey GLOB '$.five_hour*.*' OR fullkey GLOB '$.seven_day*.*'))"
+  ++ "(key='utilization_precise' AND type IN ('integer','real')"
+  ++ " AND (ltrim(substr(path,3),char(34)) GLOB 'five_hour*' OR ltrim(substr(path,3),char(34)) GLOB 'seven_day*'))"
   ++ " OR (fullkey GLOB '$.limits[[]*].*' AND ("
   ++ "(key IN ('percent','percent_precise') AND type IN ('integer','real'))"
   ++ " OR (key='kind' AND atom IN ('weekly_all','weekly_scoped'))"
