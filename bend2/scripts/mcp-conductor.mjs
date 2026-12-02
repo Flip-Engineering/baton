@@ -777,7 +777,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_input',
-    description: 'Read one complete stored message with its admission, delivered/read state, current recipient state, available attempt evidence and literal navigation commands.',
+    description: 'Inspect a complete stored message, its admission, existing read receipts, current recipient state, available attempt evidence and literal navigation commands. History inspection preserves the pending wake.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } },
       required: ['id'], additionalProperties: false },
   },
