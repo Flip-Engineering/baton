@@ -87,7 +87,8 @@ class StorageProcessRefs(unittest.TestCase):
         script = """import os, resource, sys
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 if soft != resource.RLIM_INFINITY and soft < 6016:
-    resource.setrlimit(resource.RLIMIT_NOFILE, (6016, hard))
+    target = 6016 if hard == resource.RLIM_INFINITY else min(6016, hard)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 fds = [os.open(os.devnull, os.O_RDONLY) for _ in range(6000)]
 print('ready')
 sys.stdin.read()
