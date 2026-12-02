@@ -1695,21 +1695,21 @@ def retained_launch_arguments(omp: Bool, claude: Bool, muse: Bool, cmd: String, 
     case None{}: retained_launch_plain(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,account,credit_refusal)
 
 
-def retained_route_arguments(harness: String, omp: Bool, claude: Bool, muse: Bool, cmd: String, model: String, effort: String, sessions: String, prompt_file: String, native: String, prefix: String, extension: String, history: String, account: Maybe<&2,Accounts.AccountRecord>, credit: Maybe<List<String>> & String) -> IO(String):
-  match harness:
-    case "vibe": vibe_retained_arguments(prefix,cmd,model,effort,native,account,credit)
-    case other: IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,extension,history,other,account,credit)))
+def vibe_bound_arguments(+prefix: String, args: List<String>, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> Result<&1,&1,U32 & String,String>:
+  (binding,reason)=launch_credit
+  match binding:
+    case Some{entries}: Done{prefix ++ P.argv(Con{"/usr/bin/env",List.append(&1,String,entries,args)})}
+    case None{}: Bool.pick(Result<&1,&1,U32 & String,String>,Accounts.account_present(account),Fail{(2,reason)},Done{prefix ++ P.argv(args)})
 
 def vibe_retained_arguments(prefix: String, cmd: String, model: String, effort: String, native: String, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> IO(String):
   do IO<String>:
     args : List<String> <- Vibe.arguments("turn",cmd,[model,effort,native],"")
     IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,vibe_bound_arguments(prefix,args,account,launch_credit)))
 
-def vibe_bound_arguments(+prefix: String, args: List<String>, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> Result<&1,&1,U32 & String,String>:
-  (binding,reason)=launch_credit
-  match binding:
-    case Some{entries}: Done{prefix ++ P.argv(Con{"/usr/bin/env",List.append(&1,String,entries,args)})}
-    case None{}: Bool.pick(Result<&1,&1,U32 & String,String>,Accounts.account_present(account),Fail{(2,reason)},Done{prefix ++ P.argv(args)})
+def retained_route_arguments(harness: String, omp: Bool, claude: Bool, muse: Bool, cmd: String, model: String, effort: String, sessions: String, prompt_file: String, native: String, prefix: String, extension: String, history: String, account: Maybe<&2,Accounts.AccountRecord>, credit: Maybe<List<String>> & String) -> IO(String):
+  match harness:
+    case "vibe": vibe_retained_arguments(prefix,cmd,model,effort,native,account,credit)
+    case other: IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,extension,history,other,account,credit)))
 
 def retained_identity_result(identity: Result<&1,&1,U32 & String,String & String>, next: String & String -> IO(Result<&1,&1,U32 & String,RetainedLaunch>)) -> IO(Result<&1,&1,U32 & String,RetainedLaunch>):
   match identity:
