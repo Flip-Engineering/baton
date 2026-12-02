@@ -54,6 +54,7 @@ class McpContract(unittest.TestCase):
                        check=True, capture_output=True)
         base = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'],
                               check=True, capture_output=True, text=True).stdout.strip()
+        (pathlib.Path(self.temp.name) / 'worktrees').mkdir()
         self.coord('attach', 'root', 'claude-code', 'native-root', '')
         self.coord('recruit', 'w1', 'root', 'omp', 'model', 'low',
                    str(repo), 'w1-branch', str(pathlib.Path(self.temp.name) / 'worktrees' / 'w1'), base)
