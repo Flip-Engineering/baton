@@ -18,7 +18,7 @@
 # Store paths, credential references and client paths are used for the reads and
 # never printed.
 import Base
-import ./commands.bend as C
+import ../coordinator/commands.bend as C
 import ./harness-process.bend as P
 import ./subscription-fallback.bend as Subs
 import ./usage-windows.bend as Windows
@@ -149,12 +149,13 @@ def catalog_outcome(run: T.RunRes) -> String & String:
 
 # Every catalog shape becomes [{model,efforts,aliases?,default?}]. The exact model
 # key is Claude's resolvedModel, OMP's provider-qualified selector, Codex's slug,
-# Vibe's name or an app-server id. Claude values and Vibe aliases that resolve to
-# the same key are listed as its aliases. Entries the client hides are omitted.
-def normalize_sql(+out: String) -> String:
+# Vibe's alias or an app-server id. Claude values that resolve to the same key
+# are listed as its aliases. Entries the client hides are omitted.
+def normalize_sql(+harness: String, +out: String) -> String:
   "WITH doc(t) AS (VALUES(CASE WHEN json_valid(" ++ C.q(out) ++ ") THEN " ++ C.q(out) ++ " ELSE '{}' END)),"
   ++ " items(ord,m) AS (SELECT e.key,e.value FROM doc, json_each(CASE WHEN json_type(doc.t,'$.models')='array' THEN json_extract(doc.t,'$.models') WHEN json_type(doc.t,'$.data')='array' THEN json_extract(doc.t,'$.data') ELSE '[]' END) e WHERE e.type='object'),"
-  ++ " fields(ord,model,alias,efforts,dflt) AS (SELECT ord,coalesce(m->>'$.resolvedModel',m->>'$.selector',m->>'$.slug',m->>'$.model',m->>'$.name',m->>'$.id'),coalesce(m->>'$.value',m->>'$.alias'),"
+  ++ " fields(ord,model,alias,efforts,dflt) AS (SELECT ord,CASE WHEN " ++ C.q(harness) ++ "='vibe' THEN coalesce(m->>'$.alias',m->>'$.name')"
+  ++ " ELSE coalesce(m->>'$.resolvedModel',m->>'$.selector',m->>'$.slug',m->>'$.model',m->>'$.name',m->>'$.id') END,coalesce(m->>'$.value',m->>'$.alias'),"
   ++ "CASE WHEN json_type(m,'$.supportedEffortLevels')='array' THEN m->'$.supportedEffortLevels'"
   ++ " WHEN json_type(m,'$.supported_reasoning_levels')='array' THEN (SELECT json_group_array(r.value->>'$.effort') FROM json_each(m,'$.supported_reasoning_levels') r WHERE r.type='object')"
   ++ " WHEN json_type(m,'$.supportedReasoningEfforts')='array' THEN (SELECT json_group_array(CASE WHEN r.type='object' THEN r.value->>'$.reasoningEffort' ELSE r.value END) FROM json_each(m,'$.supportedReasoningEfforts') r)"
@@ -174,12 +175,15 @@ def registry_value_sql(+registry: String) -> String:
 # One route: the public object under route, and the fields the subscription
 # reads need beside it.
 def route_json_sql(+harness: String, +account: String, +store: String, +command: String, +provider: String, +seats: String, +registry: String, +cause: String, +out: String) -> String:
-  "WITH n(models) AS (" ++ normalize_sql(out) ++ "), reg(keys) AS (VALUES(" ++ registry_value_sql(registry) ++ ")),"
+  "WITH n(models) AS (" ++ normalize_sql(harness,out) ++ "), reg(keys) AS (VALUES(" ++ registry_value_sql(registry) ++ ")),"
+  ++ " status(cause) AS (SELECT CASE WHEN " ++ C.q(cause) ++ "<>'' THEN " ++ C.q(cause)
+  ++ " WHEN NOT json_valid(" ++ C.q(out) ++ ") THEN 'invalidCatalog'"
+  ++ " WHEN json_type(" ++ C.q(out) ++ ",'$.models') IS NOT 'array' AND json_type(" ++ C.q(out) ++ ",'$.data') IS NOT 'array' THEN 'invalidCatalog' END),"
   ++ " mapped(models) AS (SELECT json_group_array(json(m.value)) FROM n, json_each(n.models) m, reg WHERE reg.keys IS NULL OR EXISTS(SELECT 1 FROM json_each(reg.keys) k WHERE k.value=m.value->>'$.model')),"
   ++ " unmapped(models) AS (SELECT json_group_array(m.value->>'$.model') FROM n, json_each(n.models) m, reg WHERE reg.keys IS NOT NULL AND NOT EXISTS(SELECT 1 FROM json_each(reg.keys) k WHERE k.value=m.value->>'$.model'))"
   ++ " SELECT json_object('route',json_patch('{}',json_object('harness'," ++ C.q(harness) ++ ",'account',nullif(" ++ C.q(account) ++ ",''),'login',CASE WHEN " ++ C.q(account) ++ "='' THEN 'native' END,'subscription'," ++ subscription_key_sql(provider,account)
-  ++ ",'seats',json(" ++ C.q(seats) ++ "),'catalog',CASE WHEN " ++ C.q(cause) ++ "='' THEN 'read' ELSE 'unavailable' END,'cause',nullif(" ++ C.q(cause) ++ ",''),'models',json(mapped.models),'unmapped',CASE WHEN json_array_length(unmapped.models)>0 THEN json(unmapped.models) END)),"
-  ++ "'harness'," ++ C.q(harness) ++ ",'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account) ++ ",'store'," ++ C.q(store) ++ ",'command'," ++ C.q(command) ++ ",'seats',json(" ++ C.q(seats) ++ ")) FROM mapped, unmapped;"
+  ++ ",'seats',json(" ++ C.q(seats) ++ "),'catalog',CASE WHEN status.cause IS NULL THEN 'read' ELSE 'unavailable' END,'cause',status.cause,'models',json(mapped.models),'unmapped',CASE WHEN json_array_length(unmapped.models)>0 THEN json(unmapped.models) END)),"
+  ++ "'harness'," ++ C.q(harness) ++ ",'provider'," ++ C.q(provider) ++ ",'account'," ++ C.q(account) ++ ",'store'," ++ C.q(store) ++ ",'command'," ++ C.q(command) ++ ",'seats',json(" ++ C.q(seats) ++ ")) FROM mapped, unmapped, status;"
 
 def route_read(+db: String, +harness: String, +account: String, +store: String, +command: String, +seats: String, +registry: String, outcome: String & String) -> IO(String):
   (cause,out)=outcome
@@ -209,9 +213,11 @@ def registry_path(identity: String & String) -> String:
   (registry,helper)=identity
   registry
 
-# Only the keys of the registry's models map are read.
+# The configured Git identity series determine which model keys can launch.
 def registry_keys_sql(+body: String) -> String:
-  "SELECT CASE WHEN json_valid(" ++ C.q(body) ++ ") AND json_type(" ++ C.q(body) ++ ",'$.models')='object' THEN (SELECT json_group_array(key) FROM json_each(" ++ C.q(body) ++ ",'$.models')) ELSE '[]' END;"
+  "WITH registry(j) AS (SELECT CASE WHEN json_valid(" ++ C.q(body) ++ ") THEN " ++ C.q(body) ++ " ELSE '{}' END)"
+  ++ " SELECT CASE WHEN json_type(j,'$.models')='object' THEN (SELECT json_group_array(key) FROM json_each(j,'$.models')"
+  ++ " WHERE value IN ('gpt','muse','deepseek','claude','glm','kimi')) ELSE '[]' END FROM registry;"
 
 def registry_read(+db: String, +path: String) -> IO(String):
   do IO<String>:
