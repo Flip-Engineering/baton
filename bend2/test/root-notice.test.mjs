@@ -33,6 +33,7 @@ async function fixture(t) {
   const coordinator = join(dir, 'baton');
   writeFileSync(coordinator, `#!${process.execPath}
 require('fs').appendFileSync(${JSON.stringify(join(dir, 'calls'))},JSON.stringify(process.argv.slice(2))+'\\n');
+if (process.argv[3] === 'child-roster') { console.log(JSON.stringify([{seat:'child',state:'open',assignment:'new-assignment',summary:'Current work'}])); process.exit(0); }
 const socket=require('net').createConnection(${server.address().port}, '127.0.0.1');
 socket.pipe(process.stdout);
 socket.on('error',error=>{console.error(error.message);process.exitCode=1;});
@@ -87,6 +88,20 @@ test('independent native roots receive complete committed questions and keep the
   assert.ok(records.every(row => row.read === 'unrecorded'));
   const calls = readFileSync(join(f.dir, 'calls'), 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls, Array(2).fill([f.database, 'ui-subscribe', '0', '0']));
+});
+
+test('a root wake contains current child assignment references alongside retained input', async t => {
+  const f = await fixture(t);
+  f.db.exec("INSERT INTO sessions VALUES('child','operator','fixture','','')");
+  const root = f.start('codex-root');
+  await f.ready(1);
+  f.db.exec("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m','child','operator','report','ready')");
+  f.commit();
+  const ended = await root.ended;
+  assert.equal(ended.code, 0, ended.error);
+  const notice = JSON.parse(ended.out);
+  assert.equal(notice.messages[0].body, 'ready');
+  assert.match(notice.content, /Direct child seats.*new-assignment/);
 });
 
 test('the SSH adapter forwards retained complete input and leaves it unread', async t => {

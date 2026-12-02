@@ -277,7 +277,7 @@ class TaskStart(unittest.TestCase):
 
     def test_an_operator_dispatch_starts_the_notify_follower_that_runs_the_configured_command(self):
         import os, signal
-        for name in ('root-notice.mjs', 'seat-events.mjs', 'seats.mjs'):
+        for name in ('root-notice.mjs', 'seat-events.mjs', 'child-roster.mjs', 'seats.mjs'):
             shutil.copy2(controls.ROOT / 'bend2/scripts' / name, self.prefix / 'libexec/baton2' / name)
         received = self.directory / 'notified.jsonl'
         hook = self.directory / 'notify-hook.py'
