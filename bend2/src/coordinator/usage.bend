@@ -14,6 +14,9 @@ import ../harness/codex-player.bend as Codex
 import ../harness/omp-player.bend as Omp
 import ./harness-update.bend as HarnessUpdate
 import ./harness-catalog.bend as Catalog
+import ../harness/vibe-player.bend as Vibe
+import ./usage-windows.bend as Windows
+import ./accounts.bend as Accounts
 import ../harness/dsh-player.bend as Dsh
 
 # --- the recorded source ----------------------------------------------------
@@ -334,10 +337,24 @@ def provider_usage_session_command(+db: String, session: String, harness: String
       workspace : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,"SELECT coalesce(workspace,'') FROM sessions WHERE id=" ++ C.q(session) ++ ";")
       provider_usage_session_workspace(db,harness,command,workspace)
 
-def provider_usage_for_session(+db: String, +session: String, harness: String) -> IO(Result<&1,&1,U32 & String,String>):
+def vibe_store(+db: String, +session: String) -> IO(String):
+  do IO<String>:
+    bound : Maybe<&2,Accounts.AccountRecord> <- Accounts.bound_account(db,session,"vibe")
+    Accounts.store_in_force(db,session,"vibe",bound)
+
+def vibe_provider_usage(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    helper : String <- Windows.read_helper()
+    +store : String <- vibe_store(db,session)
+    +command : String <- Windows.read_executable(db,session,"mistral")
+    answer : String & String <- Windows.run_read(helper,"mistral","vibe-home:" ++ store,command)
+    (+document,reason) = answer
+    IO.pure(Result<&1,&1,U32 & String,String>,Done{Bool.pick(String,String.is_empty(document),provider_usage_unknown("vibe",command,"null","usageObservationHostFailure","null",reason),document)})
+
+def provider_usage_for_session(+db: String, +session: String, +harness: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     recorded : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,harness_command_sql(session))
-    provider_usage_session_command(db,session,harness,recorded)
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(harness,"vibe"),vibe_provider_usage(db,session),provider_usage_session_command(db,session,harness,recorded))
 
 def usage_provider_result(harness: String, conversation: String, result: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match result:
@@ -356,6 +373,7 @@ def models_argv(harness: String) -> String:
   match harness:
     case "codex": lines_array(["debug","models"])
     case "omp": lines_array(["models","--json"])
+    case "vibe": lines_array(["config/read"])
     case "muse": lines_array(Catalog.arguments("muse"))
     case "claude-code": lines_array(Catalog.arguments("claude-code"))
     case other: "[]"
@@ -397,19 +415,23 @@ def models_run(+db: String, +session: String, +harness: String, +command: String
   match harness:
     case "codex": models_cli(db,session,"codex",command,model,cwd,argv,Codex.models_args(command))
     case "omp": models_cli(db,session,"omp",command,model,cwd,argv,Omp.models_args(command))
+    case "vibe": do IO<String>:
+      store : String <- vibe_store(db,session)
+      args : List<String> <- Vibe.arguments("models",command,Nil{},store)
+      models_cli(db,session,"vibe",command,model,cwd,argv,args)
     case +other: do IO<String>:
       run : T.RunRes <- Catalog.catalog(db,other,command,Bool.pick(String,String.is_empty(cwd),".",cwd))
       models_outcome(db,session,other,command,model,cwd,argv,run)
 
 def models_route_answer(+db: String, +session: String, +harness: String, recorded: String, model: String, cwd: String) -> IO(String):
   do IO<String>:
-    +selected : HarnessUpdate.Selection <- HarnessUpdate.check(db,session,harness,recorded,True{})
+    +selected : HarnessUpdate.Selection <- HarnessUpdate.check(db,session,harness,recorded,HarnessUpdate.supported(harness))
     command : String <- IO.pure(String,HarnessUpdate.command(selected))
     models_run(db,session,harness,command,model,cwd,models_argv(harness))
 
 def models_route_guarded(+db: String, +session: String, +harness: String, +command: String, +model: String, +cwd: String) -> IO(String):
   +argv = models_argv(harness)
-  Bool.pick(IO(String),HarnessUpdate.supported(harness),
+  Bool.pick(IO(String),Bool.or(String.eq(harness,"vibe"),HarnessUpdate.supported(harness)),
     Bool.pick(IO(String),String.is_empty(command),IO.pure(String,models_unknown(session,harness,command,model,cwd,argv,"noRecordedHarnessCommand")),models_route_answer(db,session,harness,command,model,cwd)),
     IO.pure(String,models_unknown(session,harness,command,model,cwd,argv,"unsupportedHarness")))
 

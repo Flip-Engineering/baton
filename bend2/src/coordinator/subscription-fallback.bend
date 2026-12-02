@@ -91,7 +91,7 @@ def first_profile(profiles: List<&2,Profile>, harness: String) -> Maybe<&2,Profi
 # root through XDG_CONFIG_HOME; HOME is unchanged. A harness without a variable
 # gets no binding, so an unknown harness adds nothing to the spawn environment.
 def store_variable(+harness: String) -> Maybe<String>:
-  Bool.pick(Maybe<String>,String.eq(harness,"codex"),Some{"CODEX_HOME"},Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"claude-code"),String.eq(harness,"claude")),Some{"CLAUDE_CONFIG_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"omp"),Some{"PI_CODING_AGENT_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"muse"),Some{"XDG_CONFIG_HOME"},None{}))))
+  Bool.pick(Maybe<String>,String.eq(harness,"codex"),Some{"CODEX_HOME"},Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"claude-code"),String.eq(harness,"claude")),Some{"CLAUDE_CONFIG_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"omp"),Some{"PI_CODING_AGENT_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"muse"),Some{"XDG_CONFIG_HOME"},Bool.pick(Maybe<String>,String.eq(harness,"vibe"),Some{"VIBE_HOME"},None{})))))
 
 def binding_for(variable: Maybe<String>, store: String) -> List<String>:
   match variable:
@@ -108,7 +108,7 @@ def store_binding(harness: String, store: String) -> List<String>:
 # profile advance records the selection and continues without a prepared
 # history home. Their store bindings remain launch bindings.
 def history_store_variable(+harness: String) -> Maybe<String>:
-  Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"omp"),String.eq(harness,"muse")),None{},store_variable(harness))
+  Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"omp"),Bool.or(String.eq(harness,"muse"),String.eq(harness,"vibe"))),None{},store_variable(harness))
 
 # The profile after the one that refused, in operator order, or none when the
 # operator listed no further profile for that harness. Order is the file's own order.
