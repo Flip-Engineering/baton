@@ -63,16 +63,16 @@ class AgentActions(unittest.TestCase):
         database = self.db if database is None else database
         if not database.exists():
             return
-        owner = f'{EXE.resolve()} --instance-owner '
+        owner = ' --instance-owner '
         receive_fixture.Receive.eventually(self, lambda: all(
-            process['command'].startswith(owner)
+            owner in process['command']
             for process in receive_fixture.Receive.owned_processes(self)),
             'Asynchronous fixture work did not finish before owner shutdown.')
         result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         receive_fixture.Receive.eventually(self, lambda: not any(
-            process['command'] == owner + str(database.resolve())
+            process['command'].endswith(owner + str(database.resolve()))
             for process in receive_fixture.Receive.owned_processes(self)),
             'The fixture database owner did not exit after shutdown.')
 
@@ -965,9 +965,11 @@ class AgentActions(unittest.TestCase):
 
     def test_same_native_successor_sees_its_existing_and_inherited_direct_assignments(self):
         self.associate('outgoing')
+        self.legacy('connect', 'outgoing', '', self.endpoint)
         self.associate('successor', harness='claude-code')
         self.legacy('connect', 'successor', 'native-successor', self.endpoint)
         self.associate('intermediate', 'outgoing')
+        self.legacy('connect', 'intermediate', '', self.endpoint)
         for seat, parent in [('existing', 'successor'), ('inherited', 'outgoing'), ('grandchild', 'intermediate')]:
             self.legacy('recruit', seat, parent, 'fixture', 'model', 'low', self.repo, seat + '-branch',
                         self.directory / seat, 'HEAD')
