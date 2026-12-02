@@ -942,3 +942,33 @@ test('a reconnected native conversation gets compact rows after a confirmed root
   await third.channel.until(() => third.channel.notes().length === 1, 'handoff notice');
   assert.deepEqual(roster(third.channel.notes()[0].params.meta.roster), rows);
 });
+
+test('switching from a managed Codex wake retains only the roster its conversation read', async t => {
+  const lead = { seat: 'lead', state: 'open', assignment: 'edit', summary: 'Edit the article' };
+  const editor = { seat: 'editor', state: 'open', assignment: 'verify', summary: 'Verify the revisions' };
+  const rows = [editor, lead];
+  const calls = await attach(t, 'operator', db => {
+    db.exec(`UPDATE sessions SET harness='codex',native='thread-1' WHERE id='operator';
+      UPDATE sessions SET parent='operator' WHERE id='lead';
+      INSERT INTO sessions(id,parent) VALUES('editor','operator');
+      CREATE TABLE native_initial_inputs(session TEXT,roster TEXT);
+      INSERT INTO messages(seq,id,sender,recipient,kind,body) VALUES
+        (1,'old','lead','operator','report','old'),(2,'first','lead','operator','report','first'),
+        (3,'upper','lead','operator','report','upper'),(4,'later','lead','operator','report','later'),
+        (5,'now','lead','operator','report','now');`);
+    const read = db.prepare("INSERT INTO message_reads(message,recipient,native) VALUES(?,'operator',?)");
+    const save = db.prepare("INSERT INTO native_initial_inputs(session,roster) VALUES('operator',?)");
+    const snapshot = (seats, readThrough) => JSON.stringify({ native: 'thread-1', input: 3, readThrough, seats });
+    read.run('old', 'thread-1');
+    save.run(snapshot([{ ...editor, state: 'available', assignment: null, summary: null }, lead], 1));
+    read.run('first', 'thread-1');
+    save.run(snapshot(rows, 2));
+    read.run('upper', 'thread-2');
+    read.run('later', 'thread-1');
+  }, ['--root-harness', 'codex', '--thread', 'thread-1'], false, null, { rows });
+  calls.channel.activate();
+  await calls.channel.until(() => calls.channel.notes().length === 1, 'channel wake');
+  const { meta } = calls.channel.notes()[0].params;
+  assert.deepEqual(JSON.parse(meta.messageIds), ['now']);
+  assert.deepEqual(JSON.parse(meta.roster.slice(meta.roster.indexOf('['))), [editor, { seat: 'lead', state: 'open' }]);
+});

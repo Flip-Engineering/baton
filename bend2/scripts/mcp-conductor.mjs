@@ -970,7 +970,9 @@ function initialRoster(db, native) {
     WHERE n.session=? AND json_extract(n.roster,'$.native')=? AND
       (json_extract(n.roster,'$.input') IS NULL OR EXISTS (
         SELECT 1 FROM messages m JOIN message_reads r ON r.message=m.id AND r.recipient=m.recipient
-        WHERE m.seq=json_extract(n.roster,'$.input') AND m.recipient=n.session AND r.native=?))
+        WHERE m.recipient=n.session AND r.native=? AND
+          CASE WHEN json_extract(n.roster,'$.readThrough') IS NULL THEN m.seq=json_extract(n.roster,'$.input')
+               ELSE m.seq<=json_extract(n.roster,'$.input') AND r.rowid>json_extract(n.roster,'$.readThrough') END))
     ORDER BY n.rowid DESC LIMIT 1`).get(sessionId, native, native);
   return row ? {rows: JSON.parse(row.seats), succession: row.succession} : null;
 }
