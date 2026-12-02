@@ -2,7 +2,6 @@ import Base
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
 import ./knowledge.bend as Knowledge
-import ./native-initial-input.bend as Initial
 import ../host/sqlite.bend as DB
 import ../context/request.bend as Req
 import ../git/text.bend as Tx
@@ -19,7 +18,7 @@ def schema() -> String:
 def ensure(+db: String) -> IO(Unit):
   do IO<Unit>:
     ready : Unit <- Store.ensure_before_begin(db)
-    made : String <- IO.try(String,DB.Sql.query(db,Knowledge.knowledge_schema() ++ Initial.schema() ++ schema()))
+    made : String <- IO.try(String,DB.Sql.query(db,Knowledge.knowledge_schema() ++ schema()))
     IO.pure(Unit,Unit{})
 
 def scalar(+db: String, expression: String) -> IO(String):
