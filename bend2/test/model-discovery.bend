@@ -20,7 +20,7 @@ def check_catalog(+label: String, +sql: String, +predicate: String) -> IO(Unit):
 
 def main() -> IO(Unit):
   do IO<Unit>:
-    +keys : String <- IO.try(String,DB.Sql.query(":memory:",Models.registry_keys_sql("{\"models\":{\"valid\":\"gpt\",\"unassigned\":null,\"invalid\":\"other\"}}")))
+    +keys : String <- IO.try(String,DB.Sql.query(":memory:",Models.registry_keys_sql("{\"models\":{\"valid\":\"gpt\",\"unassigned\":null,\"invalid\":\"other\"},\"series\":{\"gpt\":\"/fixture/identity\"}}")))
     identity : Unit <- check("Identity mappings exclude unassigned keys","SELECT " ++ C.q(Tx.trim_nl(keys)) ++ "='[\"valid\"]';")
     omp : Unit <- check_catalog("OMP separates provider routes and unmapped models",
       catalog_sql("omp","[\"zai/glm\",\"kimi-code/kimi\"]","{\"models\":[{\"selector\":\"zai/glm\",\"thinking\":[\"high\"]},{\"selector\":\"zai/other\"},{\"selector\":\"kimi-code/kimi\",\"thinking\":[\"low\"]},{\"selector\":\"openai/public\"}]}"),

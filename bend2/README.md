@@ -396,14 +396,17 @@ read as the remote operand and answers `failed` with the read's own status.
 project's configured subscriptions. Each subscription appears once with its
 remaining allowance and UTC reset times when the provider supplies them.
 Use the listed harness, model ID and effort in `baton recruit` or `baton join`.
+When a Git identity registry is configured, `unmapped` lists catalog model IDs
+that need a series mapping before Baton can dispatch them.
 
 A fresh reading comes from the provider during the command. A stale reading
 retains the last available observation and its timestamp. An unavailable
 reading has no current allowance value, and zero means a provider-reported
 balance of zero or a fully used window. A scoped window applies to the named
-model or model family. DeepSeek API balances use the currency returned by
-DeepSeek. Percentage windows report the remaining share of their named
-allowance.
+model or model family. Percentage windows report the remaining share of their
+named allowance. Vibe reports Mistral's monthly allowance, including for
+DeepSeek models served through Vibe. Direct DeepSeek API balances use the
+currency returned by DeepSeek.
 
 `models --session SESSION` reads the recorded session's native catalog in its
 workspace. The positional form `baton DATABASE models SESSION` also selects

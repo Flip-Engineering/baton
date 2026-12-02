@@ -206,7 +206,7 @@ def route_json_sql(+harness: String, +account: String, +store: String, +command:
 
 def route_read(+db: String, +harness: String, +account: String, +store: String, +command: String, +declared: String, +providers: String, +seats: String, +registry: String, outcome: String & String) -> IO(List<String>):
   (cause,out)=outcome
-  do IO<String>:
+  do IO<List<String>>:
     +selected : String = Bool.pick(String,String.eq(harness,"omp"),providers,"[" ++ J.string_literal(Windows.harness_provider(harness)) ++ "]")
     answer : String <- IO.try(String,DB.Sql.read(db,route_json_sql(harness,account,store,command,declared,selected,seats,registry,cause,out)))
     IO.pure(List<String>,Tx.split_lines(Tx.trim_nl(answer)))
@@ -237,8 +237,10 @@ def registry_path(identity: String & String) -> String:
 # The configured Git identity series determine which model keys can launch.
 def registry_keys_sql(+body: String) -> String:
   "WITH registry(j) AS (SELECT CASE WHEN json_valid(" ++ C.q(body) ++ ") THEN " ++ C.q(body) ++ " ELSE '{}' END)"
-  ++ " SELECT CASE WHEN json_type(j,'$.models')='object' THEN (SELECT json_group_array(key) FROM json_each(j,'$.models')"
-  ++ " WHERE value IN ('gpt','muse','deepseek','claude','glm','kimi')) ELSE '[]' END FROM registry;"
+  ++ " SELECT CASE WHEN json_type(j,'$.models')='object' AND json_type(j,'$.series')='object'"
+  ++ " THEN (SELECT json_group_array(m.key) FROM json_each(j,'$.models') m WHERE m.type='text'"
+  ++ " AND EXISTS(SELECT 1 FROM json_each(j,'$.series') s WHERE s.key=m.value AND s.type='text' AND s.value<>''))"
+  ++ " ELSE '[]' END FROM registry;"
 
 def registry_read(+db: String, +path: String) -> IO(String):
   do IO<String>:
