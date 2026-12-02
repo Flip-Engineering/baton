@@ -103,9 +103,10 @@ class AgentActions(unittest.TestCase):
                               'FROM messages ORDER BY seq').fetchall()
 
     def endpoint_output(self):
-        owner = f'{EXE.resolve()} --instance-owner '
+        owners = {f'{command} --instance-owner {self.db.resolve()}'
+                  for command in (EXE.resolve(), '/proc/self/exe')}
         receive_fixture.Receive.eventually(self, lambda: all(
-            process['command'].startswith(owner)
+            process['command'] in owners
             for process in receive_fixture.Receive.owned_processes(self)),
             'The fixture endpoint did not finish its detached delivery.')
         return self.deliveries.read_bytes() if self.deliveries.exists() else b''
