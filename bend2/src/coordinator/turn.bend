@@ -1695,12 +1695,17 @@ def retained_launch_arguments(omp: Bool, claude: Bool, muse: Bool, cmd: String, 
     case None{}: retained_launch_plain(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,account,credit_refusal)
 
 
+def retained_route_arguments(harness: String, omp: Bool, claude: Bool, muse: Bool, cmd: String, model: String, effort: String, sessions: String, prompt_file: String, native: String, prefix: String, extension: String, history: String, account: Maybe<&2,Accounts.AccountRecord>, credit: Maybe<List<String>> & String) -> IO(String):
+  match harness:
+    case "vibe": vibe_retained_arguments(prefix,cmd,model,effort,native,account,credit)
+    case other: IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,extension,history,other,account,credit)))
+
 def vibe_retained_arguments(prefix: String, cmd: String, model: String, effort: String, native: String, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> IO(String):
   do IO<String>:
     args : List<String> <- Vibe.arguments("turn",cmd,[model,effort,native],"")
     IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,vibe_bound_arguments(prefix,args,account,launch_credit)))
 
-def vibe_bound_arguments(+prefix: String, +args: List<String>, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> Result<&1,&1,U32 & String,String>:
+def vibe_bound_arguments(+prefix: String, args: List<String>, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> Result<&1,&1,U32 & String,String>:
   (binding,reason)=launch_credit
   match binding:
     case Some{entries}: Done{prefix ++ P.argv(Con{"/usr/bin/env",List.append(&1,String,entries,args)})}
@@ -1749,11 +1754,9 @@ def retained_prepare_checked(+db: String, +player: String, +directory: String, +
         +account : Maybe<&2,Accounts.AccountRecord> <- Accounts.current_account(db,player,harness)
         store : String <- current_store(db,player,harness)
         history : String <- current_history(db,player)
-        +launch_credit : Maybe<List<String>> & String <- Accounts.credit_launch_gate(db,player,directory,Tx.trim_nl(harness),account,identity_resolver(parts),store,Accounts.credit_guard_qualified())
+        launch_credit : Maybe<List<String>> & String <- Accounts.credit_launch_gate(db,player,directory,Tx.trim_nl(harness),account,identity_resolver(parts),store,Accounts.credit_guard_qualified())
         recorded : Unit <- Accounts.record_current_attempt(db,player,directory,predecessor,account)
-        +args : String <- Bool.pick(IO(String),String.eq(harness,"vibe\n"),
-          vibe_retained_arguments(prefix,cmd,model,effort,native,account,launch_credit),
-          IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,history,Tx.trim_nl(harness),account,launch_credit))))
+        +args : String <- retained_route_arguments(Tx.trim_nl(harness),omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,history,account,launch_credit)
         +runtime_args : String <- IO.pure(String,Bool.pick(String,muse,Muse.with_runtime_hooks(args,absolute_db,player,directory,executable),args))
         launch : Result<&1,&1,U32 & String,RetainedLaunch> <- retained_launch_checked(prepared,dsh,agy,prefix,home,cmd,model,effort,native,muse,runtime_args,initial,omp,claude,level,seal_prompt)
         IO.pure(Result<&1,&1,U32 & String,RetainedLaunch>,launch))

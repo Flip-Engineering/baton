@@ -74,7 +74,8 @@ async function run() {
   sessionId = session.id;
   if (operation === 'models') {
     const { config } = await request('config/read', { sessionId });
-    emit({ models: config.models.map(({ name, alias, displayName }) => ({ name, alias, displayName })) });
+    emit({ models: config.models.map(({ name, alias, displayName, thinkingLevels, maxContextLength, supportsImages }) =>
+      ({ name, alias, displayName, thinkingLevels, maxContextLength, supportsImages })) });
     return;
   }
   if (operation === 'quota') {
@@ -83,7 +84,7 @@ async function run() {
     if (!Number.isFinite(budget?.usagePercentage)) throw new Error('The selected account did not report its monthly Vibe allowance');
     const { usagePercentage, resetAt, paygEnabled } = budget;
     emit({ ...usage, state: 'read', windows: [{ window: 'monthly', usedPercent: usagePercentage,
-      resetsAt: Date.parse(resetAt) || null, exhausted: usagePercentage >= 100 && paygEnabled === false }],
+      resetsAt: resetAt == null || !Number.isFinite(Date.parse(resetAt)) ? null : Date.parse(resetAt), exhausted: usagePercentage >= 100 && paygEnabled === false }],
       rawResponse: { plan: account.plan?.title ?? null, budget: { usagePercentage, resetAt, paygEnabled } } });
     return;
   }
@@ -94,7 +95,6 @@ async function run() {
     session = (await request('session/read', { sessionId, history: null, turns: null })).state.session;
   }
   await request('session/ready/wait', { sessionId, integrations: true });
-  if (!session.model) session = (await request('session/read', { sessionId, history: null, turns: null })).state.session;
   emit({ type: 'session', id: sessionId, model: session.model, effort: session.reasoningEffort, cwd: session.cwd });
   const prompt = readFileSync(0, 'utf8');
   waitingForTurn = true;
