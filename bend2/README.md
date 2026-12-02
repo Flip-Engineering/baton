@@ -825,6 +825,12 @@ the server reads the committed message and emits a Claude channel notification.
 The server stays attached to the Claude process. Its socket is created beside
 the database and closes with the server.
 
+Use `baton2_input` to inspect a stored message and its existing receipts.
+History inspection leaves a pending wake available to its recipient. A Claude
+channel that receives a notification records its read through `baton2_delivery`.
+When the same Claude conversation reconnects, the current registered channel
+can receive and acknowledge the pending message.
+
 Within its recorded native context, the Conductor reads complete reports with
 `baton inbox`; Baton records each complete read internally and `baton read
 MESSAGE_ID` records an explicit selected-message read. `baton guide --to PLAYER --text TEXT`

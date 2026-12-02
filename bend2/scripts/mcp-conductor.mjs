@@ -407,12 +407,15 @@ function coordInputRaw(input, ...args) {
     const custody = rootHarness === 'codex' && activeReadMessage && connectionCustody
       ? { ...connectionCustody, endpoint: selectedSession()?.endpoint ?? '' }
       : connectionCustody;
+    const env = { ...process.env, BATON_SESSION: sessionId, BATON_DATABASE: dbPath,
+      BATON_MCP_INPUT: channelReady && connectionCustody
+        ? JSON.stringify({ ...custody, ...(nativePrompt ? { prompt: nativePrompt } : {}),
+          ...(activeReadMessage ? { readMessage: activeReadMessage } : {}), ready: true }) : '' };
+    // This coordinator command belongs to the connected relay. Its launcher
+    // may itself have been running a supervised native attempt.
+    delete env.BATON_ATTEMPT_DIRECTORY;
     return execFileSync(coordinatorExe, [dbPath, ...args], {
-      encoding: 'utf8', input, maxBuffer: Infinity,
-      env: { ...process.env, BATON_SESSION: sessionId, BATON_DATABASE: dbPath,
-        BATON_MCP_INPUT: channelReady && connectionCustody
-          ? JSON.stringify({ ...custody, ...(nativePrompt ? { prompt: nativePrompt } : {}),
-            ...(activeReadMessage ? { readMessage: activeReadMessage } : {}), ready: true }) : '' },
+      encoding: 'utf8', input, maxBuffer: Infinity, env,
     });
   } catch (error) {
     const status = Number.isInteger(error.status) ? `\nexit code: ${error.status}` : '';

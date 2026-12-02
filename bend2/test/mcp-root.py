@@ -99,7 +99,7 @@ class McpRoot(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout.strip()
 
-    def start_mcp(self, session='root', script=MCP_SCRIPT):
+    def start_mcp(self, session='root', script=MCP_SCRIPT, inherited_attempt=None):
         selected = None
         if self.db.exists():
             with sqlite3.connect(self.db) as database:
@@ -109,6 +109,8 @@ class McpRoot(unittest.TestCase):
         env = dict(os.environ)
         for name in ('BATON_ATTEMPT_DIRECTORY', 'BATON_MCP_INPUT', 'CODEX_THREAD_ID'):
             env.pop(name, None)
+        if inherited_attempt is not None:
+            env['BATON_ATTEMPT_DIRECTORY'] = str(inherited_attempt)
         proc = subprocess.Popen(
             ['node', str(script), str(self.db), str(EXE), '--session', session],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -303,6 +305,7 @@ class McpRoot(unittest.TestCase):
     def test_history_from_another_connection_preserves_the_delivered_wake(self):
         body = 'Verify the original recipient.\nλ🙂  '
         self.coord('attach', 'root', 'claude-code', 'history-native', '')
+        self.coord('role', 'root', 'principal-conductor')
         self.coord('attach', 'operator', 'terminal', '', '')
         self.coord('role', 'operator', 'operator')
         self.coord('message', 'history-wake', 'operator', 'root', 'guidance', body)
@@ -336,8 +339,26 @@ class McpRoot(unittest.TestCase):
         self.assertEqual(history['attemptRelation']['status'], 'recorded')
         self.assertEqual(self.native_reads(), [receipt])
 
+    def test_received_wake_uses_the_relay_when_its_launcher_carried_an_attempt_directory(self):
+        self.coord('attach', 'root', 'claude-code', 'relay-native', '')
+        self.coord('role', 'root', 'principal-conductor')
+        self.coord('attach', 'operator', 'terminal', '', '')
+        self.coord('role', 'operator', 'operator')
+        self.coord('message', 'owned-wake', 'operator', 'root', 'guidance', 'Continue the review.')
+        receiver = self.start_mcp(inherited_attempt=self.temp / 'earlier-launch')
+        self.initialize(receiver)
+        self.activate(receiver)
+        self.assertEqual(read_mcp(receiver)['method'], 'notifications/claude/channel')
+        self.assertEqual(self.tool(receiver, 'baton2_delivery', {'id': 'owned-wake'})['body'],
+                         'Continue the review.')
+        receipt, = self.native_reads()
+        self.assertEqual((receipt['recipient'], receipt['native']), ('root', 'relay-native'))
+        self.assertTrue(receipt['attempt'].startswith('root-channel:'))
+        self.assertEqual(receipt['identity'], receipt['attempt'] + ':owned-wake')
+
     def test_replacement_channel_handles_a_pending_wake_after_an_overlap(self):
         self.coord('attach', 'root', 'claude-code', 'resumed-native', '')
+        self.coord('role', 'root', 'principal-conductor')
         self.coord('attach', 'operator', 'terminal', '', '')
         self.coord('role', 'operator', 'operator')
         self.coord('message', 'overlap-wake', 'operator', 'root', 'guidance', 'Resume this assignment.')
