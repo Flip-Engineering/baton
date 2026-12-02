@@ -37,6 +37,15 @@ def claude_field(+provider: String) -> String:
   ++ " OR (fullkey GLOB '$.limits[[]*].scope.model.*' AND key IN ('id','display_name') AND type='text'"
   ++ " AND length(atom) BETWEEN 1 AND 60 AND atom NOT GLOB '*[^A-Za-z0-9._ -]*' AND lower(atom) NOT GLOB 'sk-*')))))"
 
+def codex_field(+provider: String) -> String:
+  "(" ++ C.q(provider) ++ "='codex' AND ("
+  ++ "(key='rateLimitsByLimitId' AND path='$.result' AND type='object')"
+  ++ " OR (path='$.result.rateLimitsByLimitId' AND type='object' AND length(key) BETWEEN 1 AND 60"
+  ++ " AND key NOT GLOB '*[^A-Za-z0-9_-]*' AND lower(key) NOT GLOB 'sk-*')"
+  ++ " OR (key IN ('limitId','normalModelSlug') AND type='text'"
+  ++ " AND (path='$.result.rateLimits' OR path GLOB '$.result.rateLimitsByLimitId.*')"
+  ++ " AND length(atom) BETWEEN 1 AND 60 AND atom NOT GLOB '*[^A-Za-z0-9._-]*' AND lower(atom) NOT GLOB 'sk-*')))"
+
 def enum_field() -> String:
   "((key='jsonrpc' AND atom='2.0') OR (key='currency' AND atom IN ('USD','CNY'))"
   ++ " OR (key='type' AND atom IN ('TOKENS_LIMIT','TIME_LIMIT'))"
@@ -48,12 +57,12 @@ def safe_node(+source: String, +provider: String, +secret: String) -> String:
   "coalesce(((" ++ C.q(secret) ++ "='' OR (instr(coalesce(key,'')," ++ C.q(secret) ++ ")=0 AND instr(coalesce(CAST(atom AS TEXT),'')," ++ C.q(secret) ++ ")=0)) AND CASE"
   ++ " WHEN parent IS NULL THEN type='object'"
   ++ " WHEN typeof(key)='integer' THEN type IN ('object','null')"
-  ++ " WHEN type='object' THEN key IN (" ++ object_fields() ++ ") OR " ++ window_key() ++ " OR " ++ claude_field(provider)
+  ++ " WHEN type='object' THEN key IN (" ++ object_fields() ++ ") OR " ++ window_key() ++ " OR " ++ claude_field(provider) ++ " OR " ++ codex_field(provider)
   ++ " WHEN type='array' THEN key IN (" ++ array_fields() ++ ")"
   ++ " WHEN type IN ('integer','real') THEN key IN (" ++ numeric_fields() ++ ") OR key='id' OR " ++ claude_field(provider)
   ++ " WHEN type IN ('true','false') THEN key IN (" ++ boolean_fields() ++ ")"
   ++ " WHEN type='null' THEN key IN (" ++ object_fields() ++ "," ++ array_fields() ++ "," ++ numeric_fields() ++ "," ++ boolean_fields() ++ ",'resets_at','reset_time','rateLimitReachedType') OR " ++ window_key()
-  ++ " WHEN type='text' THEN " ++ time_field() ++ " OR " ++ decimal_field() ++ " OR " ++ enum_field() ++ " OR " ++ omp_label(source,provider) ++ " OR " ++ claude_field(provider)
+  ++ " WHEN type='text' THEN " ++ time_field() ++ " OR " ++ decimal_field() ++ " OR " ++ enum_field() ++ " OR " ++ omp_label(source,provider) ++ " OR " ++ claude_field(provider) ++ " OR " ++ codex_field(provider)
   ++ " ELSE 0 END),0)"
 
 def safe_sql(+body: String, +source: String, +provider: String, +secret: String) -> String:

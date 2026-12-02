@@ -33,6 +33,10 @@ def main() -> IO(Unit):
     deepseek : Unit <- check("DeepSeek currency and decimal balance",schema() ++ predicate("deepseek","fixture",balance,"j->'$.available'='false' AND j->>'$.windows[0].remaining'='0.00' AND j->>'$.windows[0].unit'='USD' AND json_type(j,'$.windows[0].resetsAt')='null'"))
     +vibe : String = document("mistral","[{\"window\":\"monthly\",\"usedPercent\":27,\"resetsAt\":4102444800000,\"exhausted\":false}]","{\"budget\":{\"paygEnabled\":true}}")
     mistral : Unit <- check("Vibe included allowance and pay-as-you-go",schema() ++ predicate("mistral","fixture",vibe,"j->'$.payAsYouGo'='true' AND j->>'$.windows[0].remaining'=73"))
+    +codex_wire : String = "{\"result\":{\"rateLimits\":{\"limitId\":\"codex\"},\"rateLimitsByLimitId\":{\"codex\":{\"primary\":{\"usedPercent\":10,\"windowDurationMins\":10080}},\"extra-model\":{\"normalModelSlug\":\"fixture-model\",\"primary\":{\"usedPercent\":100,\"windowDurationMins\":300,\"resetsAt\":4102444800}}},\"accountId\":\"fixture-identity\"}}"
+    +codex_safe : String <- IO.try(String,DB.Sql.query(":memory:",Response.safe_sql(codex_wire,"fixture","codex","")))
+    +codex : String = document("codex","[{\"window\":\"7-day\",\"usedPercent\":10,\"exhausted\":false}]",Tx.trim_nl(codex_safe))
+    buckets : Unit <- check("Codex additional bucket and canonical deduplication",schema() ++ predicate("codex","fixture",codex,"json_array_length(j,'$.windows')=2 AND j->>'$.windows[0].remaining'=90 AND j->>'$.windows[1].remaining'=0 AND j->>'$.windows[1].bucket'='extra-model' AND j->>'$.windows[1].scope'='fixture-model' AND j->>'$.windows[1].resetsAt'='2100-01-01T00:00:00.000Z' AND instr(j,'fixture-identity')=0"))
     +wire : String = "{\"five_hour\":null,\"seven_day\":{\"utilization\":100,\"utilization_precise\":99.8},\"limits\":[{\"kind\":\"weekly_scoped\",\"percent\":100,\"percent_precise\":100.0,\"scope\":{\"model\":{\"display_name\":\"Fable\"}},\"token\":\"fixture-secret\"}]}"
     check("Claude precise usage and scoped limit survive filtering",
       "WITH filtered(j) AS (" ++ Response.safe_sql(wire,"fixture","claude","fixture-secret")

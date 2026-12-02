@@ -1,4 +1,5 @@
 import Base
+import ./codex-rate-limits.bend as Codex
 import ./commands.bend as C
 import ./usage-windows.bend as Windows
 import ../git/text.bend as Tx
@@ -7,16 +8,32 @@ import ../host/sqlite.bend as DB
 def utc_sql(+value: String) -> String:
   "strftime('%Y-%m-%dT%H:%M:%fZ',(" ++ value ++ ")/1000.0,'unixepoch')"
 
-def percent_windows() -> String:
-  "(SELECT json_group_array(json_patch(json_object('window',CASE WHEN instr(name,':')>0 THEN substr(name,1,instr(name,':')-1) ELSE name END,"
+def codex_buckets_sql() -> String:
+  " UNION ALL SELECT " ++ Codex.codex_window_name_sql("w.value->>'$.windowDurationMins'") ++ ",w.value->>'$.usedPercent',"
+  ++ "CASE WHEN json_type(w.value,'$.resetsAt') IN ('integer','real') THEN (w.value->>'$.resetsAt')*1000 END,"
+  ++ "CASE WHEN json_type(bucket.value,'$.rateLimitReachedType')='text' THEN 'true' ELSE 'null' END,"
+  ++ "bucket.key,bucket.value->>'$.normalModelSlug'"
+  ++ " FROM json_each(sample.wire,'$.result.rateLimitsByLimitId') bucket,"
+  ++ " json_each(json_array(bucket.value->'$.primary',bucket.value->'$.secondary')) w"
+  ++ " WHERE bucket.type='object' AND w.type='object'"
+  ++ " AND bucket.key<>coalesce(sample.wire->>'$.result.rateLimits.limitId','codex')"
+  ++ " AND bucket.key<>'' AND length(bucket.key)<=60 AND bucket.key NOT GLOB '*[^A-Za-z0-9_-]*'"
+
+def percent_rows(+provider: String) -> String:
+  "SELECT w.value->>'$.window' AS name,w.value->>'$.usedPercent' AS used,"
+  ++ "CASE WHEN json_type(w.value,'$.resetsAt') IN ('integer','real') THEN w.value->>'$.resetsAt' END AS reset,"
+  ++ "CASE WHEN json_type(w.value,'$.exhausted') IN ('true','false') THEN w.value->'$.exhausted' ELSE 'null' END AS exhausted,"
+  ++ "NULL AS bucket,CASE WHEN instr(w.value->>'$.window',':')>0 THEN substr(w.value->>'$.window',instr(w.value->>'$.window',':')+1) END AS scope"
+  ++ " FROM json_each(sample.d,'$.windows') w WHERE w.type='object'"
+  ++ Bool.pick(String,String.eq(provider,"codex"),codex_buckets_sql(),"")
+
+def percent_windows(+provider: String) -> String:
+  "(SELECT json_group_array(json_patch(json_object('window',CASE WHEN bucket IS NULL AND instr(name,':')>0 THEN substr(name,1,instr(name,':')-1) ELSE name END,"
   ++ "'remaining',CASE WHEN typeof(used) IN ('integer','real') AND used>=0 THEN round(max(0,100-used),6) END,'unit','percent',"
   ++ "'resetsAt'," ++ utc_sql("reset") ++ ",'exhausted',json(exhausted)),"
-  ++ "json_patch(CASE WHEN instr(name,':')>0 THEN json_object('scope',substr(name,instr(name,':')+1)) ELSE '{}' END,"
-  ++ "CASE WHEN reset>0 AND reset<=" ++ Windows.now_ms() ++ " THEN json_object('state','stale') ELSE '{}' END))"
-  ++ ") FROM (SELECT w.value->>'$.window' AS name,w.value->>'$.usedPercent' AS used,"
-  ++ "CASE WHEN json_type(w.value,'$.resetsAt') IN ('integer','real') THEN w.value->>'$.resetsAt' END AS reset,"
-  ++ "CASE WHEN json_type(w.value,'$.exhausted') IN ('true','false') THEN w.value->'$.exhausted' ELSE 'null' END AS exhausted"
-  ++ " FROM json_each(sample.d,'$.windows') w WHERE w.type='object')"
+  ++ "json_object('bucket',bucket,'scope',CASE WHEN scope NOT GLOB '*[^A-Za-z0-9._/:+-]*' THEN scope END,"
+  ++ "'state',CASE WHEN reset>0 AND reset<=" ++ Windows.now_ms() ++ " THEN 'stale' END)))"
+  ++ " FROM (" ++ percent_rows(provider) ++ ")"
   ++ " WHERE name<>'' AND length(name)<=120 AND name NOT GLOB '*[^A-Za-z0-9._/:+-]*')"
 
 def balance_windows() -> String:
@@ -41,15 +58,15 @@ def observation_sql(+provider: String, +account: String, +document: String) -> S
   ++ " choice(d,state) AS (SELECT d,'fresh' FROM live UNION ALL SELECT d,'stale' FROM previous),"
   ++ " raw(d,state,body) AS (SELECT d,state,d->>'$.rawResponse' FROM choice),"
   ++ " sample(d,state,wire) AS (SELECT d,state,CASE WHEN json_valid(body) THEN body ELSE '{}' END FROM raw),"
-  ++ " observed(result) AS (SELECT json_patch(json_object('state',state,'observedAt',"
+  ++ " observed(result) AS (SELECT json_patch(json_patch(json_object('state',state,'observedAt',"
   ++ utc_sql("d->>'$.observedAt'") ++ ",'windows',json("
-  ++ Bool.pick(String,String.eq(provider,"deepseek"),balance_windows(),percent_windows()) ++ ")),"
+  ++ Bool.pick(String,String.eq(provider,"deepseek"),balance_windows(),percent_windows(provider)) ++ ")),"
   ++ " CASE"
   ++ " WHEN " ++ C.q(provider) ++ "='deepseek' AND json_type(wire,'$.is_available') IN ('true','false')"
   ++ " THEN json_object('available',json(wire->'$.is_available'))"
   ++ " WHEN " ++ C.q(provider) ++ "='mistral' AND json_type(wire,'$.budget.paygEnabled') IN ('true','false')"
   ++ " THEN json_object('payAsYouGo',json(wire->'$.budget.paygEnabled'))"
-  ++ " ELSE '{}' END,"
+  ++ " ELSE '{}' END),"
   ++ " CASE WHEN state='stale' THEN json_object('cause',(SELECT cause FROM current)) ELSE '{}' END) FROM sample)"
   ++ " SELECT coalesce((SELECT result FROM observed),"
   ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]'),'cause',(SELECT cause FROM current)))"
