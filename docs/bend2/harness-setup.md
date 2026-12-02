@@ -8,7 +8,7 @@ configuration and conversation storage available across turns.
 
 Install `uv tool install --python 3.12 mistral-vibe==3.2.0` under the account running Baton. Run `vibe --setup` and sign in with the Google account that owns the Mistral subscription. The installation supplies both `vibe` and `vibe-app-server`.
 
-Select `--harness vibe --model deepseek-v4-1-flash-1017 --effort high` for Mistral-hosted DeepSeek V4.1 Flash. `models SESSION` reads the selected Vibe profile's catalog. Baton applies the model and reasoning effort to the seat's conversation and resumes it by its native Vibe session ID. The worker's Baton MCP tools use its recorded seat and attempt.
+Select `--harness vibe --model deepseek-v4-1-flash-1017 --effort high` for Mistral-hosted DeepSeek V4.1 Flash. `models SESSION` reads the selected Vibe profile's catalog. Baton applies the model and reasoning effort to the seat's conversation and resumes it by its native Vibe session ID. The worker's Baton MCP tools use its recorded seat and attempt. If the coordinator uses a GitHub model-series registry, map the exact model alias `deepseek-v4-1-flash-1017` to its `deepseek` series.
 
 `usage-window-refresh SESSION` reads the organization's monthly Vibe allowance. `usage-windows SESSION` shows the recorded reading. The read includes percentage used, reset time and pay-as-you-go status. Mistral publishes model-specific API throughput separately in the organization's Limits page. To bind a subscription profile in Baton, select provider `mistral`, harness `vibe` and the signed-in `VIBE_HOME` directory. Credentials stay in the Vibe profile.
 
