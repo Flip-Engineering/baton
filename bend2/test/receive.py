@@ -21,6 +21,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import wake_wait
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
@@ -38,10 +40,13 @@ def require_candidate():
     return True
 
 
-def write_public_queue_codex(directory, calls):
+def write_public_queue_codex(directory, calls, native=None):
     executable = pathlib.Path(directory) / 'codex'
     executable.write_text('#!' + sys.executable + '\n' + r'''
-import base64,hashlib,json,pathlib,struct,sys
+import base64,hashlib,json,os,pathlib,struct,sys
+native=__NATIVE__
+if native and sys.argv[1:4]==['-c','forced_login_method="chatgpt"','exec']:
+    os.execv(native,[native,*sys.argv[1:]])
 if sys.argv[1:2]==['queue']:
     args=sys.argv[2:]
     thread=args[args.index('--thread')+1]
@@ -101,7 +106,7 @@ while True:
         result={'turnId':'fixture-turn'}
     else:raise AssertionError(request)
     reply({'id':request['id'],'result':result})
-'''.replace('__CALLS__', repr(str(calls))))
+'''.replace('__NATIVE__', repr(str(native) if native else None)).replace('__CALLS__', repr(str(calls))))
     executable.chmod(0o700)
 
 
@@ -648,6 +653,9 @@ while True:
         result=subprocess.run([config['exe'],config['db'],'message',ident,session,recipient,'guidance',body],capture_output=True,text=True)
         reply({'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
         continue
+    if action.get('read_input'):
+        reply(coordinator('read',action['read_input']))
+        continue
     if action.get('completion_request'):
         ident,body=action['completion_request']
         parent=coordinator('session',session)['parent']
@@ -967,16 +975,11 @@ class Receive(unittest.TestCase):
         return self.accept_detached(session, stdout + stderr)
 
     def accept_detached(self, session, diagnostic):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        while True:
-            if select.select([self.server], [], [], 0)[0]:
-                return self.accept(session)
-            producers = [process for process in self.owned_processes()
-                         if process['command'] != owner]
-            if not producers:
-                self.fail(f'{session} native did not connect after admission; '
-                          f'execution={self.execution(session)!r}; {diagnostic}')
-            time.sleep(.01)
+        wake_wait.wait_for(lambda: select.select([self.server], [], [], 0)[0],
+                           f'{session} native did not connect after admission',
+                           self.owned_processes, self.db,
+                           lambda: f'execution={self.execution(session)!r}; {diagnostic}')
+        return self.accept(session)
 
     def accept_recovered_direct(self, session):
         owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
@@ -1690,9 +1693,9 @@ class Receive(unittest.TestCase):
         self.coord('connect', 'root', 'native-root',
                    json.dumps([str(self.fixture), 'parent_endpoint']))
         self.prepare_input('first', 'parent', 'Complete the original input.', kind='task')
-        self.connect('parent')
         observer = self.spawn(*self.receive_args('parent'))
-        original, _ = self.accept('parent')
+        original, _ = self.accept_child(observer, 'parent')
+        self.connect('parent')
         with sqlite3.connect(self.db) as database:
             attempt = pathlib.Path(database.execute(
                 "SELECT directory FROM executions WHERE session='parent' AND mode='retained'").fetchone()[0])
@@ -1718,7 +1721,8 @@ class Receive(unittest.TestCase):
                          'a fabricated acknowledged marker appeared after an ACK failure')
         self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
                          ['Original result complete.', 'Queued result complete.'])
-        self.assertIn('File exists', output + error)
+        self.assertTrue(any(os.strerror(code) in output + error for code in (errno.EEXIST, errno.EISDIR)),
+                        output + error)
 
     def test_parentless_conductor_native_question_reaches_the_registered_operator(self):
         self.coord('connect', 'operator', '', json.dumps(['/usr/bin/true']))
@@ -3893,7 +3897,7 @@ class Receive(unittest.TestCase):
         direct = self.spawn('turn', 'root', 'direct-handoff-recovered', str(self.fixture), 'root',
                             'low', str(self.directory), str(task),
                             str(self.directory / 'direct-handoff-recovered.jsonl'), '')
-        first, started = self.accept('root')
+        first, started = self.accept_child(direct, 'root')
         self.assertEqual(started['codexHome'], str(store_a))
         direct.kill()
         direct.wait()
@@ -4072,17 +4076,25 @@ class Receive(unittest.TestCase):
             self.assertNotIn('error', terminals[-1])
 
     def test_busy_direct_receive_drains_new_input_and_preserves_native_session(self):
+        write_public_queue_codex(self.directory, self.codex_calls, native=self.fixture)
         self.player()
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
-        control, started = self.accept('parent')
-        self.message('second', 'parent')
+        control, started = self.accept_child(first, 'parent')
+        self.message('second', 'parent', 'Second guiding input for this native.')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
-        self.action(control)
-        control2, next_turn = self.accept('parent')
+        self.action(control, complete_task=False)
+        control2, next_turn = self.accept_detached('parent', 'The next native was expected for message second.')
         self.assertIn('[id: second]', next_turn['prompt'])
         self.assertEqual(next_turn['resume'], started['native'])
+        self.assertNotEqual(next_turn['pid'], started['pid'])
+        self.assertEqual(next_turn['native'], started['native'])
+        self.action(control2, read_input='second')
+        self.assertIn('Second guiding input for this native.', json.dumps(json.loads(control2.readline())))
+        reads = message_reads(self.db, 'second', 'parent')
+        self.assertIn(started['native'], [row['native'] for row in reads])
+        self.assertIsNone(self.coord('session', 'parent')['taskCompletion']['requestId'])
         self.action(control2)
         self.finish(first)
         self.assertEqual(self.coord('inbox', 'parent'), [])
@@ -5763,16 +5775,17 @@ class Receive(unittest.TestCase):
     def test_concurrent_sends_preserve_both_inputs_and_start_one_continuation(self):
         """Two arrivals against one live session are both carried by a single continuation
         turn, and no third turn or second native process appears."""
+        write_public_queue_codex(self.directory, self.codex_calls, native=self.fixture)
         self.player()
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
-        control, started = self.accept('parent')
+        control, started = self.accept_child(first, 'parent')
         self.message('second', 'parent')
         self.message('third', 'parent')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
-        self.action(control)
-        control2, next_turn = self.accept('parent')
+        self.action(control, complete_task=False)
+        control2, next_turn = self.accept_child(first, 'parent')
         self.assertIn('[id: second]', next_turn['prompt'])
         self.assertIn('[id: third]', next_turn['prompt'])
         self.action(control2)
