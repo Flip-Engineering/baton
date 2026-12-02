@@ -23,51 +23,15 @@
 // of seat-events.mjs: messages for the recipient plus blocked seats, ended
 // natives, untaken operator input, unconfirmed completion requests and silent
 // natives, over every selected database.
-import { childRoster, rosterText } from './child-roster.mjs';
+import { childRoster, recentRosterReceipts, rosterText } from './child-roster.mjs';
 import { spawn } from 'node:child_process';
-import { appendFileSync, closeSync, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { appendFileSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
-// One-shot subscriptions rearm in a new process. The existing output receipt
-// identifies the roster already written to this conversation at its position.
-function* recentOutput(path) {
-  let fd;
-  try { fd = openSync(path, 'r'); } catch (error) {
-    if (error.code === 'ENOENT') return;
-    throw error;
-  }
-  try {
-    let end = fstatSync(fd).size;
-    let suffix = Buffer.alloc(0);
-    while (end > 0) {
-      const start = Math.max(0, end - 8192);
-      const block = Buffer.allocUnsafe(end - start);
-      const size = readSync(fd, block, 0, block.length, start);
-      const bytes = Buffer.concat([block.subarray(0, size), suffix]);
-      const first = start === 0 ? -1 : bytes.indexOf(10);
-      if (first >= 0 || start === 0) {
-        const lines = bytes.subarray(first + 1).toString('utf8').split('\n');
-        for (let i = lines.length - 1; i >= 0; i--) {
-          if (!lines[i].startsWith('{')) continue;
-          let record;
-          try { record = JSON.parse(lines[i]); } catch { continue; }
-          if (record.type === 'root-notice-written') yield record;
-        }
-        suffix = bytes.subarray(0, Math.max(first, 0));
-      } else {
-        suffix = bytes;
-      }
-      end = start;
-    }
-  } finally {
-    closeSync(fd);
-  }
-}
-
 function noticeRoster(path, session, native, senders, messages, current) {
-  for (const record of recentOutput(path)) {
+  for (const record of recentRosterReceipts(path, 'root-notice-written')) {
     if (record.recipient !== session || record.native !== native || record.senders !== senders || !record.roster) continue;
     if (record.through === messages.at(-1).seq && record.messages[0] === messages[0].id) return record.roster;
     if (record.through < messages[0].seq) return {rows: current, text: rosterText(current, record.roster.rows)};

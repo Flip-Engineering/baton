@@ -13,7 +13,7 @@
 // coordinator executable for mutations. No npm dependencies; node stdlib only.
 
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { createServer, createConnection } from 'node:net';
@@ -959,9 +959,48 @@ function pendingConductorMessage(messageId = null) {
   }
 }
 
-import { childRoster, rosterText } from './child-roster.mjs';
+import { childRoster, recentRosterReceipts, rosterText } from './child-roster.mjs';
 
 let rosterDelivery = null;
+
+function initialRoster(db, native) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('native_initial_inputs') WHERE name='roster'").get()) return [];
+  const row = db.prepare(`SELECT json_extract(n.roster,'$.seats') AS seats FROM native_initial_inputs n
+    WHERE n.session=? AND json_extract(n.roster,'$.native')=? AND
+      (json_extract(n.roster,'$.input') IS NULL OR EXISTS (
+        SELECT 1 FROM messages m JOIN message_reads r ON r.message=m.id AND r.recipient=m.recipient
+        WHERE m.seq=json_extract(n.roster,'$.input') AND m.recipient=n.session AND r.native=?))
+    ORDER BY n.rowid DESC LIMIT 1`).get(sessionId, native, native);
+  return row ? JSON.parse(row.seats) : [];
+}
+
+function selectRoster(message) {
+  const { id, native } = message;
+  if (rosterDelivery?.id === id && rosterDelivery.native === native) return rosterDelivery;
+  const db = openDb();
+  const rows = childRoster(dbPath, coordinatorExe, sessionId, db);
+  const path = dbPath + '.root.log';
+  const type = 'root-channel-roster';
+  let prior;
+  if (rows.length || rosterDelivery?.rows.length) {
+    const read = db.prepare('SELECT 1 FROM message_reads WHERE recipient=? AND message=? AND native=?');
+    if (rosterDelivery?.native === native && read.get(sessionId, rosterDelivery.id, native)) {
+      prior = rosterDelivery.rows;
+    } else {
+      // A reconnect to the same conversation can repeat an outstanding notice.
+      // Only a native read makes that notice the baseline for a subsequent input.
+      for (const record of recentRosterReceipts(path, type)) {
+        if (record.recipient !== sessionId || record.native !== native) continue;
+        if (record.id === id) return record;
+        if (read.get(sessionId, record.id, native)) { prior = record.rows; break; }
+      }
+      prior ??= initialRoster(db, native);
+    }
+  }
+  const record = { type, recipient: sessionId, native, id, rows, text: rosterText(rows, prior) };
+  if (rows.length || prior?.length) appendFileSync(path, JSON.stringify(record) + '\n');
+  return record;
+}
 
 function rootNoticeContent(message, readInstruction = 'Baton records the read after the Codex root thread returns this complete input.') {
   const review = message.kind === 'completion-request'
@@ -1024,16 +1063,7 @@ function notifyPending(messageId = null) {
   const notice = rootNoticeContent(message, rootHarness === 'codex'
     ? 'Baton records the read after the Codex root thread returns this complete input.'
     : `Baton records the read when you call baton2_delivery ${JSON.stringify({ id: message.id })}.`);
-  const db = openDb();
-  let prior = [];
-  if (rosterDelivery?.native === message.native) {
-    const read = db.prepare('SELECT 1 FROM message_reads WHERE recipient=? AND message=? AND native=?').get(sessionId, rosterDelivery.id, message.native);
-    prior = read ? rosterDelivery.rows : rosterDelivery.prior;
-  }
-  if (rosterDelivery?.id !== message.id || rosterDelivery.native !== message.native) {
-    const rows = childRoster(dbPath, coordinatorExe, sessionId, db);
-    rosterDelivery = {native: message.native, id: message.id, rows, prior, text: rosterText(rows, prior)};
-  }
+  rosterDelivery = selectRoster(message);
   const roster = rosterDelivery.text;
   sendNotification('notifications/claude/channel', {
     content: rootHarness === 'codex' || !roster ? notice : notice + '\n\n' + roster,
