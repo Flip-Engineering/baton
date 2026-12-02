@@ -160,10 +160,8 @@ def record_fields(+label: String, +store: String) -> Maybe<&2,Profile>:
 # names a label plus the complete store, so legacy labels keep every word of a spaced
 # store with no dependence on operator data and no harness-name or slash guesswork.
 # The harness set is closed and code-defined.
-def record_harness_known(+word: String) -> Bool:
-  match store_variable(word):
-    case Some{variable}: True{}
-    case None{}: False{}
+def record_harness_known(word: String) -> Bool:
+  Maybe.is_some(&1,String,store_variable(word))
 
 def record_profile(+harness: String, +label: String, +store: String) -> Maybe<&2,Profile>:
   Bool.pick(Maybe<&2,Profile>,Bool.and(record_harness_known(harness),Bool.and(Bool.not(String.is_empty(label)),Bool.not(String.is_empty(store)))),Some{Pr{harness,label,store}},None{})
