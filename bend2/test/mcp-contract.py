@@ -62,13 +62,14 @@ class McpContract(unittest.TestCase):
         self.coord('report', 'turn-1', 'w1', self.body)
 
     def instance_owner_pids(self):
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
+        expected = {f'{executable} --instance-owner {self.db.resolve()}'
+                    for executable in (EXE.resolve(), '/proc/self/exe')}
         processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
                                    check=True, capture_output=True, text=True)
         owners = set()
         for line in processes.stdout.splitlines():
             fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] == expected and not fields[2].startswith('Z'):
+            if len(fields) == 4 and fields[3] in expected and not fields[2].startswith('Z'):
                 owners.add(int(fields[0]))
         return owners
 
