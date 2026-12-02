@@ -88,9 +88,9 @@ test('a database that does not exist on this host is refused', (t) => {
 });
 
 // The fake coordinator records each argv as one JSON line.
-async function attach(t, session, setup = () => {}, extraArgs = [], nativeAttachment = false, initializationError = null) {
+async function attach(t, session, setup = () => {}, extraArgs = [], nativeAttachment = false, initializationError = null, rosterFixture = {}) {
   const dir = scratch(t);
-  const database = orchestra(dir);
+  const database = rosterFixture.database ?? orchestra(dir);
   const connection = new DatabaseSync(database);
   setup(connection);
   connection.close();
@@ -128,6 +128,8 @@ if (args[1] === 'native-attachment-input') {
       .run('fixture-read',message.id,message.recipient,context.native,'fixture-coordinator');
   }
   console.log(JSON.stringify(message ?? null));
+} else if (args[1] === 'child-roster') {
+  console.log(JSON.stringify(${JSON.stringify(rosterFixture.rows ?? [])}));
 } else if (args[1] === 'status') console.log('{}');
 db.close();
 `);
@@ -891,4 +893,34 @@ test('new committed input sends its full body while older unread history stays r
   assert.equal(db.prepare('SELECT body,receipt FROM messages WHERE id=?').get('old-report').body, 'Older unread history.');
   assert.equal(db.prepare('SELECT body,receipt FROM messages WHERE id=?').get('old-report').receipt, null);
   db.close();
+});
+
+test('a reconnected native conversation gets compact rows after a confirmed root read', async t => {
+  const args = ['--root-harness', 'codex', '--thread', 'thread-1'];
+  const rows = [{ seat: 'lead', state: 'open', assignment: 'id-task', summary: 'Full retained assignment' }];
+  const first = await attach(t, 'operator', db => {
+    db.prepare("UPDATE sessions SET harness='codex',native='thread-1' WHERE id='operator'").run();
+    db.prepare("UPDATE sessions SET parent='operator' WHERE id='lead'").run();
+    db.prepare("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m1','lead','operator','report','First body')").run();
+  }, args, false, null, { rows });
+  first.channel.activate();
+  await first.channel.until(() => first.channel.notes().length === 1, 'first notice');
+  const notice = first.channel.notes()[0];
+  const roster = text => JSON.parse(text.slice(text.indexOf('[')));
+  assert.deepEqual(roster(notice.params.meta.roster), rows);
+  const claim = { id: 'm1', thread: 'thread-1', content: notice.params.content, turn: 't1', item: 'i1' };
+  const read = await rootDelivery(first.channel, 'first-read', claim,
+    { thread: 'thread-1', turn: 't1', item: 'i1', type: 'userMessage', text: notice.params.content });
+  assert.equal(read.isError, undefined);
+  const exited = once(first.channel.child, 'exit');
+  first.channel.child.kill();
+  await exited;
+
+  const second = await attach(t, 'operator', db => {
+    assert.equal(db.prepare("SELECT native FROM message_reads WHERE message='m1'").get().native, 'thread-1');
+    db.prepare("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m2','lead','operator','report','Second body')").run();
+  }, args, false, null, { database: first.database, rows });
+  second.channel.activate();
+  await second.channel.until(() => second.channel.notes().length === 1, 'notice after reconnect');
+  assert.deepEqual(roster(second.channel.notes()[0].params.meta.roster), [{ seat: 'lead', state: 'open' }]);
 });
