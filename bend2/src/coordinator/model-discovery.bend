@@ -158,7 +158,7 @@ def catalog_outcome(run: T.RunRes) -> String & String:
     case T.RRun{T.SExit{0},out}: ("",out)
     case T.RRun{T.SExit{code},out}: ("clientExited","")
     case T.RRun{T.SSignal{num},out}: ("clientSignaled","")
-    case T.RSpawn{detail}:
+    case T.RSpawn{+detail}:
       (Bool.pick(String,String.eq(detail,"missingProfile"),"missingProfile",Bool.pick(String,String.eq(detail,"noCatalogReader"),"noCatalogReader","clientNotStarted")),"")
 
 # Every catalog shape becomes [{model,efforts,aliases?,default?}]. The exact model
