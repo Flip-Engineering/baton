@@ -650,6 +650,9 @@ while True:
         result=subprocess.run([config['exe'],config['db'],'message',ident,session,recipient,'guidance',body],capture_output=True,text=True)
         reply({'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
         continue
+    if action.get('read_input'):
+        reply(coordinator('read',action['read_input']))
+        continue
     if action.get('completion_request'):
         ident,body=action['completion_request']
         parent=coordinator('session',session)['parent']
@@ -4057,13 +4060,21 @@ class Receive(unittest.TestCase):
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
         control, started = self.accept_child(first, 'parent')
-        self.message('second', 'parent')
+        self.connect('parent')
+        self.message('second', 'parent', 'Second guiding input for this native.')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
-        self.action(control)
+        self.action(control, complete_task=False)
         control2, next_turn = self.accept_detached('parent', 'The next native was expected for message second.')
         self.assertIn('[id: second]', next_turn['prompt'])
         self.assertEqual(next_turn['resume'], started['native'])
+        self.assertNotEqual(next_turn['pid'], started['pid'])
+        self.assertEqual(next_turn['native'], started['native'])
+        self.action(control2, read_input='second')
+        self.assertIn('Second guiding input for this native.', json.dumps(json.loads(control2.readline())))
+        reads = message_reads(self.db, 'second', 'parent')
+        self.assertIn(started['native'], [row['native'] for row in reads])
+        self.assertIsNone(self.coord('session', 'parent')['taskCompletion']['requestId'])
         self.action(control2)
         self.finish(first)
         self.assertEqual(self.coord('inbox', 'parent'), [])
