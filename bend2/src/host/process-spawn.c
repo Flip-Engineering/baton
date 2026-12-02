@@ -6634,7 +6634,7 @@ static Term baton_process_begin_mode(Env e, Term *f, IoWork *w, int kind, int pr
       BatonRetained *retained=call->child->retained;
       if(!retained || retained->socket<0) {free(call);return io_fail(e,EBADF,NULL);}
       /* Own the notice read before an unsubscribe can retire its handle. */
-      call->notice_socket=fcntl(retained->socket,F_DUPFD_CLOEXEC,0);
+      call->notice_socket=fcntl(retained->socket,F_DUPFD_CLOEXEC,10);
       if(call->notice_socket<0) {int error=errno;free(call);return io_fail(e,error,NULL);}
       call->child=NULL;
     }
