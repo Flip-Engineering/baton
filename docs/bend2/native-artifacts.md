@@ -2,6 +2,73 @@
 
 `bend2/scripts/package-native.py` builds the production receiver layout and packages a Darwin arm64 development or release archive. The layout contains the full CLI and receiver router at `bin/baton`, compatibility aliases at `bin/baton2` and `bin/baton-full`, the focused receiver at `bin/baton-focused`, and the recovery helper at `bin/baton-recovery`, together with harness adapters, Git helper, Orchestra UI, required Bend2 REPL compiler and Bun runtime, selected context providers, notices, and a manifest. The manifest records the overall source identity, each binary's path, SHA256, entry, build mode and source commit with tree or source manifest hash, the retained full C hash when available, the full wrapper source pin, the target platform, selected module identities, required REPL dependency hashes, system prerequisites, build commands and log paths, and compiler archive used for license notices. `SHA256SUMS` records the archive checksum and the payload records executable checksums, the manifest and the install receipt.
 
+## Package command options
+
+These are the options accepted by `bend2/scripts/package-native.py`. The build procedure below gives values for a Darwin arm64 archive.
+
+<!-- [[[cog
+import runpy
+from source_docs import table
+
+parser = runpy.run_path("bend2/scripts/package-native.py")["package_parser"]()
+cog.outl(table(["Option", "Required", "Help"],
+               ((", ".join(option.option_strings), "yes" if option.required else "no", option.help or "")
+                for option in parser._actions)))
+]]] -->
+| Option | Required | Help |
+| --- | --- | --- |
+| -h, --help | no | show this help message and exit |
+| --output | yes | new output directory, retained on failure |
+| --bend | yes | installed Bend compiler |
+| --compiler-archive | yes | verified official Bend 2.0.25 archive used for license notices |
+| --generated-c | no | compile a generated production C file on the package host |
+| --target-system | no | artifact operating system; defaults to the package host |
+| --target-machine | no | artifact CPU architecture; defaults to the package host |
+| --darwin-llvm-root | no | staged homelab LLVM directory for a queued Darwin arm64 cross-build |
+| --darwin-sdkroot | no | macOS SDK resolved for this build |
+| --darwin-sdk-resolver | no | built Bend2 SDK resolver used to verify the selected SDK |
+| --focused-binary | no | prebuilt focused binary; otherwise build from source |
+| --focused-source-commit | no |  |
+| --focused-source-tree | no |  |
+| --focused-source-status | no |  |
+| --focused-source-directory | no |  |
+| --focused-source-manifest-sha256 | no |  |
+| --full-binary | no | prebuilt full binary; otherwise build from source |
+| --full-source-commit | no |  |
+| --full-source-tree | no |  |
+| --full-source-status | no |  |
+| --full-source-directory | no |  |
+| --full-source-manifest-sha256 | no |  |
+| --recovery-binary | no | prebuilt recovery binary; otherwise build from source |
+| --recovery-source-commit | no |  |
+| --recovery-source-tree | no |  |
+| --recovery-source-status | no |  |
+| --recovery-source-directory | no |  |
+| --recovery-source-manifest-sha256 | no |  |
+| --claude-credit-observe-binary | no | prebuilt Darwin helper binary; otherwise build through the shared queue |
+| --api-key-exec-binary | no | prebuilt Darwin helper binary; otherwise build through the shared queue |
+| --usage-read-binary | no | prebuilt Darwin helper binary; otherwise build through the shared queue |
+| --focused-source-closure | no |  |
+| --full-source-closure | no |  |
+| --recovery-source-closure | no |  |
+| --full-wrapper-source-closure | no |  |
+| --full-c-sha256 | no | retained full generated-C SHA256 |
+| --full-wrapper-source-directory | no |  |
+| --full-wrapper-source-commit | no |  |
+| --full-wrapper-source-tree | no |  |
+| --full-wrapper-source-status | no |  |
+| --full-wrapper-source-manifest-sha256 | no |  |
+| --context-clang-package | no | already-built context-clang-20 runtime package, including the executable and linked libraries |
+| --context-typescript-package | no | installed TypeScript package to copy into the selected TypeScript module |
+| --release-version | no | version identifier for a release archive; requires the project root LICENSE |
+| --repl-compiler-source | no | exact pinned compiler source; defaults to the required checked-in closure |
+| --repl-runtime | yes | required platform Bun executable for the bundled REPL compiler |
+| --repl-runtime-sha256 | yes | verified SHA256 of the required platform Bun executable |
+| --repl-runtime-notices | yes | complete distribution notices for the required Bun runtime |
+<!-- [[[end]]] -->
+
+On a remote validation runner, run `uv run --no-project docs/source_docs.py` to refresh the reference. Add `--check` to inspect the difference. CI discovers [Cog blocks](https://cog.readthedocs.io/en/latest/) in Markdown and attaches an applicable patch when source changes affect a guide.
+
 ## Build and package
 
 Build dependencies are Python 3, Git, clang, SQLite development files, and Bend 2.0.25. Install Bend with the versioned [toolchain installer](reference/toolchain/install-2.0.25.sh). The installer verifies the official compiler archive. Compilation and checks execute on remote validation hosts.

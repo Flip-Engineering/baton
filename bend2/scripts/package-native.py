@@ -929,7 +929,7 @@ def package(args):
         raise
 
 
-def main():
+def package_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new output directory, retained on failure')
     parser.add_argument('--bend', required=True, type=Path, help='installed Bend compiler')
@@ -975,8 +975,11 @@ def main():
                         help='verified SHA256 of the required platform Bun executable')
     parser.add_argument('--repl-runtime-notices', type=Path, required=True,
                         help='complete distribution notices for the required Bun runtime')
-    args = parser.parse_args()
-    package(args)
+    return parser
+
+
+def main():
+    package(package_parser().parse_args())
 
 
 if __name__ == '__main__':
