@@ -1,6 +1,6 @@
 # 56 — Coordinator steering: assignment-first standing text and the child digest on every wake
 
-*Status: design and red tests, 2026-11-21. Issue: see the tracking issue linked in the PR.*
+*Status: implementation on #1523. Issue: see the tracking issue linked in the PR.*
 
 This document changes two things every Baton session already receives: the standing
 instructions written at native launch (`receive.bend` `instructions()` and the `turn.bend` texts
@@ -52,101 +52,12 @@ The three strings are replaced. The rest of `instructions()` is unchanged.
 
 > Use baton knowledge to record and read scoped findings. Record a finding once, with the evidence that supports it and the limits of what it shows; baton help knowledge describes the actions.
 
-### 3.2 The child digest
+### 3.2 Coordinator wakes and succession
 
-`agent-guidance.bend` gains `pending_for(db, session) -> IO(String)`. For a session with no open
-child it returns exactly `pending()`. For a session with at least one open child it returns
-`pending()` followed by the digest. Every path that writes the pending notice today calls
-`pending_for` instead of `pending()`: `codex-inbox.bend` (both prompt builders) and every other
-native wake path that writes `Guidance.pending()`.
+Every coordinator wake includes a concise roster of all its direct child seats. The roster shows the seat, its state and its current assignment. When the assignment changes, that row shows the new assignment. A grandchild appears on its own coordinator’s roster. A seat with no children receives the ordinary wake text.
 
-**Open child.** A session whose `parent` is the coordinator, with no `session_stops` row, whose
-latest message of kind `task`, `task-assignment` or `task-continuation` from the coordinator has a
-higher `seq` than its latest `completion-confirmed` from the coordinator. Grandchildren are not
-listed; each coordinator sees its own children.
+Each assignment reference opens its complete retained body with `baton DATABASE input ASSIGNMENT_ID`. A first-line preview of up to 96 characters keeps the wake compact. `baton DATABASE child-roster SESSION` reads the current roster. On successful takeover, `succeed` also returns the open assignments under `openAssignments`. Succession preserves the recorded parent and grants the successor the established inherited authority.
 
-**One line per open child**, built only from recorded rows:
+Native initial input retains its roster for the lifetime of the attempt. The Codex root relay keeps the original committed message as its read identity and queues the roster alongside it. A retry can recognize a previously queued message after a child assignment changes.
 
-- `PLAYER`, the model recorded on its session, and the first line of its open assignment
-  (the body of that latest task message, first line, as stored), with the message id.
-- `completion request ID waiting for you`, when the child's latest `completion-request` to the
-  coordinator has a higher `seq` than the coordinator's latest `completion-confirmed` and latest
-  `guide`/`guidance` to that child.
-- `question ID unanswered`, when the child's latest `question` to the coordinator has a higher
-  `seq` than every message from the coordinator to that child.
-- `N new messages`, the count of messages from the child to the coordinator without a
-  `message_reads` row for the coordinator.
-- `held by usage until TIME`, when a `usage_windows` row for the child's harness and model has
-  `used_fraction >= 1` and `resets_at` later than now (TIME in UTC, minute precision).
-
-Lines with a waiting completion request come first, then lines with an unanswered question,
-then the rest; ties keep session id order.
-
-**Layout.** `pending()`, then a blank line, then `Your children's open assignments:`, then one
-line per open child, then a blank line and the fixed paragraph. A child line is
-`- PLAYER (MODEL): FIRST LINE [TASK_ID]` followed by `; MARKER` for each marker that applies, in
-the order listed above, for example:
-
-```
-- flip-3221-pace-nov21 (gpt-6.2-sol): Build entry 14 pacing in both clients [7040120:task]; 4 new messages; held by usage until 2026-11-26 22:47 UTC
-```
-
-**The fixed paragraph** after the lines:
-
-> These are your children's open assignments. Read each child's new messages against its assignment. Progress is an unfinished part of an assignment moving forward. When a child is re-checking settled work, waiting on something it or you can do, or working outside its assignment, a short guide naming the next unfinished part usually sets it right. Confirm completion requests whose assignments are met.
-
-The digest states recorded facts and one paragraph of purpose. It makes no judgment about any
-child; the coordinator reads the messages and judges. It has no project-specific measure: an
-assignment is whatever the coordinator dispatched, in any domain.
-
-## 4. What stays out
-
-- Any numeric threshold or score. The digest lists state; it does not rate it.
-- Project measures (merges, deploys, checklist counts). Assignments carry their own meaning.
-- Model-written text inside Baton. Every word of the digest is either recorded data or the fixed
-  paragraph above.
-- Changes to message kinds, verbs, delivery order or the read model.
-
-## 5. Tests (red before the change)
-
-`bend2/test/coordinator-digest.bend` with `bend2/test/coordinator-digest.py`, in the shape of
-`pending-guidance-replay`: the probe seeds a scratch orchestra with `Store.ensure_before_begin`
-and prints `NAME:ok` per check.
-
-1. `leaf unchanged`: a session with no children gets exactly `pending()`.
-2. `open child listed`: a child with an open task is listed with its model, the first line of
-   the task body and the task message id.
-3. `confirmed child omitted`: a child whose latest `completion-confirmed` follows its latest task
-   is not listed.
-4. `continuation reopens`: a `task-continuation` after a `completion-confirmed` lists the child
-   again with the continuation's first line.
-5. `stopped child omitted`: a child with a `session_stops` row is not listed.
-6. `grandchild omitted`: a child's child is not listed in the grandparent's digest.
-7. `waiting completion request`: a `completion-request` with no later confirm or guide shows
-   `completion request ID waiting for you`, and that line sorts first.
-8. `answered completion request`: a `guide` after the request removes the waiting marker.
-9. `unanswered question`: a `question` with no later message from the coordinator shows
-   `question ID unanswered` and sorts after waiting requests.
-10. `new message count`: three child messages with one `message_reads` row show `2 new messages`.
-11. `usage hold shown`: a `usage_windows` row for the child's harness and model with
-    `used_fraction` 1.0 and a future `resets_at` shows `held by usage until` with that time.
-12. `usage hold elapsed`: the same row with a past `resets_at` shows no hold.
-13. `paragraph present`: a digest with at least one line ends with the fixed paragraph, once.
-14. `standing text`: `instructions()` no longer contains "supplied evidence",
-    `task_instructions()` no longer contains "outstanding qualification",
-    `knowledge_instructions()` no longer contains "complete evidence", and each of the three
-    contains its replacement sentence from §3.1.
-
-An integration check in the same Python file builds the Codex inbox prompt for a seeded
-coordinator through `codex-inbox.bend` and asserts the digest header appears in it, and builds it
-for a leaf session and asserts the prompt equals today's.
-
-## 6. Seam map
-
-| Change | File |
-|---|---|
-| `pending_for`, digest SQL, fixed paragraph | `bend2/src/coordinator/agent-guidance.bend` |
-| Completion sentence | `bend2/src/coordinator/receive.bend` `instructions()` |
-| Task and knowledge texts | `bend2/src/coordinator/turn.bend` |
-| Notice call sites | `bend2/src/coordinator/codex-inbox.bend` and every other caller of `Guidance.pending()` |
-| Probe and test | `bend2/test/coordinator-digest.bend`, `bend2/test/coordinator-digest.py` |
+The assignment-first standing text is tracked in #1545. See #1522 and #1523 for the direct-child decision.

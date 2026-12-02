@@ -23,6 +23,7 @@
 // of seat-events.mjs: messages for the recipient plus blocked seats, ended
 // natives, untaken operator input, unconfirmed completion requests and silent
 // natives, over every selected database.
+import { childRoster } from './child-roster.mjs';
 import { spawn } from 'node:child_process';
 import { appendFileSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -76,7 +77,7 @@ export async function rootNotice({ database, coordinator, session, native = null
       const rearm = positioned
         ? `Handle this batch, then start this background subscription again with --after ${through} in place of --new, --after-message or the earlier --after value. That selects every message committed after this batch, including input committed while it was handled.`
         : 'Read the complete pending input through Baton, then start this background subscription again with --new omitted. Pending replay includes input committed while the previous batch was handled.';
-      const notice = { type: 'baton-root-input', recipient: session, native, through, messages, content, rearm };
+      const notice = { type: 'baton-root-input', recipient: session, native, through, messages, content: [content, childRoster(database, coordinator, session, db)].filter(Boolean).join('\n\n'), rearm };
       await new Promise((resolve, reject) => output.write(JSON.stringify(notice) + '\n', error => error ? reject(error) : resolve()));
       appendFileSync(database + '.root.log', JSON.stringify({ type: 'root-notice-written', recipient: session,
         native, through, messages: rows.map(row => row.id), state: 'written-to-background-job', read: 'unrecorded' }) + '\n');

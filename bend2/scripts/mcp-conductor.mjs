@@ -959,6 +959,8 @@ function pendingConductorMessage(messageId = null) {
   }
 }
 
+import { childRoster } from './child-roster.mjs';
+
 function rootNoticeContent(message, readInstruction = 'Baton records the read after the Codex root thread returns this complete input.') {
   const review = message.kind === 'completion-request'
     ? `\nReview the work against ${message.sender}'s assignment and the supplied evidence. When the assignment is satisfied, use completion-confirmed --to ${message.sender} to end the Player, or add --next TEXT to confirm and dispatch its next assignment together. When work remains, use guide --to ${message.sender} --text TEXT to state what is missing and direct the remaining work.`
@@ -1020,9 +1022,10 @@ function notifyPending(messageId = null) {
   const notice = rootNoticeContent(message, rootHarness === 'codex'
     ? 'Baton records the read after the Codex root thread returns this complete input.'
     : `Baton records the read when you call baton2_delivery ${JSON.stringify({ id: message.id })}.`);
+  const roster = childRoster(dbPath, coordinatorExe, sessionId, openDb());
   sendNotification('notifications/claude/channel', {
-    content: notice,
-    meta: { recipient: sessionId, messageIds: JSON.stringify([message.id]),
+    content: rootHarness === 'codex' || !roster ? notice : notice + '\n\n' + roster,
+    meta: { recipient: sessionId, ...(rootHarness === 'codex' && roster ? { roster } : {}), messageIds: JSON.stringify([message.id]),
       ...(rootHarness === 'codex' && connectionCustody ? { thread: connectionCustody.native } : {}) },
   });
   inputNotice = { key, id: message.id, native: message.native, body: message.body,

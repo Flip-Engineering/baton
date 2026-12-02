@@ -48,6 +48,7 @@ type Command is Data:
   NativeReply{parent: String, id: String, response: String}
   NativeReplyFile{parent: String, id: String, path: String}
   Session{id: String}
+  ChildRoster{id: String}
   Delivery{id: String}
   InputDetail{id: String}
   DeliveryBatch{input: String}
@@ -374,6 +375,18 @@ def task_open_sql(+session: String) -> String:
 
 def task_state_sql(+session: String) -> String:
   "json_object('assignmentId',(SELECT id FROM messages WHERE seq=" ++ task_assignment_sql(session) ++ "),'coordinator'," ++ current_coordinator_sql(session) ++ ",'requestId'," ++ task_request_sql(session) ++ ",'confirmed',json(CASE WHEN " ++ task_confirmed_sql(session) ++ " THEN 'true' ELSE 'false' END),'open',json(CASE WHEN " ++ task_open_sql(session) ++ " THEN 'true' ELSE 'false' END),'ended',json(CASE WHEN " ++ task_ended_sql(session) ++ " THEN 'true' ELSE 'false' END))"
+
+# Follow recorded succession backwards to the parents whose direct seats the
+# current conductor inherited. Walking session parents here would include grandchildren.
+def child_roster_sql(+session: String, only_open: Bool) -> String:
+  +filter = Bool.pick(String,only_open," WHERE state='open'","")
+  "(WITH RECURSIVE parents(id) AS (VALUES(" ++ session ++ ") UNION SELECT m.recipient FROM parents p JOIN messages m ON m.sender=p.id AND m.kind='succession' AND m.id='succession:'||m.recipient||':'||m.sender),"
+  ++ " children AS MATERIALIZED (SELECT child.id," ++ task_assignment_sql("child.id") ++ " AS assignment,CASE WHEN " ++ stopped_session_sql("child.id") ++ " THEN 'stopped' WHEN " ++ task_confirmed_sql("child.id") ++ " THEN 'confirmed' ELSE 'available' END AS status FROM sessions child JOIN parents ON parents.id=child.parent WHERE child.id<>" ++ session ++ "),"
+  ++ " entries AS (SELECT c.id,m.id AS assignmentId,CASE WHEN c.status='available' AND m.id IS NOT NULL THEN 'open' ELSE c.status END AS state,trim(substr(m.body,1,instr(m.body||char(10),char(10))-1)) AS subject FROM children c LEFT JOIN messages m ON m.seq=c.assignment)"
+  ++ " SELECT json_group_array(json(item)) FROM (SELECT json_object('seat',id,'state',state,'assignment',assignmentId,'summary',CASE WHEN length(subject)>96 THEN substr(subject,1,95)||'…' ELSE subject END) AS item FROM entries" ++ filter ++ " ORDER BY id))"
+
+def roster_instruction_sql(session: String) -> String:
+  "(SELECT CASE WHEN roster='[]' THEN '' ELSE char(10)||'Direct child seats (use baton DATABASE input ASSIGNMENT_ID for full details): '||roster END FROM (SELECT " ++ child_roster_sql(session,False{}) ++ " AS roster))"
 
 def continuation_insert_sql(+session: String, +id: String, +condition: String) -> String:
   "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id ++ ":task-continuation") ++ ",worker.id,worker.id,'task-continuation','Continue assignment ' || (SELECT id FROM messages WHERE seq=" ++ task_assignment_sql("worker.id") ++ ") || '. Review the complete stored assignment and current inbox, and carry out the coordinator-authorized work. Before ending this turn, use completion-request --text SUMMARY to request the conductor completion decision. Explicit operator stops remain effective.' FROM sessions worker WHERE worker.id=" ++ q(session) ++ " AND " ++ task_open_sql("worker.id") ++ " AND " ++ task_request_sql("worker.id") ++ " IS NULL AND NOT EXISTS(SELECT 1 FROM refusal_recoveries active_recovery WHERE active_recovery.source=worker.id AND active_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM refusal_attempts owned_attempt JOIN refusal_recoveries owned_recovery ON owned_recovery.id=owned_attempt.recovery WHERE owned_attempt.session=worker.id AND owned_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM messages owed WHERE owed.recipient=worker.id AND " ++ owed_sql("owed") ++ ")" ++ condition ++ ";"
@@ -803,7 +816,7 @@ def succession_sql(+successor: String, +predecessor: String) -> String:
   native_request_table_sql() ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ record ++ "," ++ s ++ "," ++ p ++ ",'succession',json_object('type','conductor-succession','predecessor'," ++ p ++ ",'successor'," ++ s ++ ") WHERE " ++ succession_admitted(s,p) ++ " ON CONFLICT(id) DO NOTHING;"
   ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ prefix ++ " || forwarded.id,forwarded.sender," ++ s ++ ",'forwarded-input','Forwarded from ' || " ++ p ++ " || ' by conductor succession ' || " ++ record ++ " || ': message ' || forwarded.id || ' (' || forwarded.kind || ') from ' || forwarded.sender || char(10) || forwarded.body || CASE WHEN forwarded.kind='completion-request' THEN char(10) || 'This request is still the current completion request of ' || forwarded.sender || ' and is unconfirmed. Review the work against its assignment and use completion-confirmed --to ' || forwarded.sender || ' when it is satisfied, or guide --to ' || forwarded.sender || ' --text TEXT.' WHEN forwarded.kind='question' THEN char(10) || 'If this question is a native request that has no stored reply, answer it with native-reply --to ' || forwarded.sender || ' --text JSON in the format the request names.' ELSE '' END FROM messages forwarded WHERE " ++ succession_recorded(successor,predecessor) ++ " AND " ++ unresolved_input_sql("forwarded",p,s) ++ " ON CONFLICT(id) DO NOTHING;"
   ++ "SELECT json_object('error','succession-refused','successor'," ++ s ++ ",'predecessor'," ++ p ++ ",'condition','Succession requires a registered predecessor that is over (explicitly stopped or completed), a different registered successor that is not over and is under the predecessor parent or an ancestor of the predecessor, and no other recorded successor of the predecessor.','next','Stop the predecessor with stop --session PREDECESSOR, then run succeed --from PREDECESSOR as the successor.') WHERE NOT " ++ succession_recorded(successor,predecessor) ++ ";"
-  ++ "SELECT json_object('predecessor'," ++ p ++ ",'successor'," ++ s ++ ",'record'," ++ record ++ ",'forwarded',json((SELECT json_group_array(forwarded_input.id) FROM messages forwarded_input WHERE forwarded_input.recipient=" ++ s ++ " AND forwarded_input.kind='forwarded-input' AND substr(forwarded_input.id,1,length(" ++ prefix ++ "))=" ++ prefix ++ "))) WHERE " ++ succession_recorded(successor,predecessor) ++ ";"
+  ++ "SELECT json_object('predecessor'," ++ p ++ ",'successor'," ++ s ++ ",'record'," ++ record ++ ",'openAssignments',json(" ++ child_roster_sql(s,True{}) ++ "),'forwarded',json((SELECT json_group_array(forwarded_input.id) FROM messages forwarded_input WHERE forwarded_input.recipient=" ++ s ++ " AND forwarded_input.kind='forwarded-input' AND substr(forwarded_input.id,1,length(" ++ prefix ++ "))=" ++ prefix ++ "))) WHERE " ++ succession_recorded(successor,predecessor) ++ ";"
 
 def role_sql(+session: String, +role: String) -> String:
   "INSERT INTO session_roles(session,role) SELECT " ++ q(session) ++ "," ++ q(role_family(role)) ++ " WHERE " ++ role_admitted(session,role) ++ " ON CONFLICT(session) DO UPDATE SET role=excluded.role;"
@@ -924,6 +937,7 @@ def sql(command: Command) -> String:
     case Blocked{+id, +player, +body}: parent_message_sql(id,player,"blocked",body)
     case Ask{+id, +player, +body}:
       parent_message_sql(id,player,"question",body)
+    case ChildRoster{id}: "SELECT " ++ child_roster_sql(q(id),False{}) ++ ";"
     case Session{id}: session_result(id)
     case Delivery{id}:
       "SELECT " ++ delivery_row() ++ " FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ q(id) ++ ";"
@@ -1083,6 +1097,7 @@ def parse_verb_id(+verb: String, +id: String) -> Command:
     case "ensemble": EnsembleRead{id}
     case "inbox": Inbox{id}
     case "outbox": Outbox{id}
+    case "child-roster": ChildRoster{id}
     case "session": Session{id}
     case "delivery": Delivery{id}
     case "input": InputDetail{id}

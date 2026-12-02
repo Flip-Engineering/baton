@@ -949,6 +949,20 @@ class AgentActions(unittest.TestCase):
         # The owed confirmation stays unread evidence of the decision.
         self.assertEqual(request, self.completion('worker-a')['requestId'])
 
+    def test_direct_child_roster_tracks_assignment_and_retains_full_details(self):
+        self.legacy('recruit', 'grandchild', 'worker-a', 'fixture', 'model', 'low', str(self.repo),
+                    'grandchild-branch', str(self.directory / 'grandchild'), 'HEAD')
+        self.legacy('message', 'first-job', 'root', 'worker-a', 'task-assignment', 'First assignment')
+        full_text = 'λ' * 140 + '\nComplete details.'
+        self.legacy('message', 'updated-job', 'root', 'worker-a', 'task-assignment', full_text)
+        rows = {entry['seat']: entry for entry in self.legacy('child-roster', 'root')}
+        self.assertEqual(set(rows), {'worker-a', 'worker-b'})
+        self.assertEqual(rows['worker-a'], {'seat': 'worker-a', 'state': 'open',
+                                          'assignment': 'updated-job', 'summary': 'λ' * 95 + '…'})
+        self.assertEqual(rows['worker-b']['state'], 'available')
+        self.assertEqual(self.legacy('input', 'updated-job')['message']['body'], full_text)
+        self.assertEqual(self.legacy('child-roster', 'grandchild'), [])
+
     def test_succeed_transfers_authority_and_forwards_unresolved_input(self):
         self.associate('cond-a')
         self.associate('cond-b', harness='fixture')
@@ -972,6 +986,9 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(outcome['status'], 'completed', outcome)
         succeeded = json.loads(outcome['stdout'])
         self.assertEqual(succeeded['record'], 'succession:cond-a:cond-b')
+        inherited = succeeded['openAssignments']
+        self.assertIn(('child-a', 'child-a-assignment'), [(entry['seat'], entry['assignment']) for entry in inherited])
+        self.assertIn('child-a', [entry['seat'] for entry in self.legacy('child-roster', 'cond-b')])
         stored = {row[0]: row for row in self.stored_messages()}
         self.assertEqual(stored['succession:cond-a:cond-b'][1:4],
                          ('cond-b', 'cond-a', 'succession'))
