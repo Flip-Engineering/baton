@@ -967,7 +967,8 @@ function initialRoster(db, native) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('native_initial_inputs') WHERE name='roster'").get()) return [];
   const row = db.prepare(`SELECT json_extract(n.roster,'$.seats') AS seats,
     coalesce(json_extract(n.roster,'$.succession'),0) AS succession FROM native_initial_inputs n
-    WHERE n.session=? AND json_extract(n.roster,'$.native')=? AND
+    WHERE n.session=? AND json_extract(n.roster,'$.native')=?
+      AND coalesce(json_extract(n.roster,'$.launchAccepted'),1)=1 AND
       (json_extract(n.roster,'$.input') IS NULL OR EXISTS (
         SELECT 1 FROM messages m JOIN message_reads r ON r.message=m.id AND r.recipient=m.recipient
         WHERE m.recipient=n.session AND r.native=? AND

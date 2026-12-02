@@ -972,3 +972,25 @@ test('switching from a managed Codex wake retains only the roster its conversati
   assert.deepEqual(JSON.parse(meta.messageIds), ['now']);
   assert.deepEqual(JSON.parse(meta.roster.slice(meta.roster.indexOf('['))), [editor, { seat: 'lead', state: 'open' }]);
 });
+
+for (const [label, launchAccepted, compact] of [
+  ['a retained launch that failed before spawn', 0, false],
+  ['a retained launch confirmed by custody', 1, true],
+  ['a recorded external native attachment', undefined, true],
+]) {
+  test(`the channel recovers its direct assignments after ${label}`, async t => {
+    const rows = [{ seat: 'lead', state: 'open', assignment: 'edit', summary: 'Edit the article' }];
+    const input = JSON.stringify({ native: 'thread-1', input: null, seats: rows, launchAccepted });
+    const calls = await attach(t, 'operator', db => {
+      db.exec(`UPDATE sessions SET harness='codex',native='thread-1' WHERE id='operator';
+        UPDATE sessions SET parent='operator' WHERE id='lead';
+        CREATE TABLE native_initial_inputs(session TEXT,roster TEXT);
+        INSERT INTO messages(id,sender,recipient,kind,body) VALUES('now','lead','operator','report','now');`);
+      db.prepare("INSERT INTO native_initial_inputs(session,roster) VALUES('operator',?)").run(input);
+    }, ['--root-harness', 'codex', '--thread', 'thread-1'], false, null, { rows });
+    calls.channel.activate();
+    await calls.channel.until(() => calls.channel.notes().length === 1, 'channel wake');
+    const { roster } = calls.channel.notes()[0].params.meta;
+    assert.deepEqual(JSON.parse(roster.slice(roster.indexOf('['))), compact ? [{ seat: 'lead', state: 'open' }] : rows);
+  });
+}
