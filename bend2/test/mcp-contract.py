@@ -61,9 +61,10 @@ class McpContract(unittest.TestCase):
         self.body = 'surface-开始 λ\n' + 'coordinator output λ\n' * 4000 + 'surface-完成 λ'
         self.coord('report', 'turn-1', 'w1', self.body)
 
-    def instance_owner_pids(self):
-        expected = {f'{executable} --instance-owner {self.db.resolve()}'
-                    for executable in (EXE.resolve(), '/proc/self/exe')}
+    def fixture_custody_pids(self):
+        expected = {f'{executable} {operation} {self.db.resolve()}'
+                    for executable in (EXE.resolve(), '/proc/self/exe')
+                    for operation in ('--instance-owner', '--drain-sweep')}
         processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
                                    check=True, capture_output=True, text=True)
         owners = set()
@@ -74,11 +75,11 @@ class McpContract(unittest.TestCase):
         return owners
 
     def shutdown_instance_owner(self):
-        owners = self.instance_owner_pids()
         stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
                                  capture_output=True, text=True)
         self.assertEqual(stopped.returncode, 0, stopped.stderr)
-        while owners & self.instance_owner_pids():
+        # A drained owner starts a final SQLite sweep before it exits.
+        while self.fixture_custody_pids():
             time.sleep(.01)
 
     def coord(self, *args, ok=True, input=None):
