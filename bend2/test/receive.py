@@ -3874,7 +3874,7 @@ class Receive(unittest.TestCase):
         direct = self.spawn('turn', 'root', 'direct-handoff-recovered', str(self.fixture), 'root',
                             'low', str(self.directory), str(task),
                             str(self.directory / 'direct-handoff-recovered.jsonl'), '')
-        first, started = self.accept('root')
+        first, started = self.accept_child(direct, 'root')
         self.assertEqual(started['codexHome'], str(store_a))
         direct.kill()
         direct.wait()
