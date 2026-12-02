@@ -21,6 +21,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import wake_wait
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
@@ -967,16 +969,11 @@ class Receive(unittest.TestCase):
         return self.accept_detached(session, stdout + stderr)
 
     def accept_detached(self, session, diagnostic):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        while True:
-            if select.select([self.server], [], [], 0)[0]:
-                return self.accept(session)
-            producers = [process for process in self.owned_processes()
-                         if process['command'] != owner]
-            if not producers:
-                self.fail(f'{session} native did not connect after admission; '
-                          f'execution={self.execution(session)!r}; {diagnostic}')
-            time.sleep(.01)
+        wake_wait.wait_for(lambda: select.select([self.server], [], [], 0)[0],
+                           f'{session} native did not connect after admission',
+                           self.owned_processes, self.db,
+                           lambda: f'execution={self.execution(session)!r}; {diagnostic}')
+        return self.accept(session)
 
     def accept_recovered_direct(self, session):
         owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
@@ -4059,12 +4056,12 @@ class Receive(unittest.TestCase):
         self.player()
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
-        control, started = self.accept('parent')
+        control, started = self.accept_child(first, 'parent')
         self.message('second', 'parent')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
         self.action(control)
-        control2, next_turn = self.accept('parent')
+        control2, next_turn = self.accept_detached('parent', 'The next native was expected for message second.')
         self.assertIn('[id: second]', next_turn['prompt'])
         self.assertEqual(next_turn['resume'], started['native'])
         self.action(control2)
