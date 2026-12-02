@@ -5759,11 +5759,11 @@ class Receive(unittest.TestCase):
     def test_concurrent_sends_preserve_both_inputs_and_start_one_continuation(self):
         """Two arrivals against one live session are both carried by a single continuation
         turn, and no third turn or second native process appears."""
+        write_public_queue_codex(self.directory, self.codex_calls, native=self.fixture)
         self.player()
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
         control, started = self.accept_child(first, 'parent')
-        self.connect('parent')
         self.message('second', 'parent')
         self.message('third', 'parent')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
