@@ -14,7 +14,7 @@ import ../harness/codex-player.bend as Codex
 import ../harness/omp-player.bend as Omp
 import ./harness-update.bend as HarnessUpdate
 import ./harness-catalog.bend as Catalog
-import ../harness/vibe-player.bend as Vibe
+import ./vibe-client.bend as Vibe
 import ./usage-windows.bend as Windows
 import ./accounts.bend as Accounts
 import ../harness/dsh-player.bend as Dsh

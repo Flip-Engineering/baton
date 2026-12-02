@@ -19,7 +19,7 @@ import ../src/coordinator/codex-rate-limits.bend as Codex
 import ../src/coordinator/muse-usage.bend as Muse
 import ../src/coordinator/omp-usage.bend as Omp
 import ../src/coordinator/harness-process.bend as H
-import ../src/harness/vibe-player.bend as Vibe
+import ../src/coordinator/vibe-client.bend as Vibe
 
 # usage-read PROVIDER CREDENTIAL_REF (#1025). Performs one live read of the provider's
 # usage API and prints one baton2-usage-read-v1 document: the normalized windows, or

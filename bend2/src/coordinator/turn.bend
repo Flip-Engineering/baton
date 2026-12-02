@@ -31,7 +31,7 @@ import ../harness/muse-player.bend as Muse
 import ../harness/codex-player.bend as Codex
 import ../harness/dsh-player.bend as Dsh
 import ../harness/agy-player.bend as Agy
-import ../harness/vibe-player.bend as Vibe
+import ./vibe-client.bend as Vibe
 import ../git/process.bend as GitProc
 import ../git/types.bend as G
 import ../storage/lifecycle.bend as Storage
