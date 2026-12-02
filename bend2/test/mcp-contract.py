@@ -124,6 +124,18 @@ class McpContract(unittest.TestCase):
                 self.assertEqual(tool['inputSchema']['type'], 'object')
                 self.assertNotIn('outputSchema', tool)
 
+    def test_attachment_replay_retains_roster_and_new_input_reads_the_current_assignment(self):
+        self.coord('message', 'job-one', 'root', 'w1', 'task-assignment', 'First job')
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}
+        first = self.mcp(request)[0]['result']['instructions']
+        self.assertIn('Direct child seats', first)
+        self.assertIn('"assignment":"job-one"', first)
+        self.coord('message', 'job-two', 'root', 'w1', 'task-assignment', 'Second job')
+        self.assertEqual(self.mcp(request)[0]['result']['instructions'], first)
+        fresh = self.coord('native-attachment-input', 'root', 'initial-task', input='Read the update').stdout
+        self.assertIn('"assignment":"job-two"', fresh)
+        self.assertNotIn('job-one', fresh)
+
     def test_initialize_retains_complete_guidance_and_shares_the_native_seed(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}
         first = self.mcp(request)[0]['result']['instructions']
