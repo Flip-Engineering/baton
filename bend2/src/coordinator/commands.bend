@@ -378,10 +378,11 @@ def task_state_sql(+session: String) -> String:
 
 # Follow recorded succession backwards to the parents whose direct seats the
 # current conductor inherited. Walking session parents here would include grandchildren.
-def child_roster_sql(+session: String, only_open: Bool) -> String:
+def child_roster_sql(+session: String, +only_open: Bool) -> String:
+  +scope = Bool.pick(String,only_open,current_coordinator_sql("child.id") ++ "=" ++ session,"child.parent IN (SELECT id FROM parents)")
   +filter = Bool.pick(String,only_open," WHERE state='open'","")
   "(WITH RECURSIVE parents(id) AS (VALUES(" ++ session ++ ") UNION SELECT m.recipient FROM parents p JOIN messages m ON m.sender=p.id AND m.kind='succession' AND m.id='succession:'||m.recipient||':'||m.sender),"
-  ++ " children AS MATERIALIZED (SELECT child.id," ++ task_assignment_sql("child.id") ++ " AS assignment,CASE WHEN " ++ stopped_session_sql("child.id") ++ " THEN 'stopped' WHEN " ++ task_confirmed_sql("child.id") ++ " THEN 'confirmed' ELSE 'available' END AS status FROM sessions child JOIN parents ON parents.id=child.parent WHERE child.id<>" ++ session ++ "),"
+  ++ " children AS MATERIALIZED (SELECT child.id," ++ task_assignment_sql("child.id") ++ " AS assignment,CASE WHEN " ++ stopped_session_sql("child.id") ++ " THEN 'stopped' WHEN " ++ task_confirmed_sql("child.id") ++ " THEN 'confirmed' ELSE 'available' END AS status FROM sessions child WHERE child.id<>" ++ session ++ " AND " ++ scope ++ "),"
   ++ " entries AS (SELECT c.id,m.id AS assignmentId,CASE WHEN c.status='available' AND m.id IS NOT NULL THEN 'open' ELSE c.status END AS state,trim(substr(m.body,1,instr(m.body||char(10),char(10))-1)) AS subject FROM children c LEFT JOIN messages m ON m.seq=c.assignment)"
   ++ " SELECT json_group_array(json(item)) FROM (SELECT json_object('seat',id,'state',state,'assignment',assignmentId,'summary',CASE WHEN length(subject)>96 THEN substr(subject,1,95)||'…' ELSE subject END) AS item FROM entries" ++ filter ++ " ORDER BY id))"
 

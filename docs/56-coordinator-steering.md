@@ -56,7 +56,7 @@ The three strings are replaced. The rest of `instructions()` is unchanged.
 
 Every coordinator wake includes a concise roster of all its direct child seats. The roster shows the seat, its state and its current assignment. When the assignment changes, that row shows the new assignment. A grandchild appears on its own coordinator’s roster. A seat with no children receives the ordinary wake text.
 
-Each assignment reference opens its complete retained body with `baton DATABASE input ASSIGNMENT_ID`. A first-line preview of up to 96 characters keeps the wake compact. `baton DATABASE child-roster SESSION` reads the current roster. On successful takeover, `succeed` also returns the open assignments under `openAssignments`. Succession preserves the recorded parent and grants the successor the established inherited authority.
+Each assignment reference opens its complete retained body with `baton DATABASE input ASSIGNMENT_ID`. A first-line preview of up to 96 characters keeps the wake compact. `baton DATABASE child-roster SESSION` reads the current roster. On successful takeover, `succeed` also returns the open assignments for which it is now the effective coordinator under `openAssignments`, including work that fell through an ended intermediate coordinator. Succession preserves the recorded parent and grants the successor the established inherited authority.
 
 Native initial input retains its roster for the lifetime of the attempt. The Codex root relay keeps the original committed message as its read identity and queues the roster alongside it. A retry can recognize a previously queued message after a child assignment changes.
 
