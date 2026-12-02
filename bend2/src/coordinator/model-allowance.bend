@@ -1,0 +1,64 @@
+import Base
+import ./commands.bend as C
+import ./usage-windows.bend as Windows
+import ../git/text.bend as Tx
+import ../host/sqlite.bend as DB
+
+def utc_sql(+value: String) -> String:
+  "strftime('%Y-%m-%dT%H:%M:%fZ',(" ++ value ++ ")/1000.0,'unixepoch')"
+
+def percent_windows() -> String:
+  "(SELECT json_group_array(json_patch(json_object('window',CASE WHEN instr(name,':')>0 THEN substr(name,1,instr(name,':')-1) ELSE name END,"
+  ++ "'remaining',CASE WHEN typeof(used) IN ('integer','real') AND used>=0 THEN round(max(0,100-used),6) END,'unit','percent',"
+  ++ "'resetsAt'," ++ utc_sql("reset") ++ ",'exhausted',json(exhausted)),"
+  ++ "json_patch(CASE WHEN instr(name,':')>0 THEN json_object('scope',substr(name,instr(name,':')+1)) ELSE '{}' END,"
+  ++ "CASE WHEN reset>0 AND reset<=" ++ Windows.now_ms() ++ " THEN json_object('state','stale') ELSE '{}' END))"
+  ++ ") FROM (SELECT w.value->>'$.window' AS name,w.value->>'$.usedPercent' AS used,"
+  ++ "CASE WHEN json_type(w.value,'$.resetsAt') IN ('integer','real') THEN w.value->>'$.resetsAt' END AS reset,"
+  ++ "CASE WHEN json_type(w.value,'$.exhausted') IN ('true','false') THEN w.value->'$.exhausted' ELSE 'null' END AS exhausted"
+  ++ " FROM json_each(sample.d,'$.windows') w WHERE w.type='object')"
+  ++ " WHERE name<>'' AND length(name)<=120 AND name NOT GLOB '*[^A-Za-z0-9._/:+-]*')"
+
+def balance_windows() -> String:
+  "(SELECT json_group_array(json_object('window','balance','remaining',CAST(b.value->>'$.total_balance' AS TEXT),"
+  ++ "'unit',b.value->>'$.currency','resetsAt',NULL)) FROM json_each(sample.wire,'$.balance_infos') b"
+  ++ " WHERE b.type='object' AND b.value->>'$.currency' IN ('CNY','USD')"
+  ++ " AND json_type(b.value,'$.total_balance') IN ('text','integer','real')"
+  ++ " AND length(b.value->>'$.total_balance') BETWEEN 1 AND 32"
+  ++ " AND CAST(b.value->>'$.total_balance' AS TEXT) NOT GLOB '*[^0-9.+-]*'"
+  ++ " AND CAST(b.value->>'$.total_balance' AS TEXT) GLOB '*[0-9]*')"
+
+# Read failures can fall back to the last observation for this account. The
+# caller gets a projection of named fields rather than provider or helper text.
+def observation_sql(+provider: String, +account: String, +document: String) -> String:
+  "WITH wire(d) AS (VALUES(" ++ C.q(document) ++ ")),"
+  ++ " current(d) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END FROM wire),"
+  ++ " live(d) AS (SELECT d FROM current WHERE " ++ Windows.readable_document_sql(provider) ++ "),"
+  ++ " previous(d) AS (SELECT document FROM usage_reads WHERE provider=" ++ C.q(provider)
+  ++ " AND account=" ++ C.q(account) ++ " AND state='read' AND NOT EXISTS(SELECT 1 FROM live)"
+  ++ " ORDER BY observed_at DESC,id DESC LIMIT 1),"
+  ++ " choice(d,state) AS (SELECT d,'fresh' FROM live UNION ALL SELECT d,'stale' FROM previous),"
+  ++ " raw(d,state,body) AS (SELECT d,state,d->>'$.rawResponse' FROM choice),"
+  ++ " sample(d,state,wire) AS (SELECT d,state,CASE WHEN json_valid(body) THEN body ELSE '{}' END FROM raw),"
+  ++ " observed(result) AS (SELECT json_patch(json_object('state',state,'observedAt',"
+  ++ utc_sql("d->>'$.observedAt") ++ ",'windows',json("
+  ++ Bool.pick(String,String.eq(provider,"deepseek"),balance_windows(),percent_windows()) ++ ")),"
+  ++ " CASE"
+  ++ " WHEN " ++ C.q(provider) ++ "='deepseek' AND json_type(wire,'$.is_available') IN ('true','false')"
+  ++ " THEN json_object('available',json(wire->'$.is_available'))"
+  ++ " WHEN " ++ C.q(provider) ++ "='mistral' AND json_type(wire,'$.budget.paygEnabled') IN ('true','false')"
+  ++ " THEN json_object('payAsYouGo',json(wire->'$.budget.paygEnabled'))"
+  ++ " ELSE '{}' END) FROM sample)"
+  ++ " SELECT coalesce((SELECT result FROM observed),"
+  ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]')))"
+
+def read_document(+db: String, +provider: String, +account: String, answer: String & String) -> IO(String):
+  (document,cause)=answer
+  do IO<String>:
+    +observed : String <- IO.try(String,DB.Sql.read(db,observation_sql(provider,account,document)))
+    IO.pure(String,Tx.trim_nl(observed))
+
+def read(+db: String, helper: String, +provider: String, +account: String, reference: String, executable: String) -> IO(String):
+  do IO<String>:
+    answer : String & String <- Windows.run_read(helper,provider,reference,executable)
+    read_document(db,provider,account,answer)
