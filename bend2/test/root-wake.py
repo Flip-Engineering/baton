@@ -139,6 +139,38 @@ class RootWake(unittest.TestCase):
     owned_processes = receive.Receive.owned_processes
     process_names = receive.Receive.process_names
 
+    def test_managed_roster_compares_after_reading_an_offered_message(self):
+        q,_=self.public_proxy()
+        self.coord('attach','root','codex','native-app-root','')
+        self.coord('role','root','principal-conductor')
+        for name in ('child','other'):
+            self.recruit(name,'root','fixture')
+            self.coord('connect',name,'',json.dumps([sys.executable,'-c','pass']))
+            self.coord('message',name+'-job','root',name,'task-assignment',name+' full original assignment')
+        self.coord('connect','root','native-app-root',json.dumps([str(EXE),str(self.db),'codex-inbox-session','root','native-app-root']))
+        evidence=[]
+        for i in range(3):
+            if i==2:
+                self.coord('message','updated-child-job','root','child','task-assignment','Updated for last round')
+            ident='wake-'+str(i)
+            state=json.loads(self.public_app_state.read_text());self.public_app_state.write_text(json.dumps({**state,'status':'idle'}))
+            self.coord('report',ident,'child','Independent wake '+str(i))
+            calls=[json.loads(l) for l in q.read_text().splitlines()]
+            self.assertEqual(len(calls),i+1,calls)
+            prompt=calls[-1]['params']['input'][0]['text']
+            line=next(x for x in prompt.splitlines() if x.startswith('Direct child seats'))
+            roster=json.loads(line[line.index('['):])
+            self.coord('as','root','read',ident)
+            receipts=[row for row in self.rows('SELECT message,recipient,native FROM message_reads') if row['message']==ident]
+            evidence.append({'round':i+1,'call':calls[-1]['method'],'roster':roster,'receipts':receipts,'prompt':prompt})
+            self.assertEqual(receipts,[{'message':ident,'recipient':'root','native':'native-app-root'}])
+        one,two,three=({row['seat']:row for row in x['roster']} for x in evidence)
+        self.assertEqual(one['child']['assignment'],'child-job')
+        self.assertEqual(one['other']['assignment'],'other-job')
+        self.assertEqual(two,{'child':{'seat':'child','state':'open'},'other':{'seat':'other','state':'open'}})
+        self.assertEqual(three['child']['assignment'],'updated-child-job')
+        self.assertEqual(three['other'],{'seat':'other','state':'open'})
+
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
