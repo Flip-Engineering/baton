@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 const [operation, command = 'vibe', first = '', effort = '', resume = ''] = process.argv.slice(2);
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n');
@@ -61,6 +62,14 @@ async function request(method, params) {
 
 async function run() {
   const agentConfig = { cwd: process.cwd(), headless: true };
+  if (operation === 'turn') {
+    const context = ['BATON_DATABASE', 'BATON_SESSION', 'BATON_ATTEMPT_DIRECTORY', 'BATON_COORDINATOR'];
+    if (context.every(key => process.env[key])) {
+      agentConfig.mcpServers = [{ name: 'baton', transport: 'stdio', command: process.execPath,
+        args: [fileURLToPath(new URL('./dsh-worker.mjs', import.meta.url))],
+        env: Object.fromEntries(context.map(key => [key, process.env[key]])) }];
+    }
+  }
   await request('initialize', { clientInfo: { name: 'baton', version: '1' } });
   send({ method: 'initialized', params: {} });
   const isTurn = operation === 'turn';
@@ -94,8 +103,8 @@ async function run() {
       ...(effort ? { reasoningEffort: effort } : {}), sessionOnly: true });
     session = (await request('session/read', { sessionId, history: null, turns: null })).state.session;
   }
-  await request('session/ready/wait', { sessionId, integrations: true });
   emit({ type: 'session', id: sessionId, model: session.model, effort: session.reasoningEffort, cwd: session.cwd });
+  await request('session/ready/wait', { sessionId, integrations: true });
   const prompt = readFileSync(0, 'utf8');
   waitingForTurn = true;
   const { turn: opened } = await request('turn/start', { sessionId, message: [{ type: 'text', text: prompt }] });
@@ -123,7 +132,7 @@ try {
   if (operation === 'quota') {
     emit({ ...usage, state: 'unreadable', reason: error.message });
   } else {
-    if (operation === 'turn') emit({ type: 'result', is_error: true, result: error.message, code: error.code });
+    if (operation === 'turn') emit({ type: 'result', subtype: 'vibe_error', is_error: true, result: error.message, code: error.code });
     else process.stderr.write('Vibe model discovery failed: ' + error.message + '\n');
     process.exitCode = 1;
   }

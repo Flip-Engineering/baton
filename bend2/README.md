@@ -397,7 +397,7 @@ workspace. Codex and OMP return model catalogs; Muse returns the requested
 model's profile text with model existence recorded as unknown. The response
 retains the complete provider output, observation time and process errors.
 
-`observed-usage SESSION` also queries OMP account usage through the recorded
+`observed-usage SESSION` also queries Mistral Vibe subscription usage or OMP account usage through the recorded
 harness command. `providerUsage` contains that provider answer beside the
 conversation totals.
 

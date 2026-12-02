@@ -497,10 +497,10 @@ def worker_context_fields(fields: List<String>, +db: String, +session: String, +
       witness : String <- IO.try(String,Custody.Instance.input_witness(db,directory))
       +saved : String <- IO.try(String,DB.Sql.read(db,
         "SELECT json_object('session',s.id,'attempt',e.id,'directory',e.directory,'native',s.native,'harness',s.harness,'workspace',s.workspace,'branch',s.branch,'model',s.model) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session)
-        ++ " AND s.harness='dsh' AND s.native=" ++ C.q(native) ++ " AND e.id=" ++ C.q(attempt)
+        ++ " AND s.harness IN ('dsh','vibe') AND s.native=" ++ C.q(native) ++ " AND e.id=" ++ C.q(attempt)
         ++ " AND e.directory=" ++ C.q(directory) ++ " AND e.phase='running' AND json_extract(" ++ C.q(witness) ++ ",'$.live')=1"
         ++ " AND NOT " ++ C.stopped_session_sql(C.q(session)) ++ ";"))
-      Bool.pick(IO(Unit),String.is_empty(saved),IO.die(Unit,2,"Worker operations require the current DSH execution, live native birth and effective stop state."),IO.write(saved))
+      Bool.pick(IO(Unit),String.is_empty(saved),IO.die(Unit,2,"Worker operations require the current native execution, live native birth and effective stop state."),IO.write(saved))
     case other: IO.die(Unit,2,"Worker operations require the current admitted native execution.")
 
 def worker_context(+db: String) -> IO(Unit):

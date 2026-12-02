@@ -421,7 +421,7 @@ def read_codex(+observed: String, +reference: String, +recorded: String) -> IO(U
 def vibe_output(+observed: String, run: Result<&1,&1,U32 & String,H.Capture>) -> IO(Unit):
   match run:
     case Fail{(code,detail)}: print_unreadable("mistral","Vibe account/read",observed,detail)
-    case Done{H.Captured{status,out,err}}:
+    case Done{H.Captured{+status,out,err}}:
       Bool.pick(IO(Unit),String.eq(status,"exit 0"),IO.print(out),print_unreadable("mistral","Vibe account/read",observed,status))
 
 def vibe_quota(+observed: String, reference: String, +recorded: String) -> IO(Unit):
