@@ -19,6 +19,22 @@ def fake_server():
 
     session = {'id': 'vibe-native-1', 'model': MODEL, 'reasoningEffort': 'high',
                'cwd': os.getcwd(), 'tokenUsage': {'inputTokens': 23, 'outputTokens': 5}}
+
+    def check_callback(tool, owner, expected, choices=('approve', 'deny')):
+        callback = {'id': 'history-entry', 'callbackId': 'approval-' + tool, 'sessionId': owner,
+                    'detail': {'kind': 'approval', 'choices': choices,
+                               'effect': {'kind': 'tool', 'toolName': tool}}}
+        write({'id': 'server-request', 'method': 'callback/call', 'params': {'callback': callback}})
+        ack = json.loads(sys.stdin.readline())
+        assert ack['id'] == 'server-request'
+        assert ack['result'] == {'callbackId': callback['callbackId'], 'accepted': expected}
+        if expected:
+            grant = json.loads(sys.stdin.readline())
+            assert grant['method'] == 'callback/result'
+            assert grant['params'] == {'sessionId': owner, 'result': {'callbackId': callback['callbackId'],
+                                      'output': {'type': 'approval', 'decision': {'type': 'approve'}}}}
+            write({'id': grant['id'], 'result': {'accepted': True}})
+
     for line in sys.stdin:
         frame = json.loads(line)
         method = frame['method']
@@ -26,6 +42,9 @@ def fake_server():
         if method == 'initialized':
             continue
         if method == 'initialize':
+            if 'TEST_CALLBACKS' in os.environ:
+                expected = ['approval'] if os.environ['TEST_CALLBACKS'] == 'bound' else []
+                assert params['capabilities']['callbackKinds'] == expected
             result = {}
         elif method in ('session/start', 'session/resume'):
             assert params['agentConfig']['cwd'] == os.getcwd()
@@ -53,6 +72,12 @@ def fake_server():
         elif method == 'turn/start':
             content = params['message']
             assert len(content) == 1 and content[0]['type'] == 'text'
+            if 'TEST_CALLBACKS' in os.environ:
+                has_worker = os.environ['TEST_CALLBACKS'] == 'bound'
+                check_callback('mcp_baton.report', session['id'], has_worker)
+                check_callback('mcp_baton.inbox', 'another-session', False)
+                check_callback('mcp_baton.commit', session['id'], False, ['deny'])
+                check_callback('file_system.bash', session['id'], False)
             turn = {'id': 'turn-1', 'status': 'completed', 'finalAnswer': content[0]['text']}
             write({'method': 'turn/completed', 'params': {'sessionId': 'another-seat', 'turn': {**turn, 'finalAnswer': 'wrong'}}})
             if os.environ.get('REFUSAL'):
@@ -108,6 +133,17 @@ class Vibe(unittest.TestCase):
         missing, = self.invoke('node', CLIENT, 'quota', self.command, '100', env={'MONTHLY': 'missing'})
         self.assertEqual(missing['state'], 'unreadable')
         self.assertNotIn('windows', missing)
+
+    def test_only_the_bound_worker_can_approve_its_own_callbacks(self):
+        context = {key: 'fixture' for key in
+                   ('BATON_DATABASE', 'BATON_SESSION', 'BATON_ATTEMPT_DIRECTORY', 'BATON_COORDINATOR')}
+        for mode in ('bound', 'unbound'):
+            with self.subTest(mode=mode):
+                env = context | {'TEST_CALLBACKS': mode}
+                if mode == 'unbound':
+                    env['BATON_ATTEMPT_DIRECTORY'] = ''
+                _, answer = self.invoke('node', CLIENT, 'turn', self.command, MODEL, 'high', stdin='ready', env=env)
+                self.assertEqual(answer['result'], 'ready')
 
     @unittest.skipUnless(os.getenv('BATON2_USAGE_READ'), 'native usage reader supplied by the build')
     def test_native_reader_selects_profile(self):

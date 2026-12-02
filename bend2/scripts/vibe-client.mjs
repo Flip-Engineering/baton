@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 const [operation, command = 'vibe', first = '', effort = '', resume = ''] = process.argv.slice(2);
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n');
+const actorContext = ['BATON_DATABASE', 'BATON_SESSION', 'BATON_ATTEMPT_DIRECTORY', 'BATON_COORDINATOR'];
+const hasWorker = operation === 'turn' && actorContext.every(key => process.env[key]);
 const usage = {
   schema: 'baton2-usage-read-v1', provider: 'mistral', source: 'Vibe account/read',
   observedAt: first ? Number(first) : Date.now(),
@@ -27,9 +29,25 @@ let nextId = 0;
 let sessionId;
 let waitingForTurn = false;
 const completed = new Map();
+const callbackResults = new Set();
 
 function send(frame) {
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n');
+}
+
+function answerCallback(frame) {
+  const { callbackId, sessionId: owner, detail } = frame.params.callback;
+  const accepted = Boolean(hasWorker && owner === sessionId && detail?.kind === 'approval' &&
+    detail.effect?.kind === 'tool' && detail.effect.toolName?.startsWith('mcp_baton.') &&
+    detail.choices?.includes('approve'));
+  send({ id: frame.id, result: { callbackId, accepted } });
+  if (accepted) {
+    // Acknowledging the callback and authorizing this one tool call are separate protocol operations.
+    const id = ++nextId;
+    callbackResults.add(id);
+    send({ id, method: 'callback/result', params: { sessionId, result: { callbackId,
+      output: { type: 'approval', decision: { type: 'approve' } } } } });
+  }
 }
 
 async function frame() {
@@ -39,12 +57,13 @@ async function frame() {
   if (data.method === 'turn/completed' && waitingForTurn && data.params.sessionId === sessionId) {
     completed.set(data.params.turn.id, data.params.turn);
   } else if (data.method && data.id != null) {
-    // Baton runs headless. Vibe keeps ownership of its configured approval policy.
     if (data.method === 'callback/call') {
-      send({ id: data.id, result: { callbackId: data.params.callback.id, accepted: false } });
+      answerCallback(data);
     } else {
       send({ id: data.id, error: { code: -32601, message: 'Unsupported client method' } });
     }
+  } else if (callbackResults.delete(data.id) && data.error) {
+    throw Object.assign(new Error(data.error.message), { code: data.error.code });
   }
   return data;
 }
@@ -62,15 +81,13 @@ async function request(method, params) {
 
 async function run() {
   const agentConfig = { cwd: process.cwd(), headless: true };
-  if (operation === 'turn') {
-    const context = ['BATON_DATABASE', 'BATON_SESSION', 'BATON_ATTEMPT_DIRECTORY', 'BATON_COORDINATOR'];
-    if (context.every(key => process.env[key])) {
-      agentConfig.mcpServers = [{ name: 'baton', transport: 'stdio', command: process.execPath,
-        args: [fileURLToPath(new URL('./dsh-worker.mjs', import.meta.url))],
-        env: Object.fromEntries(context.map(key => [key, process.env[key]])) }];
-    }
+  if (hasWorker) {
+    agentConfig.mcpServers = [{ name: 'baton', transport: 'stdio', command: process.execPath,
+      args: [fileURLToPath(new URL('./dsh-worker.mjs', import.meta.url))],
+      env: Object.fromEntries(actorContext.map(key => [key, process.env[key]])) }];
   }
-  await request('initialize', { clientInfo: { name: 'baton', version: '1' } });
+  await request('initialize', { clientInfo: { name: 'baton', version: '1' },
+    capabilities: { callbackKinds: hasWorker ? ['approval'] : [] } });
   send({ method: 'initialized', params: {} });
   const isTurn = operation === 'turn';
   const start = { agentConfig, kind: isTurn ? 'normal' : 'ephemeral', sessionOnly: true };
