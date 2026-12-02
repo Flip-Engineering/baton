@@ -32,7 +32,8 @@ def balance_windows() -> String:
 # caller gets a projection of named fields rather than provider or helper text.
 def observation_sql(+provider: String, +account: String, +document: String) -> String:
   "WITH wire(d) AS (VALUES(" ++ C.q(document) ++ ")),"
-  ++ " current(d) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END FROM wire),"
+  ++ " current(d,cause) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END,"
+  ++ " CASE WHEN json_valid(d) THEN 'providerReadUnavailable' ELSE 'helperUnavailable' END FROM wire),"
   ++ " live(d) AS (SELECT d FROM current WHERE " ++ Windows.readable_document_sql(provider) ++ "),"
   ++ " previous(d) AS (SELECT document FROM usage_reads WHERE provider=" ++ C.q(provider)
   ++ " AND account=" ++ C.q(account) ++ " AND state='read' AND NOT EXISTS(SELECT 1 FROM live)"
@@ -41,16 +42,17 @@ def observation_sql(+provider: String, +account: String, +document: String) -> S
   ++ " raw(d,state,body) AS (SELECT d,state,d->>'$.rawResponse' FROM choice),"
   ++ " sample(d,state,wire) AS (SELECT d,state,CASE WHEN json_valid(body) THEN body ELSE '{}' END FROM raw),"
   ++ " observed(result) AS (SELECT json_patch(json_object('state',state,'observedAt',"
-  ++ utc_sql("d->>'$.observedAt") ++ ",'windows',json("
+  ++ utc_sql("d->>'$.observedAt'") ++ ",'windows',json("
   ++ Bool.pick(String,String.eq(provider,"deepseek"),balance_windows(),percent_windows()) ++ ")),"
   ++ " CASE"
   ++ " WHEN " ++ C.q(provider) ++ "='deepseek' AND json_type(wire,'$.is_available') IN ('true','false')"
   ++ " THEN json_object('available',json(wire->'$.is_available'))"
   ++ " WHEN " ++ C.q(provider) ++ "='mistral' AND json_type(wire,'$.budget.paygEnabled') IN ('true','false')"
   ++ " THEN json_object('payAsYouGo',json(wire->'$.budget.paygEnabled'))"
-  ++ " ELSE '{}' END) FROM sample)"
+  ++ " ELSE '{}' END,"
+  ++ " CASE WHEN state='stale' THEN json_object('cause',(SELECT cause FROM current)) ELSE '{}' END) FROM sample)"
   ++ " SELECT coalesce((SELECT result FROM observed),"
-  ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]')))"
+  ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]'),'cause',(SELECT cause FROM current)))"
 
 def read_document(+db: String, +provider: String, +account: String, answer: String & String) -> IO(String):
   (document,cause)=answer
