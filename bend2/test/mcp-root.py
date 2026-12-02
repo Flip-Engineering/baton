@@ -300,6 +300,72 @@ class McpRoot(unittest.TestCase):
                          'recorded')
         self.assertIsNone(json.loads(self.coord('delivery', 'connected-foreign'))['receipt'])
 
+    def test_history_from_another_connection_preserves_the_delivered_wake(self):
+        body = 'Verify the original recipient.\nλ🙂  '
+        self.coord('attach', 'root', 'claude-code', 'history-native', '')
+        self.coord('attach', 'operator', 'terminal', '', '')
+        self.coord('role', 'operator', 'operator')
+        self.coord('message', 'history-wake', 'operator', 'root', 'guidance', body)
+        receiver = self.start_mcp()
+        self.initialize(receiver)
+        self.activate(receiver)
+        notice = read_mcp(receiver)
+        self.assertEqual(notice['method'], 'notifications/claude/channel')
+        self.assertIn(body, notice['params']['content'])
+
+        observer = self.start_mcp()
+        self.initialize(observer)
+        selection = {'id': 'history-wake'}
+        refused = self.tool(observer, 'baton2_delivery', selection, ok=False)
+        self.assertTrue(refused['isError'])
+        for connection in (observer, receiver):
+            history = self.tool(connection, 'baton2_input', selection)
+            self.assertEqual(history['message']['body'], body)
+            self.assertEqual(history['attemptRelation']['status'], 'unrecorded')
+        self.assertEqual(self.tool(observer, 'baton2_inbox')[0]['body'], body)
+        self.assertEqual(self.native_reads(), [])
+
+        delivery = self.tool(receiver, 'baton2_delivery', selection)
+        self.assertEqual(delivery['body'], body)
+        receipt, = self.native_reads()
+        self.assertEqual((receipt['recipient'], receipt['native']), ('root', 'history-native'))
+        self.assertTrue(receipt['attempt'].startswith('root-channel:'))
+        self.assertEqual(receipt['identity'], receipt['attempt'] + ':history-wake')
+        history = self.tool(observer, 'baton2_input', selection)
+        self.assertEqual(history['message']['body'], body)
+        self.assertEqual(history['attemptRelation']['status'], 'recorded')
+        self.assertEqual(self.native_reads(), [receipt])
+
+    def test_replacement_channel_handles_a_pending_wake_after_an_overlap(self):
+        self.coord('attach', 'root', 'claude-code', 'resumed-native', '')
+        self.coord('attach', 'operator', 'terminal', '', '')
+        self.coord('role', 'operator', 'operator')
+        self.coord('message', 'overlap-wake', 'operator', 'root', 'guidance', 'Resume this assignment.')
+        first = self.start_mcp()
+        self.initialize(first)
+        self.activate(first)
+        self.assertEqual(read_mcp(first)['method'], 'notifications/claude/channel')
+        replacement = self.start_mcp()
+        self.initialize(replacement)
+        self.activate(replacement)
+        self.assertEqual(read_mcp(replacement)['method'], 'notifications/claude/channel')
+
+        selection = {'id': 'overlap-wake'}
+        history = self.tool(first, 'baton2_input', selection)
+        self.assertEqual(history['message']['body'], 'Resume this assignment.')
+        self.assertTrue(self.tool(first, 'baton2_delivery', selection, ok=False)['isError'])
+        self.assertEqual(self.native_reads(), [])
+        self.assertEqual(self.tool(replacement, 'baton2_delivery', selection)['id'], 'overlap-wake')
+        receipt, = self.native_reads()
+        self.assertEqual((receipt['native'], receipt['identity']),
+                         ('resumed-native', receipt['attempt'] + ':overlap-wake'))
+
+        self.coord('message', 'cli-wake', 'operator', 'root', 'guidance', 'Read this at the terminal.')
+        self.coord('as', 'root', 'read', 'cli-wake')
+        terminal, = (row for row in self.native_reads() if row['message'] == 'cli-wake')
+        self.assertEqual((terminal['recipient'], terminal['attempt'], terminal['identity']),
+                         ('root', 'cli', 'cli'))
+
     def test_restarted_claude_connection_rereads_before_the_read_state_applies(self):
         first = self.connected_claude()
         self.tool(first, 'baton2_inbox')
