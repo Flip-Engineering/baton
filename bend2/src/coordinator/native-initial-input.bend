@@ -116,7 +116,8 @@ def predecessor(+db: String, session: String, inputs: String, explicit: String) 
   match explicit:
     case SCon{head,tail}: IO.pure(String,SCon{head,tail})
     case SNil{}: do IO<String>:
-      encoded : String <- IO.try(String,DB.Sql.query(db,schema() ++ predecessor_sql(session,inputs)))
+      ensured : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
+      encoded : String <- IO.try(String,DB.Sql.read(db,predecessor_sql(session,inputs)))
       IO.try(String,decoded(encoded))
 
 def saved_guidance(+db: String, +attempt: String) -> IO(Result<&1,&1,U32 & String,String>):
