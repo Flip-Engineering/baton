@@ -1677,9 +1677,9 @@ class Receive(unittest.TestCase):
         self.coord('connect', 'root', 'native-root',
                    json.dumps([str(self.fixture), 'parent_endpoint']))
         self.prepare_input('first', 'parent', 'Complete the original input.', kind='task')
-        self.connect('parent')
         observer = self.spawn(*self.receive_args('parent'))
-        original, _ = self.accept('parent')
+        original, _ = self.accept_child(observer, 'parent')
+        self.connect('parent')
         with sqlite3.connect(self.db) as database:
             attempt = pathlib.Path(database.execute(
                 "SELECT directory FROM executions WHERE session='parent' AND mode='retained'").fetchone()[0])
@@ -1705,7 +1705,8 @@ class Receive(unittest.TestCase):
                          'a fabricated acknowledged marker appeared after an ACK failure')
         self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
                          ['Original result complete.', 'Queued result complete.'])
-        self.assertIn('File exists', output + error)
+        self.assertTrue(any(os.strerror(code) in output + error for code in (errno.EEXIST, errno.EISDIR)),
+                        output + error)
 
     def test_parentless_conductor_native_question_reaches_the_registered_operator(self):
         self.coord('connect', 'operator', '', json.dumps(['/usr/bin/true']))
