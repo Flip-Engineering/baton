@@ -2,12 +2,11 @@
 # each route can dispatch, and the remaining allowance of each subscription.
 #
 # A route is a harness and an account label. Routes come from DATABASE.profiles,
-# from the last line of each session's profile record and from active accounts
-# rows with subscription funding. A session with a harness and no profile record
-# uses the client's native login: its route has an empty label and the client's
-# default credential store. An inactive accounts row removes every route with the
-# same harness and label. Routes with the same provider and label form one
-# subscription; its seats are the sessions that draw on it.
+# from each session's account or profile binding, and from active subscription
+# accounts. A session with a harness and no binding uses the client's native
+# login. Its route has an empty label and selects the default credential store.
+# An inactive account removes routes with its harness and label. Routes share
+# an allowance when their provider, account label and credential store agree.
 #
 # Each route's catalog is read from its own client with its own credential store
 # bound, through the client's model list operation; no model is called. When a
@@ -91,8 +90,9 @@ def seat_candidates(+db: String, lines: List<String>) -> IO(List<String>):
 
 # accounts NATURAL LEFT JOIN the constant row reads the state column of a schema
 # that has one and treats every row of an older schema without it as active.
-def accounts_sql() -> String:
-  "(SELECT * FROM accounts NATURAL LEFT JOIN (SELECT 'active' AS state))"
+def accounts_sql(present: Bool) -> String:
+  Bool.pick(String,present,"(SELECT * FROM accounts NATURAL LEFT JOIN (SELECT 'active' AS state))",
+    "(SELECT '' AS harness,'' AS id,'' AS provider,'' AS secret_ref,'' AS funding,'' AS state WHERE 0)")
 
 # The client a recorded receiver endpoint runs: the field after receive SESSION,
 # counted from the end so a prepended identity launcher does not move it.
@@ -100,13 +100,14 @@ def session_command_sql() -> String:
   "CASE WHEN json_valid(s.endpoint) AND json_type(s.endpoint)='array' AND json_array_length(s.endpoint)>=7 AND s.endpoint->>'$[#-7]'='receive' AND s.endpoint->>'$[#-6]'=s.id THEN coalesce(s.endpoint->>'$[#-5]','') ELSE '' END"
 
 # One line per route. Account records supply the store for a bound seat.
-def routes_sql(+candidates: String) -> String:
-  "WITH a AS " ++ accounts_sql() ++ ","
+def routes_sql(+candidates: String, accounts_present: Bool) -> String:
+  "WITH a AS " ++ accounts_sql(accounts_present) ++ ","
   ++ " c(harness,account,store,seat,provider) AS (SELECT j.value->>'$.harness',j.value->>'$.account',j.value->>'$.store',j.value->>'$.seat',j.value->>'$.provider' FROM json_each(" ++ C.q(candidates) ++ ") j),"
   ++ " live AS (SELECT c.harness,c.account,coalesce(a.secret_ref,c.store) AS store,c.seat,a.id IS NOT NULL AS declared,"
   ++ " CASE WHEN c.harness='omp' THEN coalesce(a.provider,c.provider) ELSE '' END AS provider"
   ++ " FROM c LEFT JOIN a ON a.harness=c.harness AND a.id=c.account"
   ++ " WHERE c.harness IN ('codex','claude-code','muse','omp','vibe') AND (a.id IS NULL OR (a.funding='subscription' AND a.state='active'))"
+  ++ " AND (c.account='' OR c.store<>'' OR a.id IS NOT NULL)"
   ++ " UNION ALL SELECT harness,id,secret_ref,'',1,CASE WHEN harness='omp' THEN provider ELSE '' END FROM a WHERE funding='subscription' AND state='active'),"
   ++ " routes AS (SELECT harness,account,store,max(declared) AS declared,json_group_array(DISTINCT provider) FILTER (WHERE provider<>'') AS providers,"
   ++ " json_group_array(DISTINCT json_object('seat',seat,'provider',provider)) FILTER (WHERE seat<>'') AS seats FROM live GROUP BY harness,account,store)"
@@ -157,7 +158,8 @@ def catalog_outcome(run: T.RunRes) -> String & String:
     case T.RRun{T.SExit{0},out}: ("",out)
     case T.RRun{T.SExit{code},out}: ("clientExited","")
     case T.RRun{T.SSignal{num},out}: ("clientSignaled","")
-    case T.RSpawn{detail}: (Bool.pick(String,String.eq(detail,"noCatalogReader"),"noCatalogReader","clientNotStarted"),"")
+    case T.RSpawn{detail}:
+      (Bool.pick(String,String.eq(detail,"missingProfile"),"missingProfile",Bool.pick(String,String.eq(detail,"noCatalogReader"),"noCatalogReader","clientNotStarted")),"")
 
 # Every catalog shape becomes [{model,efforts,aliases?,default?}]. The exact model
 # key is Claude's resolvedModel, OMP's provider-qualified selector, Codex's slug,
@@ -213,7 +215,8 @@ def route_entry(+db: String, +home: String, +registry: String, fields: List<&2,S
   match fields:
     case +harness <> +account <> +store <> +declared <> +providers <> recorded <> +seats <> Nil{}: do IO<List<String>>:
       +command : String <- route_command(home,harness,recorded)
-      run : T.RunRes <- read_catalog(db,harness,command,store)
+      run : T.RunRes <- Bool.pick(IO(T.RunRes),Bool.and(Bool.not(String.is_empty(account)),String.is_empty(store)),
+        IO.pure(T.RunRes,T.RSpawn{"missingProfile"}),read_catalog(db,harness,command,store))
       route_read(db,harness,account,store,command,declared,providers,seats,registry,catalog_outcome(run))
     case other: IO.pure(List<String>,Nil{})
 
@@ -290,7 +293,8 @@ def subscription_json_sql(+provider: String, +account: String, +harnesses: Strin
 def subscription_entry(+db: String, +helper: String, fields: List<&2,String>) -> IO(String):
   match fields:
     case +provider <> +account <> +store <> +command <> +harnesses <> +seats <> +key <> variants <> Nil{}: do IO<String>:
-      +reference : String = Bool.pick(String,String.is_empty(store),Windows.default_credential_ref(provider),Windows.store_ref(provider,store))
+      +reference : String = Bool.pick(String,String.is_empty(store),
+        Bool.pick(String,String.is_empty(account),Windows.default_credential_ref(provider),"missing-profile:" ++ account),Windows.store_ref(provider,store))
       allowance : String <- Allowance.read(db,helper,provider,account,reference,command,String.eq(variants,"1"))
       answer : String <- IO.try(String,DB.Sql.read(db,subscription_json_sql(provider,account,harnesses,seats,key,Tx.trim_nl(allowance))))
       IO.pure(String,Tx.trim_nl(answer))
@@ -320,7 +324,8 @@ def models(+db: String) -> IO(String):
     sessions : String <- IO.try(String,DB.Sql.read(db,sessions_sql()))
     seated : List<String> <- seat_candidates(db,Tx.split_lines(sessions))
     +candidates : String = array_of(List.append(&1,String,listed_candidates(Subs.profile_lines(Tx.split_lines(P.value_or(listed,"")))),seated))
-    routed : String <- IO.try(String,DB.Sql.read(db,routes_sql(candidates)))
+    accounts : String <- IO.try(String,DB.Sql.read(db,"SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='accounts');"))
+    routed : String <- IO.try(String,DB.Sql.read(db,routes_sql(candidates,String.eq(Tx.trim_nl(accounts),"1"))))
     +home : String <- Install.home()
     +registry : String <- registry_keys(db)
     routes : List<String> <- route_entries(db,home,registry,Tx.split_lines(routed))

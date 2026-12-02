@@ -23,7 +23,6 @@ class ModelDiscoveryCLI(unittest.TestCase):
         for field in ("BATON_DATABASE", "BATON_SESSION", "CODEX_THREAD_ID"):
             self.env.pop(field, None)
         subprocess.run(["git", "init", "-q", self.workspace], check=True, env=self.env)
-        self.call(self.database, "attach", "operator", "operator", "fixture", "")
         self.call(self.database, "project", self.workspace)
 
     def call(self, *args, **kwargs):
@@ -46,6 +45,7 @@ class ModelDiscoveryCLI(unittest.TestCase):
             self.assertEqual(answer["routes"], [])
 
     def test_explicit_session_catalog(self):
+        self.call(self.database, "attach", "operator", "operator", "fixture", "")
         result = json.loads(self.call(self.database, "as", "operator",
                                       "models", "--session", "operator"))
         inspection = json.loads(result[0]["stdout"])

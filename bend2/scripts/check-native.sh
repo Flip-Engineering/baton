@@ -120,6 +120,8 @@ sh bend2/scripts/build-native.sh bend2/test/codex-rate-limits.bend .scratch/bend
 .scratch/bend2/codex-rate-limits-test
 sh bend2/scripts/build-native.sh bend2/test/model-allowance.bend .scratch/bend2/model-allowance-test
 .scratch/bend2/model-allowance-test
+sh bend2/scripts/build-native.sh bend2/test/model-discovery.bend .scratch/bend2/model-discovery-test
+.scratch/bend2/model-discovery-test
 sh bend2/scripts/build-native.sh bend2/test/deepseek-usage.bend .scratch/bend2/deepseek-usage-test
 rm -f .scratch/bend2/deepseek-usage.db
 .scratch/bend2/deepseek-usage-test .scratch/bend2/deepseek-usage.db
