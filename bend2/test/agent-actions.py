@@ -965,9 +965,11 @@ class AgentActions(unittest.TestCase):
 
     def test_same_native_successor_sees_its_existing_and_inherited_direct_assignments(self):
         self.associate('outgoing')
+        self.legacy('connect', 'outgoing', '', self.endpoint)
         self.associate('successor', harness='claude-code')
         self.legacy('connect', 'successor', 'native-successor', self.endpoint)
         self.associate('intermediate', 'outgoing')
+        self.legacy('connect', 'intermediate', '', self.endpoint)
         for seat, parent in [('existing', 'successor'), ('inherited', 'outgoing'), ('grandchild', 'intermediate')]:
             self.legacy('recruit', seat, parent, 'fixture', 'model', 'low', self.repo, seat + '-branch',
                         self.directory / seat, 'HEAD')
