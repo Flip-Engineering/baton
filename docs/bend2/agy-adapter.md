@@ -54,11 +54,12 @@ signed-out runs of agy 1.4.5 and 1.5.23, and recorded agy 1.3.5 output.
 - `result.status` is one of `SUCCESS`, `ERROR`, `CANCELED`, `INTERRUPTED`,
   `INVALID`, `WAITING`, `RUNNING`. In a streaming session `response` covers the
   current turn and `num_turns`, `usage` and `duration_seconds` are cumulative.
-- Before sign-in the process prints one `result` with status `ERROR`, error
-  `authentication failed or timed out` and an empty `conversation_id`, writes
-  `Error: authentication required. Run 'agy' to log in, then retry.` to stderr
-  and exits with status 1. The process emits only the `result` event on stdout.
-  The 1.4.5 captures are in `bend2/test/fixtures/agy/`.
+- Before sign-in, with both formats set to `stream-json`, agy 1.4.5 and
+  1.5.23 exited 1 after one stdout `result` with status `ERROR`, error
+  `authentication failed or timed out`, and an empty `conversation_id`.
+  Both wrote `Error: authentication required. Run 'agy' to log in, then retry.`
+  to stderr. Version 1.5.23 also wrote `error: authentication failed or timed out`
+  to stderr. The 1.4.5 captures are in `bend2/test/fixtures/agy/`.
 - The 1.2.6 changelog states that exit status 3 reports an agent or model
   failure and that the default print timeout is unlimited. `--print-timeout 0`
   states that choice explicitly.
