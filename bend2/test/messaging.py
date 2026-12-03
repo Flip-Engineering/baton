@@ -1,14 +1,18 @@
 """Exercise message admission and retained delivery through the native CLI."""
 import json
 from contextlib import closing
+import os
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import coordinator as coordinator_fixture
 import receive as receive_fixture
+from fixture_database import shutdown_fixture_database
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
@@ -17,21 +21,24 @@ EXE = ROOT / '.scratch/bend2/baton2'
 class Messaging(unittest.TestCase):
     owned_processes = receive_fixture.Receive.owned_processes
     eventually = receive_fixture.Receive.eventually
-    shutdown_idle_database_owner = receive_fixture.Receive.shutdown_idle_database_owner
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.directory = pathlib.Path(self.temp.name)
         self.db = self.directory / 'state.db'
-        self.addCleanup(self.shutdown_idle_database_owner, 'Messaging fixture endpoints did not settle.')
+        home = self.directory / 'isolated-home'
+        home.mkdir()
+        self.environment = dict(os.environ, HOME=str(home))
+        self.environment.pop('BATON2_GIT_REGISTRY', None)
+        self.addCleanup(shutdown_fixture_database, EXE, self.db, env=self.environment)
         self.repo = self.directory / 'repo'
         self.repo.mkdir()
         for args in [('init', '-q'), ('config', 'user.name', 'Messaging fixture'),
                      ('config', 'user.email', 'fixture@example.invalid'),
                      ('commit', '-qm', 'Initial tree', '--allow-empty')]:
             subprocess.run(['git', '-C', str(self.repo), *args], check=True,
-                           text=True, capture_output=True)
+                           text=True, capture_output=True, env=self.environment)
         self.deliveries = self.directory / 'deliveries.jsonl'
         endpoint = self.directory / 'endpoint.py'
         endpoint.write_text('import pathlib,sys\n'
@@ -65,7 +72,7 @@ class Messaging(unittest.TestCase):
 
     def call(self, *args, success=True, stdin=None):
         result = subprocess.run([str(EXE), str(self.db), *args], input=stdin,
-                                text=True, capture_output=True)
+                                text=True, capture_output=True, env=self.environment)
         self.wait_endpoint_completion()
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -73,9 +80,16 @@ class Messaging(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def process_names(self):
+        interpreter = pathlib.Path(sys.executable)
+        return receive_fixture.Receive.process_names(self) | {
+            interpreter.name[:15], interpreter.resolve().name[:15],
+        }
+
     def wait_endpoint_completion(self):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        self.eventually(lambda: all(process['command'] == owner for process in self.owned_processes()),
+        database = self.db.resolve()
+        owners = {f'{path} --instance-owner {database}' for path in (EXE.resolve(), '/proc/self/exe')}
+        self.eventually(lambda: all(process['command'] in owners for process in self.owned_processes()),
                         'The fixture endpoint did not finish its detached delivery.')
 
     def state(self):
@@ -180,10 +194,11 @@ class Messaging(unittest.TestCase):
         self.call('ensemble-member', 'null-peers', 'root', 'operator', 'add', success=False)
 
     def test_operator_guidance_reaches_its_recorded_associate_conductor_child(self):
-        self.call('recruit', 'operator-child', 'operator', 'fixture', 'model', 'low',
+        self.call('recruit', 'operator-child', 'operator', 'codex', 'model', 'low',
                   str(self.repo), 'operator-child-branch',
                   str(self.directory / 'operator-child'), 'HEAD')
         self.call('role', 'operator-child', 'associate-conductor')
+        self.call('connect', 'operator-child', '', self.endpoint)
         self.send('operator-recorded-child', 'operator', 'operator-child')
         self.refused('operator-non-child-conductor', 'operator', 'lead-a')
         self.refused('ancestry-grandparent', 'deep-leaf', 'root')
@@ -331,16 +346,22 @@ class Messaging(unittest.TestCase):
         self.assertIsNone(result[2]['delivery']['receipt'])
         self.assertEqual(result[2]['delivery']['body'], "Second recipient's body.")
         self.assertEqual(result[3]['admission']['cause'], 'batchItem:itemNotObject')
-        self.assertEqual(self.endpoint_output().splitlines(), [b'batch-first'])
+        notice = 'batch-second:undelivered'
+        self.assertEqual(self.endpoint_output().splitlines(), [b'batch-first', notice.encode()])
+        batch_rows = ("SELECT id,sender,recipient,kind,body FROM messages "
+                      "WHERE id LIKE 'batch-%' ORDER BY seq")
         with closing(sqlite3.connect(self.db)) as db:
-            before = db.execute("SELECT count(*) FROM messages WHERE id LIKE 'batch-%'").fetchone()[0]
+            before = db.execute(batch_rows).fetchall()
+        self.assertEqual([row[0] for row in before], ['batch-first', 'batch-second', notice])
+        self.assertEqual(before[2][1:4], ('leaf-b', 'lead-b', 'report'))
+        self.assertIn('Input batch-second for leaf-b could not be delivered', before[2][4])
+        self.assertIn('session delivery failed (exit 7)', before[2][4])
         replay = self.call('message-batch', 'root',
                            json.dumps(messages, ensure_ascii=False, separators=(',', ':')))
         self.assertEqual([row['status'] for row in replay],
                          ['admitted', 'refused', 'admitted', 'refused'])
         with closing(sqlite3.connect(self.db)) as db:
-            after = db.execute("SELECT count(*) FROM messages WHERE id LIKE 'batch-%'").fetchone()[0]
-        self.assertEqual((before, after), (2, 2))
+            self.assertEqual(db.execute(batch_rows).fetchall(), before)
         outbox = self.call('outbox', 'root')
         self.assertEqual([row['id'] for row in outbox], ['batch-first', 'batch-second'])
         self.assertEqual(outbox[0]['body'], first_body)
@@ -405,7 +426,13 @@ class Messaging(unittest.TestCase):
             'status': 'read', 'owner': 'leaf-a', 'receipt': None,
         })
         self.assertEqual(settled['wake']['current']['pending'], 0)
-        self.assertEqual(settled['attemptRelation']['status'], 'unrecorded')
+        self.assertEqual(settled['recipientCurrent']['execution'],
+                         detail['recipientCurrent']['execution'])
+        self.assertEqual(settled['attemptRelation'], {
+            'status': 'recorded',
+            'attempts': [{'id': 'cli', 'recipient': 'leaf-a', 'native': '', 'identity': 'cli'}],
+        })
+        self.assertEqual(self.read_count('input-detail', 'leaf-a'), 1)
 
     def test_changed_coordinates_cannot_reuse_an_accepted_message_identity(self):
         self.send('accepted', 'root', 'leaf-a')
@@ -430,30 +457,55 @@ class Messaging(unittest.TestCase):
         self.assertEqual(self.endpoint_output(), b'retained-role\nretained-role\n')
 
     def test_parent_reports_questions_native_outcomes_and_promotion_self_notice_continue(self):
+        socket_name = 'operator.sock'
+        operator_log = self.directory / 'operator-notifications.jsonl'
+        listener = subprocess.Popen([sys.executable, '-c', coordinator_fixture.OPERATOR_CHANNEL,
+                                     socket_name, operator_log.name],
+                                    cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=self.environment)
+        self.addCleanup(coordinator_fixture.Coordinator.stop_listener, listener)
+        self.assertEqual(listener.stdout.readline().strip(), 'listening')
+        node = shutil.which('node')
+        self.assertIsNotNone(node)
+        self.call('connect', 'operator', '', json.dumps([
+            node, str(ROOT / 'bend2/scripts/mcp-conductor.mjs'), str(self.db), str(EXE),
+            '--session', 'operator', '--deliver', socket_name,
+        ]))
         self.call('report', 'evidence', 'deep-leaf', 'Completed useful work.')
         body = "Review this result with apostrophe ' and unicode λ🙂.\nComplete question.\n"
         question = self.directory / 'question.txt'
         question.write_text(body, encoding='utf-8')
-        for verb, ident, sender, recipient in [
+        questions = [
                 ('ask', 'question', 'deep-leaf', 'deep-lead'),
                 ('ask-file', 'child-question-file', 'deep-leaf', 'deep-lead'),
                 ('ask', 'principal-question', 'root', 'operator'),
-                ('ask-file', 'principal-question-file', 'root', 'operator')]:
+                ('ask-file', 'principal-question-file', 'root', 'operator'),
+        ]
+        for verb, ident, sender, recipient in questions:
             with self.subTest(command=verb, sender=sender):
                 row = self.call(verb, ident, sender, str(question) if verb == 'ask-file' else body)
                 self.assertEqual((row['sender'], row['recipient'], row['kind'], row['body']),
                                  (sender, recipient, 'question', body))
                 self.assertIsNone(row['receipt'])
-                self.assertEqual(self.call('delivery', ident)['body'], body)
-        self.assertEqual(self.call('delivery', 'evidence')['recipient'], 'deep-lead')
-        self.assertEqual(self.call('delivery', 'question')['recipient'], 'deep-lead')
-        self.assertEqual({row['id'] for row in self.call('inbox', 'operator')},
+                if recipient == 'operator':
+                    self.assertEqual(row['noticeDelivery']['status'], 'notified')
+        self.assertEqual({row['id'] for row in self.call('inbox', 'operator', '--index')},
                          {'principal-question', 'principal-question-file'})
-        self.assertEqual({row['id'] for row in self.call('inbox', 'deep-lead')},
+        self.assertEqual({row['id'] for row in self.call('inbox', 'deep-lead', '--index')},
                          {'evidence', 'question', 'child-question-file'})
+        self.assertEqual(self.read_count('evidence'), 0)
+        evidence = self.call('delivery', 'evidence')
+        self.assertEqual((evidence['recipient'], evidence['body']),
+                         ('deep-lead', 'Completed useful work.'))
+        for _, ident, _, recipient in questions:
+            self.assertEqual(self.read_count(ident), 0)
+            delivery = self.call('delivery', ident)
+            self.assertEqual((delivery['recipient'], delivery['body']), (recipient, body))
+            self.assertEqual(self.read_count(ident, recipient), 1)
         self.assertEqual(self.endpoint_output().splitlines(),
-                         [b'evidence', b'question', b'child-question-file',
-                          b'principal-question', b'principal-question-file'])
+                         [b'evidence', b'question', b'child-question-file'])
+        self.assertEqual([json.loads(line) for line in operator_log.read_text().splitlines()],
+                         ['principal-question', 'principal-question-file'])
         event = self.directory / 'terminal.json'
         event.write_text(json.dumps({'type': 'result', 'result': 'Native completed.'}))
         self.call('observe-file', 'native-result', 'deep-leaf', str(event))
