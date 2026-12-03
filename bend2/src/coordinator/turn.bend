@@ -1434,7 +1434,7 @@ def retained_output(+db: String, +player: String, +id: String, +log: String, +ha
     +generation : String <- IO.pure(String,generation_log(log,id))
     +monitor : Bool <- Observer.monitor_handle(db,handle)
     output_present : Bool <- Logs.prepare_retained_output(generation)
-    restored : Observer.RestoreOutcome <- Bool.pick(IO(Observer.RestoreOutcome),Bool.or(monitor,output_present),Observer.restore(db,handle,monitor),Observer.empty_checkpoint_outcome(db,handle,monitor))
+    restored : Observer.RestoreOutcome <- Bool.pick(IO(Observer.RestoreOutcome),Bool.or(monitor,output_present),Observer.restore(db,handle,monitor),IO.pure(Observer.RestoreOutcome,Observer.Restored{Observer.empty()}))
     retained_output_restored(db,player,id,log,harness,attempt,directory,handle,supplied_requested,generation,monitor,restored)
 
 def muse_retained_arguments(cmd: String, model: String, effort: String, prompt_file: String, +session: String) -> List<String>:
