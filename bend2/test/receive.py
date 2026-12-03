@@ -3394,10 +3394,11 @@ class Receive(unittest.TestCase):
 
     def test_omp_recovery_after_input_closes_defers_guidance_until_native_exit(self):
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
+        (self.directory / 'omp').symlink_to(self.fixture)
         self.player(harness='omp')
-        self.prepare_input('original', 'parent', 'Original work.', kind='task')
+        self.seed_input('original', 'root', 'parent', 'task', 'Original work.')
         observer = self.spawn(*self.receive_args('parent'))
-        original, started = self.accept('parent')
+        original, started = self.accept_child(observer, 'parent')
         original_body = ('Original OMP result before observer loss.\n'
                          'The second line must reach the parent unchanged.')
         self.action(original, body=original_body, hold_exit=True, report_input=True,
@@ -3408,7 +3409,8 @@ class Receive(unittest.TestCase):
         original_report = self.eventually(lambda: self.coord('turns', 'parent'),
                                           'OMP terminal was not recorded before observer loss')[0]
         self.assertEqual(original_report['reportBody'], original_body)
-        self.message('pending-guidance', 'parent', 'Work for the next native invocation.')
+        guidance_body = 'Work for the next native invocation.'
+        self.message('pending-guidance', 'parent', guidance_body)
         observer.kill()
         observer.wait()
         marker = 'original native output after observer loss with stdin already closed'
@@ -3420,7 +3422,8 @@ class Receive(unittest.TestCase):
         self.assertTrue(any(p['pid'] == started['pid'] for p in self.owned_processes()))
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
-        self.assertEqual([m['id'] for m in self.coord('inbox', 'parent')], ['pending-guidance'])
+        self.assertEqual([(m['id'], m['body']) for m in self.owed_messages('parent')],
+                         [('pending-guidance', guidance_body)])
         self.assertEqual(list(self.directory.glob('state.db.attempt-*/observer-error')), [])
         for recovery_log in self.directory.glob('state.db.attempt-*/observer.log'):
             self.assertNotIn('Broken pipe', recovery_log.read_text())
@@ -3439,26 +3442,33 @@ class Receive(unittest.TestCase):
         self.assertEqual(resumed['native'], started['native'])
         self.assertNotIn('[id: original]', resumed['prompt'])
         self.assertIn(f"[id: {original_report['id']}]", notification['prompt'])
+        self.action(parent, read_input=original_report['id'])
+        [first_delivery] = json.loads(parent.readline())
+        self.assertEqual(first_delivery['delivery']['body'], original_body)
         follow_up_body = 'Pending guidance completed by the next native invocation.'
-        owed = [entry['id'] for entry in self.coord('inbox', 'parent')]
-        self.action(continuation, body=follow_up_body, read=[*owed, 'pending-guidance'])
+        self.action(continuation, read_input='pending-guidance')
+        [guidance_delivery] = json.loads(continuation.readline())
+        self.assertEqual(guidance_delivery['delivery']['body'], guidance_body)
+        self.action(continuation, body=follow_up_body,
+                    read=[entry['id'] for entry in self.owed_messages('parent')])
         self.assertEqual(continuation.readline(), b'')
         self.action(parent)
         self.assertEqual(parent.readline(), b'')
         parent_again, notification = self.accept('root')
         result = self.coord('turns', 'parent')[-1]
         self.assertIn(f"[id: {result['id']}]", notification['prompt'])
+        self.action(parent_again, read_input=result['id'])
+        [second_delivery] = json.loads(parent_again.readline())
+        self.assertEqual(second_delivery['delivery']['body'], follow_up_body)
         self.action(parent_again)
         self.assertEqual(parent_again.readline(), b'')
-        self.eventually(lambda: not self.coord('inbox', 'parent') and not self.coord('inbox', 'root'),
+        self.eventually(lambda: not self.owed_messages('parent') and not self.owed_messages('root'),
                         'pending guidance or its parent notification was not acknowledged')
         turns = self.coord('turns', 'parent')
         self.assertEqual([turn['reportBody'] for turn in turns], [original_body, follow_up_body])
-        self.assertTrue(read_recorded(self.db, 'pending-guidance', 'parent'))
-        retained_reads = [json.loads(line) for line in
-                          (self.directory / 'native-reads.jsonl').read_text().splitlines()]
-        guidance = [row['read'] for row in retained_reads if row['id'] == 'pending-guidance']
-        self.assertIn('Work for the next native invocation.', json.dumps(guidance))
+        [guidance_read] = message_reads(self.db, 'pending-guidance', 'parent')
+        self.assertEqual((guidance_read['attempt'], guidance_read['native']),
+                         (result['id'], resumed['native']))
         self.assertEqual(turns[0]['id'], original_report['id'])
         self.assertTrue(all(read_recorded(self.db, turn['id']) for turn in turns))
         self.shutdown_idle_database_owner('keeper or recovery did not exit naturally')
