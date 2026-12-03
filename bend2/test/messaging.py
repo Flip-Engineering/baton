@@ -2,6 +2,7 @@
 import json
 from contextlib import closing
 import pathlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,7 @@ class Messaging(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.directory = pathlib.Path(self.temp.name)
+        receive_fixture.install_public_queue_codex(self, self.directory)
         self.db = self.directory / 'state.db'
         self.addCleanup(self.shutdown_idle_database_owner, 'Messaging fixture endpoints did not settle.')
         self.repo = self.directory / 'repo'
@@ -48,7 +50,9 @@ class Messaging(unittest.TestCase):
                                    ('leaf-b', 'lead-b', 'player'),
                                    ('deep-lead', 'lead-a', 'associate-conductor'),
                                    ('deep-leaf', 'deep-lead', 'player')]:
-            self.call('recruit', name, parent, 'fixture', 'model', 'low', str(self.repo),
+            # The public stop used for succession requires a supported harness.
+            harness = 'codex' if name == 'deep-lead' else 'fixture'
+            self.call('recruit', name, parent, harness, 'model', 'low', str(self.repo),
                       name + '-branch', str(self.directory / name), 'HEAD')
             if role == 'associate-conductor':
                 self.call('role', name, role)
@@ -73,9 +77,27 @@ class Messaging(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def process_names(self):
+        interpreter = pathlib.Path(sys.executable)
+        return receive_fixture.Receive.process_names(self) | {
+            interpreter.name[:15], interpreter.resolve().name[:15],
+        }
+
     def wait_endpoint_completion(self):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        self.eventually(lambda: all(process['command'] == owner for process in self.owned_processes()),
+        def database_owner(process):
+            program, separator, database = process['command'].rpartition(' --instance-owner ')
+            if not separator or database != str(self.db.resolve()):
+                return False
+            if program == str(EXE.resolve()):
+                return True
+            if not re.fullmatch(r'/proc/(?:self|[0-9]+)/exe', program):
+                return False
+            try:
+                return pathlib.Path(f"/proc/{process['pid']}/exe").samefile(EXE)
+            except (FileNotFoundError, ProcessLookupError):
+                return False
+
+        self.eventually(lambda: all(database_owner(process) for process in self.owned_processes()),
                         'The fixture endpoint did not finish its detached delivery.')
 
     def state(self):
@@ -132,6 +154,10 @@ class Messaging(unittest.TestCase):
         self.send('reach-new-peer', 'deep-leaf', 'lead-b')
         self.send('conductor-to-descendant', 'lead-a', 'deep-leaf')
         self.refused('distant-ancestor', 'deep-leaf', 'lead-a')
+
+        delivered = self.endpoint_output().decode().splitlines()
+        for message in ('reach-successor', 'reach-new-peer', 'conductor-to-descendant'):
+            self.assertEqual(delivered.count(message), 1)
 
     def test_a_loose_ensemble_removes_the_route_between_sessions_of_one_coordinator(self):
         self.ensemble('reviewers', 'lead-a', 'lead-b', coupling='loose')
