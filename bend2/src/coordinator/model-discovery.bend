@@ -320,8 +320,8 @@ def document_sql(+subscriptions: String, +routes: String) -> String:
   ++ ", pools(d) AS (VALUES(" ++ C.q(subscriptions) ++ "))"
   ++ " SELECT json_object('schema','baton2-models-v1','observedAt',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'subscriptions',json(pools.d),"
   ++ "'routes',(SELECT json_group_array(json_patch(json_patch(v->'$.route',json_object('subscription',r.key)),"
-  ++ " CASE WHEN s.value->>'$.allowance.cause'='loginRequired' THEN json_object('login','required','models',json('[]')) ELSE '{}' END))"
-  ++ " FROM r LEFT JOIN json_each(pools.d) s ON s.value->>'$.key'=r.key)) FROM pools;"
+  ++ " CASE WHEN s.value->>'$.allowance.cause'='loginRequired' THEN json_object('loginRequired',json('true'),'models',json('[]')) ELSE '{}' END))"
+  ++ " FROM r LEFT JOIN json_each(pools.d) s ON s.value->>'$.key'=r.key)) FROM pools"
 
 def models(+db: String) -> IO(String):
   do IO<String>:

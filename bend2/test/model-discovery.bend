@@ -41,5 +41,5 @@ def main() -> IO(Unit):
     +subscriptions : String = "[{\"key\":\"claude/fixture/profile-1\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"loginRequired\"}},{\"key\":\"claude/fixture/profile-2\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"providerReadUnavailable\"}}]"
     check("Login-required pool suppresses models for all its routes",
       "WITH document(d) AS (" ++ Models.document_sql(subscriptions,routes) ++ "), routes(r) AS (SELECT value FROM document,json_each(d,'$.routes'))"
-      ++ " SELECT count(*)=3 AND sum(r->>'$.login'='required' AND r->>'$.catalog'='read' AND json_array_length(r,'$.models')=0)=2"
-      ++ " AND sum(r->>'$.subscription'='claude/fixture/profile-2' AND r->>'$.models[0].model'='fixture-model' AND json_type(r,'$.login') IS NULL)=1 FROM routes;")
+      ++ " SELECT count(*)=3 AND sum(json_type(r,'$.loginRequired')='true' AND r->>'$.catalog'='read' AND json_array_length(r,'$.models')=0)=2"
+      ++ " AND sum(r->>'$.subscription'='claude/fixture/profile-2' AND r->>'$.models[0].model'='fixture-model' AND json_type(r,'$.loginRequired') IS NULL)=1 FROM routes;")

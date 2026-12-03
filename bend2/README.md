@@ -402,9 +402,10 @@ that need a series mapping before Baton can dispatch them.
 A fresh reading comes from the provider during the command. A stale reading
 retains the last available observation and its timestamp. An unavailable
 reading has no current allowance value, and zero means a provider-reported
-balance of zero or a fully used window. When a subscription requires a login,
-its allowance is unavailable and its routes have an empty dispatchable model
-list with `login: "required"`. A scoped window applies to the named
+balance of zero or a fully used window. A definitive login failure, such as a
+missing Claude Code login on Linux, makes the allowance unavailable. The
+affected routes show `loginRequired: true` and an empty dispatchable model list.
+A scoped window applies to the named
 model or model family. Percentage windows report the remaining share of their
 named allowance. Vibe reports Mistral's monthly allowance, including for
 DeepSeek models served through Vibe. Direct DeepSeek API balances use the
