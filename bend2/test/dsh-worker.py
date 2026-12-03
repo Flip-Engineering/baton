@@ -63,15 +63,18 @@ class DshWorker(unittest.TestCase):
         self.save_state()
         identity = self.root / 'identity'
         identity.mkdir()
-        (identity / 'identity-series.json').write_text(json.dumps({
+        metadata = identity / 'identity-series.json'
+        metadata.write_text(json.dumps({
             'seriesKey': 'deepseek', 'displaySeries': 'DeepSeek', 'github': {
                 'appId': 1, 'botId': 2, 'clientId': 'fixture', 'slug': 'fixture-deepseek',
                 'botLogin': 'fixture-deepseek[bot]',
                 'commitEmail': '2+fixture-deepseek[bot]@users.noreply.github.com',
                 'permissions': {'contents': 'write', 'pull_requests': 'write', 'metadata': 'read'}}}))
+        metadata.chmod(0o600)
         registry = self.root / 'registry.json'
         registry.write_text(json.dumps({'models': {'exact-deepseek-model': 'deepseek'},
                                        'series': {'deepseek': str(identity)}}))
+        registry.chmod(0o600)
         self.env.update(BATON_DATABASE=str(self.database), BATON_SESSION='worker',
                         BATON_ATTEMPT_DIRECTORY=str(self.attempt), BATON_COORDINATOR=str(self.coordinator),
                         BATON2_GIT_REGISTRY=str(registry), GIT_CONFIG_COUNT='1',
