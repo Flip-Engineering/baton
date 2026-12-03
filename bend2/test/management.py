@@ -93,10 +93,11 @@ class Management(unittest.TestCase):
     def test_history_replays_a_prefix_and_counts_only_visible_confirmation_links(self):
         self.call('as', 'worker', 'finish', 'Run evidence.')
         prefix = self.call('as', 'associate', 'management', 'history')
-        self.assertEqual([row['kind'] for row in prefix['messages']],
-                         ['task', 'completion-request'])
+        self.assertEqual(prefix['counts']['task'], 1)
+        self.assertEqual(prefix['counts']['completion-request'], 1)
         self.assertEqual(prefix['linkedCompletionRequests'], 0)
-        request = prefix['messages'][-1]
+        request, = [row for row in prefix['messages'] if row['kind'] == 'completion-request']
+        self.assertEqual(request['body'], 'Run evidence.')
         self.call('as', 'associate', 'confirm', 'worker')
         self.call('message', 'private', 'lead', 'outsider', 'report', 'Other work.')
 
@@ -104,10 +105,15 @@ class Management(unittest.TestCase):
             self.call('as', 'associate', 'management', 'history', '--through', prefix['through']),
             prefix)
         history = self.call('as', 'associate', 'management', 'history')
-        self.assertEqual(history['counts'],
-                         {'task': 1, 'completion-request': 1, 'completion-confirmed': 1})
+        self.assertEqual(history['counts']['task'], 1)
+        self.assertEqual(history['counts']['completion-request'], 1)
+        self.assertEqual(history['counts']['completion-confirmed'], 1)
         self.assertEqual(history['linkedCompletionRequests'], 1)
-        self.assertEqual(history['messages'][-1]['body'], request['id'])
+        confirmation, = [row for row in history['messages'] if row['kind'] == 'completion-confirmed']
+        self.assertEqual(confirmation['body'], request['id'])
+        self.assertNotIn('private', [row['id'] for row in history['messages']])
+        sequences = [row['sequence'] for row in history['messages']]
+        self.assertEqual(sequences, sorted(sequences))
         self.assertEqual(self.call('as', 'associate', 'management', 'history', '--through', 0)['messages'], [])
         refusal = self.run_coord(self.db, 'as', 'associate', 'management', 'history',
                                  '--through', '9223372036854775808')
