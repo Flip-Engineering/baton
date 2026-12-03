@@ -47,7 +47,7 @@ roster for existing callers; first-party help and tools use `players`.
 ## Ensembles and Sections
 
 An Ensemble records its owner ID, loose or tight coupling and member Players.
-The recorded owner manages membership. New Ensembles use loose coupling.
+The recorded owner manages membership. New Ensembles use tight coupling.
 A Player can belong to several Ensembles. [Messaging](messaging.md) defines
 hierarchy routes and peer routes through explicit tight Ensemble membership.
 Loose coupling uses parent-child and Conductor-descendant routes. Tight coupling
