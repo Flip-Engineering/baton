@@ -56,7 +56,7 @@ def rows_sql(+doc: String) -> String:
   "SELECT q.key AS name," ++ field_sql("q.value","remaining_fraction") ++ " AS fraction," ++ field_sql("q.value","remaining_amount") ++ " AS amount,"
   ++ "CASE WHEN json_type(q.value,'$.reset_time')='text' AND julianday(json_extract(q.value,'$.reset_time')) IS NOT NULL"
   ++ " THEN CAST(round((julianday(json_extract(q.value,'$.reset_time'))-2440587.5)*86400000.0) AS INTEGER) END AS reset,"
-  ++ "json_type(q.value,'$.disabled')='true' AS disabled"
+  ++ "coalesce(json_type(q.value,'$.disabled')='true',0) AS disabled"
   ++ " FROM json_each(CASE WHEN json_valid(" ++ doc ++ ") AND json_type(" ++ doc ++ ",'$.quota')='object' THEN json_extract(" ++ doc ++ ",'$.quota') ELSE '{}' END) q"
   ++ " WHERE q.type='object' AND " ++ bucket_key_sql("q.key")
 
