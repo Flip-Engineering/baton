@@ -95,7 +95,7 @@ export PATH="$HOME/baton-ci-tools/bin:$PATH"; git --version; python3 --version; 
 umask 077; mkdir "$HOME/baton-run"; mkdir "$HOME/baton-run/checkout" "$HOME/baton-run/temp"
 GUEST
 "${guest[@]}" "mkdir -p baton-run/temp/$run/package"
-git -C "$GITHUB_WORKSPACE" archive "$BATON2_SOURCE_SHA" | "${guest[@]}" 'cd baton-run/checkout && tar xf -'
+git -C "$GITHUB_WORKSPACE" archive --format=tar.gz -1 "$BATON2_SOURCE_SHA" | "${guest[@]}" 'cd baton-run/checkout && tar xzf -'
 tar -cf - -C "$package" SHA256SUMS manifest.json "$archive" | "${guest[@]}" "cd baton-run/temp/$run/package && tar xf -"
 "${guest[@]}" 'cat > baton-run/verify.sh' < "$step"
 transport=0
