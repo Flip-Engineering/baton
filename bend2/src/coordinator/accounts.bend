@@ -1724,8 +1724,9 @@ def order_move_with(+db: String, +session: String, +native: String, +cmd: String
   do IO<Bool>:
     +harness_text : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +harness : String <- IO.pure(String,Tx.trim_nl(harness_text))
-    +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
+    # Resolving the binding initializes and migrates the account tables.
     +label : String <- handoff_label_io(db,session)
+    +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
     +provider : String <- UW.seat_provider_io(db,session)
     +model : String <- UW.seat_model_io(db,session)
     +gate : UW.Gate <- Bool.pick(IO(UW.Gate),Bool.or(String.is_empty(provider),accounts_empty(ordered)),IO.pure(UW.Gate,UW.GateNone{}),UW.decide(db,provider,label,model))
