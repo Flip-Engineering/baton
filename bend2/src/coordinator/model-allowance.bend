@@ -1,6 +1,7 @@
 import Base
 import ./codex-rate-limits.bend as Codex
 import ../coordinator/commands.bend as C
+import ./usage-reads.bend as Usage
 import ./usage-windows.bend as Windows
 import ../git/text.bend as Tx
 import ../host/sqlite.bend as DB
@@ -45,15 +46,19 @@ def balance_windows() -> String:
   ++ " AND CAST(b.value->>'$.total_balance' AS TEXT) NOT GLOB '*[^0-9.+-]*'"
   ++ " AND CAST(b.value->>'$.total_balance' AS TEXT) GLOB '*[0-9]*')"
 
-# Read failures can fall back to the last observation for this account. The
-# caller gets a projection of named fields rather than provider or helper text.
+# Read failures can fall back to the last observation while the login may
+# still be usable. The caller gets only the named fields in this projection.
 def observation_sql_with_history(+provider: String, +account: String, +document: String, previous: Bool) -> String:
   "WITH wire(d) AS (VALUES(" ++ C.q(document) ++ ")),"
   ++ " current(d,cause) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END,"
-  ++ " CASE WHEN json_valid(d) THEN 'providerReadUnavailable' ELSE 'helperUnavailable' END FROM wire),"
+  ++ " CASE WHEN NOT json_valid(d) THEN 'helperUnavailable'"
+  ++ " WHEN d->>'$.schema'=" ++ C.q(Usage.read_schema()) ++ " AND d->>'$.provider'=" ++ C.q(provider)
+  ++ " AND d->>'$.state'='unreadable' AND d->>'$.credential' IN ('missing','loginRequired') THEN 'loginRequired'"
+  ++ " ELSE 'providerReadUnavailable' END FROM wire),"
   ++ " live(d) AS (SELECT d FROM current WHERE " ++ Windows.readable_document_sql(provider) ++ "),"
   ++ " previous(d) AS (SELECT document FROM usage_reads WHERE provider=" ++ C.q(provider)
   ++ " AND account=" ++ C.q(account) ++ " AND state='read' AND NOT EXISTS(SELECT 1 FROM live)"
+  ++ " AND (SELECT cause FROM current)<>'loginRequired'"
   ++ Bool.pick(String,previous,""," AND 0")
   ++ " ORDER BY observed_at DESC,id DESC LIMIT 1),"
   ++ " choice(d,state) AS (SELECT d,'fresh' FROM live UNION ALL SELECT d,'stale' FROM previous),"

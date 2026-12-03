@@ -32,6 +32,14 @@ def main() -> IO(Unit):
       "j->>'$[0].route.catalog'='unavailable' AND j->>'$[0].route.cause'='invalidCatalog' AND instr(j,'fixture-private-cause')=0")
     empty : Unit <- check_catalog("Reported empty catalog remains readable",catalog_sql("vibe","","{\"models\":[]}"),
       "j->>'$[0].route.catalog'='read' AND json_array_length(j,'$[0].route.models')=0")
-    +routes : String = "[{\"provider\":\"claude\",\"account\":\"fixture\",\"store\":\"/private/a\",\"harness\":\"claude-code\",\"route\":{}},{\"provider\":\"claude\",\"account\":\"fixture\",\"store\":\"/private/a\",\"harness\":\"omp\",\"route\":{}},{\"provider\":\"claude\",\"account\":\"fixture\",\"store\":\"/private/b\",\"harness\":\"claude-code\",\"route\":{}}]"
-    check("Shared store keys agree and different stores have different keys",
+    +route : String = "{\"models\":[{\"model\":\"fixture-model\",\"efforts\":[\"low\"]}],\"catalog\":\"read\"}"
+    +routes : String = "[{\"provider\":\"claude\",\"account\":\"fixture\",\"store\":\"/private/a\",\"harness\":\"claude-code\",\"route\":" ++ route
+      ++ "},{\"provider\":\"claude\",\"account\":\"fixture\",\"store\":\"/private/a\",\"harness\":\"omp\",\"route\":" ++ route
+      ++ "},{\"provider\":\"claude\",\"account\":\"fixture\",\"store\":\"/private/b\",\"harness\":\"claude-code\",\"route\":" ++ route ++ "}]"
+    pools : Unit <- check("Shared store keys agree and different stores have different keys",
       Models.keyed_routes_sql(routes) ++ " SELECT count(*)=3 AND count(DISTINCT key)=2 AND count(DISTINCT CASE WHEN store='/private/a' THEN key END)=1 FROM r;")
+    +subscriptions : String = "[{\"key\":\"claude/fixture/profile-1\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"loginRequired\"}},{\"key\":\"claude/fixture/profile-2\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"providerReadUnavailable\"}}]"
+    check("Login-required pool suppresses models for all its routes",
+      "WITH document(d) AS (" ++ Models.document_sql(subscriptions,routes) ++ "), routes(r) AS (SELECT value FROM document,json_each(d,'$.routes'))"
+      ++ " SELECT count(*)=3 AND sum(r->>'$.login'='required' AND r->>'$.catalog'='read' AND json_array_length(r,'$.models')=0)=2"
+      ++ " AND sum(r->>'$.subscription'='claude/fixture/profile-2' AND r->>'$.models[0].model'='fixture-model' AND json_type(r,'$.login') IS NULL)=1 FROM routes;")

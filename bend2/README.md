@@ -394,7 +394,7 @@ read as the remote operand and answers `failed` with the read's own status.
 
 `baton models` lists the exact model IDs and efforts for dispatch through the
 project's configured subscriptions. Each subscription appears once with its
-remaining allowance and UTC reset times when the provider supplies them.
+remaining allowance and provider-reported UTC reset times.
 Use the listed harness, model ID and effort in `baton recruit` or `baton join`.
 When a Git identity registry is configured, `unmapped` lists catalog model IDs
 that need a series mapping before Baton can dispatch them.
@@ -402,7 +402,9 @@ that need a series mapping before Baton can dispatch them.
 A fresh reading comes from the provider during the command. A stale reading
 retains the last available observation and its timestamp. An unavailable
 reading has no current allowance value, and zero means a provider-reported
-balance of zero or a fully used window. A scoped window applies to the named
+balance of zero or a fully used window. When a subscription requires a login,
+its allowance is unavailable and its routes have an empty dispatchable model
+list with `login: "required"`. A scoped window applies to the named
 model or model family. Percentage windows report the remaining share of their
 named allowance. Vibe reports Mistral's monthly allowance, including for
 DeepSeek models served through Vibe. Direct DeepSeek API balances use the

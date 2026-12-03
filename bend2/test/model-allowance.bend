@@ -29,6 +29,12 @@ def main() -> IO(Unit):
     +stored : String = schema() ++ "INSERT INTO usage_reads VALUES(1,'claude','fixture-a','read',1000," ++ C.q(claude) ++ ");"
     stale : Unit <- check("fallback belongs to the selected account",stored ++ predicate("claude","fixture-a","","j->>'$.state'='stale' AND j->>'$.windows[1].remaining'=0"))
     unavailable : Unit <- check("another account remains unavailable",stored ++ predicate("claude","fixture-b","","j->>'$.state'='unavailable' AND json_array_length(j,'$.windows')=0"))
+    +failed : String = "{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"claude\",\"state\":\"unreadable\",\"reason\":\"fixture-private-detail\""
+    +suppressed : String = "j->>'$.state'='unavailable' AND j->>'$.cause'='loginRequired' AND json_type(j,'$.observedAt')='null' AND json_array_length(j,'$.windows')=0 AND instr(j,'fixture-private-detail')=0"
+    missing : Unit <- check("missing credentials suppress the stored allowance",stored ++ predicate("claude","fixture-a",failed ++ ",\"credential\":\"missing\"}",suppressed))
+    login : Unit <- check("a required login suppresses the stored allowance",stored ++ predicate("claude","fixture-a",failed ++ ",\"credential\":\"loginRequired\"}",suppressed))
+    retry : Unit <- check("unclassified provider failure retains the stored allowance",stored ++ predicate("claude","fixture-a",failed ++ "}","j->>'$.state'='stale' AND j->>'$.cause'='providerReadUnavailable' AND j->>'$.windows[1].remaining'=0 AND instr(j,'fixture-private-detail')=0"))
+    other : Unit <- check("another provider cannot set the login status",stored ++ predicate("claude","fixture-a","{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"mistral\",\"state\":\"unreadable\",\"credential\":\"missing\"}","j->>'$.state'='stale' AND j->>'$.cause'='providerReadUnavailable'"))
     +balance : String = document("deepseek","[]","{\"is_available\":false,\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"0.00\"}]}")
     deepseek : Unit <- check("DeepSeek currency and decimal balance",schema() ++ predicate("deepseek","fixture",balance,"j->'$.available'='false' AND j->>'$.windows[0].remaining'='0.00' AND j->>'$.windows[0].unit'='USD' AND json_type(j,'$.windows[0].resetsAt')='null'"))
     +vibe : String = document("mistral","[{\"window\":\"monthly\",\"usedPercent\":27,\"resetsAt\":4102444800000,\"exhausted\":false}]","{\"budget\":{\"paygEnabled\":true}}")
