@@ -16,6 +16,7 @@ job=
 vm=
 cleanup() {
   local result=$?
+  local remove_status=0
   trap - EXIT
   set +e
   if [[ -n $job ]]; then
@@ -27,8 +28,11 @@ cleanup() {
     for log in qemu.log serial.log; do
       if [[ -f $job/$log ]]; then cp -- "$job/$log" "$receipt/$log"; fi
     done
-    rm -rf -- "$job"
+    rm -rf -- "$job" 2> "$receipt/cleanup.stderr" || remove_status=$?
+    if (( remove_status != 0 )); then cat "$receipt/cleanup.stderr" >&2; fi
   fi
+  printf '%s\n' "$remove_status" > "$receipt/cleanup-exit-code"
+  if (( result == 0 )); then result=$remove_status; fi
   printf '%s\n' "$result" > "$receipt/dispatch-exit-code"
   exit "$result"
 }
