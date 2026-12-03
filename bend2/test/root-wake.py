@@ -1495,7 +1495,6 @@ while True:
 
         # start records the model, effort, working directory and endpoint for the
         # existing session, preserves its native conversation and starts a turn.
-        self.release('root', 1)
         self.dispatch('start', 'root', 'codex', str(self.fixture), 'root', 'low', str(self.repo),
                       str(self.root_log), 'start-task', str(self.task))
         first = self.eventually(lambda: self.calls('root')[:1], 'the registered root never started a turn.')
@@ -1506,6 +1505,7 @@ while True:
         self.assertEqual(json.loads(self.coord('session', 'root'))['endpointArgv'],
                          [str(EXE.resolve()), str(self.db.resolve()), 'receive', 'root',
                           str(self.fixture.resolve()), '', '', '', str(self.root_log.resolve())])
+        self.finish_first_review_turn()
 
         # A supplied working directory is recorded by receiver, and the next wake
         # starts the turn in it.
@@ -1513,7 +1513,6 @@ while True:
         configured = json.loads(self.coord('receiver', 'root', str(self.fixture), str(self.root_log),
                                           str(directory)))
         self.assertEqual(configured['workspace'], str(directory.resolve()))
-        self.release('root', 2)
         self.dispatch('dispatch-file', 'child-report', 'child', 'root', 'report', str(self.report_body))
         second = self.eventually(lambda: self.calls('root')[1:2], 'the report never woke the registered root.')
         self.assertEqual(second[0]['cwd'], str(directory.resolve()))
@@ -1521,6 +1520,8 @@ while True:
         self.assertEqual(self.complete_reads('root', 2)['child-report'], self.report_body.read_text())
         self.assertTrue(self.accepted('child-report'))
         self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-attached')
+        self.release('root', 2)
+        self.completed('root', 2)
         self.assert_consumed_once_and_by_its_recipient(['root', 'child'])
 
     def test_a_claude_player_wakes_through_the_same_receive_endpoint(self):
@@ -1541,6 +1542,7 @@ while True:
         self.assertEqual(frame['message']['role'], 'user')
         self.assertIn('Task for the Claude player.', frame['message']['content'])
         self.assertIn('[id: leaf-task]', frame['message']['content'])
+        self.assertEqual(self.complete_reads('leaf', 1)['leaf-task'], self.leaf_task.read_text())
 
         self.dispatch('dispatch-file', 'leaf-followup', 'root', 'leaf', 'guidance', str(self.leaf_followup))
         self.assertEqual(self.rows('SELECT receipt FROM messages WHERE id=?', ('leaf-followup',)),
@@ -1551,20 +1553,38 @@ while True:
         self.assertEqual(second[0]['args'][second[0]['args'].index('--resume') + 1], 'native-leaf')
         self.assertIn('leaf-followup', self.prompt_ids(second[0]))
         self.assertEqual(self.complete_reads('leaf', 2)['leaf-followup'], self.leaf_followup.read_text())
-        self.assertTrue(self.accepted('leaf-followup'))
-        self.release('leaf', 2)
-        self.completed('leaf', 2)
-        self.assertEqual([len(self.calls('leaf')), len(json.loads(self.coord('turns', 'leaf')))], [2, 2])
-        self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='leaf' AND kind='task-continuation'"), [])
+
+        # Request review of the follow-up assignment while the native turn is still held.
+        request = 'leaf-ready-for-review'
+        body = 'The Claude follow-up is ready for review.'
+        self.coord_raw('message', request, 'leaf', 'root', 'completion-request', body)
+        self.assertEqual(self.rows('SELECT sender,recipient,kind,body FROM messages WHERE id=?', (request,)),
+                         [{'sender': 'leaf', 'recipient': 'root', 'kind': 'completion-request', 'body': body}])
         state = json.loads(self.coord('session', 'leaf'))['taskCompletion']
         self.assertEqual((state['assignmentId'], state['coordinator'], state['requestId']),
-                         ('leaf-followup', 'root', None))
+                         ('leaf-followup', 'root', request))
         self.assertTrue(state['open'])
         self.assertFalse(state['confirmed'])
+
+        [first_read] = receive.message_reads(self.db, 'leaf-task')
+        [second_read] = receive.message_reads(self.db, 'leaf-followup')
+        for read in (first_read, second_read):
+            self.assertEqual((read['recipient'], read['native']), ('leaf', 'native-leaf'))
+        self.release('leaf', 2)
+        self.eventually(lambda: self.rows(
+            "SELECT id FROM executions WHERE session='leaf' AND id=? AND phase='exited' AND status='exit 0'",
+            (second_read['attempt'],)), 'the Claude follow-up did not finish its native turn')
+        self.assertEqual(self.rows(
+            "SELECT m.id,m.recipient,m.body FROM messages m JOIN turns t ON m.id=t.id "
+            "WHERE m.sender='leaf' AND m.kind='report' ORDER BY m.seq"),
+            [{'id': read['attempt'], 'recipient': 'root', 'body': f'Fixture turn {turn} for leaf completed.'}
+             for turn, read in enumerate((first_read, second_read), 1)])
+        self.assertEqual([len(self.calls('leaf')), len(json.loads(self.coord('turns', 'leaf')))], [2, 2])
+        self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='leaf' AND kind='task-continuation'"), [])
+        self.assertEqual(json.loads(self.coord('session', 'leaf'))['taskCompletion'], state)
         self.assertEqual(json.loads(self.coord('player', 'leaf'))['native'], 'native-leaf')
         self.assertEqual({row['recipient'] for row in self.rows("SELECT recipient FROM messages WHERE sender='leaf'")},
                          {'root'})
-        self.assertTrue(self.accepted('leaf-task'))
         self.assert_consumed_once_and_by_its_recipient(['leaf'])
 
     def test_a_parentless_conductor_without_the_operator_role_reaches_no_inbox(self):
