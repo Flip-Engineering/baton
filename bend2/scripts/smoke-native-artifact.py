@@ -293,11 +293,13 @@ def main():
         repo, db = working / 'repository', working / 'state.db'
         git, ps = shutil.which('git'), shutil.which('ps')
         require(git and ps, 'Git and ps must be installed')
+        fixture_bin = output / 'fixture-bin'
+        fixture_bin.mkdir()
         environment = os.environ.copy()
         for key in list(environment):
             if key == 'BEND' or key.startswith('BEND_') or key in ('CC', 'OPENAI_API_KEY', 'CODEX_API_KEY'):
                 environment.pop(key)
-        environment.update(PATH=os.pathsep.join([str(binary.parent), str(Path(git).parent), '/usr/bin', '/bin', '/usr/sbin', '/sbin']),
+        environment.update(PATH=os.pathsep.join([str(fixture_bin), str(binary.parent), str(Path(git).parent), '/usr/bin', '/bin', '/usr/sbin', '/sbin']),
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
         commands = Commands(output, working, environment, 'smoke')
         cli = lambda name, *args: json.loads(commands.call(name, ['baton2', str(db), *args]))
@@ -326,6 +328,7 @@ def main():
         native = output / 'controlled-native'
         native.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, str(helper), '--fixture-native', str(config_path)]) + ' "$@"\n')
         native.chmod(0o755)
+        (fixture_bin / 'omp').symlink_to(native)
         endpoint = json.dumps([sys.executable, str(helper), '--fixture-parent', str(config_path)])
         cli('attach', 'attach', 'root', 'claude-code', 'artifact-root', endpoint)
         cli('role', 'role', 'root', 'principal-conductor')
