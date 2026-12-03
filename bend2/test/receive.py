@@ -1318,10 +1318,10 @@ class Receive(unittest.TestCase):
 
     def test_completed_attempt_acknowledged_while_continuation_live(self):
         self.player()
-        self.prepare_input('first', 'parent', 'Complete the original input.', kind='task')
         self.connect('parent')
+        self.seed_input('first', 'root', 'parent', 'task', 'Complete the original input.')
         observer = self.spawn(*self.receive_args('parent'))
-        original, _ = self.accept('parent')
+        original, _ = self.accept_child(observer, 'parent')
         with sqlite3.connect(self.db) as database:
             attempt = pathlib.Path(database.execute(
                 "SELECT directory FROM executions WHERE session='parent' AND mode='retained'"
