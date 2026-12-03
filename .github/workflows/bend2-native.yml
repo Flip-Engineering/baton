@@ -1083,6 +1083,7 @@ jobs:
             2> "$BATON2_NATIVE_RUN/package-command.stderr"
 
       - name: Bind producer evidence and finalize the package
+        id: finalize-package
         shell: bash
         run: |
           set -euo pipefail
@@ -1142,8 +1143,10 @@ jobs:
         with:
           name: baton2-${{ github.event_name == 'workflow_dispatch' && inputs.release_version || 'development' }}-darwin-arm64-${{ env.BATON2_SOURCE_SHA }}-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version != '' && env.BATON2_ARTIFACT_RELEASE_AND_TARGET_DAYS || env.BATON2_ARTIFACT_DEV_PACKAGE_DAYS }}
+          # The finalized archive contains the staged payload and its provenance.
           path: |
             ${{ env.BATON2_NATIVE_RUN }}/package/
+            ${{ steps.finalize-package.outcome == 'success' && format('!{0}/package/baton2-*-darwin-arm64/**', env.BATON2_NATIVE_RUN) || '' }}
             ${{ env.BATON2_NATIVE_RUN }}/compiler-selection/
             ${{ env.BATON2_NATIVE_RUN }}/compile-queue/
             ${{ env.BATON2_NATIVE_RUN }}/build-settings/
