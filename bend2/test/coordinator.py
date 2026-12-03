@@ -892,7 +892,13 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(player['observedHarness'], 'observed-harness')
         self.assertEqual(player['observedModel'], 'observed-model')
         self.assertEqual(player['native'], 'real-session')
-        self.assertEqual(player['workspace'], str(self.checkouts / 'worker'))
+        workspace = pathlib.Path(player['workspace'])
+        expected = self.checkouts / 'worker'
+        self.assertTrue(workspace.samefile(expected), f'Expected checkout {expected}, got {workspace}')
+        head = subprocess.run(['git', '-C', str(workspace), 'rev-parse', 'HEAD'],
+                              check=True, capture_output=True, text=True,
+                              env=self.environment).stdout.strip()
+        self.assertEqual(head, self.base)
 
     def test_failed_routing_keeps_database_usable(self):
         self.call('report', 'missing-parent', 'missing-worker', 'report', success=False)
