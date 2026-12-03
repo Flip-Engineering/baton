@@ -55,8 +55,11 @@ def fake_server():
                 detail = {'provider': 'mistral', 'env_key': 'MISTRAL_API_KEY'}
                 if failure == 'other-provider':
                     detail['provider'] = 'fixture-provider'
+                if failure == 'conflict':
+                    detail = {'kind': 'configuration', 'env_key': 'MISTRAL_API_KEY'}
                 write({'id': frame['id'], 'error': {
-                    'code': 'unauthorized', 'message': 'Missing MISTRAL_API_KEY',
+                    'code': 'invalid_params' if failure == 'conflict' else 'unauthorized',
+                    'message': 'Missing MISTRAL_API_KEY',
                     'data': detail if failure != 'bare-unauthorized' else None}})
                 continue
             if method == 'session/resume':
@@ -70,7 +73,7 @@ def fake_server():
             assert params['sessionId'] == session['id']
             account = {'status': os.environ.get('ACCOUNT_STATUS', 'ready'),
                        'plan': {'kind': os.environ.get('PLAN_KIND', 'chat'), 'title': 'Pro'},
-                       'apiKey': {'key': 'private-fixture-key'}}
+                       'apiKey': {'preview': 'private-fixture-key'}}
             if os.environ.get('MONTHLY') != 'missing':
                 account['budget'] = {'usagePercentage': float(os.environ.get('MONTHLY', 0)),
                                      'resetAt': '2027-01-01T00:00:00Z',
@@ -142,6 +145,7 @@ class Vibe(unittest.TestCase):
                                  env={'MONTHLY': percentage, 'OVERAGE': payg})
             self.assertEqual(quota['state'], 'read')
             self.assertEqual(quota['funding'], 'subscription')
+            self.assertNotIn('apiKey', quota['rawResponse'])
             self.assertEqual(quota['windows'], [{'window': 'monthly', 'usedPercent': float(percentage),
                                                  'resetsAt': 1798761600000, 'exhausted': exhausted}])
         missing, = self.invoke('node', CLIENT, 'quota', self.command, '100', env={'MONTHLY': 'missing'})
@@ -150,7 +154,7 @@ class Vibe(unittest.TestCase):
         self.assertNotIn('windows', missing)
 
     def test_only_typed_mistral_setup_refusal_is_reported(self):
-        for failure in ('setup', 'other-provider', 'bare-unauthorized', 'transport'):
+        for failure in ('setup', 'other-provider', 'bare-unauthorized', 'conflict', 'transport'):
             with self.subTest(failure=failure):
                 quota, = self.invoke('node', CLIENT, 'quota', self.command,
                                      env={'START_FAILURE': failure})
@@ -162,7 +166,7 @@ class Vibe(unittest.TestCase):
     def test_only_a_ready_chat_plan_reports_a_subscription_allowance(self):
         for kind, state, cause, funding in [
             ('api', 'ready', 'noSubscriptionAllowance', 'api'),
-            ('mistral_code', 'ready', 'noSubscriptionAllowance', None),
+            ('mistral_code', 'ready', None, None),
             ('chat', 'unavailable', None, None),
             ('chat', 'unauthorized', None, None),
             ('chat', 'missing_key', 'credentialSetupRequired', None),

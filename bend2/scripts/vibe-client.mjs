@@ -96,13 +96,12 @@ function accountAllowance(account) {
   }
 
   const { plan, budget } = account;
-  if (plan?.kind === 'api' || plan?.kind === 'mistral_code') {
-    return { state: 'unreadable', cause: 'noSubscriptionAllowance',
-      ...(plan.kind === 'api' ? { funding: 'api' } : {}),
+  if (plan?.kind === 'api') {
+    return { state: 'unreadable', cause: 'noSubscriptionAllowance', funding: 'api',
       reason: 'The selected Vibe plan does not report a monthly subscription allowance' };
   }
   if (plan?.kind !== 'chat') {
-    return { state: 'unreadable', reason: 'Vibe did not identify the selected account plan' };
+    return { state: 'unreadable', reason: 'Vibe did not report a chat or API plan for the selected account' };
   }
   if (!Number.isFinite(budget?.usagePercentage)) {
     return { state: 'unreadable', funding: 'subscription',

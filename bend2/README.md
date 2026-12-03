@@ -410,9 +410,10 @@ windows report the remaining share of their
 named allowance. Vibe reports Mistral's monthly allowance for a Vibe chat
 plan, including for DeepSeek models served through Vibe. A Vibe API plan
 reports `funding: "api"` and an unavailable subscription allowance. Vibe
-funding comes from the current chat or API plan. Vibe uses `credentialSetupRequired`
-when the app server asks for Mistral credentials. Direct DeepSeek API balances
-use the currency returned by DeepSeek.
+funding comes from the current chat or API plan. Vibe uses
+`credentialSetupRequired` when the selected Mistral credential needs to be
+provided or unlocked. Direct DeepSeek API balances use the currency returned
+by DeepSeek.
 
 `models --session SESSION` reads the recorded session's native catalog in its
 workspace. The positional form `baton DATABASE models SESSION` also selects
