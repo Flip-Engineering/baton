@@ -98,7 +98,7 @@ def loose_ensembles_hold_their_owner_and_members(left,right):
 law sessions_of_one_coordinator_are_peers_unless_a_loose_ensemble_holds_both:
   for +sender: String
   for +recipient: String
-  {C.tier_peers(sender,recipient) == "(" ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ C.current_coordinator_sql(sender) ++ "=" ++ C.current_coordinator_sql(recipient) ++ ",0) AND NOT " ++ C.loose_together(sender,recipient) ++ ")" : String}
+  {C.tier_peers(sender,recipient) == "(" ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ C.current_coordinator_sql(sender) ++ "=" ++ C.current_coordinator_sql(recipient) ++ ",0) AND " ++ C.peers(sender,recipient) ++ " AND NOT " ++ C.loose_together(sender,recipient) ++ ")" : String}
 
 def sessions_of_one_coordinator_are_peers_unless_a_loose_ensemble_holds_both(sender,recipient):
   {==}

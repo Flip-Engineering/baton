@@ -681,7 +681,7 @@ def loose_together(+left: String, +right: String) -> String:
 # Conductors of one operator. They exchange messages directly unless a loose
 # Ensemble holds both of them.
 def tier_peers(+sender: String, +recipient: String) -> String:
-  "(" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ current_coordinator_sql(sender) ++ "=" ++ current_coordinator_sql(recipient) ++ ",0) AND NOT " ++ loose_together(sender,recipient) ++ ")"
+  "(" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ current_coordinator_sql(sender) ++ "=" ++ current_coordinator_sql(recipient) ++ ",0) AND " ++ peers(sender,recipient) ++ " AND NOT " ++ loose_together(sender,recipient) ++ ")"
 
 def operator_route(+sender: String, +recipient: String) -> String:
   "((" ++ assigned_role(sender) ++ "='operator' AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ " AND (parent=" ++ sender ++ " OR (parent IS NULL AND " ++ assigned_role(recipient) ++ "='conductor')))) OR (" ++ assigned_role(recipient) ++ "='operator' AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ " AND (parent=" ++ recipient ++ " OR (parent IS NULL AND " ++ assigned_role(sender) ++ "='conductor')))))"

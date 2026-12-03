@@ -124,6 +124,15 @@ class Messaging(unittest.TestCase):
                                   ('deep-leaf', 'leaf-a'), ('operator', 'lead-a')]):
             self.refused('other-tier-' + str(i), *pair)
 
+    def test_succession_preserves_peer_and_ancestor_routes(self):
+        self.call('stop', 'deep-lead', 'handoff-stop', 'The root is taking over.')
+        self.call('succeed', 'root', 'deep-lead')
+
+        self.send('reach-successor', 'deep-leaf', 'root')
+        self.send('reach-new-peer', 'deep-leaf', 'lead-b')
+        self.send('conductor-to-descendant', 'lead-a', 'deep-leaf')
+        self.refused('distant-ancestor', 'deep-leaf', 'lead-a')
+
     def test_a_loose_ensemble_removes_the_route_between_sessions_of_one_coordinator(self):
         self.ensemble('reviewers', 'lead-a', 'lead-b', coupling='loose')
         self.refused('separated-a', 'lead-a', 'lead-b')

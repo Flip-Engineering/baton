@@ -25,6 +25,8 @@ Messages to ancestors go to the sender's immediate parent.
 Sessions with the same current coordinator form one tier: the Players of one
 Conductor, the Associate Conductors of one Conductor, and the parentless
 Conductors of one operator. Sessions of one tier exchange messages directly.
+After a succession, a worker can reach its new coordinator. The peer route still
+requires the two sessions to have no ancestor relationship.
 Tight Ensemble peers can have different immediate parents and hierarchy depths.
 An Ensemble with loose coupling removes the same-coordinator route between the
 sessions it holds, counting its owner and its members. A Conductor declares one
