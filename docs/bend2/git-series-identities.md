@@ -246,6 +246,19 @@ repository, App and account checked, with GitHub's HTTP response cause.
 keep the session's stored endpoint unchanged, and leave any pending input
 unaccepted, so an unmapped model refuses where it is configured.
 
+`baton models` lists a catalog model under `models` only when the helper's
+model selection accepts its exact key:
+
+```sh
+node "$GIT_SERIES" launchable --registry "$REGISTRY"
+```
+
+The command prints a JSON array of the registry model keys that select a
+supported series, a series route and an identity file of that series. It reads
+the registry and the public identity files and issues no token. A catalog model
+outside the array is listed under `unmapped`. When the registry is configured
+but the helper fails, the array is empty and every catalog model is unmapped.
+
 The helper replaces inherited Git identity in the launched session with the
 selected recipient series. Native tool calls inherit that identity. Registry
 configuration and keys remain outside the installed prefix and task files.
