@@ -934,6 +934,30 @@ class Receive(unittest.TestCase):
         native = self.coord('player', session)['native']
         self.coord('connect', session, native, self.endpoint(session, executable))
 
+    def rows(self, query, parameters):
+        with sqlite3.connect(f'{self.db.as_uri()}?mode=ro', uri=True) as database:
+            database.row_factory = sqlite3.Row
+            return [dict(row) for row in database.execute(query, parameters)]
+
+    def stored_message(self, ident):
+        rows = self.rows('SELECT * FROM messages WHERE id=?', (ident,))
+        self.assertEqual(len(rows), 1, ident)
+        return rows[0]
+
+    def owed_messages(self, recipient):
+        return self.rows(
+            'SELECT m.* FROM messages m WHERE m.recipient=? AND NOT EXISTS '
+            '(SELECT 1 FROM message_reads r WHERE r.message=m.id AND r.recipient=m.recipient) '
+            'ORDER BY m.seq', (recipient,))
+
+    def seed_input(self, ident, sender, recipient, kind, body):
+        # A direct receive claims this durable input. The public message command
+        # would also start an automatic receiver before the explicit one.
+        with sqlite3.connect(self.db) as database:
+            database.execute('INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)',
+                             (ident, sender, recipient, kind, body))
+        self.assertFalse(read_recorded(self.db, ident, recipient))
+
     def prepare_input(self, ident, recipient, body='Review this input.', kind='guidance'):
         sender = 'operator' if recipient == 'root' else 'root'
         result = self.coord('message', ident, sender, recipient, kind, body, ok=False)
@@ -941,11 +965,11 @@ class Receive(unittest.TestCase):
             return json.loads(result.stdout)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('records no native session identity', result.stderr)
-        delivery = self.coord('delivery', ident)
+        delivery = self.stored_message(ident)
         self.assertEqual((delivery['id'], delivery['sender'], delivery['recipient'],
                           delivery['kind'], delivery['body'], delivery['receipt']),
                          (ident, sender, recipient, kind, body, None))
-        self.assertIn(ident, [row['id'] for row in self.coord('inbox', recipient)])
+        self.assertIn(ident, [row['id'] for row in self.owed_messages(recipient)])
         return delivery
 
     def message(self, ident, recipient, body='Review this input.'):
@@ -3684,7 +3708,7 @@ class Receive(unittest.TestCase):
                                       capture_output=True, text=True)
             self.assertEqual(admitted.returncode, 0, admitted.stderr)
             self.assertEqual(json.loads(admitted.stdout)[0]['admission']['status'], 'admitted')
-            delivery = self.coord('delivery', ident)
+            delivery = self.stored_message(ident)
             self.assertEqual((delivery['id'], delivery['sender'], delivery['recipient'],
                               delivery['kind'], delivery['body'], delivery['receipt']),
                              (ident, 'operator', 'root', 'task', body, None))
@@ -3694,7 +3718,7 @@ class Receive(unittest.TestCase):
             self.action(control, exit_fixture=True)
             self.finish(observer, ok=False)
             self.assertEqual(record.read_text().splitlines()[-1], 'A ' + str(store_a))
-            self.assertEqual([message for message in self.coord('inbox', 'operator')
+            self.assertEqual([message for message in self.owed_messages('operator')
                               if 'subscription profile handoff' in message['body']], [])
             failed = [turn for turn in self.coord('turns', 'root') if cause in turn['reportBody']]
             self.assertEqual(len(failed), 1)
@@ -3765,7 +3789,7 @@ class Receive(unittest.TestCase):
         self.action(second, body=body)
         self.finish(direct)
         self.assertEqual(record.read_text().splitlines()[-1], ' codex B ' + str(store_b))
-        handoff = [message for message in self.coord('inbox', 'operator')
+        handoff = [message for message in self.owed_messages('operator')
                    if 'subscription profile handoff' in message['body']]
         self.assertEqual(len(handoff), 1)
         self.assertIn(cause, handoff[0]['body'])
@@ -3841,7 +3865,7 @@ class Receive(unittest.TestCase):
         self.action(third, body=body)
         self.finish(direct)
         self.assertEqual(record.read_text().splitlines()[-1], ' codex C ' + str(store_c))
-        handoff = sorted((message for message in self.coord('inbox', 'operator')
+        handoff = sorted((message for message in self.owed_messages('operator')
                           if 'subscription profile handoff' in message['body']),
                          key=lambda message: message['id'])
         self.assertEqual(len(handoff), 2)
@@ -3908,7 +3932,7 @@ class Receive(unittest.TestCase):
         # The keeper owns the recovery process. Observe its exited execution
         # before checking the pending inbox and successful native terminal.
         self.assertEqual(record.read_text().splitlines()[-1], ' codex B ' + str(store_b))
-        handoff = [message for message in self.coord('inbox', 'operator')
+        handoff = [message for message in self.owed_messages('operator')
                    if 'subscription profile handoff' in message['body']]
         self.assertEqual(len(handoff), 1)
         self.assertIn(cause, handoff[0]['body'])
@@ -4035,7 +4059,7 @@ class Receive(unittest.TestCase):
         self.assertEqual(len(turns), 1)
         self.assertEqual((turns[0]['id'], turns[0]['player'], turns[0]['eventType']),
                          (ident, 'root', 'result' if harness == 'codex' else 'agent_end'))
-        report = self.coord('delivery', ident)
+        report = self.stored_message(ident)
         self.assertEqual((report['sender'], report['recipient'], report['kind']),
                          ('root', 'operator', 'report'))
         self.assertFalse(read_recorded(self.db, ident))
@@ -4126,7 +4150,8 @@ class Receive(unittest.TestCase):
         self.coord('report', 'self-evidence', 'parent', 'Evidence reviewed by this session.')
         self.coord('record', 'self-finding', 'parent', 'Reviewed finding',
                    'message:self-evidence', 'fixture')
-        self.connect('parent')
+        self.coord('receiver', 'parent', str(self.fixture), str(self.directory / 'parent.jsonl'),
+                   str(self.directory))
         first = self.spawn('message', 'first', 'root', 'parent', 'guidance', 'first input')
         control, original = self.accept('parent')
         self.action(control, promote=['self-share', 'parent', 'parent', 'parent', 'self-finding'])
@@ -4134,19 +4159,24 @@ class Receive(unittest.TestCase):
         self.assertEqual(response['code'], 0, response['stderr'])
         self.assertEqual(json.loads(response['stdout'])['id'], 'self-share')
         self.assert_no_start()
-        notice = self.coord('delivery', 'self-share:promotion-notice')
+        notice = self.stored_message('self-share:promotion-notice')
         self.assertFalse(read_recorded(self.db, notice['id']))
-        self.action(control)
+        self.action(control, complete_task=False)
         second, started = self.accept('parent')
         self.assertEqual(started['native'], original['native'])
         self.assertIn('[id: self-share:promotion-notice]', started['prompt'])
-        self.assertIn(notice['body'], started['prompt'])
+        self.assertIn('read the complete body with baton read ' + notice['id'], started['prompt'])
         self.action(second)
         self.finish(first)
         self.shutdown_idle_database_owner('Self-promotion continuation did not settle.',
                                           reject_start=True)
         self.assertEqual(self.coord('inbox', 'parent'), [])
-        self.assertTrue(read_recorded(self.db, 'self-share:promotion-notice'))
+        self.assertTrue(read_recorded(self.db, notice['id'], 'parent'))
+        reads = [json.loads(line) for line in (self.directory / 'native-reads.jsonl').read_text().splitlines()]
+        deliveries = [item['delivery'] for row in reads if row['id'] == notice['id']
+                      for item in row['read']]
+        self.assertEqual([(row['id'], row['body']) for row in deliveries],
+                         [(notice['id'], notice['body'])])
 
     def test_synchronous_self_turn_reports_busy_and_native_work_continues(self):
         self.player()
@@ -5423,12 +5453,13 @@ class Receive(unittest.TestCase):
 
     def start_dsh_task(self, body='Complete the input.'):
         self.coord('connect', 'root', 'native-root', json.dumps([str(self.fixture), 'parent_endpoint']))
+        (self.directory / 'dsh').symlink_to(self.fixture)
         self.player(harness='dsh')
         config_path = self.directory / 'fixture.json'
         config = json.loads(config_path.read_text())
         config.update(record_launches=True, read_root=False)
         config_path.write_text(json.dumps(config))
-        self.prepare_input('first', 'parent', body, kind='task')
+        self.seed_input('first', 'root', 'parent', 'task', body)
         self.connect('parent')
         receiver = self.spawn(*self.receive_args('parent'))
         control, started = self.accept_child(receiver, 'parent', 'receiver exited before the dsh stub started')
@@ -5444,7 +5475,7 @@ class Receive(unittest.TestCase):
         tools = started['dshTools']
         self.assertIn("    - id: baton-hooks\n      name: '" + str(scripts / 'dsh-baton-hooks.mjs') + "'\n", tools)
         self.assertLess(tools.index('- id: baton-hooks'), tools.index('- id: baton-worker'))
-        self.action(control, body='The DSH seat started with its bridge.', read=['first'], ack=False, complete_task=False)
+        self.action(control, body='The DSH seat started with its bridge.', read=['first'])
         self.assertEqual(control.readline(), b'')
         self.finish(receiver)
 
@@ -5456,8 +5487,11 @@ class Receive(unittest.TestCase):
         self.assertIn('[id: first]', started['prompt'])
         self.eventually(lambda: read_recorded(self.db, 'first', 'parent'),
                         'the prompt read was not recorded at the DSH session frame')
-        self.assertEqual(self.coord('inbox', 'parent'), [])
-        self.action(control, body='The DSH turn completed.', read=[], ack=False, complete_task=False)
+        reads = message_reads(self.db, 'first', 'parent')
+        self.assertEqual([row['native'] for row in reads], [started['native']])
+        self.assertTrue(reads[0]['attempt'].startswith('receive:parent:'))
+        self.assertEqual(self.owed_messages('parent'), [])
+        self.action(control, body='The DSH turn completed.', read=[])
         self.assertEqual(control.readline(), b'')
         self.finish(receiver)
         self.assertEqual(len((self.directory / 'native-launches.jsonl').read_text().splitlines()), 1)
