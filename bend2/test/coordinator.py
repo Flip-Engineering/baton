@@ -1,6 +1,7 @@
 """Exercise persistence and message delivery using separate native processes."""
 import concurrent.futures
 import json
+import os
 import pathlib
 import shutil
 import sqlite3
@@ -41,6 +42,10 @@ class Coordinator(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.directory = pathlib.Path(self.temp.name)
+        home = self.directory / 'isolated-home'
+        home.mkdir()
+        self.environment = dict(os.environ, HOME=str(home))
+        self.environment.pop('BATON2_GIT_REGISTRY', None)
         self.db = self.directory / 'state.db'
         self.repo = self.directory / 'repository'
         self.repo.mkdir()
@@ -49,23 +54,26 @@ class Coordinator(unittest.TestCase):
         for argv in (['git', 'init', '-q', '-b', 'main', str(self.repo)],
                      ['git', '-C', str(self.repo), 'config', 'user.email', 'fixture@example.invalid'],
                      ['git', '-C', str(self.repo), 'config', 'user.name', 'Coordinator fixture']):
-            subprocess.run(argv, check=True, capture_output=True)
+            subprocess.run(argv, check=True, capture_output=True, env=self.environment)
         (self.repo / 'seed.txt').write_text('seed\n')
-        subprocess.run(['git', '-C', str(self.repo), 'add', 'seed.txt'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(self.repo), 'add', 'seed.txt'], check=True,
+                       capture_output=True, env=self.environment)
         subprocess.run(['git', '-C', str(self.repo), 'commit', '-q', '-m', 'seed'],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True, env=self.environment)
         self.base = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'],
-                                   check=True, capture_output=True, text=True).stdout.strip()
+                                   check=True, capture_output=True, text=True,
+                                   env=self.environment).stdout.strip()
         self.call('attach', 'root', 'native-test', 'root-session', 'native-endpoint')
         self.call('role', 'root', 'principal-conductor')
         self.player('worker')
 
     def tearDown(self):
         self.settle_delivery()
-        shutdown_fixture_database(EXE, self.db)
+        shutdown_fixture_database(EXE, self.db, env=self.environment)
 
     def call(self, *args, success=True):
-        p = subprocess.run([str(EXE), str(self.db), *args], text=True, capture_output=True)
+        p = subprocess.run([str(EXE), str(self.db), *args], text=True, capture_output=True,
+                           env=self.environment)
         if success:
             self.assertEqual(p.returncode, 0, p.stderr)
             return json.loads(p.stdout)
@@ -223,7 +231,7 @@ class Coordinator(unittest.TestCase):
         question.write_text(text)
         self.assertEqual(self.call('ask-file', 'askq-file', 'worker', str(question))['body'], text)
         p = subprocess.run([str(EXE), str(self.db), 'ask-file', 'askq-stdin', 'worker', '-'],
-                           input=text, text=True, capture_output=True)
+                           input=text, text=True, capture_output=True, env=self.environment)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)['body'], text)
         self.assertEqual(len(self.call('inbox', 'root')), 2)
@@ -710,7 +718,7 @@ class Coordinator(unittest.TestCase):
         log = self.directory / 'operator-notifications.jsonl'
         listener = subprocess.Popen([sys.executable, '-c', OPERATOR_CHANNEL, socket_name, str(log)],
                                     cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True)
+                                    text=True, env=self.environment)
         self.addCleanup(self.stop_listener, listener)
         self.assertEqual(listener.stdout.readline().strip(), 'listening')
         node = shutil.which('node')
