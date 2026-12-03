@@ -1568,20 +1568,24 @@ while True:
         self.assert_consumed_once_and_by_its_recipient(['leaf'])
 
     def test_a_parentless_conductor_without_the_operator_role_reaches_no_inbox(self):
-        self.release('root', 1)
-        self.release('root', 2)
         self.dispatch('start', 'root', 'codex', str(self.fixture), 'root', 'low', str(self.repo),
                       str(self.root_log), 'start-task', str(self.task))
         self.assertTrue(self.accepted('start-task'))
-        self.completed('root', 1)
+        self.finish_first_review_turn()
         before = (len(json.loads(self.coord('turns', 'root'))), len(self.terminal_reports('operator')))
         self.assertEqual(before, (1, 1))
         # Withdrawing the operator role from the parentless row removes the routing.
         self.coord('role', 'operator', 'player')
         self.recruit('child', 'root', 'omp')
         self.dispatch('dispatch-file', 'after-role-change', 'child', 'root', 'report', str(self.report_body))
-        self.assertTrue(self.accepted('after-role-change'))
-        self.eventually(lambda: len(self.calls('root')) == 2, 'the root did not start a second turn.')
+        self.assertEqual(self.complete_reads('root', 2)['after-role-change'], self.report_body.read_text())
+        [read] = receive.message_reads(self.db, 'after-role-change', 'root')
+        self.release('root', 2)
+        self.eventually(lambda: self.rows(
+            "SELECT id,status FROM executions WHERE session='root' AND phase='exited' "
+            "AND id=? AND status='exit 0'", (read['attempt'],)),
+            'the root did not complete the native turn after the role change')
+        self.assertEqual(len(self.calls('root')), 2)
         after = (len(json.loads(self.coord('turns', 'root'))), len(self.terminal_reports('operator')))
         self.assertEqual(after, before)
 
