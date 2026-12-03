@@ -2030,16 +2030,7 @@ class Receive(unittest.TestCase):
                  'title': 'Answer after reconnecting the keeper'}
         request = self.native_question(stream, event)
         self.eventually(lambda: read_recorded(self.db, request['id']), 'parent did not receive request')
-        manifest = (pathlib.Path(request['attempt']) / 'manifest').read_bytes()
-        self.assertIn(manifest[:8], (b'BATONRP1', b'BATONRP2'))
-        count = 8 if manifest[:8] == b'BATONRP2' else 6
-        header = struct.Struct(f'=8s{count}Q2I')
-        magic, *fields = header.unpack_from(manifest)
-        self.assertEqual(magic, manifest[:8])
-        lengths = fields[:count]
-        self.assertEqual(len(manifest), header.size + sum(lengths))
-        offset = header.size + sum(lengths[:5])
-        address = pathlib.Path(os.fsdecode(manifest[offset:offset + lengths[5]]))
+        address = self.retained_control_socket(pathlib.Path(request['attempt']))
         unavailable = address.with_name('controlled-unavailable-socket')
         self.assertFalse(unavailable.exists())
         address.rename(unavailable)
@@ -5356,33 +5347,49 @@ class Receive(unittest.TestCase):
         self.assertEqual(receipts, [('first', None), ('second', None)])
         self.assertEqual(raw_spool.read_bytes(), preserved)
 
-    def lose_host_runtime(self, receiver):
-        """End every process of this run and remove its runtime sockets, as a
-        host reboot does. Attempt directories and the database remain."""
+    def retained_control_socket(self, attempt):
+        manifest = (attempt / 'manifest').read_bytes()
+        self.assertIn(manifest[:8], (b'BATONRP1', b'BATONRP2'))
+        count = 8 if manifest[:8] == b'BATONRP2' else 6
+        header = struct.Struct(f'=8s{count}Q2I')
+        magic, *fields = header.unpack_from(manifest)
+        self.assertEqual(magic, manifest[:8])
+        lengths = fields[:count]
+        self.assertEqual(len(manifest), header.size + sum(lengths))
+        offset = header.size + sum(lengths[:5])
+        return pathlib.Path(os.fsdecode(manifest[offset:offset + lengths[5]]))
+
+    def lose_host_runtime(self, receiver, attempt):
+        """End this run and remove its active keeper and owner sockets."""
+        dbstat = self.db.stat()
+        owner = pathlib.Path('/tmp', f'baton2-{os.geteuid()}',
+                             f'owner-{dbstat.st_dev:x}-{dbstat.st_ino:x}.sock')
+        keeper = self.retained_control_socket(attempt)
+        sockets = {path: path.lstat() for path in (keeper, owner)}
+        self.assertTrue(all(stat.S_ISSOCK(before.st_mode) and before.st_uid == os.geteuid()
+                            for before in sockets.values()))
         self.freeze_owned()
         receiver.kill()
         receiver.wait()
         self.drain_owned()
-        removed = []
-        for directory, _, names in os.walk(self.ipc.name):
-            for name in names:
-                path = pathlib.Path(directory, name)
-                if stat.S_ISSOCK(path.lstat().st_mode):
-                    path.unlink()
-                    removed.append(path)
-        self.assertTrue(removed, 'the run left no runtime socket to remove')
+        for path, before in sockets.items():
+            if path.exists():
+                self.assertTrue(os.path.samestat(before, path.lstat()))
+                path.unlink()
+            self.assertFalse(path.exists())
 
     def test_dsh_resume_after_keeper_loss_continues_the_recorded_conversation(self):
         """A DSH seat whose keeper, owner and native ended with the host (#1067):
         resume records the ended attempt and continues the recorded DSH
         conversation with every owed input."""
         self.coord('connect', 'root', 'native-root', json.dumps([str(self.fixture), 'parent_endpoint']))
+        (self.directory / 'dsh').symlink_to(self.fixture)
         self.player(harness='dsh')
         config_path = self.directory / 'fixture.json'
         config = json.loads(config_path.read_text())
         config.update(record_launches=True, read_root=False)
         config_path.write_text(json.dumps(config))
-        self.prepare_input('first', 'parent', 'Complete the original input.', kind='task')
+        self.seed_input('first', 'root', 'parent', 'task', 'Complete the original input.')
         self.connect('parent')
         original_receiver = self.spawn(*self.receive_args('parent'))
         _, original_started = self.accept_child(
@@ -5394,9 +5401,12 @@ class Receive(unittest.TestCase):
         self.eventually(lambda: self.coord('player', 'parent')['native'] == original_native,
                         'the DSH session frame was not recorded as the native identity')
         original_attempt = pathlib.Path(self.execution('parent')[2])
+        self.eventually(lambda: read_recorded(self.db, 'first', 'parent'),
+                        'The first DSH session did not record the complete initial input.')
         self.coord('message', 'second', 'root', 'parent', 'report', 'The exact queued input.')
 
-        self.lose_host_runtime(original_receiver)
+        self.assertFalse(read_recorded(self.db, 'second', 'parent'))
+        self.lose_host_runtime(original_receiver, original_attempt)
         self.assertTrue((original_attempt / 'launch').exists())
         self.assertFalse((original_attempt / 'status').exists())
         with sqlite3.connect(self.db) as database:
@@ -5410,8 +5420,9 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(recovery_started['pid'], original_started['pid'])
         self.assertEqual(recovery_started['resume'], original_native)
         self.assertEqual(recovery_started['native'], original_native)
-        self.assertIn('[id: first]', recovery_started['prompt'])
+        self.assertNotIn('[id: first]', recovery_started['prompt'])
         self.assertIn('[id: second]', recovery_started['prompt'])
+        self.assertIn('The exact queued input.', recovery_started['prompt'])
         history = [json.loads(line) for line in
                    (self.directory / 'native-history.jsonl').read_text().splitlines()]
         self.assertEqual([row['resume'] for row in history], ['', original_native])
@@ -5419,7 +5430,7 @@ class Receive(unittest.TestCase):
         self.assertIn('Complete the original input.', history[1]['content'])
 
         body = 'The resumed DSH conversation completed both inputs.'
-        self.action(resumed, body=body, read=['first', 'second'], ack=False, complete_task=False)
+        self.action(resumed, body=body, read=['first', 'second'])
         self.assertEqual(resumed.readline(), b'')
         # The recovering receive reports the ended attempt's unknown outcome in
         # its exit status after the continuation completes, as the #986 recovery
@@ -5429,10 +5440,17 @@ class Receive(unittest.TestCase):
         self.assertIn(body, [row['reportBody'] for row in self.coord('turns', 'parent')])
         self.assertTrue(read_recorded(self.db, 'first', 'parent'))
         self.assertTrue(read_recorded(self.db, 'second', 'parent'))
+        request_id = 'fixture-completion-' + str(recovery_started['pid'])
+        request = self.stored_message(request_id)
+        confirmation = self.stored_message(request_id + ':confirmed')
+        self.assertEqual((request['sender'], request['recipient'], request['kind']),
+                         ('parent', 'root', 'completion-request'))
+        self.assertEqual((confirmation['sender'], confirmation['recipient'], confirmation['kind'], confirmation['body']),
+                         ('root', 'parent', 'completion-confirmed', request_id))
         with sqlite3.connect(self.db) as database:
             self.assertEqual(database.execute(
                 "SELECT id,receipt FROM messages WHERE recipient='parent' ORDER BY seq").fetchall(),
-                [('first', None), ('second', None)])
+                [('first', None), ('second', None), (confirmation['id'], None)])
             ended = database.execute(
                 "SELECT count(*) FROM messages WHERE sender='parent' "
                 "AND body LIKE '%unknown after keeper loss%'").fetchone()[0]
@@ -5447,13 +5465,14 @@ class Receive(unittest.TestCase):
         new attempt, starts a fresh DSH conversation and delivers the open task
         and the other owed input."""
         self.coord('connect', 'root', 'native-root', json.dumps([str(self.fixture), 'parent_endpoint']))
+        (self.directory / 'dsh').symlink_to(self.fixture)
         self.player(harness='dsh')
         config_path = self.directory / 'fixture.json'
         config = json.loads(config_path.read_text())
         config.update(record_launches=True, read_root=False)
         config_path.write_text(json.dumps(config))
-        self.prepare_input('assignment', 'parent', 'Complete the assignment.', kind='task')
-        self.prepare_input('note', 'parent', 'Use the shared worktree.')
+        self.seed_input('assignment', 'root', 'parent', 'task', 'Complete the assignment.')
+        self.seed_input('note', 'root', 'parent', 'guidance', 'Use the shared worktree.')
         self.connect('parent')
         stale = 'receive:parent:2:' + '0' * 32
         stale_directory = pathlib.Path(str(self.db.resolve()) + '.attempt-' + stale.encode().hex())
@@ -5479,7 +5498,7 @@ class Receive(unittest.TestCase):
                          ['dsh-model.patch.yml', 'dsh-tools.patch.yml'])
 
         body = 'A fresh DSH conversation completed the assignment.'
-        self.action(control, body=body, read=['assignment', 'note'], ack=False, complete_task=False)
+        self.action(control, body=body, read=['assignment', 'note'])
         self.assertEqual(control.readline(), b'')
         self.finish(resume)
         self.assertEqual(self.coord('inbox', 'parent'), [])
