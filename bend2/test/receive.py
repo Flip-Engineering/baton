@@ -3675,6 +3675,9 @@ class Receive(unittest.TestCase):
             observer = self.spawn(*self.receive_args('root'))
             first, started = self.accept_child(observer, 'root')
             self.assertEqual(started['claudeAuthVariablesPresent'], [])
+            [first_execution] = self.rows('SELECT id FROM executions WHERE session=?', ('root',))
+            first_attempt = first_execution['id']
+            self.assertIn(body, started['prompt'])
             self.action(first, fail=True, ack=False, fail_message=cause)
             self.action(first, exit_fixture=True)
             second, resumed = self.accept_child(observer, 'root',
@@ -3682,8 +3685,15 @@ class Receive(unittest.TestCase):
             self.assertEqual(resumed['claudeAuthVariablesPresent'], [])
             self.assertEqual(resumed['native'], started['native'])
             self.assertEqual(resumed['resume'], started['native'])
-            self.assertIn(body, resumed['prompt'])
-            self.assertFalse(read_recorded(self.db, 'claude-fallback'))
+            [current] = self.rows('SELECT id FROM executions WHERE session=?', ('root',))
+            resumed_attempt = current['id']
+            self.assertNotEqual(resumed_attempt, first_attempt)
+            reads = message_reads(self.db, 'claude-fallback', 'root')
+            self.assertEqual([(row['attempt'], row['native']) for row in reads],
+                             [(first_attempt, started['native'])])
+            handoff_id = first_attempt + ':handoff-guidance'
+            self.assertIn('baton read ' + handoff_id, resumed['prompt'])
+            self.assertFalse(read_recorded(self.db, handoff_id, 'root'))
             transcript_a = store_a / 'projects' / 'fixture-project' / (started['native'] + '.jsonl')
             transcript_b = store_b / 'projects' / 'fixture-project' / (started['native'] + '.jsonl')
             self.assertEqual(transcript_b.read_text(), transcript_a.read_text())
@@ -3704,6 +3714,15 @@ class Receive(unittest.TestCase):
             self.assertEqual(prepared['rolloutPath'], str(transcript_a))
             self.assertEqual(prepared['historyPath'], str(transcript_b))
             self.assertEqual(record.read_text().splitlines()[-1], ' claude-code B ' + str(store_b))
+            for ident, expected in (('claude-fallback', body),
+                                    (handoff_id, self.stored_message(handoff_id)['body'])):
+                self.action(second, read_input=ident)
+                [read] = json.loads(second.readline())
+                self.assertEqual(read['status'], 'found')
+                self.assertEqual((read['delivery']['id'], read['delivery']['body']), (ident, expected))
+                self.assertIn((resumed_attempt, resumed['native']),
+                              [(row['attempt'], row['native'])
+                               for row in message_reads(self.db, ident, 'root')])
             self.action(second)
             self.finish(observer)
         self.assertTrue(read_recorded(self.db, 'claude-fallback'))
