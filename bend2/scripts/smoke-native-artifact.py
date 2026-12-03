@@ -74,13 +74,31 @@ class Commands:
         return prefix.with_suffix('.stdout').read_text()
 
 
+def isolated_claude_usage_report(message):
+    return (message['id'].startswith('usage-read:') and message['kind'] == 'report'
+            and message['sender'] == message['recipient'] == 'root'
+            and message['body'].startswith('usage read unreadable for provider claude,'))
+
+
 def fixture(kind, config_path, arguments):
+    if kind == 'native' and arguments[:1] == ['usage']:
+        require(arguments == ['usage', '--json', '--redact', '--no-extensions', '--provider', 'fixture'],
+                'Unexpected usage query for the controlled OMP fixture')
+        now = int(time.time() * 1000)
+        limit = {'id': 'session', 'scope': {}, 'status': 'ok',
+                 'window': {'id': '5h', 'resetsAt': now + 18_000_000},
+                 'amount': {'unit': 'requests', 'used': 0, 'limit': 10}}
+        print(json.dumps({'reports': [{'provider': 'fixture', 'fetchedAt': now, 'limits': [limit]}]}))
+        return
     config = json.loads(config_path.read_text())
     output = Path(config['output'])
     commands = Commands(output, Path.cwd(), os.environ.copy(), kind)
     cli = lambda name, *args: json.loads(commands.call(name, [config['exe'], config['db'], *args]))
     if kind == 'parent':
-        message = next(m for m in cli('inbox', 'inbox', 'root') if m['id'] == arguments[0])
+        message = cli('delivered-message', 'delivery', arguments[0])
+        if isolated_claude_usage_report(message):
+            print(json.dumps({'received': message['id']}))
+            return
         if message['kind'] == 'completion-request':
             require(message['id'] == config['completion_request']
                     and message['sender'] == 'worker' and message['recipient'] == 'root'
@@ -94,9 +112,8 @@ def fixture(kind, config_path, arguments):
             require(commit != worker['base'] and work == config['work'] and not dirty,
                     'The completion request does not contain committed fixture work')
             cli('read-completion', 'as', 'root', 'read', message['id'])
-            cli('confirm-completion', 'message', config['completion_confirmation'], 'root', 'worker',
+            confirmation = cli('confirm-completion', 'message', config['completion_confirmation'], 'root', 'worker',
                 'completion-confirmed', message['id'])
-            confirmation = cli('confirmation-delivery', 'delivery', config['completion_confirmation'])
             save(output / 'parent-completion-review.json', {
                 'pid': os.getpid(), 'message': message, 'workspace': str(workspace),
                 'commit': commit, 'work': work, 'confirmation': confirmation,
@@ -111,6 +128,8 @@ def fixture(kind, config_path, arguments):
         print(json.dumps({'received': message['id']}))
         return
 
+    interrupt = json.loads(sys.stdin.readline())
+    require(interrupt.get('type') == 'set_interrupt_mode', f'Unexpected interrupt setup: {interrupt}')
     request = json.loads(sys.stdin.readline())
     selection = 'absent'
     if request.get('type') == 'set_event_filter':
@@ -139,13 +158,20 @@ def fixture(kind, config_path, arguments):
     print(json.dumps({'id': state['id'], 'type': 'response', 'command': 'get_state', 'success': True,
                       'data': {'sessionId': config['native'], 'model': {'provider': 'fixture', 'id': 'artifact'},
                                'thinkingLevel': 'low'}}), flush=True)
-    cli('read-task', 'as', 'worker', 'read', 'artifact-task')
     Path('native-work.txt').write_text(config['work'])
     commands.call('git-add', [config['git'], 'add', 'native-work.txt'])
     commands.call('git-commit', [config['git'], 'commit', '-q', '-m', 'Add controlled artifact work'])
-    cli('request-completion', 'message', config['completion_request'], 'worker', 'root',
+    reviewed = cli('request-completion', 'message', config['completion_request'], 'worker', 'root',
         'completion-request', config['report'])
-    reviewed = cli('completion-request-delivery', 'delivery', config['completion_request'])
+    for expected in ('artifact-task', config['completion_confirmation']):
+        frame = json.loads(sys.stdin.readline())
+        require(frame.get('type') == 'steer' and frame['id'] in (expected, config['completion_confirmation']),
+                f'Unexpected worker input: {frame}')
+        print(json.dumps({'type': 'response', 'id': frame['id'], 'command': 'steer', 'success': True}), flush=True)
+        if frame['id'] == config['completion_confirmation']:
+            require(config['completion_request'] in frame['message'], 'Confirmation lost the request identity')
+            break
+        require(config['task'] in frame['message'], 'Forwarded assignment lost the task body')
     confirmation = cli('completion-confirmation-delivery', 'delivery', config['completion_confirmation'])
     require(cli('read-check', 'input', reviewed['id'])['handling']['status'] == 'read',
             'The recorded parent has not read the completion request')
@@ -299,6 +325,7 @@ def main():
         for key in list(environment):
             if key == 'BEND' or key.startswith('BEND_') or key in ('CC', 'OPENAI_API_KEY', 'CODEX_API_KEY'):
                 environment.pop(key)
+        environment['CLAUDE_CONFIG_DIR'] = str(output / 'claude-profile')
         environment.update(PATH=os.pathsep.join([str(fixture_bin), str(binary.parent), str(Path(git).parent), '/usr/bin', '/bin', '/usr/sbin', '/sbin']),
                            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
         commands = Commands(output, working, environment, 'smoke')
@@ -383,13 +410,20 @@ def main():
         require(controls['orchestra']['ensembles'][0]['sections'] == [section], 'The Orchestra lost its nested Section')
         save(output / 'conductor-controls.json', {'adapter': record(adapters / 'mcp-conductor.mjs', output),
                                                 'responses': responses, 'section': section})
-        cli('message', 'message', 'artifact-task', 'root', 'worker', 'task', config['task'])
-        require(cli('inbox-before', 'inbox', 'worker')[0]['body'] == config['task'], 'Stored task changed')
-        report = cli('receive', 'receive', 'worker', native, '', '', '', working / 'native.jsonl', 'artifact-task')
-        require(report['kind'] == 'report' and report['body'] == config['report'], 'Receive returned another full report')
+        task = cli('message', 'message', 'artifact-task', 'root', 'worker', 'task', config['task'])
+        require(task['recipient'] == 'worker' and task['body'] == config['task'], 'Stored task changed')
+        received = cli('receive', 'receive', 'worker', native, '', '', '', working / 'native.jsonl', 'artifact-task')
+        require(received['receive'] == 'accepted' and received['session'] == 'worker' and received['attempt']
+                and received['state'] == 'exited' and received['pending'] == 0 and not received['error'],
+                f'Worker did not complete its receive: {received}')
+        parent = json.loads((output / 'parent-delivery.json').read_text())
+        report = cli('report-delivery', 'delivery', parent['message']['id'])
+        require(report['kind'] == 'report' and report['body'] == config['report'], 'Stored report changed')
         session = cli('player', 'player', 'worker')
         require(session['native'] == config['native'] and session['observedModel'] == 'fixture/artifact',
                 'Recorded native identity or observed route differs')
+        notices = cli('parent-notices', 'inbox', 'root')
+        require(all(isolated_claude_usage_report(item) for item in notices), f'Unexpected unread parent input: {notices}')
         require(cli('player-inbox', 'inbox', 'worker') == [] and cli('parent-inbox', 'inbox', 'root') == [],
                 'Task or parent report remains unread')
         require(cli('task-read', 'input', 'artifact-task')['handling']['status'] == 'read',
@@ -423,7 +457,6 @@ def main():
         complete = json.loads((output / 'native-complete.json').read_text())
         require(start.get('event_filter') == config.get('event_filter', 'delta'),
                 'The controlled fixture negotiated a different event-filter selection')
-        parent = json.loads((output / 'parent-delivery.json').read_text())
         review = json.loads((output / 'parent-completion-review.json').read_text())
         handled = json.loads((output / 'native-completion-confirmation.json').read_text())
         message_fields = ('id', 'sender', 'recipient', 'kind', 'body')
@@ -451,10 +484,11 @@ def main():
         view_test_name = 'view CLI streams native commits and returns to the original project session'
         view_test_path = Path(__file__).resolve().parent.parent / 'test/ui-orchestra-server.test.mjs'
         require(view_test_path.is_file(), f'Public native view test is missing: {view_test_path}')
+        view_binary = prefix / 'bin/baton2'
         view_environment = {
             'PATH': environment['PATH'],
             'BATON2_REQUIRE_NATIVE_VIEW': '1',
-            'BATON2_NATIVE_BINARY': str(binary),
+            'BATON2_NATIVE_BINARY': str(view_binary),
             'BATON2_PACKAGE_ROOT': str(prefix),
             'GIT_CONFIG_GLOBAL': os.devnull,
             'GIT_CONFIG_NOSYSTEM': '1',
@@ -478,7 +512,7 @@ def main():
         public_view = {
             'status': 'passed', 'test_name': view_test_name, 'pass_count': 1,
             'node_version': node_version, 'test_source': view_source,
-            'package_binary': record(binary, output), 'package_root': str(prefix),
+            'package_binary': record(view_binary, output), 'package_root': str(prefix),
             'command_record': record(view_commands.last_record_path, output),
         }
         result.update(status='passed', source=manifest['source'],
