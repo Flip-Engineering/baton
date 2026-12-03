@@ -1109,6 +1109,33 @@ test('check resolves a configured exact model and refuses an unmapped one withou
   assert.equal(wrong.stderr, 'Series Git operation refused: The check takes an exact model key and no series option.\n');
 });
 
+test('launchable lists the exact model keys that launch accepts', async () => {
+  assert.deepEqual(model.launchable(registry), Object.keys(models));
+  const variant = join(directory, 'launchable-variants.json');
+  save(variant, {
+    models: { ...models, 'fixture/unassigned': null, 'fixture/unsupported': 'mistral',
+      'fixture/missing-route': 'kimi', 'fixture/other-identity': 'glm' },
+    series: { ...series, mistral: series.deepseek, kimi: '', glm: series.deepseek },
+  });
+  for (const key of ['fixture/unassigned', 'fixture/unsupported', 'fixture/missing-route', 'fixture/other-identity']) {
+    assert.throws(() => model.selected_identity(variant, key), model.Refusal);
+  }
+  assert.deepEqual(model.launchable(variant),
+    ['gpt-6-astra', 'deepseek/deepseek-flash', 'muse-spark-1.3-contributor', 'fixture/gpt-next-exact']);
+  assert.deepEqual(model.parse(['launchable', '--registry', registry]).verb, 'launchable');
+  for (const extra of [['--model-key', 'gpt-6-astra'], ['--series-key', 'gpt'], ['--repository', REPOSITORY], ['get']]) {
+    assert.throws(() => model.parse(['launchable', '--registry', registry, ...extra]), model.Refusal);
+  }
+  const listed = await child([SOURCE, 'launchable', '--registry', variant]);
+  assert.equal(listed.code, 0, listed.stderr); assert.equal(listed.stderr, '');
+  assert.deepEqual(JSON.parse(listed.stdout), model.launchable(variant));
+  const incomplete = join(directory, 'launchable-incomplete.json');
+  save(incomplete, { series });
+  const refused = await child([SOURCE, 'launchable', '--registry', incomplete]);
+  assert.equal(refused.code, 1); assert.equal(refused.stdout, '');
+  assert.equal(refused.stderr, 'Series Git operation refused: The series registry is incomplete.\n');
+});
+
 const WORKFLOW_GRANTS = { contents: 'write', pull_requests: 'write', metadata: 'read', workflows: 'write' };
 function workflow_fixture(tamper = {}) {
   const home = mkdtempSync(join(directory, 'workflow-'));

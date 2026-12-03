@@ -2,6 +2,7 @@ import Base
 import ../src/coordinator/commands.bend as C
 import ../src/coordinator/model-discovery.bend as Models
 import ../src/git/text.bend as Tx
+import ../src/git/types.bend as T
 import ../src/host/sqlite.bend as DB
 
 def check(+label: String, +sql: String) -> IO(Unit):
@@ -20,8 +21,11 @@ def check_catalog(+label: String, +sql: String, +predicate: String) -> IO(Unit):
 
 def main() -> IO(Unit):
   do IO<Unit>:
-    +keys : String <- IO.try(String,DB.Sql.query(":memory:",Models.registry_keys_sql("{\"models\":{\"valid\":\"gpt\",\"unassigned\":null,\"invalid\":\"other\"},\"series\":{\"gpt\":\"/fixture/identity\"}}")))
-    identity : Unit <- check("Identity mappings exclude unassigned keys","SELECT " ++ C.q(Tx.trim_nl(keys)) ++ "='[\"valid\"]';")
+    +listed : String = Models.launchable_keys(T.RRun{T.SExit{0},"[\"valid\"]\n"})
+    +refused : String = Models.launchable_keys(T.RRun{T.SExit{1},"Series Git operation refused: fixture\n"})
+    +absent : String = Models.launchable_keys(T.RSpawn{"fixture-spawn"})
+    identity : Unit <- check("The launcher list selects the dispatchable keys","SELECT " ++ C.q(listed) ++ "='[\"valid\"]' AND "
+      ++ C.q(refused) ++ "='[]' AND " ++ C.q(absent) ++ "='[]';")
     omp : Unit <- check_catalog("OMP separates provider routes and unmapped models",
       catalog_sql("omp","[\"zai/glm\",\"kimi-code/kimi\"]","{\"models\":[{\"selector\":\"zai/glm\",\"thinking\":[\"high\"]},{\"selector\":\"zai/other\"},{\"selector\":\"kimi-code/kimi\",\"thinking\":[\"low\"]},{\"selector\":\"openai/public\"}]}"),
       "json_array_length(j)=2 AND j->>'$[0].provider'='kimi-code' AND j->>'$[0].route.models[0].model'='kimi-code/kimi' AND j->>'$[1].provider'='zai' AND j->>'$[1].route.models[0].efforts[0]'='high' AND j->>'$[1].route.unmapped[0]'='zai/other'")

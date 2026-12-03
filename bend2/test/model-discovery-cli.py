@@ -2,13 +2,52 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = Path(os.environ.get("BATON2_EXE", ROOT / ".scratch/bend2/baton2")).resolve()
+ALIASES = ["mistral-large-4-0", "zai-glm-5-3", "zai-glm-5-3-flash", "deepseek-v4-1-flash-1017"]
+LABELS = {"deepseek": "DeepSeek", "glm": "GLM"}
+
+
+def serve():
+    """Answer the Vibe app-server catalog reads for ALIASES; no turn is served."""
+    for line in sys.stdin:
+        frame = json.loads(line)
+        method = frame.get("method")
+        if "id" not in frame:
+            continue
+        if method == "session/start":
+            result = {"state": {"session": {"id": "fixture", "model": ALIASES[0], "cwd": os.getcwd()}}}
+        elif method == "config/read":
+            result = {"config": {"models": [{"alias": alias, "name": alias, "thinkingLevels": ["high"]}
+                                            for alias in ALIASES]}}
+        elif method == "initialize":
+            result = {}
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": frame["id"],
+                              "error": {"code": "not_implemented", "message": method}}), flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}), flush=True)
+
+
+def identity(directory, series, index):
+    directory.mkdir(mode=0o700)
+    slug = "fixture-series-" + series
+    bot = 9000 + index
+    github = {"appId": 1000 + index, "clientId": "fixture-client-" + series, "slug": slug,
+              "botLogin": slug + "[bot]", "botId": bot,
+              "commitEmail": f"{bot}+{slug}[bot]@users.noreply.github.com",
+              "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}}
+    path = directory / "identity-series.json"
+    path.write_text(json.dumps({"seriesKey": series, "displaySeries": LABELS[series], "github": github}))
+    path.chmod(0o600)
+    return str(directory)
 
 
 class ModelDiscoveryCLI(unittest.TestCase):
@@ -52,6 +91,42 @@ class ModelDiscoveryCLI(unittest.TestCase):
         self.assertEqual(inspection["session"], "operator")
         self.assertEqual(inspection["schema"], "baton2-model-discovery-v1")
 
+    def test_registry_lists_only_launchable_models(self):
+        bindir = self.workspace / "bin"
+        bindir.mkdir()
+        (bindir / "vibe").write_text("#!/bin/sh\nexit 99\n")
+        (bindir / "vibe-app-server").write_text(
+            "#!/bin/sh\nexec " + shlex.join([sys.executable, str(Path(__file__).resolve()), "server"]) + "\n")
+        for program in bindir.iterdir():
+            program.chmod(0o755)
+        profile = self.workspace / "vibe-profile"
+        profile.mkdir()
+        Path(str(self.database) + ".profiles").write_text(f"vibe fixture {profile}\n")
+        deepseek = identity(self.workspace / "deepseek-identity", "deepseek", 2)
+        glm = identity(self.workspace / "glm-identity", "glm", 4)
+        registry = self.workspace / "series.json"
+        registry.write_text(json.dumps({
+            "models": {"deepseek-v4-1-flash-1017": "deepseek", "zai-glm-5-3": "glm",
+                       "mistral-large-4-0": "mistral", "zai-glm-5-3-flash": None},
+            "series": {"deepseek": deepseek, "glm": deepseek, "mistral": deepseek}}))
+        registry.chmod(0o600)
+        self.env.pop("MISTRAL_API_KEY", None)
+        self.env.update(PATH=str(bindir) + os.pathsep + self.env["PATH"], BATON2_GIT_REGISTRY=str(registry))
+
+        def route():
+            answer = json.loads(self.call("models"))
+            return next(entry for entry in answer["routes"] if entry["harness"] == "vibe")
+
+        listed = route()
+        self.assertEqual([entry["model"] for entry in listed["models"]], ["deepseek-v4-1-flash-1017"])
+        self.assertEqual(sorted(listed["unmapped"]), sorted(ALIASES[:3]))
+        registry.write_text(registry.read_text().replace(f'"glm": "{deepseek}"', f'"glm": "{glm}"'))
+        self.assertEqual(sorted(entry["model"] for entry in route()["models"]),
+                         ["deepseek-v4-1-flash-1017", "zai-glm-5-3"])
+
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["server"]:
+        serve()
+    else:
+        unittest.main()

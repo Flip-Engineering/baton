@@ -362,6 +362,22 @@ export async function check(args, jwt = app_jwt, request = api) {
   }
 }
 
+// The registry model keys whose exact mapping selects a valid series identity,
+// as launch and check select it. This reads the public registry and identity
+// files only.
+export function launchable(registry_path) {
+  const registry = public_json(registry_path);
+  require(object(registry) && object(registry.models), 'The series registry is incomplete.');
+  return Object.keys(registry.models).filter(model_key => {
+    try {
+      selected_identity(registry_path, model_key);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export async function api(api_path, authorization, body = null, request = https.request) {
   require(api_path.startsWith('/') && !api_path.startsWith('//'), 'The GitHub API path is invalid.');
   return new Promise((accept, refuse) => {
@@ -761,7 +777,8 @@ export async function helper(args, input = process.stdin, output = process.stdou
 export function parse(argv) {
   const [verb, ...options] = argv;
   if (['--help', '-h'].includes(verb)) return { help: true };
-  require(['launch', 'helper', 'deny-askpass', 'check'].includes(verb), 'Select launch, helper, deny-askpass or check.');
+  require(['launch', 'helper', 'deny-askpass', 'check', 'launchable'].includes(verb),
+    'Select launch, helper, deny-askpass, check or launchable.');
   const args = { verb, model_key: null, series_key: null, repository: null, profile: 'git', native_model: false, command: [] };
   if (verb === 'deny-askpass') return args;
   for (let index = 0; index < options.length; index++) {
@@ -790,6 +807,8 @@ export function parse(argv) {
   if (verb === 'helper') require(args.series_key !== null && args.operation, 'The helper requires a series and operation.');
   if (verb === 'check') require(args.model_key !== null && args.series_key === null,
     'The check takes an exact model key and no series option.');
+  if (verb === 'launchable') require(args.model_key === null && args.series_key === null
+    && args.repository === null && args.profile === 'git', 'The launchable list takes only the registry option.');
   return args;
 }
 
@@ -803,9 +822,11 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.help) {
       process.stdout.write('git-series.mjs launch --registry FILE [--model-key MODEL] [--series-key SERIES] [--repository OWNER/REPO] [--profile git|workflow-write] [--native-model] -- COMMAND...\n'
         + 'git-series.mjs check --registry FILE --model-key MODEL [--repository OWNER/REPO] [--profile git|workflow-write]\n'
+        + 'git-series.mjs launchable --registry FILE\n'
         + 'git-series.mjs helper --registry FILE --series-key SERIES [--repository OWNER/REPO] [--profile git|workflow-write] get|store|erase\n');
     } else if (args.verb === 'launch') launch(args);
     else if (args.verb === 'check') await check(args);
+    else if (args.verb === 'launchable') process.stdout.write(JSON.stringify(launchable(path(args.registry))) + '\n');
     else if (args.verb === 'helper') await helper(args);
     else return 1;
     return 0;

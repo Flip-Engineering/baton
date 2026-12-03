@@ -10,9 +10,9 @@
 #
 # Each route's catalog is read from its own client with its own credential store
 # bound, through the client's model list operation; no model is called. When a
-# series identity registry is configured, dispatch refuses a model key that the
-# registry does not map, so a catalog model without an exact registry key is
-# listed under unmapped and not under models.
+# series identity registry is configured, the series helper lists the model keys
+# that its launcher accepts, and a catalog model outside that list is listed
+# under unmapped and not under models.
 #
 # Store paths, credential references and client paths are used for the reads and
 # never printed.
@@ -230,38 +230,38 @@ def route_entries(+db: String, +home: String, +registry: String, lines: List<Str
 
 # --- the identity registry ---------------------------------------------------
 
-def registry_path(identity: String & String) -> String:
-  (registry,helper)=identity
-  registry
+# The launcher's own check lists the registry model keys that it accepts, so a
+# key whose series is unsupported or whose identity names another series is
+# unmapped here and at dispatch.
+def launchable_keys(run: T.RunRes) -> String:
+  match run:
+    case T.RRun{T.SExit{0},out}: Tx.trim_nl(out)
+    case T.RRun{T.SExit{code},out}: "[]"
+    case T.RRun{T.SSignal{num},out}: "[]"
+    case T.RSpawn{+detail}: "[]"
 
-# The configured Git identity series determine which model keys can launch.
-def registry_keys_sql(+body: String) -> String:
-  "WITH registry(j) AS (SELECT CASE WHEN json_valid(" ++ C.q(body) ++ ") THEN " ++ C.q(body) ++ " ELSE '{}' END)"
-  ++ " SELECT CASE WHEN json_type(j,'$.models')='object' AND json_type(j,'$.series')='object'"
-  ++ " THEN (SELECT json_group_array(m.key) FROM json_each(j,'$.models') m WHERE m.type='text'"
-  ++ " AND EXISTS(SELECT 1 FROM json_each(j,'$.series') s WHERE s.key=m.value AND s.type='text' AND s.value<>''))"
-  ++ " ELSE '[]' END FROM registry;"
-
-def registry_read(+db: String, +path: String) -> IO(String):
+def registry_launchable(+registry: String, +helper: String) -> IO(String):
   do IO<String>:
-    text : Result<&1,&1,U32 & String,String> <- Text.Text.read(path)
-    keys : String <- IO.try(String,DB.Sql.read(db,registry_keys_sql(P.value_or(text,""))))
-    IO.pure(String,Tx.trim_nl(keys))
+    run : T.RunRes <- Process.runFull(["node",helper,"launchable","--registry",registry],".")
+    IO.pure(String,launchable_keys(run))
 
-def registry_found(+db: String, identity: Result<&1,&1,U32 & String,String & String>) -> IO(String):
+def registry_read(identity: String & String) -> IO(String):
+  (registry,helper)=identity
+  +configured=registry
+  Bool.pick(IO(String),String.is_empty(configured),IO.pure(String,""),registry_launchable(configured,helper))
+
+def registry_found(identity: Result<&1,&1,U32 & String,String & String>) -> IO(String):
   match identity:
     case Fail{error}: IO.pure(String,"[]")
-    case Done{pair}:
-      +path = registry_path(pair)
-      Bool.pick(IO(String),String.is_empty(path),IO.pure(String,""),registry_read(db,path))
+    case Done{pair}: registry_read(pair)
 
 # An empty answer means no registry is configured and every catalog model is
 # dispatchable by its key.
-def registry_keys(+db: String) -> IO(String):
+def registry_keys() -> IO(String):
   do IO<String>:
     executable : String <- IO.try(String,Lock.SessionLock.executable())
     identity : Result<&1,&1,U32 & String,String & String> <- Host.Control.identity(executable)
-    registry_found(db,identity)
+    registry_found(identity)
 
 # --- subscriptions -----------------------------------------------------------
 
@@ -334,7 +334,7 @@ def models(+db: String) -> IO(String):
     accounts : String <- IO.try(String,DB.Sql.read(db,"SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='accounts');"))
     routed : String <- IO.try(String,DB.Sql.read(db,routes_sql(candidates,String.eq(Tx.trim_nl(accounts),"1"))))
     +home : String <- Install.home()
-    +registry : String <- registry_keys(db)
+    +registry : String <- registry_keys()
     routes : List<String> <- route_entries(db,home,registry,Tx.split_lines(routed))
     +routes_json : String = array_of(routes)
     +helper : String <- Windows.read_helper()
