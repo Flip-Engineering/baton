@@ -384,10 +384,22 @@ def continuation_insert_sql(+session: String, +id: String, +condition: String) -
 def task_continuation_sql(+session: String, +id: String) -> String:
   continuation_insert_sql(session,id,"")
 
+# A worker holds live work for its current coordinator while its assignment is
+# open, it has sent no completion request, no blocked report of its holds and
+# it has no blocked cause (a stop, a missing route or a failed run). Baton keeps
+# such a worker going: its stop hook holds its turn and its turn end queues its
+# continuation. Its next completion request, blocked report or question goes to
+# that coordinator and wakes it. A seat with a live worker therefore waits on a
+# party that Baton wakes.
+def live_worker_sql(+session: String) -> String:
+  "EXISTS(SELECT 1 FROM sessions live_worker WHERE live_worker.id<>" ++ session ++ " AND " ++ current_coordinator_sql("live_worker.id") ++ "=" ++ session ++ " AND " ++ task_open_sql("live_worker.id") ++ " AND " ++ task_request_sql("live_worker.id") ++ " IS NULL AND " ++ task_blocked_sql("live_worker.id","blocked_report.seq") ++ " IS NULL AND " ++ blocked_cause_sql("live_worker.id") ++ "='')"
+
 # A turn end queues no continuation while the seat's blocked report holds; the
-# coordinator's answer or an explicit continue-task resumes the assignment.
+# coordinator's answer or an explicit continue-task resumes the assignment. It
+# queues none while one of the seat's own workers holds live work either: that
+# worker's next message to the seat resumes it.
 def turn_continuation_sql(+session: String, +id: String) -> String:
-  continuation_insert_sql(session,id," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL")
+  continuation_insert_sql(session,id," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id"))
 
 # A provider refusal is the seat's latest turn when that turn ended with a provider
 # error: its attempt and the provider's own text. A later turn replaces it.
