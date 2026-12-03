@@ -207,6 +207,29 @@ Native sequence bounds and stopped-input disposition apply to these reads.
 `--pretty` selects the existing formatted projection for named session, Player,
 Players, assignment, status, pending and Orchestra reads.
 
+`measure` reads coordination measurements for the whole database. It derives them
+from retained messages and from the commit and read times in `native_changes`,
+and it changes no record. Its JSON object contains:
+
+- `messages` and `largestRecipientShare`: the message count and the share of all
+  messages addressed to the recipient that received the most.
+- `recipients`: for each recipient, `received`, the number of distinct `senders`,
+  `receivedPerHour` over the span of its received messages, and
+  `readSecondsMedian` and `readSecondsP90` from a message's commit to its first
+  recorded read.
+- `answers`: for each recipient and each of the kinds `question`, `blocked` and
+  `completion-request`, the counts `asked`, `answered` and `open`, with
+  `answerSecondsMedian` and `answerSecondsP90`. A request is answered by the next
+  message its recipient sends to its sender.
+- `open`: every such request with no later message from its recipient to its
+  sender, in sequence order, with `ageSeconds`.
+- `runs` and `ends`: the count of native runs, their total and median seconds,
+  the number of runs that ended with a status other than `exit 0`,
+  `secondsPerAbnormalEnd`, and the count of each end status. A run spans a
+  recorded `running` execution change and the `exited` change that follows it.
+
+A value is `null` when no recorded time supports it.
+
 `receiver` records an executable and output log for ordinary receive. Its
 optional `--cwd PATH` sets the workspace; omission preserves the recorded
 workspace. `configure` defaults harness, model, effort and expected route to
