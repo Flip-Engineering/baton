@@ -76,10 +76,14 @@ def through(+db: String, +actor: String, +sequence: String) -> IO(Unit):
       show(db,history_sql(actor," AND m.seq<=CAST(" ++ value ++ " AS INTEGER)")),
       IO.die(Unit,2,"--through requires a nonnegative SQLite sequence number."))
 
-def execute(db: String, +session: String, args: List<String>) -> IO(Unit):
-  +actor = C.q(session)
+def history(db: String, actor: String, args: List<String>) -> IO(Unit):
   match args:
-    case Nil{}: show(db,review_sql(actor))
-    case "history" <> Nil{}: show(db,history_sql(actor,""))
-    case "history" <> "--through" <> seq <> Nil{}: through(db,actor,seq)
+    case Nil{}: show(db,history_sql(actor,""))
+    case "--through" <> seq <> Nil{}: through(db,actor,seq)
+    case other: IO.die(Unit,2,"Use management history [--through SEQUENCE].")
+
+def execute(db: String, session: String, args: List<String>) -> IO(Unit):
+  match args:
+    case Nil{}: show(db,review_sql(C.q(session)))
+    case "history" <> rest: history(db,C.q(session),rest)
     case other: IO.die(Unit,2,"Use management or management history [--through SEQUENCE].")
