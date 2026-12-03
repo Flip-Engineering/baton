@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -252,10 +253,10 @@ class RootWake(unittest.TestCase):
         return subprocess.run([str(EXE), str(self.db), *map(str, args)], env=self.environment,
                               text=True, capture_output=True)
 
-    def rows(self, sql):
+    def rows(self, sql, parameters=()):
         with sqlite3.connect(f'file:{self.db}?mode=ro', uri=True) as database:
             database.row_factory = sqlite3.Row
-            return [dict(row) for row in database.execute(sql)]
+            return [dict(row) for row in database.execute(sql, parameters)]
 
     def calls(self, session):
         path = self.calls_directory / f'{session}.jsonl'
@@ -860,7 +861,9 @@ while True:
         first.terminate()
         first.wait()
         self.assertNotEqual(first.returncode, 0, first_error.read_text())
-        self.assertIsNone(json.loads(self.coord('delivery', 'initial-follow-input'))['receipt'])
+        self.assertEqual(self.rows('SELECT receipt FROM messages WHERE id=?', ('initial-follow-input',)),
+                         [{'receipt': None}])
+        self.assertFalse(receive.read_recorded(self.db, 'initial-follow-input', 'root'))
 
         second, second_output, second_error = follower('second-follow')
         self.eventually(lambda: decision(second, second_output, second_error, ('codexInboxTurnRetained',)),
@@ -872,7 +875,9 @@ while True:
                         'fresh input remained behind the failed admission claim')
         self.assertEqual(len(queued.read_text().splitlines()), 2)
         for ident in ('initial-follow-input', 'fresh-after-follower-exit'):
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertEqual(self.rows('SELECT receipt FROM messages WHERE id=?', (ident,)),
+                             [{'receipt': None}])
+            self.assertFalse(receive.read_recorded(self.db, ident, 'root'))
         self.coord('stop', 'root', 'follow-stop', 'Keep the remaining input.')
         self.wait_stopped_follower(second, second_output, second_error)
 
@@ -894,6 +899,14 @@ while True:
         self.assertNotIn('"recipient"', text)
         self.assertNotIn('baton acknowledge', text)
 
+    def seed_follower_task(self, ident, body):
+        # The follower is the producer under test. Seed its owed task without
+        # starting a parallel automatic receive from the message command.
+        with sqlite3.connect(self.db) as database:
+            database.execute("INSERT INTO messages (id,sender,recipient,kind,body) "
+                             "VALUES (?, 'root', 'worker', 'task', ?)", (ident, body))
+        self.assertFalse(receive.read_recorded(self.db, ident, 'worker'))
+
     def test_restarted_follower_preserves_the_first_terminal_report_and_read(self):
         queued, _ = self.public_proxy()
         current = json.loads(self.public_app_state.read_text())
@@ -903,8 +916,7 @@ while True:
         self.coord('role', 'root', 'principal-conductor')
         self.recruit('worker', 'root', 'codex')
         body = 'Retain the complete unread task: café Ω 🙂\nSecond line.'
-        self.assertNotEqual(self.coord_raw(
-            'message', 'terminal-restart-input', 'root', 'worker', 'task', body).returncode, 0)
+        self.seed_follower_task('terminal-restart-input', body)
         self.coord('connect', 'worker', 'native-app-root', '')
 
         def follower(name):
@@ -932,18 +944,20 @@ while True:
         self.assertEqual(report['completedItems'], [{'id': 'retained-item', 'type': 'agentMessage',
             'text': 'Complete first result: café Ω 🙂\nSecond line.'}])
         self.assertTrue(receive.read_recorded(self.db, ident, 'root'))
-        first.terminate()
+        # A crash leaves the stored report for the new follower. SIGTERM
+        # exercises live recovery and can launch a separate native receive.
+        first.kill()
         first.wait()
-        self.assertNotEqual(first.returncode, 0, first_error.read_text())
+        self.assertEqual(first.returncode, -signal.SIGKILL, first_error.read_text())
         current = json.loads(self.public_app_state.read_text())
         self.public_app_state.write_text(json.dumps({**current, 'terminalAfterAdmission': False,
                                                     'replayTerminalOnResume': True}))
         second, second_output, second_error = follower('terminal-restart-second')
         self.assertEqual(self.rows('SELECT * FROM messages WHERE id=' + repr(ident)), [original])
         self.assertEqual(len(queued.read_text().splitlines()), 1)
-        retained = json.loads(self.coord('delivery', 'terminal-restart-input'))
-        self.assertEqual(retained['body'], body)
-        self.assertIsNone(retained['receipt'])
+        self.assertEqual(self.rows('SELECT body,receipt FROM messages WHERE id=?',
+                                   ('terminal-restart-input',)), [{'body': body, 'receipt': None}])
+        self.assertFalse(receive.read_recorded(self.db, 'terminal-restart-input', 'worker'))
         self.coord('stop', 'worker', 'terminal-restart-stop', 'Keep the complete unread task.')
         self.wait_stopped_follower(second, second_output, second_error)
 
@@ -1137,8 +1151,7 @@ while True:
         self.coord('role', 'root', 'principal-conductor')
         self.recruit('worker', 'root', 'codex')
         body = 'Retain the complete input across terminal contention: café Ω 🙂\nSecond line.'
-        self.assertNotEqual(self.coord_raw(
-            'message', 'terminal-writer-input', 'root', 'worker', 'task', body).returncode, 0)
+        self.seed_follower_task('terminal-writer-input', body)
         self.coord('connect', 'worker', 'native-app-root', '')
         output = self.directory / 'terminal-writer-follow.jsonl'
         diagnostic = self.directory / 'terminal-writer-follow.stderr'
@@ -1160,7 +1173,8 @@ while True:
         self.eventually(terminal_is_held, 'The native terminal did not reach the held writer.')
         try:
             self.eventually(lambda: self.waiting_on_writer(follower, busy_marker, output, diagnostic),
-                            'The terminal inbox read did not enter the SQLite busy callback.')
+                            'The terminal report did not enter the SQLite busy callback.')
+            self.assertFalse(any(event.get('type') == 'codexInboxTurnReport' for event in events()))
             calls = [json.loads(line) for line in queued.read_text().splitlines()]
             self.assertEqual(len(calls), 1, calls)
             self.assertEqual(calls[0]['method'], 'turn/start')
@@ -1169,14 +1183,16 @@ while True:
         self.eventually(lambda: any(event.get('type') == 'codexInboxTurnReport'
                                     and event.get('code') == 0 for event in events()),
                         'The released writer left the native terminal unreported.')
-        reports = self.rows("SELECT body FROM messages WHERE sender='worker' AND recipient='root' AND kind='report'")
+        reports = self.rows("SELECT body FROM messages WHERE id=? AND sender='worker' "
+                            "AND recipient='root' AND kind='report'",
+                            ('codex-inbox-turn:worker:native-app-root:fixture-turn-1',))
         self.assertEqual(len(reports), 1, reports)
         terminal = json.loads(reports[0]['body'])
         self.assertEqual(terminal['turn'],
                          {'id': 'fixture-turn-1', 'status': 'completed', 'items': [], 'error': None})
-        retained = json.loads(self.coord('delivery', 'terminal-writer-input'))
-        self.assertEqual(retained['body'], body)
-        self.assertIsNone(retained['receipt'])
+        self.assertEqual(self.rows('SELECT body,receipt FROM messages WHERE id=?',
+                                   ('terminal-writer-input',)), [{'body': body, 'receipt': None}])
+        self.assertFalse(receive.read_recorded(self.db, 'terminal-writer-input', 'worker'))
         self.assertEqual(len(queued.read_text().splitlines()), 1)
         self.coord('stop', 'worker', 'terminal-writer-stop', 'Keep the complete input.')
         self.wait_stopped_follower(follower, output, diagnostic)
