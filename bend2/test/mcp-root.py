@@ -373,7 +373,7 @@ class McpRoot(unittest.TestCase):
         self.assertEqual({row['id'] for row in self.tool(proc, 'baton2_players')},
                          {'principal', 'player-id'})
         created = self.tool(proc, 'baton2_ensemble', {'ensemble': 'team', 'owner': 'principal'})
-        self.assertEqual(created['coupling'], 'loose')
+        self.assertEqual(created['coupling'], 'tight')
         self.tool(proc, 'baton2_ensemble_member',
                   {'ensemble': 'team', 'player': 'player-id', 'action': 'add'})
         self.assertEqual(self.tool(proc, 'baton2_ensemble',

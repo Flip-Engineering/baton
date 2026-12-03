@@ -187,7 +187,7 @@ class Naming(unittest.TestCase):
         self.assertEqual(updated['sections'], original['sections'])
 
     def test_sections_preserve_existing_message_and_knowledge_rules(self):
-        self.call('ensemble', 'team', self.principal)
+        self.call('ensemble', 'team', self.principal, 'loose')
         self.call('section', 'team', 'review', self.principal, 'review')
         for ident in [self.player, 'peer']:
             self.call('ensemble-member', 'team', self.principal, ident, 'add')

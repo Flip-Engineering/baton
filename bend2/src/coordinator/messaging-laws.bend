@@ -51,7 +51,7 @@ def ensemble_commands_without_coupling_select_ensure(id,owner):
 
 law message_policy_schema_records_roles_coupling_and_membership:
   {C.messaging_schema() == "CREATE TABLE IF NOT EXISTS session_roles (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),role TEXT NOT NULL CHECK(role IN ('player','conductor','operator')));"
-  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'loose' CHECK(coupling IN ('loose','tight')));"
+  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'tight' CHECK(coupling IN ('loose','tight')));"
   ++ "CREATE TABLE IF NOT EXISTS ensemble_members (ensemble TEXT NOT NULL REFERENCES ensembles(id),session TEXT NOT NULL REFERENCES sessions(id),PRIMARY KEY(ensemble,session));" ++ C.section_schema() : String}
 
 def message_policy_schema_records_roles_coupling_and_membership():
@@ -87,6 +87,32 @@ law peer_routes_require_shared_tight_ensemble_participation:
 def peer_routes_require_shared_tight_ensemble_participation(sender,recipient):
   {==}
 
+law loose_ensembles_hold_their_owner_and_members:
+  for +left: String
+  for +right: String
+  {C.loose_together(left,right) == "EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='loose' AND (e.owner=" ++ left ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ left ++ ")) AND (e.owner=" ++ right ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ right ++ ")))" : String}
+
+def loose_ensembles_hold_their_owner_and_members(left,right):
+  {==}
+
+law sessions_of_one_coordinator_are_peers_unless_a_loose_ensemble_holds_both:
+  for +sender: String
+  for +recipient: String
+  {C.tier_peers(sender,recipient) == "(" ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ C.current_coordinator_sql(sender) ++ "=" ++ C.current_coordinator_sql(recipient) ++ ",0) AND NOT " ++ C.loose_together(sender,recipient) ++ ")" : String}
+
+def sessions_of_one_coordinator_are_peers_unless_a_loose_ensemble_holds_both(sender,recipient):
+  {==}
+
+law ensembles_declared_without_coupling_are_tight:
+  for +id: String
+  for +owner: String
+  {C.ensemble_ensure_sql(id,owner) == "INSERT INTO ensembles(id,owner,coupling) VALUES (" ++ C.q(id) ++ "," ++ C.q(owner) ++ ",'tight') ON CONFLICT(id) DO NOTHING;"
+  ++ C.ensemble_owner_refusal(id,owner)
+  ++ "SELECT " ++ C.ensemble_row("ensembles") ++ " FROM ensembles WHERE id=" ++ C.q(id) ++ " AND owner=" ++ C.q(owner) ++ ";" : String}
+
+def ensembles_declared_without_coupling_are_tight(id,owner):
+  {==}
+
 law operator_routes_admit_immediate_children_and_top_level_conductors:
   for +sender: String
   for +recipient: String
@@ -98,7 +124,7 @@ def operator_routes_admit_immediate_children_and_top_level_conductors(sender,rec
 law message_routes_require_registered_distinct_sessions_and_a_permitted_relation:
   for +sender: String
   for +recipient: String
-  {C.message_route(sender,recipient) == "(EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ ") AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ ") AND " ++ sender ++ "<>" ++ recipient ++ " AND ((" ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND (coalesce((SELECT parent FROM sessions WHERE id=" ++ sender ++ ")=" ++ recipient ++ ",0) OR coalesce((SELECT parent FROM sessions WHERE id=" ++ recipient ++ ")=" ++ sender ++ ",0) OR (" ++ C.assigned_role(sender) ++ "='conductor' AND " ++ C.descendant(sender,recipient) ++ ") OR " ++ C.tight_peers(sender,recipient) ++ ")) OR " ++ C.operator_route(sender,recipient) ++ " OR " ++ C.coordinated_route(sender,recipient) ++ "))" : String}
+  {C.message_route(sender,recipient) == "(EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ ") AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ ") AND " ++ sender ++ "<>" ++ recipient ++ " AND ((" ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND (coalesce((SELECT parent FROM sessions WHERE id=" ++ sender ++ ")=" ++ recipient ++ ",0) OR coalesce((SELECT parent FROM sessions WHERE id=" ++ recipient ++ ")=" ++ sender ++ ",0) OR (" ++ C.assigned_role(sender) ++ "='conductor' AND " ++ C.descendant(sender,recipient) ++ ") OR " ++ C.tight_peers(sender,recipient) ++ " OR " ++ C.tier_peers(sender,recipient) ++ ")) OR " ++ C.operator_route(sender,recipient) ++ " OR " ++ C.coordinated_route(sender,recipient) ++ "))" : String}
 
 def message_routes_require_registered_distinct_sessions_and_a_permitted_relation(sender,recipient):
   {==}
