@@ -36,8 +36,8 @@ with `The model MODEL is registered without a GitHub identity series.`
 
 ## Verified protocol facts
 
-Verified from the official headless documentation and from runs of agy 1.4.5
-(before sign-in) and recorded agy 1.3.5 output:
+Verified from Google's [headless documentation](https://antigravity.google/docs/cli/headless/),
+signed-out runs of agy 1.4.5 and 1.5.23, and recorded agy 1.3.5 output.
 
 - stdin takes one JSON object per line:
   `{"event":"user","message":{"content":"TEXT"}}`. `content` may also be a list
@@ -57,8 +57,8 @@ Verified from the official headless documentation and from runs of agy 1.4.5
 - Before sign-in the process prints one `result` with status `ERROR`, error
   `authentication failed or timed out` and an empty `conversation_id`, writes
   `Error: authentication required. Run 'agy' to log in, then retry.` to stderr
-  and exits with status 1. No `init` event precedes it. The captures are in
-  `bend2/test/fixtures/agy/`.
+  and exits with status 1. The process emits only the `result` event on stdout.
+  The 1.4.5 captures are in `bend2/test/fixtures/agy/`.
 - The 1.2.6 changelog states that exit status 3 reports an agent or model
   failure and that the default print timeout is unlimited. `--print-timeout 0`
   states that choice explicitly.
@@ -70,9 +70,9 @@ frame and the terminal report from a `{"type":"result",...}` frame.
 `Agy.event` projects `init` to the first and `result` to the second:
 `is_error` is 1 for every status other than `SUCCESS`, and the result text is
 `response` on `SUCCESS` and otherwise the provider `error`, or the status name
-when `error` is empty. `step_update` frames are logged as received, and the
-public log keeps the raw line of every frame. Observed usage is the
-`result.usage` object.
+when `error` is empty. The signed-out result also gives the coordinator a
+`next` field with sign-in and resume guidance. `step_update` frames stay as
+received. Observed usage is the `result.usage` object.
 
 ## Open items
 
