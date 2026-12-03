@@ -1223,10 +1223,6 @@ jobs:
         with:
           name: baton2-darwin-install-${{ env.BATON2_SOURCE_SHA }}-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version != '' && env.BATON2_ARTIFACT_RELEASE_AND_TARGET_DAYS || env.BATON2_ARTIFACT_REVIEW_DAYS }}
-          path: |
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/SHA256SUMS
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/manifest.json
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/*.tar.gz
-            ${{ runner.temp }}/baton2-darwin-install-${{ github.run_id }}-${{ github.run_attempt }}/
+          path: ${{ runner.temp }}/baton2-darwin-install-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           include-hidden-files: true
