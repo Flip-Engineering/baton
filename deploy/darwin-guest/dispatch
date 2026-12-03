@@ -66,7 +66,7 @@ read -r ecid < "$base/ecid"
 [[ $ecid =~ ^[0-9]+$ ]]
 setpriv --pdeathsig TERM -- env -i HOME="$job" PATH=/usr/bin:/bin LC_ALL=C "$base/qemu-system-aarch64" \
   -accel tcg,thread=multi -M "vmapple,uuid=$ecid,dump-guest-core=off" -m 8G -smp 4 -bios "$base/firmware.bin" \
-  -drive "file=$job/aux.qcow2,if=pflash,format=qcow2" -drive "file=$job/disk.qcow2,if=pflash,format=qcow2" \
+  -drive "file=$base/aux.img,if=pflash,format=raw,readonly=on" -drive "file=$base/disk.img,if=pflash,format=raw,readonly=on" \
   -drive "file=$job/aux.qcow2,if=none,id=aux,format=qcow2" -drive "file=$job/disk.qcow2,if=none,id=root,format=qcow2" \
   -device vmapple-virtio-blk-pci,variant=aux,drive=aux -device vmapple-virtio-blk-pci,variant=root,drive=root \
   -netdev "user,id=net,restrict=on,ipv6=off,hostfwd=unix:$job/ssh.sock-:22" \
