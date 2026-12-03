@@ -66,7 +66,7 @@ def named_start(+verb: String, args: List<&2,String>) -> Bool:
 
 def database_named(+verb: String, +args: List<&2,String>) -> Bool:
   match args:
-    case Nil{}: String.eq(verb,"knowledge")
+    case Nil{}: Domain.member(verb,["knowledge","models"])
     case +head <> rest:
       +compound = Domain.subverb(verb,head)
       Bool.and(Domain.known(verb),
