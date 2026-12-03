@@ -738,6 +738,13 @@ class Receive(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="receive ' paths ", dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.directory = pathlib.Path(self.temp.name)
+        # Recruit synthetic models without inheriting an operator's series registry.
+        home = self.directory / 'fixture-home'
+        home.mkdir()
+        isolated = patch.dict(os.environ, HOME=str(home))
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        os.environ.pop('BATON2_GIT_REGISTRY', None)
         self.environment = None
         self.ipc = tempfile.TemporaryDirectory(prefix='baton2-receive-ipc-', dir='/tmp')
         self.addCleanup(self.ipc.cleanup)
