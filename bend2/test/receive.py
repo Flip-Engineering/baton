@@ -5478,9 +5478,13 @@ class Receive(unittest.TestCase):
         spawn, so a missing file stops the launch."""
         receiver, control, started = self.start_dsh_task()
         scripts = (ROOT / 'bend2/scripts').resolve()
-        self.assertEqual(started['dshBridge'], str(scripts / 'dsh-worker.mjs'))
+        bridge = pathlib.Path(started['dshBridge'])
+        self.assertTrue(bridge.samefile(scripts / 'dsh-worker.mjs'), bridge)
+        hooks = bridge.with_name('dsh-baton-hooks.mjs')
+        self.assertTrue(hooks.samefile(scripts / 'dsh-baton-hooks.mjs'), hooks)
         tools = started['dshTools']
-        self.assertIn("    - id: baton-hooks\n      name: '" + str(scripts / 'dsh-baton-hooks.mjs') + "'\n", tools)
+        hook_name = str(hooks).replace("'", "''")
+        self.assertIn("    - id: baton-hooks\n      name: '" + hook_name + "'\n", tools)
         self.assertLess(tools.index('- id: baton-hooks'), tools.index('- id: baton-worker'))
         self.action(control, body='The DSH seat started with its bridge.', read=['first'])
         self.assertEqual(control.readline(), b'')
