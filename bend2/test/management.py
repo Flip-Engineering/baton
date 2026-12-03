@@ -99,7 +99,7 @@ class Management(unittest.TestCase):
         request, = [row for row in prefix['messages'] if row['kind'] == 'completion-request']
         self.assertEqual(request['body'], 'Run evidence.')
         self.call('as', 'associate', 'confirm', 'worker')
-        self.call('message', 'private', 'lead', 'outsider', 'report', 'Other work.')
+        self.call('message', 'private', 'lead', 'operator', 'report', 'Other work.')
 
         self.assertEqual(
             self.call('as', 'associate', 'management', 'history', '--through', prefix['through']),
