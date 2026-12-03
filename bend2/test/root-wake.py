@@ -21,6 +21,31 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
 
+def closed_unix_reader(pid):
+    process = pathlib.Path('/proc') / str(pid)
+    for task in (process / 'task').glob('*'):
+        try:
+            if (task / 'wchan').read_text().strip() != 'unix_stream_data_wait':
+                continue
+            call = (task / 'syscall').read_text()
+            fields = call.split()
+            if len(fields) < 2:
+                continue
+            descriptor = int(fields[1], 0)
+            try:
+                (process / 'fd' / str(descriptor)).readlink()
+                continue
+            except FileNotFoundError:
+                pass
+            # A normal read can return and close the descriptor during sampling.
+            if ((task / 'syscall').read_text() == call
+                    and (task / 'wchan').read_text().strip() == 'unix_stream_data_wait'):
+                return task.name, descriptor
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 class BusyObserver:
     """Observe the real SQLite busy callback in one fixture receiver."""
 
@@ -258,6 +283,28 @@ class RootWake(unittest.TestCase):
     def waiting_on_writer(self, process, marker, output, diagnostic):
         self.assertIsNone(process.poll(), output.read_text() + diagnostic.read_text())
         return self.busy_observer.observed(marker, process.pid)
+
+    def wait_stopped_follower(self, follower, output, diagnostic):
+        if sys.platform.startswith('linux'):
+            def finished():
+                if follower.poll() is not None:
+                    return True
+                frames = output.read_bytes().split(b'\n')[:-1]
+                if any(json.loads(frame).get('type') == 'codexProxyExit' for frame in frames):
+                    # The terminal proxy frame follows unsubscribe. A reader
+                    # parked on its closed descriptor cannot finish teardown.
+                    blocked = closed_unix_reader(follower.pid)
+                    if blocked is not None:
+                        thread, descriptor = blocked
+                        self.fail(f'Follower thread {thread} still reads closed Unix socket '
+                                  f'descriptor {descriptor} after the proxy exited.\n'
+                                  + output.read_text() + diagnostic.read_text())
+                return False
+
+            self.eventually(finished, 'the stopped follower did not exit')
+        else:
+            follower.wait()
+        self.assertEqual(follower.returncode, 0, diagnostic.read_text())
 
     def assert_managed_endpoint(self, session, thread):
         record = json.loads(self.coord('session', session))
@@ -818,8 +865,7 @@ while True:
         for ident in ('initial-follow-input', 'fresh-after-follower-exit'):
             self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
         self.coord('stop', 'root', 'follow-stop', 'Keep the remaining input.')
-        second.wait()
-        self.assertEqual(second.returncode, 0, second_error.read_text())
+        self.wait_stopped_follower(second, second_output, second_error)
 
     def assert_contextual_notice(self, text):
         parts = text.split('\n\n', 2)
@@ -883,15 +929,14 @@ while True:
         current = json.loads(self.public_app_state.read_text())
         self.public_app_state.write_text(json.dumps({**current, 'terminalAfterAdmission': False,
                                                     'replayTerminalOnResume': True}))
-        second, _, second_error = follower('terminal-restart-second')
+        second, second_output, second_error = follower('terminal-restart-second')
         self.assertEqual(self.rows('SELECT * FROM messages WHERE id=' + repr(ident)), [original])
         self.assertEqual(len(queued.read_text().splitlines()), 1)
         retained = json.loads(self.coord('delivery', 'terminal-restart-input'))
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         self.coord('stop', 'worker', 'terminal-restart-stop', 'Keep the complete unread task.')
-        second.wait()
-        self.assertEqual(second.returncode, 0, second_error.read_text())
+        self.wait_stopped_follower(second, second_output, second_error)
 
     def test_legacy_pointer_refresh_waits_out_a_held_database_writer(self):
         queued, _ = self.public_proxy()
@@ -1072,8 +1117,7 @@ while True:
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         self.coord('stop', 'root', 'empty-writer-stop', 'Keep the complete input.')
-        follower.wait()
-        self.assertEqual(follower.returncode, 0, diagnostic.read_text())
+        self.wait_stopped_follower(follower, output, diagnostic)
 
     def test_follower_reports_a_terminal_after_a_silent_writer_release(self):
         queued, _ = self.public_proxy()
@@ -1126,8 +1170,7 @@ while True:
         self.assertIsNone(retained['receipt'])
         self.assertEqual(len(queued.read_text().splitlines()), 1)
         self.coord('stop', 'worker', 'terminal-writer-stop', 'Keep the complete input.')
-        follower.wait()
-        self.assertEqual(follower.returncode, 0, diagnostic.read_text())
+        self.wait_stopped_follower(follower, output, diagnostic)
 
     def test_stop_while_follower_claim_is_busy_releases_retained_input(self):
         queued, _ = self.public_proxy()
@@ -1178,8 +1221,7 @@ while True:
         self.assertEqual(stop.returncode, 0, stderr)
         self.assertEqual(json.loads(stdout)['stopId'], 'claim-busy-stop')
         self.admission_release.write_text('go\n')
-        follower.wait()
-        self.assertEqual(follower.returncode, 0, diagnostic.read_text())
+        self.wait_stopped_follower(follower, output, diagnostic)
         self.assertTrue(any(event.get('type') == 'codexInboxReleased' and event.get('stopped')
                             for line in output.read_text().splitlines()
                             if (event := json.loads(line))), output.read_text())
