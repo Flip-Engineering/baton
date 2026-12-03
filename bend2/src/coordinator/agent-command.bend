@@ -5,6 +5,7 @@ import ./agent-native.bend as Native
 import ./agent-input.bend as AgentInput
 import ../coordinator/message-status.bend as MessageStatus
 import ./branching.bend as Branching
+import ./management.bend as Management
 import ./repl.bend as Repl
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
@@ -442,6 +443,7 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
       saved : String <- sends_json(db,session,items)
       IO.write(saved)
     case A.Branch{args}: Branching.execute(db,session,args)
+    case A.Management{args}: Management.execute(db,session,args)
     case A.Repl{args}: Repl.execute(db,session,args)
     case A.Native{items}: do IO<Unit>:
       saved : String <- Native.operations(db,session,items)

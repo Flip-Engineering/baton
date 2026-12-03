@@ -288,8 +288,11 @@ def task_assigned_sql(+row: String, +worker: String, +session: String) -> String
 # The operator can reach a Player only as its parent or, when every ancestor is
 # over, as its coordinator, so its task or guidance is an assignment there; its
 # other kinds of input are direct operator input.
-def task_assignment_sql(+session: String) -> String:
-  "(" ++ coordinator_closure_cte(session) ++ "SELECT a.seq FROM messages a JOIN sessions assigned_worker ON assigned_worker.id=a.recipient WHERE " ++ task_assigned_sql("a","assigned_worker",session) ++ " ORDER BY a.seq DESC LIMIT 1)"
+def task_assignment_matching_sql(+session: String, condition: String) -> String:
+  "(" ++ coordinator_closure_cte(session) ++ "SELECT a.seq FROM messages a JOIN sessions assigned_worker ON assigned_worker.id=a.recipient WHERE " ++ task_assigned_sql("a","assigned_worker",session) ++ condition ++ " ORDER BY a.seq DESC LIMIT 1)"
+
+def task_assignment_sql(session: String) -> String:
+  task_assignment_matching_sql(session,"")
 
 def task_addressee_in_sql(+row: String) -> String:
   row ++ ".recipient IN (SELECT id FROM coordinator_authors)"

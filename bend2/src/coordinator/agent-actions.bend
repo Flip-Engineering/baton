@@ -23,6 +23,7 @@ type Action is Type:
   Assignment{id: String}
   Native{items: List<&2,Domain.Operation>}
   Branch{args: List<String>}
+  Management{args: List<String>}
   Repl{args: List<String>}
   Help{action: String}
   Invalid{cause: String}
@@ -315,7 +316,8 @@ def parse_verb_selected(selected: Bool, verb: String, args: List<&2,String>) -> 
 def parse_verb_shared(+verb: String, +args: List<&2,String>) -> Action:
   Bool.pick(Action,String.eq(verb,"repl"),Repl{Domain.affine_strings(args)},
     Bool.pick(Action,String.eq(verb,"branch"),Branch{Domain.affine_strings(args)},
-      parse_verb_selected(Bool.and(Domain.known(verb),Bool.not(original_form(verb,args))),verb,args)))
+      Bool.pick(Action,String.eq(verb,"management"),Management{Domain.affine_strings(args)},
+        parse_verb_selected(Bool.and(Domain.known(verb),Bool.not(original_form(verb,args))),verb,args))))
 
 def parse_verb(+verb: String, args: List<String>) -> Action:
   match args:
@@ -362,6 +364,7 @@ def help(action: String) -> String:
   match action:
     case "repl": "repl define|eval|bind|read|recover|share|import|interactive [OPTIONS]\nUse help repl for Bend source, notebook, result and interactive operations.\n"
     case "branch": "branch start|evaluate|select|continue|status|recover|stop [--ensemble NAME]\nUse help branch or branch --help for source defaults, workspace, evaluator, selection and continuation arguments.\n"
+    case "management": "management\nRead open assignments under your current coordination authority, with complete task, request, blocker and report evidence. Read acknowledgments are unchanged.\nmanagement history [--through SEQUENCE]\nReplay messages addressed to or sent by the current actor, with counts and exact completion links inside the recorded prefix.\n"
     case "doctor": "usage: baton doctor [--claude PATH] [--preload PATH]\nChecks the Claude Code agent_summary preload: the packaged script matches its pinned SHA-256, the Claude Code\nbinary contains \"[AgentSummary] Timer fired\", and claude --version logs \"preload active mode=off\" when started\nwith the launch environment. Prints one JSON report. Exit status: 0 no findings, 1 findings, 2 usage error.\n--claude defaults to claude on PATH.\n"
     case "inbox": "inbox\nRead every pending message for the current agent with complete bodies. Pending means delivered but not yet read.\n"
     case "read": "read ID...\nRead complete stored messages in argument order; the read is recorded as a real read event. Already read messages remain readable. Each ID has its own result.\n"
@@ -377,4 +380,4 @@ def help(action: String) -> String:
     case "send": "send PLAYER TEXT\nsend PLAYER [--kind KIND] (--text TEXT | --file PATH) [--id ID] [and PLAYER ...]\nSend a complete report to a Player. The named form selects an explicit kind and supports independent messages. Baton generates omitted identities. PATH - reads stdin.\n"
     case +other:
       +domain = Domain.help(other)
-      Bool.pick(String,String.is_empty(domain),"usage: baton ACTION ARGS\nActions: inbox, read, send, report, ask, guide, finish, confirm, dispatch, players, assignment, status, role, ensemble, ensemble-member, section, section-member, orchestra, branch, knowledge, repl, clear-stop, doctor.\nBaton resolves your project and session. Baton records delivery and complete reads internally. Use help ACTION for usage and explicit context options. Use help role for responsibilities, help ensemble for team coupling, help section for capability groups, help branch for alternatives, score-based selection and continuation, and help repl for Bend expressions, definitions and saved results.\n",domain)
+      Bool.pick(String,String.is_empty(domain),"usage: baton ACTION ARGS\nActions: inbox, read, send, report, ask, guide, finish, confirm, dispatch, players, assignment, status, role, ensemble, ensemble-member, section, section-member, orchestra, management, branch, knowledge, repl, clear-stop, doctor.\nBaton resolves your project and session. Baton records delivery and complete reads internally. Use help ACTION for usage and explicit context options. Use help role for responsibilities, help ensemble for team coupling, help section for capability groups, help branch for alternatives, score-based selection and continuation, and help repl for Bend expressions, definitions and saved results.\n",domain)
