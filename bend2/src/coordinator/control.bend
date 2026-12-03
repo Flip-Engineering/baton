@@ -94,7 +94,7 @@ def workspace_repository(workspace: String) -> IO(String):
       origin_repository(selected, origin_listed(names))
 
 def receiver_args(executable: String, db: String, session: String, cmd: String, log: String) -> List<String>:
-  [executable,db,"receive",session,cmd,"","","",log]
+  [executable,db,"receive",session,cmd,"","","",log,""]
 
 def receiver_endpoint(executable: String, db: String, session: String, cmd: String, log: String) -> String:
   "[" ++ strings(receiver_args(executable,db,session,cmd,log)) ++ "]"
@@ -149,7 +149,7 @@ law native_receiver_leaves_the_wake_argument_to_delivery:
   for session: String
   for cmd: String
   for log: String
-  {receiver_args(executable,db,session,cmd,log) == [executable,db,"receive",session,cmd,"","","",log] : List<String>}
+  {receiver_args(executable,db,session,cmd,log) == [executable,db,"receive",session,cmd,"","","",log,""] : List<String>}
 
 def native_receiver_leaves_the_wake_argument_to_delivery(executable,db,session,cmd,log):
   {==}
@@ -670,7 +670,7 @@ def default_receiver_absent(+db: String, +player: String, cmd: String, +model: S
       output : String <- IO.try(String,Host.Control.output(log))
       identity : String & String <- IO.try(String & String,Host.Control.identity(executable))
       +repository : String <- workspace_repository(cwd)
-      endpoint : String <- IO.pure(String,"[" ++ strings(identity_args([executable,database,"receive",player,cmd,model,effort,cwd,output],model,identity,repository)) ++ "]")
+      endpoint : String <- IO.pure(String,"[" ++ strings(identity_args([executable,database,"receive",player,cmd,model,effort,cwd,output,""],model,identity,repository)) ++ "]")
       saved : String <- IO.try(String,DB.Sql.query(db,"UPDATE sessions SET endpoint=" ++ C.q(endpoint) ++ " WHERE id=" ++ C.q(player) ++ " AND coalesce(endpoint,'')='' AND NOT " ++ C.stopped_session_sql(C.q(player)) ++ ";"))
       IO.pure(Unit,Unit{})
 
