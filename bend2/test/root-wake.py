@@ -1527,7 +1527,13 @@ while True:
     def test_a_claude_player_wakes_through_the_same_receive_endpoint(self):
         # A Claude Player's recorded endpoint starts its turn with the pending input
         # as one user frame and resumes the conversation the first turn recorded.
-        self.coord('attach', 'root', 'codex', 'native-root', '')
+        notifications = self.directory / 'root-notifications'
+        endpoint = self.write('root-endpoint.py',
+                              'import pathlib, sys\n'
+                              'with pathlib.Path(sys.argv[1]).open("a") as log:\n'
+                              '    log.write(sys.argv[2] + "\\n")\n')
+        self.coord('attach', 'root', 'codex', 'native-root',
+                   json.dumps([sys.executable, str(endpoint), str(notifications)]))
         self.coord('role', 'root', 'principal-conductor')
         self.coord('attach', 'operator', 'terminal', '', '')
         self.coord('role', 'operator', 'operator')
@@ -1557,7 +1563,8 @@ while True:
         # Request review of the follow-up assignment while the native turn is still held.
         request = 'leaf-ready-for-review'
         body = 'The Claude follow-up is ready for review.'
-        self.coord_raw('message', request, 'leaf', 'root', 'completion-request', body)
+        delivered = self.coord_raw('message', request, 'leaf', 'root', 'completion-request', body)
+        self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
         self.assertEqual(self.rows('SELECT sender,recipient,kind,body FROM messages WHERE id=?', (request,)),
                          [{'sender': 'leaf', 'recipient': 'root', 'kind': 'completion-request', 'body': body}])
         state = json.loads(self.coord('session', 'leaf'))['taskCompletion']
@@ -1574,6 +1581,9 @@ while True:
         self.eventually(lambda: self.rows(
             "SELECT id FROM executions WHERE session='leaf' AND id=? AND phase='exited' AND status='exit 0'",
             (second_read['attempt'],)), 'the Claude follow-up did not finish its native turn')
+        # The explicit endpoint receives notifications through detached delivery.
+        self.eventually(lambda: wake_wait.stalled(self.owned_processes(), self.db),
+                        'the Claude receiver and root notifications did not settle')
         self.assertEqual(self.rows(
             "SELECT m.id,m.recipient,m.body FROM messages m JOIN turns t ON m.id=t.id "
             "WHERE m.sender='leaf' AND m.kind='report' ORDER BY m.seq"),
@@ -1581,6 +1591,11 @@ while True:
              for turn, read in enumerate((first_read, second_read), 1)])
         self.assertEqual([len(self.calls('leaf')), len(json.loads(self.coord('turns', 'leaf')))], [2, 2])
         self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='leaf' AND kind='task-continuation'"), [])
+        self.assertEqual(self.rows("SELECT id,body FROM messages WHERE sender='leaf' "
+                                   "AND id LIKE '%:continuation-failure'"), [])
+        notified = notifications.read_text().splitlines()
+        for ident in (request, first_read['attempt'], second_read['attempt']):
+            self.assertIn(ident, notified)
         self.assertEqual(json.loads(self.coord('session', 'leaf'))['taskCompletion'], state)
         self.assertEqual(json.loads(self.coord('player', 'leaf'))['native'], 'native-leaf')
         self.assertEqual({row['recipient'] for row in self.rows("SELECT recipient FROM messages WHERE sender='leaf'")},
