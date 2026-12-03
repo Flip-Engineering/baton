@@ -715,7 +715,7 @@ const TOOLS = [
     description: 'Organize agents as a team with a recorded owner and coupling, or inspect that configuration. The owner manages membership. Choose coupling when configuring the Ensemble. Branching compares alternative solutions on a team with either coupling; use baton2_action with action help and arguments ["branch"] for start, evaluate, select and continue.',
     inputSchema: { type: 'object', properties: {
       ensemble: { type: 'string' }, owner: { type: 'string' },
-      coupling: { type: 'string', enum: ['loose', 'tight'], description: 'Loose teams use parent-child and Conductor-descendant routes. Tight additionally permits non-operator peers sharing this Ensemble to exchange messages, including peers with different parents; peers have no ancestor relationship. Operators use the top-level Conductor route. Omission preserves existing coupling; new teams default to loose.' },
+      coupling: { type: 'string', enum: ['loose', 'tight'], description: 'Sessions with the same current coordinator exchange messages directly. Tight additionally permits non-operator peers sharing this Ensemble to exchange messages, including peers with different parents; peers have no ancestor relationship. Loose removes the same-coordinator route between sessions sharing this Ensemble; parent-child and Conductor-descendant routes remain. Operators use the top-level Conductor route. Omission preserves existing coupling; new teams default to tight.' },
     }, required: ['ensemble'], additionalProperties: false },
   },
   {

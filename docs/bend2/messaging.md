@@ -13,18 +13,29 @@ admission path as `message`.
 | Conductor to any descendant | Allowed. |
 | Subordinate agent to its immediate parent | Allowed. |
 | Subordinate agent to a more distant ancestor | Refused. |
-| Non-operator peers sharing an explicitly tight Ensemble | Allowed. |
-| Peers with loose coupling or no shared tight membership | Refused. |
+| Non-operator sessions with the same current coordinator | Allowed, unless a loose Ensemble holds both. |
+| Non-operator peers sharing a tight Ensemble | Allowed. |
+| Peers with different coordinators and no shared tight membership | Refused. |
 | Operator and its immediate child, in any Player role | Allowed in both directions. |
 | Operator and a top-level Conductor | Allowed in both directions. |
 
 Peer routes connect distinct non-operator agents with no ancestor relationship.
-Messages to ancestors go to the sender's immediate parent. Tight Ensemble
-peers can have different immediate parents and hierarchy depths.
+Messages to ancestors go to the sender's immediate parent.
+
+Sessions with the same current coordinator form one tier: the Players of one
+Conductor, the Associate Conductors of one Conductor, and the parentless
+Conductors of one operator. Sessions of one tier exchange messages directly.
+After a succession, a worker can reach its new coordinator. The peer route still
+requires the two sessions to have no ancestor relationship.
+Tight Ensemble peers can have different immediate parents and hierarchy depths.
+An Ensemble with loose coupling removes the same-coordinator route between the
+sessions it holds, counting its owner and its members. A Conductor declares one
+to keep reviewers or repeated attempts independent of each other.
 
 An Ensemble has a recorded owner ID, a coupling value and explicit
 members. Its owner may be a member. A session can belong to several Ensembles;
-a shared tight membership grants a peer route. The recorded owner manages
+a shared tight membership grants a peer route, and a shared loose membership
+removes the same-coordinator route. The recorded owner manages
 membership; adding a member requires an existing non-operator session. Operator
 sessions can message their immediate children and top-level Conductors.
 
@@ -58,7 +69,7 @@ baton state.db as operator dispatch --to principal --text 'Review the project.'
 
 With a configured series registry, `MODEL` selects a registered model mapping.
 
-Create an Ensemble with loose coupling:
+Create an Ensemble:
 
 ```sh
 baton2 state.db ensemble implementation lead
@@ -67,15 +78,15 @@ baton2 state.db ensemble-member implementation lead player-b add
 baton2 state.db ensemble implementation
 ```
 
-The two-argument declaration creates or updates a loose Ensemble. Explicitly
-enable peer coordination when the task requires it:
+The two-argument declaration creates a tight Ensemble and retains the coupling
+of an existing one. Its members exchange messages directly:
 
 ```sh
-baton2 state.db ensemble implementation lead tight
 baton2 state.db message review-request player-a player-b question 'Review the shared interface.'
 ```
 
-Change coupling or remove membership for subsequent messages:
+Declare loose coupling to separate the members, or remove membership, for
+subsequent messages:
 
 ```sh
 baton2 state.db ensemble implementation lead loose
