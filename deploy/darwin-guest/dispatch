@@ -52,7 +52,7 @@ if manifest['source']['commit'] != sys.argv[2] or manifest['platform']['artifact
 PY
 {
   printf 'source=%s\narchive_sha256=%s\n' "$BATON2_SOURCE_SHA" "$digest"
-  sha256sum "$step"
+  sha256sum "$step" "$base/dispatch" "$base/read-receipts.py"
   cat "$base/image-id"
 } > "$receipt/dispatch.txt"
 # Both registered Linux cross runners share this read-only image and host lock.

@@ -26,6 +26,8 @@ name: bend2-native-development
       - 'bend2/scripts/darwin-sdk*.bend'
       - 'bend2/scripts/check-native.sh'
       - 'deploy/provision-baton2-native-homelab-runner-3.sh'
+      - 'deploy/darwin-guest/dispatch'
+      - 'deploy/darwin-guest/read-receipts.py'
       - 'bend2/scripts/package-native.py'
       - 'bend2/scripts/stage-repl-compiler.py'
       - 'bend2/scripts/check-install.py'
