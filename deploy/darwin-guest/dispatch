@@ -93,14 +93,22 @@ GUEST
 git -C "$GITHUB_WORKSPACE" archive "$BATON2_SOURCE_SHA" | "${guest[@]}" 'cd baton-run/checkout && tar xf -'
 tar -cf - -C "$package" SHA256SUMS manifest.json "$archive" | "${guest[@]}" "cd baton-run/temp/$run/package && tar xf -"
 "${guest[@]}" 'cat > baton-run/verify.sh' < "$step"
-status=0
-"${guest[@]}" /bin/bash -s "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$BATON2_SOURCE_SHA" <<'GUEST' > "$receipt/step.stdout" 2> "$receipt/step.stderr" || status=$?
+transport=0
+"${guest[@]}" /bin/bash -s "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$BATON2_SOURCE_SHA" <<'GUEST' > "$receipt/step.stdout" 2> "$receipt/step.stderr" || transport=$?
 set -euo pipefail
 cd "$HOME/baton-run/checkout"
 export PATH="$HOME/baton-ci-tools/bin:$PATH" GITHUB_WORKSPACE="$PWD" RUNNER_TEMP="$HOME/baton-run/temp"
 export GITHUB_RUN_ID="$1" GITHUB_RUN_ATTEMPT="$2" BATON2_SOURCE_SHA="$3" LC_ALL=C
-exec /bin/bash --noprofile --norc "$HOME/baton-run/verify.sh"
+status=0
+/bin/bash --noprofile --norc "$HOME/baton-run/verify.sh" || status=$?
+printf '%s\n' "$status" > "$HOME/baton-run/exit-code"
+exit "$status"
 GUEST
+printf '%s\n' "$transport" > "$receipt/ssh-exit-code"
+if ! status=$("${guest[@]}" 'cat baton-run/exit-code') || [[ ! $status =~ ^[0-9]{1,3}$ ]] || (( 10#$status > 255 )); then
+  echo 'The guest did not return a completed step status' >&2
+  exit 1
+fi
 printf '%s\n' "$status" > "$receipt/exit-code"
 marker=$(cat /proc/sys/kernel/random/uuid)
 printf '::stop-commands::%s\n' "$marker"
