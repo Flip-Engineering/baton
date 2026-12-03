@@ -4166,11 +4166,18 @@ class Receive(unittest.TestCase):
     def test_distinct_sessions_start_before_either_finishes(self):
         for name in ['left', 'right']:
             self.player(name)
-            self.prepare_input(name + '-input', name)
+            self.seed_input(name + '-input', 'root', name, 'guidance',
+                            f'Review the {name} checkout.')
         left = self.spawn(*self.receive_args('left'))
         left_control, _ = self.accept_child(left, 'left')
         right = self.spawn(*self.receive_args('right'))
         right_control, _ = self.accept_child(right, 'right')
+        for name, control in [('left', left_control), ('right', right_control)]:
+            ident = name + '-input'
+            self.action(control, read_input=ident)
+            [delivery] = json.loads(control.readline())
+            self.assertEqual(delivery['delivery']['body'], f'Review the {name} checkout.')
+            self.assertTrue(read_recorded(self.db, ident, name))
         self.action(left_control)
         self.action(right_control)
         self.finish(left)
