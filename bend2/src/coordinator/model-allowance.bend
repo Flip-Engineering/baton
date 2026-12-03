@@ -1,4 +1,5 @@
 import Base
+import ./agy-usage.bend as Agy
 import ./codex-rate-limits.bend as Codex
 import ../coordinator/commands.bend as C
 import ./usage-reads.bend as Usage
@@ -46,6 +47,12 @@ def balance_windows() -> String:
   ++ " AND CAST(b.value->>'$.total_balance' AS TEXT) NOT GLOB '*[^0-9.+-]*'"
   ++ " AND CAST(b.value->>'$.total_balance' AS TEXT) GLOB '*[0-9]*')"
 
+def provider_windows(+provider: String) -> String:
+  match provider:
+    case "deepseek": balance_windows()
+    case "antigravity": Agy.allowance_windows_sql("sample.wire",Windows.now_ms())
+    case other: percent_windows(provider)
+
 # Read failures can fall back to the last observation while the login may
 # still be usable. The caller gets only the named fields in this projection.
 def observation_sql_with_history(+provider: String, +account: String, +document: String, previous: Bool) -> String:
@@ -53,12 +60,13 @@ def observation_sql_with_history(+provider: String, +account: String, +document:
   ++ " input(d,valid) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END,json_valid(d) FROM wire),"
   ++ " checked(d,valid,bound) AS (SELECT d,valid,d->>'$.schema'=" ++ C.q(Usage.read_schema())
   ++ " AND d->>'$.provider'=" ++ C.q(provider) ++ " FROM input),"
-  ++ " current(d,cause,funding) AS (SELECT d,CASE WHEN NOT valid THEN 'helperUnavailable'"
+  ++ " current(d,cause,funding,plan) AS (SELECT d,CASE WHEN NOT valid THEN 'helperUnavailable'"
   ++ " WHEN bound AND d->>'$.state'='unreadable' AND d->>'$.credential' IN ('missing','loginRequired') THEN 'loginRequired'"
   ++ " WHEN bound AND " ++ C.q(provider) ++ "='mistral' AND d->>'$.state'='unreadable'"
   ++ " AND d->>'$.cause' IN ('credentialSetupRequired','noSubscriptionAllowance') THEN d->>'$.cause'"
   ++ " ELSE 'providerReadUnavailable' END,"
-  ++ " CASE WHEN bound AND " ++ C.q(provider) ++ "='mistral' AND d->>'$.funding' IN ('api','subscription') THEN d->>'$.funding' END FROM checked),"
+  ++ " CASE WHEN bound AND " ++ C.q(provider) ++ " IN ('mistral','antigravity') AND d->>'$.funding' IN ('api','subscription') THEN d->>'$.funding' END,"
+  ++ " CASE WHEN bound AND " ++ C.q(provider) ++ "='antigravity' AND d->>'$.state'='read' AND json_type(d,'$.plan')='text' THEN d->>'$.plan' END FROM checked),"
   ++ " live(d) AS (SELECT d FROM current WHERE " ++ Windows.readable_document_sql(provider) ++ "),"
   ++ " previous(d) AS (SELECT document FROM usage_reads WHERE provider=" ++ C.q(provider)
   ++ " AND account=" ++ C.q(account) ++ " AND state='read' AND NOT EXISTS(SELECT 1 FROM live)"
@@ -70,7 +78,7 @@ def observation_sql_with_history(+provider: String, +account: String, +document:
   ++ " sample(d,state,wire) AS (SELECT d,state,CASE WHEN json_valid(body) THEN body ELSE '{}' END FROM raw),"
   ++ " observed(result) AS (SELECT json_patch(json_patch(json_object('state',state,'observedAt',"
   ++ utc_sql("d->>'$.observedAt'") ++ ",'windows',json("
-  ++ Bool.pick(String,String.eq(provider,"deepseek"),balance_windows(),percent_windows(provider)) ++ ")),"
+  ++ provider_windows(provider) ++ ")),"
   ++ " CASE"
   ++ " WHEN " ++ C.q(provider) ++ "='deepseek' AND json_type(wire,'$.is_available') IN ('true','false')"
   ++ " THEN json_object('available',json(wire->'$.is_available'))"
@@ -80,7 +88,7 @@ def observation_sql_with_history(+provider: String, +account: String, +document:
   ++ " CASE WHEN state='stale' THEN json_object('cause',(SELECT cause FROM current)) ELSE '{}' END) FROM sample)"
   ++ " SELECT json_patch(coalesce((SELECT result FROM observed),"
   ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]'),'cause',(SELECT cause FROM current))),"
-  ++ " json_object('funding',(SELECT funding FROM current)))"
+  ++ " json_object('funding',(SELECT funding FROM current),'plan',(SELECT plan FROM current)))"
 
 def observation_sql(provider: String, account: String, document: String) -> String:
   observation_sql_with_history(provider,account,document,True{})

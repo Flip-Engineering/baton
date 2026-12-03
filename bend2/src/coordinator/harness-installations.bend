@@ -12,6 +12,7 @@ import ../git/text.bend as Tx
 def binary(harness: String) -> String:
   match harness:
     case "claude-code": "claude"
+    case "antigravity": "agy"
     case other: other
 
 def name(path: String) -> String:

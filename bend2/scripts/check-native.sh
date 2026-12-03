@@ -113,6 +113,7 @@ sh bend2/scripts/build-native.sh bend2/harness/usage-read.bend .scratch/bend2/us
 "$PYTHON3" bend2/test/usage-read-muse.py "$root/.scratch/bend2/usage-read"
 BATON2_USAGE_READ="$root/.scratch/bend2/usage-read" "$PYTHON3" bend2/test/vibe-harness.py
 "$PYTHON3" bend2/test/usage-read-omp.py "$root/.scratch/bend2/usage-read"
+"$PYTHON3" bend2/test/usage-read-agy.py "$root/.scratch/bend2/usage-read"
 BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" BATON2_CREDIT_OBSERVE="$root/.scratch/bend2/claude-credit-observe" BATON2_USAGE_READ="$root/.scratch/bend2/usage-read" "$PYTHON3" bend2/test/native-helper-install.py
 sh bend2/scripts/build-native.sh bend2/test/zai-quota.bend .scratch/bend2/zai-quota-test
 .scratch/bend2/zai-quota-test
