@@ -830,13 +830,22 @@ while True:
             self.children.append(child)
             return child, output, diagnostic
 
-        first, first_output, first_error = follower('first-follow')
-        def first_admitted():
-            self.assertIsNone(first.poll(), first_error.read_text() + first_output.read_text())
-            return any(event in first_output.read_text()
-                       for event in ('codexInboxAdmission', 'codexInboxTurnRetained'))
+        def decision(child, output_file, error_file, expected):
+            output = output_file.read_text()
+            self.assertIsNone(child.poll(), error_file.read_text() + output)
+            for line in output.splitlines(keepends=True):
+                if line.endswith('\n'):
+                    event = json.loads(line)
+                    kind = event.get('type')
+                    if kind in expected:
+                        return True
+                    if kind in ('codexInboxAdmission', 'codexInboxReleased', 'codexInboxFailureReport'):
+                        self.fail(f'Expected {expected} but the follower recorded {event}')
+            return False
 
-        self.eventually(first_admitted,
+        first, first_output, first_error = follower('first-follow')
+        self.eventually(lambda: decision(first, first_output, first_error,
+                                         ('codexInboxAdmission', 'codexInboxTurnRetained')),
                         'the direct follower did not record its admission decision')
         self.assertIn('codexInboxAdmission', first_output.read_text(), first_error.read_text())
         self.assertEqual(len(queued.read_text().splitlines()), 1)
@@ -854,7 +863,7 @@ while True:
         self.assertIsNone(json.loads(self.coord('delivery', 'initial-follow-input'))['receipt'])
 
         second, second_output, second_error = follower('second-follow')
-        self.eventually(lambda: 'codexInboxTurnRetained' in second_output.read_text(),
+        self.eventually(lambda: decision(second, second_output, second_error, ('codexInboxTurnRetained',)),
                         'the restarted follower did not retain its already-notified pending input')
         self.assertEqual(len(queued.read_text().splitlines()), 1,
                          'restart retried the unchanged failed input snapshot')
