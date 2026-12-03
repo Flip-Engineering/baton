@@ -2,23 +2,49 @@
 import concurrent.futures
 import json
 import pathlib
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import receive as receive_fixture
+import wake_wait
+from fixture_database import shutdown_fixture_database
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
+OPERATOR_CHANNEL = '''
+import json, pathlib, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+    server.bind(sys.argv[1])
+    server.listen()
+    print('listening', flush=True)
+    while True:
+        client, _ = server.accept()
+        with client, client.makefile('r', encoding='utf-8') as request:
+            payload = request.read()
+            if payload:
+                with pathlib.Path(sys.argv[2]).open('a') as log:
+                    log.write(json.dumps(json.loads(payload)) + '\\n')
+                client.sendall(b'ok\\n')
+'''
+
 
 class Coordinator(unittest.TestCase):
+    owned_processes = receive_fixture.Receive.owned_processes
+    process_names = receive_fixture.Receive.process_names
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
-        self.db = pathlib.Path(self.temp.name) / 'state.db'
-        self.repo = pathlib.Path(self.temp.name) / 'repository'
+        self.addCleanup(self.temp.cleanup)
+        self.directory = pathlib.Path(self.temp.name)
+        self.db = self.directory / 'state.db'
+        self.repo = self.directory / 'repository'
         self.repo.mkdir()
-        self.checkouts = pathlib.Path(self.temp.name) / 'checkouts'
+        self.checkouts = self.directory / 'checkouts'
         self.checkouts.mkdir()
         for argv in (['git', 'init', '-q', '-b', 'main', str(self.repo)],
                      ['git', '-C', str(self.repo), 'config', 'user.email', 'fixture@example.invalid'],
@@ -35,7 +61,8 @@ class Coordinator(unittest.TestCase):
         self.player('worker')
 
     def tearDown(self):
-        self.temp.cleanup()
+        self.settle_delivery()
+        shutdown_fixture_database(EXE, self.db)
 
     def call(self, *args, success=True):
         p = subprocess.run([str(EXE), str(self.db), *args], text=True, capture_output=True)
@@ -46,13 +73,43 @@ class Coordinator(unittest.TestCase):
         return p
 
     def read_count(self, ident, recipient=None):
-        with sqlite3.connect(self.db) as database:
-            if recipient is None:
-                return database.execute(
-                    'SELECT count(*) FROM message_reads WHERE message=?', (ident,)).fetchone()[0]
-            return database.execute(
-                'SELECT count(*) FROM message_reads WHERE message=? AND recipient=?',
-                (ident, recipient)).fetchone()[0]
+        return len(receive_fixture.message_reads(self.db, ident, recipient))
+
+    def rows(self, sql, parameters=()):
+        with sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True) as database:
+            database.row_factory = sqlite3.Row
+            return [dict(row) for row in database.execute(sql, parameters)]
+
+    def stored_message(self, ident):
+        [message] = self.rows('SELECT id,sender,recipient,kind,body,receipt FROM messages WHERE id=?',
+                              (ident,))
+        return message
+
+    def owed_messages(self, recipient):
+        # Observer assertions use the same recipient read relation as the public index.
+        return self.rows('SELECT id,sender,recipient,kind,body,receipt FROM messages m '
+                         'WHERE recipient=? AND NOT EXISTS (SELECT 1 FROM message_reads r '
+                         'WHERE r.message=m.id AND r.recipient=m.recipient) ORDER BY seq', (recipient,))
+
+    def settle_delivery(self):
+        wake_wait.wait_for(lambda: wake_wait.stalled(self.owned_processes(), self.db),
+                           'The coordinator fixture did not finish its detached delivery.',
+                           self.owned_processes, self.db,
+                           lambda: wake_wait.evidence(self.directory, self.db, self.owned_processes(), self.rows))
+
+    def connect_recorder(self, session):
+        endpoint = self.directory / 'record-notification.py'
+        endpoint.write_text('import json, pathlib, sys\n'
+                            'with pathlib.Path(sys.argv[1]).open("a") as log:\n'
+                            '    log.write(json.dumps(sys.argv[2]) + "\\n")\n')
+        native = self.call('session', session)['native']
+        self.call('connect', session, native, json.dumps([
+            sys.executable, str(endpoint), str(self.directory / (session + '-notifications.jsonl'))]))
+
+    def notifications(self, session):
+        self.settle_delivery()
+        path = self.directory / (session + '-notifications.jsonl')
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def player(self, name, parent='root', harness='requested-harness',
                model='requested-model', effort='high', workspace=None, branch=None, base=None):
@@ -72,14 +129,18 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(report['recipient'], 'root')
         self.assertEqual(report['body'], text)
         self.assertIsNone(report['receipt'])
-        self.assertEqual(self.call('inbox', 'root')[0]['body'], text)
+        [owed] = self.owed_messages('root')
+        self.assertEqual((owed['id'], owed['body']), ('turn-1', text))
         self.call('attach', 'root', 'native-test', 'resumed-session', 'new-endpoint')
-        self.assertEqual(self.call('inbox', 'root')[0]['id'], 'turn-1')
+        self.assertEqual(self.owed_messages('root'), [owed])
+        self.assertEqual([row['id'] for row in self.call('inbox', 'root', '--index')], ['turn-1'])
+        self.assertEqual(self.read_count('turn-1'), 0)
         self.call('as', 'root', 'read', 'turn-1')
         self.assertEqual(self.call('inbox', 'root'), [])
         retry = self.call('report', 'turn-1', 'worker', text)
         self.assertIsNone(retry['receipt'])
-        self.assertGreater(self.read_count('turn-1', 'root'), 0)
+        self.assertEqual(retry['body'], text)
+        self.assertEqual(self.read_count('turn-1', 'root'), 1)
         self.assertEqual(self.call('inbox', 'root'), [])
 
     def test_attach_reports_parented_session_conflict_and_preserves_original_state(self):
@@ -88,8 +149,10 @@ class Coordinator(unittest.TestCase):
         self.call('report', 'owed-worker-report', 'worker', 'Original report remains owed.')
         self.call('connect', 'worker', 'original-native', '["original-receiver"]')
         before = self.call('session', 'worker')
-        worker_input = self.call('inbox', 'worker')
-        parent_input = self.call('inbox', 'root')
+        worker_input = self.owed_messages('worker')
+        parent_input = self.owed_messages('root')
+        self.assertEqual(worker_input, [self.stored_message('owed-worker-task')])
+        self.assertIn(self.stored_message('owed-worker-report'), parent_input)
         for harness, native, endpoint in [('codex', 'replacement-native', '["replacement"]'),
                                           ('requested-harness', 'original-native',
                                            '["original-receiver"]')]:
@@ -102,24 +165,35 @@ class Coordinator(unittest.TestCase):
                 self.assertIn('connect or receiver', error['next'])
                 self.assertNotIn('NOT NULL', failed.stderr)
                 self.assertEqual(self.call('session', 'worker'), before)
-                self.assertEqual(self.call('inbox', 'worker'), worker_input)
-                self.assertEqual(self.call('inbox', 'root'), parent_input)
+                self.assertEqual(self.owed_messages('worker'), worker_input)
+                self.assertEqual(self.owed_messages('root'), parent_input)
         self.call('connect', 'worker', 'updated-native', '["updated-receiver"]')
         updated = self.call('session', 'worker')
         self.assertEqual((updated['parent'], updated['harness'], updated['native'],
                           updated['endpoint']),
                          ('root', before['harness'], 'updated-native', '["updated-receiver"]'))
-        self.assertEqual(self.call('inbox', 'worker'), worker_input)
-        self.assertEqual(self.call('inbox', 'root'), parent_input)
+        self.assertEqual(self.owed_messages('worker'), worker_input)
+        self.assertEqual(self.owed_messages('root'), parent_input)
 
     def test_guidance_and_question_route_to_the_named_session(self):
+        self.connect_recorder('root')
         self.call('message', 'guide-1', 'root', 'worker', 'guide', 'Continue the task.')
-        self.assertEqual(self.call('inbox', 'worker')[0]['kind'], 'guide')
+        [guidance] = self.owed_messages('worker')
+        self.assertEqual((guidance['id'], guidance['sender'], guidance['recipient'], guidance['kind'],
+                          guidance['body']), ('guide-1', 'root', 'worker', 'guide', 'Continue the task.'))
         self.call('message', 'ask-1', 'worker', 'root', 'ask', 'Which branch?')
-        self.assertEqual(self.call('inbox', 'root')[0]['body'], 'Which branch?')
+        [blocked, question] = self.owed_messages('root')
+        self.assertEqual((blocked['sender'], blocked['recipient'], blocked['kind']), ('worker', 'root', 'report'))
+        self.assertTrue(blocked['id'].startswith('endpointless:worker:'))
+        self.assertIn('Input guide-1 for worker was committed and cannot be delivered', blocked['body'])
+        self.assertIn('its harness is not supported', blocked['body'])
+        self.assertIn('baton resume --session worker', blocked['body'])
+        self.assertEqual((question['id'], question['sender'], question['recipient'], question['kind'],
+                          question['body']), ('ask-1', 'worker', 'root', 'ask', 'Which branch?'))
+        self.assertCountEqual(self.notifications('root'), [blocked['id'], question['id']])
         self.call('as', 'worker', 'read', 'guide-1')
         self.assertEqual(self.call('inbox', 'worker'), [])
-        self.assertEqual(len(self.call('inbox', 'root')), 1)
+        self.assertEqual(self.owed_messages('root'), [blocked, question])
 
     def test_ask_records_full_question_to_parent_and_retry_does_not_duplicate(self):
         text = "Question with apostrophe ' and unicode λ🙂.\n" * 40
@@ -157,16 +231,17 @@ class Coordinator(unittest.TestCase):
     def test_delivery_uses_current_native_attachment(self):
         self.call('report', 'turn-1', 'worker', 'work available')
         self.call('attach', 'root', 'native-test', 'new-native-session', 'new-endpoint')
+        [pending] = self.call('pending')
+        self.assertEqual(self.read_count('turn-1'), 0)
         delivery = self.call('delivery', 'turn-1')
         self.assertEqual(delivery['native'], 'new-native-session')
         self.assertEqual(delivery['endpoint'], 'new-endpoint')
         self.assertEqual(delivery['body'], 'work available')
         self.assertEqual(self.call('player', 'root')['native'], 'new-native-session')
-        self.assertEqual(self.call('pending'), [delivery])
-        self.call('as', 'root', 'read', 'turn-1')
+        self.assertEqual(pending, delivery)
         self.assertEqual(self.call('pending'), [])
         self.assertIsNone(self.call('delivery', 'turn-1')['receipt'])
-        self.assertGreater(self.read_count('turn-1', 'root'), 0)
+        self.assertEqual(self.read_count('turn-1', 'root'), 1)
 
     def test_message_index_keeps_owed_messages_and_complete_body_retrieval(self):
         body = "Retained report with apostrophe ' and unicode λ🙂.\n" * 4000
@@ -185,9 +260,8 @@ class Coordinator(unittest.TestCase):
                        ('historical-orphan', 'worker', 'retired-recipient', 'report',
                         'Retained historical message without a session row.'))
 
-        full = self.call('inbox', 'root')
         index = self.call('inbox', 'root', '--index')
-        self.assertEqual([row['id'] for row in index], [row['id'] for row in full])
+        self.assertEqual([row['id'] for row in index], ['large-report', 'later-report'])
         self.assertEqual([row['seq'] for row in index], sorted(row['seq'] for row in index))
         for row in index:
             self.assertNotIn('body', row)
@@ -204,19 +278,33 @@ class Coordinator(unittest.TestCase):
                          [row['id'] for row in self.call('pending')])
         self.assertNotIn('historical-orphan', [row['id'] for row in pending])
         orphan = self.call('inbox', 'retired-recipient', '--index')
-        self.assertEqual([row['id'] for row in orphan],
-                         [row['id'] for row in self.call('inbox', 'retired-recipient')])
-        self.assertEqual(orphan[0]['id'], 'historical-orphan')
+        [archived] = self.call('inbox', 'retired-recipient')
+        self.assertEqual([row['id'] for row in orphan], ['historical-orphan'])
+        self.assertEqual((archived['id'], archived['sender'], archived['recipient'], archived['kind'],
+                          archived['body']), ('historical-orphan', 'worker', 'retired-recipient',
+                                              'report', 'Retained historical message without a session row.'))
+        self.assertEqual(self.read_count('historical-orphan'), 0)
+        self.assertEqual(self.call('inbox', 'retired-recipient', '--index'), orphan)
         for flags in (('--index', '--pretty'), ('--pretty', '--index')):
             self.assertEqual(self.call('pending', *flags), pending)
         stopped = next(row for row in pending if row['id'] == 'stopped-task')
         self.assertEqual(stopped['executionDisposition'], 'stopped')
         self.assertEqual(stopped['stopId'], 'operator-stop')
         self.assertEqual(self.call('inbox', 'stopped-worker', '--index'), [stopped])
+        self.assertEqual(self.read_count('large-report'), 0)
+        self.assertEqual(self.read_count('later-report'), 0)
+        self.assertEqual(self.read_count('stopped-task'), 0)
+
+        full = self.call('inbox', 'root')
+        self.assertEqual([row['id'] for row in full], [row['id'] for row in index])
+        self.assertEqual([row['body'] for row in full], [body, 'Later report.'])
         self.assertEqual(self.call('delivery', 'large-report')['body'], body)
         self.assertIsNone(self.call('delivery', 'large-report')['receipt'])
-        self.assertEqual(self.call('delivery', 'handled-report')['receipt'], '')
-        self.assertEqual(self.call('inbox', 'root'), full)
+        self.assertIsNone(self.call('delivery', 'handled-report')['receipt'])
+        self.assertEqual(self.read_count('large-report', 'root'), 1)
+        self.assertEqual(self.read_count('handled-report', 'root'), 1)
+        self.assertEqual(self.call('inbox', 'root', '--index'), [])
+        self.assertEqual(self.call('inbox', 'stopped-worker', '--index'), [stopped])
 
     def test_message_index_filters_read_state_routes_and_exact_sequence_ranges(self):
         wide = 9007199254740993
@@ -266,7 +354,13 @@ class Coordinator(unittest.TestCase):
             with self.subTest(sender=sender, kind=kind):
                 selected = self.call('inbox', 'root', '--sender', sender, '--kind', kind, '--index')
                 self.assertEqual([row['id'] for row in selected], [expected])
-        self.assertEqual(self.call('inbox', 'root', '--pretty'), self.call('inbox', 'root'))
+        owed = self.owed_messages('root')
+        fields = ('id', 'sender', 'recipient', 'kind', 'body')
+        full = self.call('inbox', 'root', '--pretty')
+        self.assertEqual([{field: row[field] for field in fields} for row in full],
+                         [{field: row[field] for field in fields} for row in owed])
+        self.assertEqual(self.call('inbox', 'root'), [])
+        self.assertEqual([self.read_count(row['id'], 'root') for row in owed], [1] * len(owed))
         self.assertEqual(self.call('delivery', 'wide-1')['body'], 'Wide sequence body 1')
         for flags in (('--after-seq', 'not-an-integer'), ('--through-seq',), ('--state', 'unknown')):
             with self.subTest(flags=flags):
@@ -332,7 +426,8 @@ class Coordinator(unittest.TestCase):
         observed = self.observe('muse-turn', 'worker', json.dumps(event))
         self.assertEqual(observed['reportId'], 'muse-turn')
         self.assertEqual(observed['eventType'], 'run.terminal.completed')
-        self.assertEqual(self.call('inbox', 'root')[0]['body'], event['payload']['text'])
+        [report] = self.owed_messages('root')
+        self.assertEqual((report['id'], report['body']), ('muse-turn', event['payload']['text']))
         with sqlite3.connect(self.db) as db:
             source = db.execute('SELECT event FROM turns WHERE id=?', ('muse-turn',)).fetchone()[0]
         self.assertEqual(json.loads(source), event)
@@ -342,7 +437,8 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(player['lastTurnEvent'], 'run.terminal.completed')
         self.assertEqual(self.call('turns', 'worker')[0]['eventType'], 'run.terminal.completed')
         self.observe('muse-turn', 'worker', json.dumps(event))
-        self.assertEqual(len(self.call('inbox', 'root')), 1)
+        self.assertEqual(self.owed_messages('root'), [report])
+        self.assertEqual(self.read_count('muse-turn'), 0)
 
     def test_native_result_automatically_reports_with_full_source(self):
         init = {'type': 'system', 'subtype': 'init', 'session_id': 'native-1', 'model': 'actual-model'}
@@ -381,7 +477,7 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(self.call('inbox', 'root'), inbox)
         self.assertEqual(self.call('turns', 'worker'), turns)
 
-    def test_worker_completion_requires_its_immediate_coordinator_and_current_assignment(self):
+    def test_worker_completion_requires_an_authorized_coordinator_and_current_assignment(self):
         self.player('leaf', parent='worker', harness='omp')
         self.call('message', 'leaf-task', 'worker', 'leaf', 'task', 'Complete the assigned work.')
         self.call('as', 'leaf', 'read', 'leaf-task')
@@ -389,7 +485,7 @@ class Coordinator(unittest.TestCase):
         first = self.call('continue-task', 'leaf', 'leaf-native-one')
         self.assertEqual(first['continuationId'], 'leaf-native-one:task-continuation')
         self.call('continue-task', 'leaf', 'leaf-native-one')
-        self.assertEqual([row['id'] for row in self.call('inbox', 'leaf')],
+        self.assertEqual([row['id'] for row in self.call('inbox', 'leaf', '--index')],
                          ['leaf-native-one:task-continuation'])
         self.assertEqual(self.call('inbox', 'worker'), [])
         self.call('as', 'leaf', 'read', first['continuationId'])
@@ -397,8 +493,18 @@ class Coordinator(unittest.TestCase):
         self.call('message', 'leaf-ready', 'leaf', 'worker', 'completion-request',
                   'The assigned result is ready for the immediate coordinator.')
         self.call('as', 'worker', 'read', 'leaf-ready')
-        self.call('message', 'wrong-coordinator', 'root', 'leaf', 'completion-confirmed', 'leaf-ready')
-        self.call('as', 'leaf', 'read', 'wrong-coordinator')
+        self.player('peer')
+        self.call('ensemble', 'leaf-review-peers', 'root', 'tight')
+        for member in ('leaf', 'peer'):
+            self.call('ensemble-member', 'leaf-review-peers', 'root', member, 'add')
+        self.call('message', 'peer-progress', 'peer', 'leaf', 'guidance', 'An ordinary peer message.')
+        self.settle_delivery()
+        before = self.rows('SELECT * FROM messages ORDER BY seq')
+        [refused] = self.call('as', 'peer', 'completion-confirmed', '--request', 'leaf-ready')
+        self.assertEqual(refused['status'], 'refused')
+        self.assertEqual(refused['admission']['cause'],
+                         'The completion-request is addressed to another coordinator.')
+        self.assertEqual(self.rows('SELECT * FROM messages ORDER BY seq'), before)
         self.assertFalse(self.call('session', 'leaf')['taskCompletion']['confirmed'])
         self.call('report', 'ordinary-progress', 'leaf', 'An intermediate native report.')
         self.assertEqual(self.call('session', 'leaf')['taskCompletion']['assignmentId'], 'leaf-task')
@@ -418,24 +524,47 @@ class Coordinator(unittest.TestCase):
         self.assertTrue(state['open'])
         self.assertFalse(state['confirmed'])
         self.assertIsNone(state['requestId'])
+        self.call('message', 'leaf-next-ready', 'leaf', 'worker', 'completion-request',
+                  'The next assignment is ready for review.')
+        [ancestor] = self.call('as', 'root', 'completion-confirmed', '--request', 'leaf-next-ready')
+        self.assertEqual(ancestor['status'], 'admitted')
+        self.assertEqual((ancestor['delivery']['sender'], ancestor['delivery']['body']),
+                         ('root', 'leaf-next-ready'))
+        self.assertTrue(self.call('session', 'leaf')['taskCompletion']['confirmed'])
+        self.call('message', 'leaf-final', 'worker', 'leaf', 'guidance', 'Pending at the explicit stop.')
         self.call('stop', 'leaf', 'operator-stop', 'The operator stopped this worker.')
         self.assertIsNone(self.call('continue-task', 'leaf', 'after-stop')['continuationId'])
-        self.assertIsNone(self.call('delivery', 'leaf-next')['receipt'])
+        self.assertEqual(self.stored_message('leaf-final')['body'], 'Pending at the explicit stop.')
+        self.assertIsNone(self.stored_message('leaf-final')['receipt'])
+        self.assertEqual(self.read_count('leaf-final'), 0)
 
         self.operator()
-        self.call('message', 'principal-task', 'operator', 'root', 'task', 'Continue the operator task.')
-        principal = self.call('session', 'root')['taskCompletion']
-        self.assertIsNone(principal['coordinator'])
-        self.assertFalse(principal['open'])
-        self.assertIsNone(self.call('continue-task', 'root', 'principal-native')['continuationId'])
+        self.call('attach', 'principal', 'native-test', 'principal-session', '')
+        self.call('role', 'principal', 'principal-conductor')
+        self.connect_recorder('principal')
+        self.call('message', 'principal-task', 'operator', 'principal', 'task', 'Continue the operator task.')
+        self.assertEqual(self.notifications('principal'), ['principal-task'])
+        principal = self.call('session', 'principal')['taskCompletion']
+        self.assertEqual(principal['coordinator'], 'operator')
+        self.assertTrue(principal['open'])
+        self.assertIsNone(self.call('continue-task', 'principal', 'principal-native')['continuationId'])
+        self.call('as', 'principal', 'read', 'principal-task')
+        self.assertEqual(self.call('continue-task', 'principal', 'principal-native')['continuationId'],
+                         'principal-native:task-continuation')
+        self.assertEqual(self.read_count('principal-task', 'principal'), 1)
 
     def test_ready_request_wakes_coordinator_and_preserves_open_assignment_without_self_input(self):
+        self.connect_recorder('worker')
+        self.connect_recorder('root')
         self.call('message', 'ready-task', 'root', 'worker', 'task', 'Complete the assigned work.')
+        self.assertEqual(self.notifications('worker'), ['ready-task'])
         self.call('as', 'worker', 'read', 'ready-task')
         self.call('message', 'ready-request', 'worker', 'root', 'completion-request',
                   'The complete result is ready for review.')
-        pending = self.call('inbox', 'root')
-        self.assertEqual([row['id'] for row in pending], ['ready-request'])
+        [pending] = self.owed_messages('root')
+        self.assertEqual((pending['id'], pending['body']),
+                         ('ready-request', 'The complete result is ready for review.'))
+        self.assertEqual(self.notifications('root'), ['ready-request'])
         state = self.call('session', 'worker')['taskCompletion']
         self.assertEqual(state['requestId'], 'ready-request')
         self.assertTrue(state['open'])
@@ -445,10 +574,11 @@ class Coordinator(unittest.TestCase):
             continued = self.call('continue-task', 'worker', turn)
             self.assertIsNone(continued['continuationId'])
             self.assertEqual(self.call('inbox', 'worker'), [])
-            self.assertEqual(self.call('inbox', 'root'), pending)
+            self.assertEqual(self.owed_messages('root'), [pending])
             self.assertEqual(continued['taskCompletion'], state)
 
         self.call('as', 'root', 'read', 'ready-request')
+        self.assertEqual(self.owed_messages('root'), [])
         continued = self.call('continue-task', 'worker', 'ready-reviewed')
         self.assertIsNone(continued['continuationId'])
         self.assertEqual(continued['taskCompletion'], state)
@@ -530,10 +660,11 @@ class Coordinator(unittest.TestCase):
             self.assertEqual((state['assignmentId'], state['requestId'],
                               state['coordinator'], state['confirmed'], state['open']),
                              ('worker-direct:task-input', request, 'root', False, True))
-            delivery = self.call('delivery', ident)
+            delivery = self.stored_message(ident)
             self.assertEqual((delivery['sender'], delivery['recipient'], delivery['kind']),
                              ('peer', 'worker', kind))
             self.assertIsNone(delivery['receipt'])
+            self.assertEqual(delivery['body'], 'Peer message remains ordinary pending input: ' + kind)
 
         self.call('as', 'root', 'read', request)
         self.call('message', 'worker-completion-confirmed', 'root', 'worker',
@@ -564,48 +695,79 @@ class Coordinator(unittest.TestCase):
             state = self.call('session', 'root')['taskCompletion']
             self.assertEqual((state['assignmentId'], state['coordinator'],
                               state['requestId'], state['open']),
-                             (ident, None, None, False))
+                             (ident, 'operator', None, True))
 
-    def operator(self, role=True):
+    def operator(self, role=True, notify=False):
         self.call('attach', 'operator', 'operator', '', '')
         if role:
             self.call('role', 'operator', 'operator')
+        if notify:
+            self.operator_channel()
+
+    def operator_channel(self):
+        # Use the production one-shot conductor client and a fixture socket peer.
+        socket_name = 'operator.sock'
+        log = self.directory / 'operator-notifications.jsonl'
+        listener = subprocess.Popen([sys.executable, '-c', OPERATOR_CHANNEL, socket_name, str(log)],
+                                    cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True)
+        self.addCleanup(self.stop_listener, listener)
+        self.assertEqual(listener.stdout.readline().strip(), 'listening')
+        node = shutil.which('node')
+        self.assertIsNotNone(node)
+        endpoint = [node, str(ROOT / 'bend2/scripts/mcp-conductor.mjs'), str(self.db), str(EXE),
+                    '--session', 'operator', '--deliver', socket_name]
+        self.call('connect', 'operator', '', json.dumps(endpoint))
+
+    @staticmethod
+    def stop_listener(listener):
+        if listener.poll() is None:
+            listener.terminate()
+        listener.communicate()
 
     def test_principal_terminal_and_public_report_reach_registered_operator(self):
-        self.operator()
+        self.operator(notify=True)
         text = "Principal result with apostrophe ' and Unicode λ🙂.\n" * 6000
         event = {'type': 'result', 'session_id': 'principal-native', 'result': text, 'is_error': False}
         raw = json.dumps(event)
         observed = self.observe('principal-result', 'root', raw)
         self.assertEqual(observed['reportId'], 'principal-result')
         self.assertEqual(self.call('turns', 'root')[0]['reportBody'], text)
-        delivered = self.call('delivery', 'principal-result')
+        self.assertEqual(self.notifications('operator'), ['principal-result'])
+        [delivered] = self.owed_messages('operator')
         self.assertEqual((delivered['sender'], delivered['recipient'], delivered['kind'], delivered['body']),
                          ('root', 'operator', 'report', text))
         self.assertIsNone(delivered['receipt'])
-        self.assertEqual(self.call('inbox', 'operator')[0]['body'], text)
         self.call('as', 'operator', 'read', 'principal-result')
         self.observe('principal-result', 'root', raw)
         self.assertEqual(self.call('inbox', 'operator'), [])
-        self.assertGreater(self.read_count('principal-result', 'operator'), 0)
+        self.assertEqual(self.read_count('principal-result', 'operator'), 1)
         changed = dict(event, result=text + 'changed')
         self.observe('principal-result', 'root', json.dumps(changed), success=False)
         self.assertEqual(self.call('turns', 'root')[0]['reportBody'], text)
         manual = self.call('report', 'principal-manual', 'root', 'Reviewed report.')
         self.assertEqual((manual['recipient'], manual['body']), ('operator', 'Reviewed report.'))
+        self.assertEqual(manual['noticeDelivery']['status'], 'notified')
+        self.assertEqual(self.notifications('operator'), ['principal-result', 'principal-manual'])
         self.assertIsNone(self.call('session', 'root')['parent'])
 
     def test_subordinate_reports_keep_immediate_parent_with_registered_operator(self):
-        self.operator()
+        self.operator(notify=True)
+        self.connect_recorder('root')
         for role in ('player', 'associate-conductor'):
             with self.subTest(role=role):
                 self.call('role', 'worker', role)
                 ident = 'subordinate-' + role
                 event = {'type': 'result', 'result': 'Subordinate full result λ.', 'is_error': False}
                 self.observe(ident, 'worker', json.dumps(event))
-                self.assertEqual(self.call('delivery', ident)['recipient'], 'root')
-                self.assertEqual(self.call('delivery', ident)['body'], event['result'])
-        self.assertEqual(self.call('inbox', 'operator'), [])
+                report = self.stored_message(ident)
+                self.assertEqual((report['sender'], report['recipient'], report['body']),
+                                 ('worker', 'root', event['result']))
+        expected = ['subordinate-player', 'subordinate-associate-conductor']
+        self.assertEqual([row['id'] for row in self.owed_messages('root')], expected)
+        self.assertCountEqual(self.notifications('root'), expected)
+        self.assertEqual(self.owed_messages('operator'), [])
+        self.assertEqual(self.notifications('operator'), [])
 
     def test_parentless_player_keeps_identity_without_operator_report(self):
         self.operator()
@@ -627,7 +789,13 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(self.call('inbox', 'operator'), [])
         self.call('role', 'operator', 'operator')
         self.assertEqual(self.observe('with-operator-role', 'root', event)['reportId'], 'with-operator-role')
-        self.assertEqual(self.call('delivery', 'with-operator-role')['recipient'], 'operator')
+        self.assertEqual(self.stored_message('with-operator-role')['recipient'], 'operator')
+        report = self.call('report', 'operator-without-channel', 'root', 'Retain this operator report.')
+        self.assertTrue(report['committed'])
+        self.assertEqual(report['noticeDelivery']['status'], 'undelivered')
+        self.assertIn('no channel endpoint is registered', report['noticeDelivery']['cause'])
+        self.assertEqual([row['id'] for row in self.owed_messages('operator')],
+                         ['with-operator-role', 'operator-without-channel'])
 
     def test_empty_parent_identity_keeps_priority_over_operator(self):
         self.operator()
@@ -636,8 +804,12 @@ class Coordinator(unittest.TestCase):
         self.player('empty-child', parent='')
         event = json.dumps({'type': 'result', 'result': 'Result for empty parent λ.', 'is_error': False})
         self.observe('empty-parent-result', 'empty-child', event)
-        self.assertEqual(self.call('delivery', 'empty-parent-result')['recipient'], '')
-        self.assertEqual(self.call('inbox', '')[0]['body'], 'Result for empty parent λ.')
+        parent_inbox = self.call('inbox', '', '--index')
+        self.assertEqual([(row['id'], row['recipient']) for row in parent_inbox], [('empty-parent-result', '')])
+        self.assertEqual(self.read_count('empty-parent-result'), 0)
+        [report] = self.call('inbox', '')
+        self.assertEqual((report['recipient'], report['body']), ('', 'Result for empty parent λ.'))
+        self.assertEqual(self.read_count('empty-parent-result', ''), 1)
         self.assertEqual(self.call('inbox', 'operator'), [])
 
     def test_stopped_principal_handoff_retains_child_input_and_notifies_operator(self):
@@ -647,17 +819,36 @@ class Coordinator(unittest.TestCase):
         self.player('stopped-child', parent='stopped-principal')
         stopped = self.call('stop', 'stopped-principal', 'stop-principal', 'Review ended.')
         self.assertIsNone(stopped['requestedSignal'])
-        self.call('report', 'child-retained-report', 'stopped-child', 'Full child result λ.', success=False)
-        original = self.call('delivery', 'child-retained-report')
+        ident = 'child-retained-report'
+        text = 'Full child result λ.\nKeep both lines.'
+        args = ('message', ident, 'stopped-child', 'stopped-principal', 'report', text)
+        unavailable = self.call(*args, success=False)
+        self.assertIn('Higher-parent delivery is unavailable', unavailable.stderr)
+        original = self.stored_message(ident)
         self.assertEqual((original['recipient'], original['body'], original['receipt']),
-                         ('stopped-principal', 'Full child result λ.', None))
-        notice = self.call('inbox', 'operator')[0]
+                         ('stopped-principal', text, None))
+        notice_id = 'stopped-input:' + ident.encode().hex()
+        notice = self.stored_message(notice_id)
         self.assertEqual((notice['sender'], notice['recipient'], notice['kind']),
                          ('stopped-principal', 'operator', 'report'))
         body = json.loads(notice['body'])
-        self.assertEqual((body['originalMessage'], body['originalBody'], body['originalSender']),
-                         ('child-retained-report', 'Full child result λ.', 'stopped-child'))
-        self.assertEqual(self.call('delivery', notice['id'])['receipt'], None)
+        self.assertEqual((body['type'], body['stopId'], body['originalMessage'],
+                          body['originalBody'], body['originalSender']),
+                         ('stopped-recipient-input', 'stop-principal', ident, text, 'stopped-child'))
+        self.operator_channel()
+        self.call(*args)
+        self.assertEqual(self.notifications('operator'), [notice_id])
+        self.assertEqual(self.stored_message(ident), original)
+        self.assertEqual(self.stored_message(notice_id), notice)
+        self.assertEqual(self.read_count(ident), 0)
+        self.assertEqual(self.read_count(notice_id), 0)
+
+        routed = self.call('report', 'child-current-report', 'stopped-child', 'Fresh result.')
+        self.assertEqual((routed['recipient'], routed['body']), ('operator', 'Fresh result.'))
+        self.assertEqual(routed['noticeDelivery']['status'], 'notified')
+        self.assertEqual(self.notifications('operator'), [notice_id, 'child-current-report'])
+        self.assertEqual([row['id'] for row in self.owed_messages('operator')],
+                         ['ended:stop-principal', notice_id, 'child-current-report'])
 
     def test_player_connection_retains_parentage_and_requested_route(self):
         self.call('message', 'guide-1', 'root', 'worker', 'guide', 'Continue.')
@@ -672,12 +863,17 @@ class Coordinator(unittest.TestCase):
 
     def test_retry_id_preserves_original_input(self):
         self.call('report', 'turn-1', 'worker', 'first')
-        self.call('report', 'turn-1', 'worker', 'different', success=False)
-        self.assertEqual(self.call('inbox', 'root')[0]['body'], 'first')
-        self.assertEqual(len(self.call('inbox', 'root')), 1)
+        conflict = self.call('report', 'turn-1', 'worker', 'different', success=False)
+        self.assertIn('message-id-conflict', conflict.stderr)
+        [original] = self.owed_messages('root')
+        self.assertEqual((original['id'], original['body']), ('turn-1', 'first'))
         self.call('as', 'worker', 'read', 'turn-1')
-        self.assertEqual(len(self.call('inbox', 'root')), 1)
+        self.assertEqual(self.owed_messages('root'), [original])
         self.assertEqual(self.read_count('turn-1', 'worker'), 0)
+        [read] = self.call('inbox', 'root')
+        self.assertEqual((read['id'], read['body']), ('turn-1', 'first'))
+        self.assertEqual(self.read_count('turn-1', 'root'), 1)
+        self.assertEqual(self.call('inbox', 'root', '--index'), [])
 
     def test_route_observation_preserves_requested_route_and_workspace(self):
         self.call('bind', 'worker', 'real-session', 'observed-harness', 'observed-model', 'low')
