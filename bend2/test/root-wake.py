@@ -1183,10 +1183,12 @@ while True:
         self.eventually(lambda: any(event.get('type') == 'codexInboxTurnReport'
                                     and event.get('code') == 0 for event in events()),
                         'The released writer left the native terminal unreported.')
-        reports = self.rows("SELECT body FROM messages WHERE id=? AND sender='worker' "
-                            "AND recipient='root' AND kind='report'",
-                            ('codex-inbox-turn:worker:native-app-root:fixture-turn-1',))
-        self.assertEqual(len(reports), 1, reports)
+        self.coord('stop', 'worker', 'terminal-writer-stop', 'Keep the complete input.')
+        self.wait_stopped_follower(follower, output, diagnostic)
+        reports = self.rows("SELECT id,body FROM messages WHERE sender='worker' "
+                            "AND recipient='root' AND kind='report' ORDER BY seq")
+        self.assertEqual([report['id'] for report in reports],
+                         ['codex-inbox-turn:worker:native-app-root:fixture-turn-1'])
         terminal = json.loads(reports[0]['body'])
         self.assertEqual(terminal['turn'],
                          {'id': 'fixture-turn-1', 'status': 'completed', 'items': [], 'error': None})
@@ -1194,8 +1196,6 @@ while True:
                                    ('terminal-writer-input',)), [{'body': body, 'receipt': None}])
         self.assertFalse(receive.read_recorded(self.db, 'terminal-writer-input', 'worker'))
         self.assertEqual(len(queued.read_text().splitlines()), 1)
-        self.coord('stop', 'worker', 'terminal-writer-stop', 'Keep the complete input.')
-        self.wait_stopped_follower(follower, output, diagnostic)
 
     def test_stop_while_follower_claim_is_busy_releases_retained_input(self):
         queued, _ = self.public_proxy()
