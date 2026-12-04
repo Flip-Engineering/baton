@@ -146,6 +146,75 @@ Use `baton help role`, `baton help ensemble`, `baton help section` and
 `baton help branch` for usage. `baton branch --help` also shows branch usage.
 The [branching guide](branching-ensembles.md) describes selection and recovery.
 
+## Experiments
+
+`experiment` tests a management rule on the Orchestra's own records. Its
+results are JSON on standard output.
+
+```sh
+baton experiment replay BOUNDARY (--coupling POLICY | --route ROUTE)
+baton experiment noise ROUTE K (--text TEXT | --file PATH)
+baton experiment choose NAME OPTION OPTION...
+baton experiment read [ID]
+baton experiment record ID
+```
+
+`replay` starts a fresh Ensemble from a recorded branch round. BOUNDARY is the
+round ID that `branch status` prints. The new round has the recorded workspace
+snapshot, complete task text, inherited task inputs, selected findings, Player
+count, evaluator and direction. Exactly one rule differs. `--coupling POLICY`
+creates the new Ensemble with that policy; the Ensemble code accepts or refuses
+the name, and a refused policy creates nothing. `--route ROUTE` reads the named
+route from the project settings (`.git/baton2/settings.json` of the boundary's
+repository): its harness, model and effort, its subscription profile, which is
+bound to each new Player before its task is dispatched, and the harness
+executable found in `PATH`. With `--route` the new Ensemble keeps the recorded
+coupling. The recorded round is the replay's pair. Replay and noise require an
+unstopped Conductor; the caller owns the new Ensemble and is the new Players'
+parent.
+
+`noise` gives one input to `K` fresh sessions on `ROUTE`. Each session runs in
+its own worktree at a snapshot of the caller's recorded workspace and in its own
+conversation. The sessions are members of a new loose Ensemble, so no session can
+send a message to another. Each session's completion summary is its answer.
+`branch status --ensemble ID` shows the round of a replay or an audit.
+
+`choose` picks one of two or more distinct options with equal probability
+(rejection sampling over 31-bit draws). It records the options, the probability
+`1/n`, the pick and the draw, and prints them. With `BATON_EXPERIMENT_SEED` set to
+a nonnegative integer `s`, picks follow the Park-Miller minimal standard sequence
+`x' = 16807 x mod (2^31 - 1)`, which starts at `1 + s mod (2^31 - 2)` and continues
+from the last pick recorded with the same seed; the pick is option `(x - 1) mod n`,
+and an `x - 1` at or above the largest multiple of `n` below `2^31 - 2` is drawn
+again. The read marks seeded picks.
+
+`read` without ID lists every experiment and every choice. `read ID` gives one
+choice, or the read of one experiment:
+
+- A replay has `recorded` and `replay` sides. Each side names its round, Ensemble,
+  coupling, harness, model, effort, snapshot, Conductor and Players, and gives
+  messages and characters from Players to the Conductor (completion requests and
+  turn reports excluded), from the Conductor to Players (tasks and completion
+  confirmations excluded) and between Players; the number of completion requests
+  and turn reports; seconds from the round's first message to a Player until every
+  Player had sent a completion request, and until the Conductor sent one; abnormal
+  ends (a run that left the running phase with a status other than `exit 0`); and
+  the provider usage that `branch evaluate` recorded for each Player.
+- An audit gives each session's answer (its latest completion summary with
+  surrounding white space removed), the distinct answers with their counts, the
+  share of answer pairs that differ, and, when every answer is a JSON number, the
+  mean and the sample standard deviation.
+
+When every session of a replay or an audit has sent a completion request, the
+transaction that stores the last request also stores one `report` from that
+session to the caller with the read. A Conductor can end its turn after starting
+an experiment; the completion requests wake it.
+
+`record ID` writes the read of an experiment as a finding through the knowledge
+record operation: the claim states the measured values of both sides, the
+evidence names both rounds and their Players and carries the complete read, and
+the limits state that each side is one run.
+
 ## Named action batches
 
 Named operations use the same project and actor context. `--session SESSION`

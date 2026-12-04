@@ -95,6 +95,22 @@ registration recovery. Explicit session stops remain effective through recovery.
 selects one child. A stopped selected Player requires the supported explicit
 `resume --lift-stop` operation before continuation.
 
+## Experiments
+
+A branch round is the recorded boundary of an experiment. `experiment replay
+ROUND --coupling POLICY` or `--route ROUTE` copies the round into a new
+Ensemble with one rule changed and starts its Players with the same workspace
+snapshot, complete task text, inherited inputs and selected findings; the
+recorded round is the pair. `experiment noise ROUTE K --text TEXT` creates a
+round of `K` sessions on one route in a loose Ensemble at a snapshot of the
+caller's workspace, all with the same input. Both rounds are ordinary branch
+rounds in the new Ensemble: `branch status`, `evaluate`, `select`, `continue`,
+`recover` and `stop` accept `--ensemble ID` with the experiment's ID. A replay
+keeps the recorded evaluator, so `branch evaluate` scores the replay with the
+same command. `experiment read ID` compares the two sides of a replay or reads the
+answers of an audit; [agent commands](agent-commands.md#experiments) gives the
+measures, random choices and findings.
+
 ## Research reference
 
 [Fork-and-Flush](https://arxiv.org/html/2610.07447v1) describes retaining a workspace
