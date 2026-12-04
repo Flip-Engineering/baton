@@ -3300,50 +3300,93 @@ class Receive(unittest.TestCase):
                                         missing_output=True)
 
     def test_completed_omp_attempt_replay_leaves_guidance_for_current_native(self):
+        def wait_event(observation, description):
+            return wake_wait.wait_for(
+                observation, description, self.owned_processes, self.db,
+                lambda: wake_wait.evidence(self.directory, self.db, self.owned_processes(),
+                                           lambda query: self.rows(query, ())),
+                timeout=120)
+
+        def accept_replay_peer(description):
+            wait_event(lambda: select.select([self.server], [], [], 0)[0], description)
+            return self.accept_any()
+
+        def read_report(stream, started, ident, body):
+            self.assertEqual(started['session'], 'root')
+            self.assertIn('baton read ' + ident, started['prompt'])
+            self.assertFalse(read_recorded(self.db, ident, 'root'))
+            self.action(stream, read_input=ident)
+            read, = json.loads(stream.readline())
+            self.assertEqual(read['status'], 'found')
+            self.assertEqual((read['delivery']['id'], read['delivery']['body']), (ident, body))
+            recipient, = self.rows("SELECT id FROM executions WHERE session='root'", ())
+            self.assertEqual(
+                {(row['attempt'], row['native']) for row in message_reads(self.db, ident, 'root')},
+                {(recipient['id'], started['native'])})
+
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
+        (self.directory / 'omp').symlink_to(self.fixture)
         self.player(harness='omp')
-        self.prepare_input('first', 'parent', 'Original work.', kind='task')
+        self.seed_input('first', 'root', 'parent', 'task', 'Original work.')
         observer = self.spawn(*self.receive_args('parent'))
-        original, first = self.accept('parent')
-        with sqlite3.connect(self.db) as database:
-            attempt = pathlib.Path(database.execute(
-                "SELECT directory FROM executions WHERE session='parent' AND mode='retained'"
-            ).fetchone()[0])
-        self.coord('message', 'second', 'root', 'parent', 'task', 'Work queued before original completion.')
-        self.action(original, body='Original report survives completed-attempt replay.')
+        original, first = self.accept_child(observer, 'parent')
+        initial, = self.rows("SELECT id,directory FROM executions WHERE session='parent'", ())
+        attempt = pathlib.Path(initial['directory'])
+        original_body = 'Original report survives completed-attempt replay.'
+        final_body = 'Current task completed after accepting guidance.'
+        guidance = 'Guidance belongs to the current native process.'
+        self.seed_input('second', 'root', 'parent', 'task', 'Work queued before original completion.')
+        self.action(original, body=original_body, complete_task=False)
         self.assertEqual(original.readline(), b'')
         arrivals = {}
+        expected = {'root', 'parent'}
         for _ in range(2):
-            stream, started = self.accept_any()
+            missing = sorted(expected - arrivals.keys())
+            stream, started = accept_replay_peer(f'Completed OMP replay is waiting for native peers {missing}')
             self.assertNotIn(started['session'], arrivals)
             arrivals[started['session']] = (stream, started)
-        self.assertEqual(set(arrivals), {'root', 'parent'})
+        self.assertEqual(set(arrivals), expected)
         parent, notification = arrivals['root']
         current, second = arrivals['parent']
-        self.assertIn('Original report survives completed-attempt replay.', notification['prompt'])
+        self.assertTrue(self.coord('session', 'parent')['taskCompletion']['open'])
         self.assertEqual(second['native'], first['native'])
+        self.assertNotEqual(second['pid'], first['pid'])
+        successor, = self.rows("SELECT id,directory FROM executions WHERE session='parent'", ())
+        self.assertNotEqual(successor['id'], initial['id'])
+        self.assertNotEqual(successor['directory'], initial['directory'])
+        read_report(parent, notification, initial['id'], original_body)
+
+        continuation_id = initial['id'] + ':task-continuation'
+        continuation = self.stored_message(continuation_id)
+        self.action(current, read_steer=True)
+        wait_event(lambda: select.select([current], [], [], 0)[0],
+                   'The OMP successor did not receive the continuation frame.')
+        continued = json.loads(current.readline())['steer_received']
+        self.assertEqual(continued['id'], continuation_id)
+        self.assertEqual(continued['message'],
+                         f"Message (task-continuation) from {continuation['sender']} "
+                         f"[id: {continuation_id}]:\n{continuation['body']}")
         marker = 'current native state observed before observer loss'
         self.action(current, progress=marker)
         self.assertEqual(json.loads(current.readline()), {'progress_written': marker})
         log = self.output_log('parent')
-        self.eventually(lambda: log.exists() and marker in log.read_text(), 'current native state was not observed')
-        original_report = self.coord('turns', 'parent')[0]
-        self.coord('message', 'later-guidance', 'root', 'parent', 'guidance',
-                   'Guidance belongs to the current native process.')
+        wait_event(lambda: log.exists() and marker in log.read_text(), 'Current native state was not observed.')
+        self.coord('message', 'later-guidance', 'root', 'parent', 'guidance', guidance)
+        self.assertIsNone(observer.poll())
         observer.kill()
-        observer.wait()
-        # The owner settles the old attempt while the current native process
-        # keeps its task and accepts pending guidance.
-        self.eventually(lambda: (attempt / 'acknowledged').exists(),
-                        'completed OMP attempt was not acknowledged while guidance was pending')
+        self.assertEqual(observer.wait(), -signal.SIGKILL)
+        self.action(parent, complete_task=False)
+        self.assertEqual(parent.readline(), b'')
+        wait_event(lambda: (attempt / 'released').is_file() and (attempt / 'acknowledged').is_file(),
+                   'Completed OMP attempt did not settle while the successor was live.')
+        self.assertEqual((attempt / 'status').read_text().strip(), '0')
         self.assertTrue(any(p['pid'] == second['pid'] for p in self.owned_processes()))
-        self.assertIn('later-guidance', [m['id'] for m in self.coord('inbox', 'parent')])
+
         marker = 'recovery processed the current native response'
-        barrier = {'type': 'response', 'command': 'fixture_barrier', 'success': True,
-                   'id': marker}
-        self.action(current, native_request=barrier)
-        self.assertEqual(json.loads(current.readline()), {'request_written': barrier})
-        current_attempt = pathlib.Path(self.execution('parent')[2])
+        self.action(current, emit_checkpoint_message=marker)
+        self.assertEqual(json.loads(current.readline()), {'checkpoint_message_written': marker})
+        current_attempt = pathlib.Path(successor['directory'])
+
         def recovered_barrier():
             output = log.read_bytes()
             position = output.find(marker.encode())
@@ -3359,37 +3402,30 @@ class Receive(unittest.TestCase):
                 return False
             state = json.loads(record[state_at:])
             return int(state['output']) >= end + 1
-        self.eventually(recovered_barrier, 'recovery did not commit the native response')
+
+        wait_event(recovered_barrier, 'Recovery did not commit the current native response.')
         self.action(current, read_steer=True, require_ready=True)
         steered = json.loads(current.readline())
         self.assertIn('steer_received', steered,
                       'recovery processed the native response without forwarding pending guidance')
         accepted = steered['steer_received']
         self.assertEqual(accepted['id'], 'later-guidance')
-        self.assertEqual(accepted['message'], 'Guidance belongs to the current native process.')
-        marker = 'guidance accepted before recipient handling'
-        self.action(current, progress=marker)
-        self.assertEqual(json.loads(current.readline()), {'progress_written': marker})
-        self.eventually(lambda: marker in log.read_text(),
-                        'the observer did not read past the steer response')
-        self.assertFalse(read_recorded(self.db, 'later-guidance'))
-        self.action(current, body='Current task completed after accepting guidance.')
+        self.assertEqual(accepted['message'], f'Message (guidance) from root [id: later-guidance]:\n{guidance}')
+        reads = wait_event(lambda: message_reads(self.db, 'later-guidance', 'parent'),
+                           'Guidance did not record a read by the current native.')
+        self.assertEqual({(row['attempt'], row['native']) for row in reads},
+                         {(successor['id'], second['native'])})
+        self.action(current, body=final_body)
         self.assertEqual(current.readline(), b'')
-        self.action(parent)
-        self.assertEqual(parent.readline(), b'')
-        parent_again, notification = self.accept('root')
-        self.assertIn('Current task completed after accepting guidance.', notification['prompt'])
-        self.action(parent_again)
+        parent_again, notification = accept_replay_peer('The root did not receive the successor report.')
+        read_report(parent_again, notification, successor['id'], final_body)
+        self.action(parent_again, complete_task=False)
         self.assertEqual(parent_again.readline(), b'')
-        self.eventually(lambda: not self.coord('inbox', 'parent') and not self.coord('inbox', 'root'),
-                        'replayed completion or current work remained pending')
+        wait_event(lambda: not self.owed_messages('parent') and not self.owed_messages('root'),
+                   'Replayed completion or current work remained pending.')
         turns = self.coord('turns', 'parent')
-        self.assertEqual([turn['reportBody'] for turn in turns], [
-            'Original report survives completed-attempt replay.',
-            'Current task completed after accepting guidance.',
-        ])
-        self.assertEqual(turns[0]['id'], original_report['id'])
-        self.assertTrue(all(read_recorded(self.db, turn['id']) for turn in turns))
+        self.assertEqual([(turn['id'], turn['reportBody']) for turn in turns],
+                         [(initial['id'], original_body), (successor['id'], final_body)])
         self.shutdown_idle_database_owner('keeper or recovery did not exit after replay')
 
     def test_omp_recovery_after_input_closes_defers_guidance_until_native_exit(self):
