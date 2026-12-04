@@ -680,12 +680,18 @@ text is the message that holds the assignment. Its source is the text the
 sender held at the dispatch: the sender's own assignment at that time and each
 message to the sender, after that assignment, whose recorded read precedes the
 dispatch in `native_changes`. Messages a session sent itself and usage notices
-are Baton's own text and are left out. The JSON object contains:
+are Baton's own text and are left out.
+
+The assignment is visible to its sender, its recipient, the Player's current
+coordinator and the registered operator. Each source document and the first
+report are visible to their sender, their recipient and the registered operator.
+Peer routes, including the routes that reopen after a sealed phase, grant no
+additional document access. The JSON object contains:
 
 - `player`, `dispatcher` and `assignment` (`id`, `kind` and the complete `body`).
 - `source`: each source message with `id`, `part` (`assignment` or `read`),
   `kind`, `sender` and `body`, in sequence order.
-- `sourceLines`: the distinct non-empty source lines, each trimmed of spaces,
+- `sourceLines`: the distinct non-empty visible source lines, each trimmed of spaces,
   tabs and carriage returns; `carriedLines`: those the task text contains
   verbatim; `verbatimShare`: their ratio to four decimals, `null` when the source
   has no line.
@@ -695,9 +701,9 @@ are Baton's own text and are left out. The JSON object contains:
   Baton writes in the Player's name before that read, such as the report that
   the assignment has no delivery route, are not reports of the Player.
 
-`handoff` without PLAYER returns one row per session with an assignment:
+`handoff` without PLAYER returns one row per visible assignment:
 `player`, `assignmentId`, `dispatcher`, `sourceLines`, `carriedLines` and
-`verbatimShare`. A Player without an assignment exits with status 1.
+`verbatimShare`. A detail read without a visible assignment exits with status 1.
 
 ```sh
 baton handoff worker

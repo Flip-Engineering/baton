@@ -86,7 +86,7 @@ class Handoff(unittest.TestCase):
         self.assertEqual(read['firstReport'], {'id': 'restated', 'kind': 'report',
                                                'body': 'I will carry Line A and Line D.'})
 
-    def test_without_a_player_each_assigned_session_has_one_row_with_its_share(self):
+    def test_without_a_player_each_visible_assignment_has_one_row_with_its_share(self):
         rows = {row['player']: row for row in self.call('as', 'lead', 'handoff')}
         self.assertEqual(sorted(rows), ['lead', 'none', 'part', 'whole'])
         self.assertEqual({name: rows[name]['verbatimShare'] for name in ('whole', 'part', 'none')},
@@ -98,7 +98,47 @@ class Handoff(unittest.TestCase):
     def test_a_player_without_an_assignment_is_refused(self):
         result = self.run_coord(self.db, 'as', 'lead', 'handoff', 'reporter')
         self.assertEqual(result.returncode, 1)
-        self.assertIn('No current assignment is recorded for reporter.', result.stderr)
+        self.assertIn('No current assignment is visible for reporter.', result.stderr)
+
+    def test_the_worker_reads_its_assignment_and_report_with_its_own_source_scope(self):
+        self.call('as', 'part', 'read', 'to-part')
+        self.call('message', 'first-report', 'part', 'lead', 'report', 'Part underway.')
+        worker = self.call('as', 'part', 'handoff', 'part')
+        self.assertEqual(worker['assignment']['id'], 'to-part')
+        self.assertEqual(worker['firstReport']['id'], 'first-report')
+        self.assertEqual(worker['source'], [])
+        self.assertEqual(worker['missingLines'], [])
+        self.assertEqual((worker['sourceLines'], worker['carriedLines'], worker['verbatimShare']),
+                         (0, 0, None))
+        operator = self.call('as', 'operator', 'handoff', 'part')
+        self.assertEqual([row['id'] for row in operator['source']], ['lead-task', 'heard'])
+        self.assertEqual(operator['firstReport'], worker['firstReport'])
+
+    def test_the_successor_reads_the_active_assignment_with_its_own_document_scope(self):
+        self.call('attach', 'successor', 'claude-code', '', '')
+        self.call('role', 'successor', 'principal-conductor')
+        self.call('as', 'part', 'read', 'to-part')
+        self.call('message', 'first-report', 'part', 'lead', 'report', 'Part underway.')
+        self.call('stop', 'lead', 'lead-stopped', 'The successor owns the assignment.')
+        self.call('succeed', 'successor', 'lead')
+        successor = self.call('as', 'successor', 'handoff', 'part')
+        self.assertEqual(successor['assignment']['id'], 'to-part')
+        self.assertEqual(successor['source'], [])
+        self.assertIsNone(successor['firstReport'])
+
+    def test_sealed_peers_keep_their_assignments_and_reports_in_coordinator_custody(self):
+        self.call('ensemble', 'reviewers', 'lead', 'sealed')
+        for member in ('part', 'whole'):
+            self.call('ensemble-member', 'reviewers', 'lead', member, 'add')
+        self.call('as', 'part', 'read', 'to-part')
+        self.call('message', 'first-report', 'part', 'lead', 'report', 'Review underway.')
+        self.assertEqual(self.call('as', 'lead', 'handoff', 'part')['firstReport']['id'],
+                         'first-report')
+        summary = self.call('as', 'whole', 'handoff')
+        self.assertEqual([row['assignmentId'] for row in summary], ['to-whole'])
+        detail = self.run_coord(self.db, 'as', 'whole', 'handoff', 'part')
+        self.assertEqual(detail.returncode, 1)
+        self.assertEqual(detail.stdout, '')
 
     def test_the_orchestra_state_holds_assignment_requests_results_and_ages(self):
         self.call('as', 'part', 'ask', '--text', 'Which branch?')
