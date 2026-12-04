@@ -15,7 +15,8 @@ without a measurement, or a vendor figure without a method.
 
 GitHub Actions runners write one `_diag/Worker_*.log` per job. It contains the job message
 (repository, workflow, run ID, attempt, commit, ref, event) and a timestamp for every step start
-and result. `parse_worker_logs.py` turns each log into one JSON record. The Actions API returned
+and result. `parse_worker_logs.py` turns each log into one JSON record; a job's start is the
+log's first timestamped Worker record and its end the last one. The Actions API returned
 403/404 to both seats' tokens for Flip and flip-client, so runner logs are the primary source.
 Step output pages (`_diag/pages`) are mostly deleted after upload; the few retained pages give
 per-member timings. The Actions jobs and job-log endpoints for Flip became readable once `gh` was
@@ -25,14 +26,15 @@ runners endpoint still returns 403.
 Data and tools: `/mnt/nvme4tb/agent-scratch/ci-delivery-throughput-20261203/evidence/opus/`
 (`tools/parse_worker_logs.py`, `tools/aggregate.py`, `flip-jobs.jsonl`, `flip-client-jobs.jsonl`).
 
-Runners covered: Flip `flip-actions-runner{,-2,-3}`, `flip-4`..`flip-8` (7,793 job logs); the
-legacy flip-client runner `actions-runner-flip-client` (669 job logs). The flip-client
+Runners covered: Flip `flip-actions-runner{,-2,-3}`, `flip-4`..`flip-8` (7,799 parsed records,
+one of them from a log with no timestamped records or job message); the legacy flip-client runner
+`actions-runner-flip-client` (669 parsed records). The flip-client
 `general-v2` slots are not readable by the `batonci` user and are not covered.
 
 ### Flip, 2026-11-03 to 2026-12-03
 
-Window: jobs whose first step started in [2026-11-03 00:00, 2026-12-04 00:00) UTC, all in
-`flip-engineer/flip`, from the 7,799 parsed Worker logs. Script
+Window: jobs whose start (first timestamped Worker record) is in [2026-11-03 00:00, 2026-12-04
+00:00) UTC, all in `flip-engineer/flip`, from the 7,799 parsed Flip records. Script
 `evidence/opus/tools/flip_window_summary.py`, output `evidence/opus/window-20261103-20261204.txt`.
 
 | Measure | Value |
