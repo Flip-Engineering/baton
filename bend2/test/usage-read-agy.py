@@ -22,7 +22,7 @@ FAKE = """#!/usr/bin/env python3
 import os, sys
 assert sys.argv[1:] == ["usage", "--json"], sys.argv
 with open(os.environ["AGY_CALLS"], "a") as calls:
-    calls.write("call\n")
+    calls.write("call\\n")
 sys.stdout.write(os.environ.get("AGY_STDOUT", ""))
 sys.stderr.write(os.environ.get("AGY_STDERR", ""))
 sys.exit(int(os.environ.get("AGY_EXIT", "0")))
