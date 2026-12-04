@@ -304,13 +304,31 @@ not merge time in MSR 2022.
    | Warm target (from `fba0c3f7`) | 712 s | 419 | 479 s | 4 (app crate, once per ABI) |
    | Clean target | 3,187 s | 2,040 | 2,843 s | 1,076 |
 
-   The two APKs are byte-identical (SHA-256 `992bc1ed…`; 987 entries; `libapp_lib.so` identical
-   for all four ABIs). The run shows nine Cargo completions: an initial build, an APK Gradle pass
+   Across six builds (the `fba0c3f7` prime and warm, clean, `--apk` and full builds at `70d4ef47`)
+   every one of the 987 APK entries, including `libapp_lib.so` for all four ABIs, matched the
+   clean build except `assets/tauri.conf.json`. That entry parsed to identical JSON each time; only
+   its key order varies between builds, so whole-file APK identity is not a stable property. Each
+   build runs nine Cargo completions: an initial build, an APK Gradle pass
    over four ABIs and an AAB Gradle pass over four ABIs (Tauri 2.11.4 `mobile/android/build.rs`,
    traced by delivery-sol). The pre-merge gate validates only the APK. The workflow's separate
    `npm run build` repeats Tauri's `beforeBuildCommand` (identical build ID); delivery-sol's
    flip-client #1314 removes it and moves Tauri's fixed `/tmp/app.flip.desktop-server-addr` file
-   to the runner temp directory. This is one pair; launcher CPU excludes a detached Gradle daemon. Constraint: only trusted jobs may write the persisted target, and the release workflow
+   to the runner temp directory; flip-client #1315 drops a redundant remote npm cache restore
+   (330 s on #1314). Launcher CPU excludes a detached Gradle daemon.
+
+   With a kept target, building only the APK (`--apk`) measured 763 s and 909 s against 948 s,
+   694 s and 712 s for the full build, alternating under load 81–157. The AAB pass has no
+   measurable cost once Rust is warm, so `--apk` is not proposed and the gate keeps its AAB
+   packaging coverage.
+
+   Draft change (`e6508856`, flip-client, not yet published): when the runner's service
+   environment sets `FLIP_ANDROID_CARGO_TARGET_ROOT`, the gate sets `CARGO_TARGET_DIR` to
+   `<root>/<RUNNER_NAME>/rust-<toolchain>-ndk-<NDK>` and removes the runner's other keys. Runners
+   without the variable are unchanged. Both candidate volumes are nearly full (legacy runner root
+   96%, 38 GiB free; `/mnt/nvme4tb` 99%, 67–69 GiB free), so enabling it needs a volume chosen by
+   the operator. The cache is written by PR jobs of a private repository on single-tenant runners,
+   the same trust as the existing persisted Cargo registry and Gradle caches; release builds do
+   not read it. Constraint: only trusted jobs may write the persisted target, and the release workflow
    keeps building from clean. Reducing the PR gate to fewer ABIs is not proposed because the gate
    certifies the exact pre-merge APK.
 3. **Process start cost on the shared host.** Measurement: the same `fork`+`exec` loop at low load
