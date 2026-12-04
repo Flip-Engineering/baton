@@ -430,6 +430,67 @@ span. A batch with no later event has no service time. `stations` and
   request kind. Requests without an expected service time follow in sequence
   order. Each entry also gives `sequence`, `id`, `sender`, `kind` and
   `ageSeconds`.
+- `measure path` (principle 6; the critical path of Kelley and Walker 1959 and
+  the overall planning method of Hua 1965). `paths` has one entry for each
+  completion request of a session that has Players, when the span of the
+  request holds a dispatch and a completion request of one Player. Sequence
+  orders the messages, and a message a session sends itself is left out. A
+  message's instant is its commit time in whole milliseconds; a message
+  without a commit record, or with a commit time earlier than that of a
+  message before it, takes the latest commit time before it, and
+  `adjustedInstants` counts those messages. The `assignment` is the latest
+  `task` or `task-assignment` message to the session before the `request`.
+  The `playerRequest` is the latest completion request that one of its
+  Players (the `player`) sent it between the two, and the `dispatch` is the
+  latest `task` or `task-assignment` message the session sent that Player
+  between the assignment and the `playerRequest`; `dispatches` counts those
+  messages, and with more than one, `beforeDispatchSeconds` holds the
+  Player's earlier rounds. A message is received at
+  its earliest recorded read, or at its recipient's next message to its
+  sender that is not a `report`, whichever is earlier, and no later than the
+  next instant of the path; a message with neither counts as unread until
+  that next instant. `seconds` runs from the assignment to the request and
+  is the sum of seven segments: `assignmentUnreadSeconds` (to the
+  assignment's receipt), `beforeDispatchSeconds` (to the dispatch),
+  `dispatchUnreadSeconds` (to the dispatch's receipt), `playerSeconds` and
+  `waitSeconds` (to the `playerRequest`), `resultUnreadSeconds` (to its
+  receipt) and `afterLastResultSeconds` (to the request). Between the
+  dispatch and the `playerRequest`, a wait opens at a question, blocked
+  notice or completion request of the Player to the session when none is
+  open, and closes at the session's next message to the Player or at the
+  `playerRequest`. `waits` counts them and `waitSeconds` is their sum: the
+  seconds in which the session owed the Player a message. The record does
+  not say whether the Player worked in them. `playerSeconds` is the rest of
+  the span. The record does not say which Player's work a request used.
+  The read takes the request to have waited for every Player's last request;
+  under that reading `slack` gives, for each other Player with a completion
+  request in the span, the `seconds` from its latest one to the
+  `playerRequest`. `withoutAssignment` counts the requests with no
+  assignment before them, `withoutPlayerRequest` those with no Player
+  request in their span and `withoutDispatch` those with no dispatch of the
+  `player` in their span. On 48 recorded Orchestras of one Conductor and
+  three Players (49 paths), `playerSeconds` had a median share of 0.56 of
+  `seconds` and `waitSeconds` of 0.11; every segment except
+  `dispatchUnreadSeconds` and `playerSeconds` together had a median share
+  of 0.41, and 36 paths had a wait.
+- `measure yield` (principle 12). Per route (`harness` and `model` of the
+  sender) that sent one, in `routes`, and in `overall`: `requests`
+  (completion requests to another session), `confirmed`, `returned` and
+  `open`. A request is confirmed by a later `completion-confirmed` message
+  to its sender whose body is the request. A request without one is
+  returned when its sender later sent another completion request or later
+  received `guidance` from another session, whatever the reason for that
+  message, and it is open otherwise; a repeated request counts as a return
+  of the one before it, and a request followed only by new work is open.
+  `yield` is `confirmed` over `confirmed` plus `returned`, and
+  `requestsPerConfirmation` is its reciprocal. `yieldLow` and `yieldHigh`
+  are Wilson's (1927) interval at the 0.975 quantile of the standard normal
+  distribution; the interval takes the requests as independent trials,
+  which repeated requests of one sender are not. `senders` counts the
+  sessions that sent a request and `firstConfirmed` those whose first
+  request was confirmed. A field without a value is `null`. On the same 48
+  Orchestras the Players sent 325 requests: 144 were confirmed and 181
+  returned, and 29 of the 144 Players had their first request confirmed.
 - `measure limits` (principle 3). Page's (1954) cumulative sum chart per route
   for two sequences: `ends` (each run end, 1 when abnormal and 0 for `exit 0`,
   in end order) and `confirmations` (seconds from completion request to
