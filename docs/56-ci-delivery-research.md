@@ -31,26 +31,33 @@ legacy flip-client runner `actions-runner-flip-client` (669 job logs). The flip-
 
 ### Flip, 2026-11-03 to 2026-12-03
 
+Window: jobs whose first step started in [2026-11-03 00:00, 2026-12-04 00:00) UTC, all in
+`flip-engineer/flip`, from the 7,799 parsed Worker logs. Script
+`evidence/opus/tools/flip_window_summary.py`, output `evidence/opus/window-20261103-20261204.txt`.
+
 | Measure | Value |
 | --- | --- |
-| Jobs | 6,804 |
-| Runner-hours | 1,121 |
-| Hours in succeeded jobs | 428 (38%) |
+| Jobs | 6,810 |
+| Runner-hours | 1,123 |
+| Hours in succeeded jobs | 430 (38%) |
 | Hours in failed jobs | 480 (43%) |
 | Hours in cancelled jobs | 198 (18%) |
-| Jobs on attempt 2 or 3 | 39 |
+| Jobs without a recorded result | 52 |
+| Jobs on attempt 2 or 3 | 52 (51 on attempt 2, 1 on attempt 3) |
 
 Largest jobs by runner-hours: `Server — Build and Test` 361 h (997 jobs, mean 21.7 min),
-Playwright chat suite 376 h across unsharded and sharded variants, `Contracts — deploy integrity +
-run-reaper` 277 h (982 jobs, mean 16.9 min).
+Playwright chat suite 377 h across unsharded and sharded variants, `Contracts — deploy integrity +
+run-reaper` 278 h (982 jobs, mean 17.0 min).
 
-**The Server job failed on `main` for long periods.** In the observed runner sample, the Server
-job on pushes to `main` failed on every push from 2026-11-06 to 2026-11-22 and from 2026-11-30 to
-2026-12-01 (128 failed and 75 passed in the period). Pull-request jobs on those 19 days numbered 3,626, against
-1,043 on the 11 other days. Failed pull-request jobs on those days used 350 runner-hours, 31% of
-all observed Flip runner-hours. These 350 hours are the comparison pool; none of them is yet
-attributed to a failure inherited from main. Same-commit reruns are too rare (39 jobs) to measure
-flakiness from repeated results.
+**The Server job failed on `main` for long periods.** In the window, Server jobs on pushes to `main`
+were 119 failed, 66 succeeded, 19 cancelled and 2 without a result. From 2026-11-06 to 2026-11-22
+UTC, 68 failed and 3 succeeded (runs 42147771605 and 42260208434 on 2026-11-06, 45002503693 on
+2026-11-22); on 2026-11-30 and 2026-12-01 UTC, 28 failed and 1 was cancelled. Pull-request jobs on
+those 19 days numbered 3,626, against 1,043 on the 10 other days with pull-request jobs (none ran on
+2026-11-03 or 2026-11-29). Failed pull-request jobs on those days used 350 runner-hours, 31% of the
+window's runner-hours. These 350 hours are the comparison pool; none of them is yet attributed to a
+failure inherited from main. Same-commit reruns are too rare (52 jobs) to measure flakiness from
+repeated results.
 
 delivery-sol fetched the Server job logs of runs 43347792637, 43361326426, 46745855630,
 46557909917, 43332338544, 43343452461, 43332422554, 46576525716, 46578161669 and 46580279559
