@@ -361,9 +361,13 @@ not merge time in MSR 2022.
    workers cannot finish under about 300 s, a cut of at most 34%. The tests bind port 0 and use
    `mkdtemp` paths. `service.test.mjs` holds the cases that assert queue, render and recycle
    deadlines, which a second Chromium on the same 2 cores could push past their limits.
-   delivery-sol is running a serial against two-worker pilot on two pinned CPUs with the CI Node
-   and Chromium versions; it keeps every test. The comparison needs per-test durations for the
-   deadline cases as well as the step's wall time.
+   delivery-sol ran a serial against two-worker pilot on two pinned CPUs with the CI Node and
+   Chromium versions, keeping every test. Serial passed 104 of 104 in 516.35 s. In the two-worker
+   arm, the warm-up request in the render-timeout case at `service.test.mjs:494` returned 504
+   ("render exceeded 5000ms") where it normally returns 200. That case's TAP duration was 6.479 s
+   against 9.114 s serial, so test durations alone would have shown the failing arm as faster.
+   Host load varied and was higher during parts of the two-worker arm. Two-worker concurrency is
+   not adopted; CI keeps `--test-concurrency=1`.
 
 ### Rejected
 
