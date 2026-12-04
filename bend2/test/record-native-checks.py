@@ -140,6 +140,13 @@ class Recorder(Evidence):
         self.assertTrue(document['judged'])
         self.assertEqual(document['runs'][0]['failures'], [['__main__.Case.test_body', 'error']])
 
+    def test_unittest_timeout_records_its_own_failure_type(self):
+        code, _, error, document = self.observe('raise TimeoutError("native peer never connected")')
+        self.assertEqual(code, 1)
+        self.assertIn(b'TimeoutError: native peer never connected', error)
+        self.assertTrue(document['judged'])
+        self.assertEqual(document['runs'][0]['failures'], [['__main__.Case.test_body', 'timeout']])
+
     def test_explicit_file_exit_is_retained_as_incomplete(self):
         code, output, error, document = self.observe('',
             script='print("before exit λ🙂",flush=True)\nraise SystemExit(7)\n')

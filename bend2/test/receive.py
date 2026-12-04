@@ -995,6 +995,13 @@ class Receive(unittest.TestCase):
         self.assertEqual(started['session'], session)
         return stream, started
 
+    def wait_replay_event(self, observation, description):
+        wake_wait.wait_for(
+            observation, description, self.owned_processes, self.db,
+            lambda: wake_wait.evidence(self.directory, self.db, self.owned_processes(),
+                                       lambda query: self.rows(query, ())),
+            timeout=120)
+
     def accept_child(self, child, session, description=None, failure_stream=None):
         description = description or f'{session} native did not connect'
         stream, started = self.accept_or_child_exit(child, description, failure_stream)
@@ -3313,11 +3320,15 @@ class Receive(unittest.TestCase):
         self.action(original, body='Original report survives completed-attempt replay.')
         self.assertEqual(original.readline(), b'')
         arrivals = {}
+        expected = {'root', 'parent'}
         for _ in range(2):
+            missing = sorted(expected - arrivals.keys())
+            self.wait_replay_event(lambda: select.select([self.server], [], [], 0)[0],
+                                   f'Completed OMP replay is waiting for native peers {missing}')
             stream, started = self.accept_any()
             self.assertNotIn(started['session'], arrivals)
             arrivals[started['session']] = (stream, started)
-        self.assertEqual(set(arrivals), {'root', 'parent'})
+        self.assertEqual(set(arrivals), expected)
         parent, notification = arrivals['root']
         current, second = arrivals['parent']
         self.assertIn('Original report survives completed-attempt replay.', notification['prompt'])
@@ -3334,8 +3345,8 @@ class Receive(unittest.TestCase):
         observer.wait()
         # The owner settles the old attempt while the current native process
         # keeps its task and accepts pending guidance.
-        self.eventually(lambda: (attempt / 'acknowledged').exists(),
-                        'completed OMP attempt was not acknowledged while guidance was pending')
+        self.wait_replay_event(lambda: (attempt / 'acknowledged').exists(),
+                               'Completed OMP attempt was not acknowledged while guidance was pending.')
         self.assertTrue(any(p['pid'] == second['pid'] for p in self.owned_processes()))
         self.assertIn('later-guidance', [m['id'] for m in self.coord('inbox', 'parent')])
         marker = 'recovery processed the current native response'
