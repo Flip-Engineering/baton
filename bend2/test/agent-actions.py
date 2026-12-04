@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import receive as receive_fixture
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 # A focused executable built from bend2/test/confirm-focused.bend runs the
 # contextual actions; the full executable prepares the database.
 FOCUSED = pathlib.Path(os.environ['BATON2_FOCUSED_BINARY']) if 'BATON2_FOCUSED_BINARY' in os.environ else EXE
@@ -59,20 +60,37 @@ class AgentActions(unittest.TestCase):
     # The shared process table reads the run's process names from the receive fixture.
     process_names = receive_fixture.Receive.process_names
 
+    @staticmethod
+    def instance_owner(process, database=None):
+        """Whether a process is the coordinator's instance owner, of DATABASE when given.
+
+        On Linux native custody can start the owner through /proc/self/exe, so
+        its command names /proc/PID/exe in place of the coordinator's path."""
+        program, separator, owned = process['command'].rpartition(' --instance-owner ')
+        if not separator or (database is not None and owned != str(database.resolve())):
+            return False
+        if program == str(EXE.resolve()):
+            return True
+        if not re.fullmatch(r'/proc/(?:self|[0-9]+)/exe', program):
+            return False
+        try:
+            return pathlib.Path(f"/proc/{process['pid']}/exe").samefile(EXE)
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
     def shutdown_private_owner(self, database=None):
         database = self.db if database is None else database
         if not database.exists():
             return
-        owner = f'{EXE.resolve()} --instance-owner '
         receive_fixture.Receive.eventually(self, lambda: all(
-            process['command'].startswith(owner)
+            self.instance_owner(process)
             for process in receive_fixture.Receive.owned_processes(self)),
             'Asynchronous fixture work did not finish before owner shutdown.')
         result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         receive_fixture.Receive.eventually(self, lambda: not any(
-            process['command'] == owner + str(database.resolve())
+            self.instance_owner(process, database)
             for process in receive_fixture.Receive.owned_processes(self)),
             'The fixture database owner did not exit after shutdown.')
 
@@ -103,9 +121,8 @@ class AgentActions(unittest.TestCase):
                               'FROM messages ORDER BY seq').fetchall()
 
     def endpoint_output(self):
-        owner = f'{EXE.resolve()} --instance-owner '
         receive_fixture.Receive.eventually(self, lambda: all(
-            process['command'].startswith(owner)
+            self.instance_owner(process)
             for process in receive_fixture.Receive.owned_processes(self)),
             'The fixture endpoint did not finish its detached delivery.')
         return self.deliveries.read_bytes() if self.deliveries.exists() else b''
