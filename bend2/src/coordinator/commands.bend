@@ -375,8 +375,13 @@ def task_open_sql(+session: String) -> String:
 def task_state_sql(+session: String) -> String:
   "json_object('assignmentId',(SELECT id FROM messages WHERE seq=" ++ task_assignment_sql(session) ++ "),'coordinator'," ++ current_coordinator_sql(session) ++ ",'requestId'," ++ task_request_sql(session) ++ ",'confirmed',json(CASE WHEN " ++ task_confirmed_sql(session) ++ " THEN 'true' ELSE 'false' END),'open',json(CASE WHEN " ++ task_open_sql(session) ++ " THEN 'true' ELSE 'false' END),'ended',json(CASE WHEN " ++ task_ended_sql(session) ++ " THEN 'true' ELSE 'false' END))"
 
+# The continuation of the session that the selector expression names. The cause
+# is text placed before the instruction; it is empty for a turn end.
+def continuation_row_sql(+selector: String, +id: String, +cause: String, +condition: String) -> String:
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id ++ ":task-continuation") ++ ",worker.id,worker.id,'task-continuation','Continue assignment ' || (SELECT id FROM messages WHERE seq=" ++ task_assignment_sql("worker.id") ++ ") || '. " ++ cause ++ "Review the complete stored assignment and current inbox, and carry out the coordinator-authorized work. Before ending this turn, use completion-request --text SUMMARY to request the conductor completion decision. Explicit operator stops remain effective.' FROM sessions worker WHERE worker.id=" ++ selector ++ " AND " ++ task_open_sql("worker.id") ++ " AND " ++ task_request_sql("worker.id") ++ " IS NULL AND NOT EXISTS(SELECT 1 FROM refusal_recoveries active_recovery WHERE active_recovery.source=worker.id AND active_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM refusal_attempts owned_attempt JOIN refusal_recoveries owned_recovery ON owned_recovery.id=owned_attempt.recovery WHERE owned_attempt.session=worker.id AND owned_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM messages owed WHERE owed.recipient=worker.id AND " ++ owed_sql("owed") ++ ")" ++ condition ++ ";"
+
 def continuation_insert_sql(+session: String, +id: String, +condition: String) -> String:
-  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id ++ ":task-continuation") ++ ",worker.id,worker.id,'task-continuation','Continue assignment ' || (SELECT id FROM messages WHERE seq=" ++ task_assignment_sql("worker.id") ++ ") || '. Review the complete stored assignment and current inbox, and carry out the coordinator-authorized work. Before ending this turn, use completion-request --text SUMMARY to request the conductor completion decision. Explicit operator stops remain effective.' FROM sessions worker WHERE worker.id=" ++ q(session) ++ " AND " ++ task_open_sql("worker.id") ++ " AND " ++ task_request_sql("worker.id") ++ " IS NULL AND NOT EXISTS(SELECT 1 FROM refusal_recoveries active_recovery WHERE active_recovery.source=worker.id AND active_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM refusal_attempts owned_attempt JOIN refusal_recoveries owned_recovery ON owned_recovery.id=owned_attempt.recovery WHERE owned_attempt.session=worker.id AND owned_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM messages owed WHERE owed.recipient=worker.id AND " ++ owed_sql("owed") ++ ")" ++ condition ++ ";"
+  continuation_row_sql(q(session),id,"",condition)
 
 # A current completion request delivers the finished work to its coordinator.
 # Further input wakes the worker; a newer assignment can generate continuation.
@@ -401,6 +406,14 @@ def live_worker_sql(+session: String) -> String:
 # worker's next message to the seat resumes it.
 def turn_continuation_sql(+session: String, +id: String) -> String:
   continuation_insert_sql(session,id," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id"))
+
+# A stop ends a worker's live work, and the stopped worker sends its coordinator
+# no message of its own. A coordinator that ended its turn while that worker
+# held live work has no queued continuation. The stop queues it when no worker
+# of the coordinator holds live work any longer and the coordinator has no
+# running attempt, whose own turn end would queue it.
+def rest_end_sql(+worker: String, +id: String) -> String:
+  continuation_row_sql(current_coordinator_sql(q(worker)),"stop:" ++ id,"' || " ++ q(worker) ++ " || ' was stopped, and no worker of this session holds live work. "," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id") ++ " AND NOT EXISTS(SELECT 1 FROM executions running_attempt WHERE running_attempt.session=worker.id AND running_attempt.phase<>'exited')")
 
 # A provider refusal is the seat's latest turn when that turn ended with a provider
 # error: its attempt and the provider's own text. A later turn replaces it.

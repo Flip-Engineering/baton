@@ -7,6 +7,10 @@ wakes the seat. So the stop hook lets the seat's turn end with the seat's own
 assignment open, and that turn end queues no continuation and sends no
 open-assignment report. Once no worker of the seat holds live work, the hook
 holds the seat's turn again and a turn end queues the continuation as before.
+
+Every way a worker stops holding live work reaches the seat: a completion
+request, a blocked report and a failed turn's report are messages to the seat,
+and a stop, which sends no message, queues the seat's continuation.
 """
 import json
 import os
@@ -128,6 +132,73 @@ class ConductorRest(unittest.TestCase):
         # The seat's guidance releases the worker's blocked report, and the worker is live again.
         self.call('message', 'seat-answer', 'seat', 'worker-a', 'guidance', 'The notes are in README.md.')
         self.assertEqual(self.stop_hook(), '')
+
+    def unread(self):
+        """The seat's unread input: (id, sender, kind) in order."""
+        with sqlite3.connect(self.db) as db:
+            return db.execute("SELECT m.id,m.sender,m.kind FROM messages m WHERE m.recipient='seat' AND NOT EXISTS("
+                              "SELECT 1 FROM message_reads r WHERE r.message=m.id AND r.recipient='seat') "
+                              "ORDER BY m.seq").fetchall()
+
+    def read_all(self):
+        for ident, _, _ in self.unread():
+            self.call('as', 'seat', 'read', ident)
+
+    def test_a_stop_of_the_last_live_worker_queues_the_seats_continuation(self):
+        self.worker('worker-a')
+        self.assertEqual(self.stop_hook(), '')
+        self.assertEqual(self.unread(), [])
+        self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
+        # The stopped worker sends the seat nothing, so the stop queues the seat's continuation.
+        self.assertEqual(self.unread(), [('stop:operator-stop:task-continuation', 'seat', 'task-continuation')])
+        with sqlite3.connect(self.db) as db:
+            body, = db.execute("SELECT body FROM messages WHERE id='stop:operator-stop:task-continuation'").fetchone()
+        self.assertIn('worker-a was stopped, and no worker of this session holds live work.', body)
+        self.assertIn('unread inputs', json.loads(self.stop_hook())['reason'])
+        self.read_all()
+        self.assertIn('is still open and you have sent no completion request', json.loads(self.stop_hook())['reason'])
+        # The same stop, repeated, queues nothing more.
+        self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
+        self.assertEqual(self.unread(), [])
+
+    def test_a_stop_of_one_worker_queues_nothing_while_another_holds_live_work(self):
+        self.worker('worker-a')
+        self.worker('worker-b', 'Build part B.')
+        self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
+        self.assertEqual(self.unread(), [])
+        self.assertEqual(self.stop_hook(), '')
+        self.call('stop', 'worker-b', 'operator-stop-b', 'Operator ended this worker.')
+        self.assertEqual([kind for _, _, kind in self.unread()], ['task-continuation'])
+
+    def test_a_stop_queues_nothing_for_a_seat_that_asked_for_completion(self):
+        self.worker('worker-a')
+        self.call('as', 'seat', 'completion-request', '--text', 'The tool is merged.')
+        self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
+        self.assertEqual(self.unread(), [])
+
+    def test_a_failed_turn_of_the_worker_reaches_the_seat_and_ends_its_rest(self):
+        self.worker('worker-a')
+        failing = self.directory / 'failing-native'
+        failing.write_text('#!' + sys.executable + '\n' + textwrap.dedent('''
+            import sys
+            if sys.argv[1:] == ['--version']:
+                print('2.0.0 (Claude Code)')
+                sys.exit(0)
+            sys.exit(1)
+            '''))
+        failing.chmod(0o700)
+        task = self.directory / 'worker-task.txt'
+        task.write_text('Build part A.')
+        subprocess.run([str(EXE), str(self.db), 'turn', 'worker-a', 'worker-turn-1', str(failing), 'fixture-model',
+                        'high', str(self.directory), str(task), str(self.directory / 'worker-turn.jsonl'), ''],
+                       capture_output=True, text=True, env=self.environment, timeout=300)
+        worker = next(row for row in self.call('status') if row['id'] == 'worker-a')
+        self.assertEqual(worker['blockedCause'], 'provider-failure', worker)
+        # The failed turn's report is the seat's unread input; the worker no longer holds live work.
+        self.assertIn(('worker-turn-1', 'worker-a'), [(ident, sender) for ident, sender, _ in self.unread()])
+        self.assertIn('unread inputs', json.loads(self.stop_hook())['reason'])
+        self.read_all()
+        self.assertIn('is still open and you have sent no completion request', json.loads(self.stop_hook())['reason'])
 
     def native(self):
         """A Claude Code fixture native that ends its turn with a plain result and no request."""
