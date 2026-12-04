@@ -381,7 +381,7 @@ def help(action: String) -> String:
     case "urgent": "urgent ...\nSend or read an urgent message and its delivery time at each level.\n"
     case "propose": "propose ...\nRead a proposed structure for a task with its predictions.\n"
     case "phase": "phase ENSEMBLE ...\nState or read the coupling of an Ensemble for each phase.\n"
-    case "handoff": "handoff [PLAYER]\nRead an assignment's source text, its task text, the share carried verbatim and the Player's restatement.\n"
+    case "handoff": "handoff [PLAYER]\nRead the hand-off of PLAYER's current assignment: its task text, its source (the sender's own assignment and the messages the sender had read before the dispatch), the share of the source's non-empty lines that the task text contains verbatim, the source lines it does not contain, and the first message the Player sent the sender afterwards. Without PLAYER, one row per assigned session with the line counts and the share.\n"
     case "inbox": "inbox\nRead every pending message for the current agent with complete bodies. Pending means delivered but not yet read.\n"
     case "read": "read ID...\nRead complete stored messages in argument order; the read is recorded as a real read event. Already read messages remain readable. Each ID has its own result.\n"
     case "session": "session [SESSION]\nRead the complete registered session record. Omitted SESSION selects the current agent.\n" ++ Domain.help("session")

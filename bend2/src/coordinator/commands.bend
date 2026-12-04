@@ -926,8 +926,33 @@ def orchestra_surface() -> String:
 def orchestra_role_array(condition: String) -> String:
   String.concat(["(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT item FROM surface WHERE role", condition, " ORDER BY id))"])
 
+# Seconds since the message whose identity the expression names was committed.
+def message_age_sql(+id: String) -> String:
+  "round((julianday('now')-julianday((SELECT min(age_change.recorded_at) FROM native_changes age_change WHERE age_change.entity='message' AND age_change.operation='insert' AND age_change.entity_id=" ++ id ++ ")))*86400.0)"
+
+# The first non-blank line of a message body.
+def first_line_sql(+body: String) -> String:
+  "(SELECT rtrim(substr(head,1,instr(head||char(10),char(10))-1),' '||char(9)||char(13)) FROM (SELECT ltrim(" ++ body ++ ",' '||char(9)||char(10)||char(13)) AS head))"
+
+# A Conductor's model of one Player (principle 1 of the management program;
+# failed run F1, a lead whose reading was the limit): its current assignment,
+# whether a native attempt runs, its current completion request, the last
+# completion request a coordinator confirmed, and its questions and blocked
+# notices that no message from their recipient to the Player has followed,
+# with their ages. The rule for an answer is the rule of the measure read.
+def orchestra_state_item() -> String:
+  String.concat(["json_object('id',s.id,'coordinator',", current_coordinator_sql("s.id"),
+    ",'assignment',json((SELECT json_object('id',a.id,'sender',a.sender,'firstLine',", first_line_sql("a.body"), ") FROM messages a WHERE a.seq=", task_assignment_sql("s.id"), ")),",
+    "'running',json(CASE WHEN EXISTS(SELECT 1 FROM executions e WHERE e.session=s.id AND e.phase='running') THEN 'true' ELSE 'false' END),",
+    "'completionRequest',json((SELECT json_object('id',r.id,'ageSeconds',", message_age_sql("r.id"), ") FROM messages r WHERE r.id=", task_request_sql("s.id"), ")),",
+    "'confirmedResult',json((SELECT json_object('id',r.id,'body',r.body,'confirmation',c.id) FROM messages c JOIN messages r ON r.id=c.body WHERE c.recipient=s.id AND c.kind='completion-confirmed' AND r.sender=s.id AND r.kind='completion-request' AND c.seq>r.seq ORDER BY c.seq DESC LIMIT 1)),",
+    "'openRequests',json((SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('id',k.id,'kind',k.kind,'recipient',k.recipient,'body',k.body,'ageSeconds',", message_age_sql("k.id"), ") AS item FROM messages k WHERE k.sender=s.id AND k.kind IN ('question','blocked') AND NOT EXISTS(SELECT 1 FROM messages answer WHERE answer.sender=k.recipient AND answer.recipient=k.sender AND answer.seq>k.seq) ORDER BY k.seq))))"])
+
+def orchestra_state() -> String:
+  String.concat(["json((SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT ", orchestra_state_item(), " AS item FROM sessions s WHERE ", assigned_role("s.id"), "<>'operator' ORDER BY s.id)))"])
+
 def orchestra_sql() -> String:
-  String.concat(["WITH surface AS ", orchestra_surface(), " SELECT json_object('players',", orchestra_role_array("<>'operator'"), ",'operators',", orchestra_role_array("='operator'"), ",'ensembles',(SELECT json_group_array(json(item)) FROM (SELECT ", ensemble_row("e"), " AS item FROM ensembles e ORDER BY e.id)));"])
+  String.concat(["WITH surface AS ", orchestra_surface(), " SELECT json_object('players',", orchestra_role_array("<>'operator'"), ",'operators',", orchestra_role_array("='operator'"), ",'ensembles',(SELECT json_group_array(json(item)) FROM (SELECT ", ensemble_row("e"), " AS item FROM ensembles e ORDER BY e.id)),'state',", orchestra_state(), ");"])
 
 def sql(command: Command) -> String:
   match command:
