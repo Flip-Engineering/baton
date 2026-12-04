@@ -50,6 +50,7 @@ fi
 "$PYTHON3" bend2/test/record-native-checks.py
 sh bend2/test/bend-launch-guard.sh
 sh bend2/scripts/build-native.sh bend2/test/process.bend .scratch/bend2/process-test
+sh bend2/scripts/build-native.sh bend2/test/codex-proxy.bend .scratch/bend2/codex-proxy-test
 "$PYTHON3" bend2/test/custody-adopt.py
 "$PYTHON3" bend2/test/start-gate.py
 "$PYTHON3" bend2/test/observer-monitor.py
