@@ -15,15 +15,6 @@ import ../git/process.bend as Git
 import ../git/types.bend as G
 import ../git/text.bend as Tx
 
-# An experiment is a branch round that Baton starts for a Conductor: a replay
-# of a recorded round under one changed rule, or a noise audit of one route.
-# Choices record a uniform random pick, its options and its probability. The
-# result message is written in the transaction of the last completion request.
-def schema() -> String:
-  "CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL CHECK(kind IN('replay','noise')),owner TEXT NOT NULL REFERENCES sessions(id),ensemble TEXT NOT NULL REFERENCES ensembles(id),round TEXT UNIQUE NOT NULL REFERENCES branch_rounds(id),boundary TEXT REFERENCES branch_rounds(id),rule TEXT NOT NULL CHECK(rule IN('coupling','route')),value TEXT NOT NULL,recorded_value TEXT NOT NULL DEFAULT '',profile TEXT NOT NULL DEFAULT '',store TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
-  ++ "CREATE TABLE IF NOT EXISTS experiment_choices(id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),name TEXT NOT NULL,options TEXT NOT NULL CHECK(json_valid(options) AND json_type(options)='array'),probability REAL NOT NULL,pick TEXT NOT NULL,draw INTEGER NOT NULL,seed INTEGER,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
-  ++ "CREATE TRIGGER IF NOT EXISTS experiment_result AFTER INSERT ON messages WHEN NEW.kind='completion-request' BEGIN " ++ result_sql() ++ " END;"
-
 def help() -> String:
   "Experiments test a management rule on the Orchestra's own records.\nexperiment replay BOUNDARY (--coupling POLICY | --route ROUTE)\nexperiment noise ROUTE K (--text TEXT | --file PATH)\nexperiment choose NAME OPTION OPTION...\nexperiment read [ID]\nexperiment record ID\nReplay starts a fresh Ensemble from a recorded branch round BOUNDARY: the same workspace snapshot, complete task inputs, selected findings, Player count and evaluator, with one rule changed. --coupling gives the new Ensemble another policy that the Ensemble code accepts; --route takes harness, model, effort and profile from a named route of the project settings. The recorded round is the replay's pair.\nNoise starts K fresh sessions on ROUTE in a loose Ensemble, each with the same complete input at a snapshot of the caller's workspace. Each session's completion summary is its answer.\nChoose picks one of two or more distinct options with equal probability, records the options, the probability and the pick, and prints the pick. BATON_EXPERIMENT_SEED fixes the sequence of seeded picks.\nRead without ID lists every experiment and choice. Read ID gives both sides of a replay from the records (messages and characters by direction, completion requests, seconds until every Player and the Conductor asked for completion, abnormal ends, recorded provider usage), the answers of an audit with their counts, the share of disagreeing pairs and, for numeric answers, the standard deviation, or one choice.\nRecord ID writes the read of an experiment as a finding.\nWhen every session of a replay or an audit has sent its completion request, the last one sends the caller one report with the read.\n"
 
@@ -138,6 +129,15 @@ def read_sql(+id: String) -> String:
   Bool.pick(String,String.is_empty(id),
     "SELECT json_object('experiments',json((SELECT json_group_array(json(i.item)) FROM (SELECT " ++ experiment_json() ++ " AS item FROM experiments x ORDER BY x.rowid) i)),'choices',json((SELECT json_group_array(json(i.item)) FROM (SELECT " ++ choice_json() ++ " AS item FROM experiment_choices k ORDER BY k.rowid) i)))",
     "SELECT coalesce((SELECT " ++ experiment_json() ++ " FROM experiments x WHERE x.id=" ++ C.q(id) ++ "),(SELECT " ++ choice_json() ++ " FROM experiment_choices k WHERE k.id=" ++ C.q(id) ++ "))")
+
+# An experiment is a branch round that Baton starts for a Conductor: a replay
+# of a recorded round under one changed rule, or a noise audit of one route.
+# Choices record a uniform random pick, its options and its probability. The
+# result message is written in the transaction of the last completion request.
+def schema() -> String:
+  "CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL CHECK(kind IN('replay','noise')),owner TEXT NOT NULL REFERENCES sessions(id),ensemble TEXT NOT NULL REFERENCES ensembles(id),round TEXT UNIQUE NOT NULL REFERENCES branch_rounds(id),boundary TEXT REFERENCES branch_rounds(id),rule TEXT NOT NULL CHECK(rule IN('coupling','route')),value TEXT NOT NULL,recorded_value TEXT NOT NULL DEFAULT '',profile TEXT NOT NULL DEFAULT '',store TEXT NOT NULL DEFAULT '',created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+  ++ "CREATE TABLE IF NOT EXISTS experiment_choices(id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),name TEXT NOT NULL,options TEXT NOT NULL CHECK(json_valid(options) AND json_type(options)='array'),probability REAL NOT NULL,pick TEXT NOT NULL,draw INTEGER NOT NULL,seed INTEGER,created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+  ++ "CREATE TRIGGER IF NOT EXISTS experiment_result AFTER INSERT ON messages WHEN NEW.kind='completion-request' BEGIN " ++ result_sql() ++ " END;"
 
 def ensure(+db: String) -> IO(Unit):
   do IO<Unit>:
