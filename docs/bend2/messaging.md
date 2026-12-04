@@ -114,7 +114,12 @@ completion request since the current phase began:
   Conductor-descendant, coordinator and operator routes remain;
 - `knowledge` reads of a member omit the findings that another member of the
   Ensemble recorded after the phase began. The member's own findings and
-  findings recorded before the phase began remain visible.
+  findings recorded before the phase began remain visible;
+- relation reads of a member (`knowledge-relations`, the relations and
+  `relationCount` of each finding, and the edges of `knowledge-search` and
+  `knowledge-traverse`) omit each relation that another member recorded after
+  the phase began and each relation whose source or target is an omitted
+  finding.
 
 The completion request of the last unrecorded member ends the sealed phase in
 its own transaction. Baton sends each member one `sealed-records` message from
@@ -146,10 +151,10 @@ schedule with their begin times, every begun phase of the Ensemble, and each
 member's completion request in the current phase. Each change takes effect for
 the next message admission and the next knowledge read.
 
-The sealed-records message and the knowledge condition use the message
-sequence number and knowledge row number recorded when the phase began.
-Knowledge relations reads and the user interface view are not filtered by the
-sealed condition.
+The sealed-records message and the knowledge conditions use the message
+sequence number, the finding row number and the relation row number recorded
+when the phase began. The operator's user interface view shows every finding
+and relation.
 
 ## Reports and retained input
 
