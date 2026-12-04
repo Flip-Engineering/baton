@@ -51,8 +51,8 @@ def ensemble_commands_without_coupling_select_ensure(id,owner):
 
 law message_policy_schema_records_roles_coupling_and_membership:
   {C.messaging_schema() == "CREATE TABLE IF NOT EXISTS session_roles (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),role TEXT NOT NULL CHECK(role IN ('player','conductor','operator')));"
-  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'tight' CHECK(coupling IN ('loose','tight')));"
-  ++ "CREATE TABLE IF NOT EXISTS ensemble_members (ensemble TEXT NOT NULL REFERENCES ensembles(id),session TEXT NOT NULL REFERENCES sessions(id),PRIMARY KEY(ensemble,session));" ++ C.section_schema() : String}
+  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'tight' CHECK(coupling IN ('loose','tight','sealed')));"
+  ++ "CREATE TABLE IF NOT EXISTS ensemble_members (ensemble TEXT NOT NULL REFERENCES ensembles(id),session TEXT NOT NULL REFERENCES sessions(id),PRIMARY KEY(ensemble,session));" ++ C.section_schema() ++ C.ensemble_phase_schema() : String}
 
 def message_policy_schema_records_roles_coupling_and_membership():
   {==}
@@ -82,7 +82,7 @@ def message_descendants_follow_transitive_parentage(ancestor,session):
 law peer_routes_require_shared_tight_ensemble_participation:
   for +sender: String
   for +recipient: String
-  {C.tight_peers(sender,recipient) == "(" ++ C.peers(sender,recipient) ++ " AND " ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='tight' AND (e.owner=" ++ sender ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ sender ++ ")) AND (e.owner=" ++ recipient ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ recipient ++ "))))" : String}
+  {C.tight_peers(sender,recipient) == "(" ++ C.peers(sender,recipient) ++ " AND " ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='tight' AND (e.owner=" ++ sender ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ sender ++ ")) AND (e.owner=" ++ recipient ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ recipient ++ "))) AND NOT " ++ C.sealed_apart(sender,recipient) ++ ")" : String}
 
 def peer_routes_require_shared_tight_ensemble_participation(sender,recipient):
   {==}
@@ -98,9 +98,71 @@ def loose_ensembles_hold_their_owner_and_members(left,right):
 law sessions_of_one_coordinator_are_peers_unless_a_loose_ensemble_holds_both:
   for +sender: String
   for +recipient: String
-  {C.tier_peers(sender,recipient) == "(" ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ C.current_coordinator_sql(sender) ++ "=" ++ C.current_coordinator_sql(recipient) ++ ",0) AND " ++ C.peers(sender,recipient) ++ " AND NOT " ++ C.loose_together(sender,recipient) ++ ")" : String}
+  {C.tier_peers(sender,recipient) == "(" ++ C.assigned_role(sender) ++ "<>'operator' AND " ++ C.assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ C.current_coordinator_sql(sender) ++ "=" ++ C.current_coordinator_sql(recipient) ++ ",0) AND " ++ C.peers(sender,recipient) ++ " AND NOT " ++ C.loose_together(sender,recipient) ++ " AND NOT " ++ C.sealed_apart(sender,recipient) ++ ")" : String}
 
 def sessions_of_one_coordinator_are_peers_unless_a_loose_ensemble_holds_both(sender,recipient):
+  {==}
+
+# Sealed non-interference. Two sessions that a sealed Ensemble holds (each owns
+# it or is one of its members) are apart while one member of that Ensemble has
+# sent no completion request since the current phase began. Both peer routes
+# above refuse sessions that are apart; the remaining routes of message_route
+# are parent, Conductor-descendant, coordinator and operator routes.
+law sealed_ensembles_hold_their_owner_and_members_apart_until_every_member_records:
+  for +left: String
+  for +right: String
+  {C.sealed_apart(left,right) == "EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='sealed' AND (e.owner=" ++ left ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ left ++ ")) AND (e.owner=" ++ right ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ right ++ ")) AND " ++ C.sealed_unrecorded_sql("e.id") ++ ")" : String}
+
+def sealed_ensembles_hold_their_owner_and_members_apart_until_every_member_records(left,right):
+  {==}
+
+law a_sealed_member_records_by_its_completion_request_in_the_current_phase:
+  for +ensemble: String
+  for +member: String
+  {C.sealed_recorded_sql(ensemble,member) == "EXISTS(SELECT 1 FROM messages sealed_record WHERE sealed_record.sender=" ++ member ++ " AND sealed_record.kind='completion-request' AND sealed_record.seq>coalesce((SELECT cp.message_mark FROM ensemble_phases cp WHERE cp.ensemble=" ++ ensemble ++ " AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1),0))" : String}
+
+def a_sealed_member_records_by_its_completion_request_in_the_current_phase(ensemble,member):
+  {==}
+
+law a_sealed_ensemble_is_unrecorded_while_one_member_has_not_recorded:
+  for +ensemble: String
+  {C.sealed_unrecorded_sql(ensemble) == "EXISTS(SELECT 1 FROM ensemble_members sealed_member WHERE sealed_member.ensemble=" ++ ensemble ++ " AND NOT " ++ C.sealed_recorded_sql(ensemble,"sealed_member.session") ++ ")" : String}
+
+def a_sealed_ensemble_is_unrecorded_while_one_member_has_not_recorded(ensemble):
+  {==}
+
+# The finding half of sealed non-interference: a finding row is hidden from a
+# reader that is a member of a sealed Ensemble with an unrecorded member when
+# another member of that Ensemble recorded it after the current phase began.
+law sealed_members_read_no_other_member_finding_recorded_since_the_seal:
+  for +reader: String
+  for +row: String
+  {C.sealed_hidden_sql(reader,row) == "EXISTS(SELECT 1 FROM ensembles e JOIN ensemble_members hidden_reader ON hidden_reader.ensemble=e.id AND hidden_reader.session=" ++ reader ++ " JOIN ensemble_members hidden_author ON hidden_author.ensemble=e.id AND hidden_author.session=" ++ row ++ ".author WHERE e.coupling='sealed' AND " ++ row ++ ".author<>" ++ reader ++ " AND " ++ row ++ ".rowid>coalesce((SELECT cp.finding_mark FROM ensemble_phases cp WHERE cp.ensemble=e.id AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1),0) AND " ++ C.sealed_unrecorded_sql("e.id") ++ ")" : String}
+
+def sealed_members_read_no_other_member_finding_recorded_since_the_seal(reader,row):
+  {==}
+
+# A completion request runs the sealed release in its own transaction.
+law completion_requests_end_a_sealed_phase_in_their_transaction:
+  for +id: String
+  for +sender: String
+  for +recipient: String
+  for +body: String
+  {C.message_sql(id,sender,recipient,"completion-request",body) == C.message_guarded_sql(id,sender,recipient,"completion-request",body,"1") ++ "" ++ C.sealed_release_sql(sender) : String}
+
+def completion_requests_end_a_sealed_phase_in_their_transaction(id,sender,recipient,body):
+  {==}
+
+law ensembles_accept_the_sealed_policy_and_record_a_changed_coupling_as_a_phase:
+  for +id: String
+  for +owner: String
+  for +coupling: String
+  {C.ensemble_sql(id,owner,coupling) == "INSERT INTO ensembles(id,owner,coupling) SELECT " ++ C.q(id) ++ "," ++ C.q(owner) ++ "," ++ C.q(coupling) ++ " WHERE " ++ C.q(coupling) ++ " IN ('loose','tight','sealed') ON CONFLICT(id) DO UPDATE SET coupling=excluded.coupling WHERE ensembles.owner=excluded.owner;"
+  ++ C.coupling_phase_sql(id,owner,coupling)
+  ++ C.ensemble_owner_refusal(id,owner)
+  ++ "SELECT " ++ C.ensemble_row("ensembles") ++ " FROM ensembles WHERE id=" ++ C.q(id) ++ " AND owner=" ++ C.q(owner) ++ " AND coupling=" ++ C.q(coupling) ++ ";" : String}
+
+def ensembles_accept_the_sealed_policy_and_record_a_changed_coupling_as_a_phase(id,owner,coupling):
   {==}
 
 law ensembles_declared_without_coupling_are_tight:

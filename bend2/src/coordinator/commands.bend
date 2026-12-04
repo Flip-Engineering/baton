@@ -142,11 +142,25 @@ def section_schema() -> String:
   "CREATE TABLE IF NOT EXISTS sections (ensemble TEXT NOT NULL REFERENCES ensembles(id),id TEXT NOT NULL,capability TEXT NOT NULL CHECK(length(capability)>0),PRIMARY KEY(ensemble,id));"
   ++ "CREATE TABLE IF NOT EXISTS section_members (ensemble TEXT NOT NULL,section TEXT NOT NULL,session TEXT NOT NULL,PRIMARY KEY(ensemble,section,session),FOREIGN KEY(ensemble,section) REFERENCES sections(ensemble,id),FOREIGN KEY(ensemble,session) REFERENCES ensemble_members(ensemble,session) ON DELETE CASCADE);"
 
+# The findings table. A phase records the last finding row when it begins, so
+# phase changes create the table on a database that has no finding yet.
+def knowledge_table_schema() -> String:
+  "CREATE TABLE IF NOT EXISTS knowledge (id TEXT UNIQUE NOT NULL, author TEXT NOT NULL, claim TEXT NOT NULL, evidence TEXT NOT NULL, limits TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'finding');"
+
+# The coupling schedule of an Ensemble. Each statement of a schedule takes the
+# next schedule number; its phases are numbered from 1 in the stated order. A
+# phase has a begin time once it is the Ensemble's coupling. The marks are the
+# last message sequence and the last finding row when the phase began: a sealed
+# phase counts completion requests and findings recorded after them.
+def ensemble_phase_schema() -> String:
+  "CREATE TABLE IF NOT EXISTS ensemble_phases (ensemble TEXT NOT NULL REFERENCES ensembles(id),schedule INTEGER NOT NULL,position INTEGER NOT NULL,policy TEXT NOT NULL CHECK(policy IN ('loose','tight','sealed')),began_at TEXT,message_mark INTEGER,finding_mark INTEGER,PRIMARY KEY(ensemble,schedule,position));"
+
 def messaging_schema() -> String:
   "CREATE TABLE IF NOT EXISTS session_roles (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),role TEXT NOT NULL CHECK(role IN ('player','conductor','operator')));"
-  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'tight' CHECK(coupling IN ('loose','tight')));"
+  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'tight' CHECK(coupling IN ('loose','tight','sealed')));"
   ++ "CREATE TABLE IF NOT EXISTS ensemble_members (ensemble TEXT NOT NULL REFERENCES ensembles(id),session TEXT NOT NULL REFERENCES sessions(id),PRIMARY KEY(ensemble,session));"
   ++ section_schema()
+  ++ ensemble_phase_schema()
 
 def log_schema() -> String:
   LogSchema.tables()
@@ -696,8 +710,38 @@ def descendant(+ancestor: String, session: String) -> String:
 def peers(+left: String, +right: String) -> String:
   "(" ++ left ++ "<>" ++ right ++ " AND NOT " ++ descendant(left,right) ++ " AND NOT " ++ descendant(right,left) ++ ")"
 
+# The current UTC time with milliseconds, as native_changes records it.
+def phase_time_sql() -> String:
+  "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+
+# A column of the Ensemble's current phase: the begun phase of its latest
+# schedule with the highest position. NULL when no phase has begun.
+def phase_current_sql(+ensemble: String, +column: String) -> String:
+  "(SELECT cp." ++ column ++ " FROM ensemble_phases cp WHERE cp.ensemble=" ++ ensemble ++ " AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1)"
+
+# A member has recorded in the current phase when it sent a completion request
+# after the phase began.
+def sealed_recorded_sql(+ensemble: String, +member: String) -> String:
+  "EXISTS(SELECT 1 FROM messages sealed_record WHERE sealed_record.sender=" ++ member ++ " AND sealed_record.kind='completion-request' AND sealed_record.seq>coalesce(" ++ phase_current_sql(ensemble,"message_mark") ++ ",0))"
+
+def sealed_unrecorded_sql(+ensemble: String) -> String:
+  "EXISTS(SELECT 1 FROM ensemble_members sealed_member WHERE sealed_member.ensemble=" ++ ensemble ++ " AND NOT " ++ sealed_recorded_sql(ensemble,"sealed_member.session") ++ ")"
+
+# Two sessions are sealed apart when a sealed Ensemble holds both of them (each
+# owns it or is one of its members) and at least one member of that Ensemble has
+# not recorded in the current phase.
+def sealed_apart(+left: String, +right: String) -> String:
+  "EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='sealed' AND (e.owner=" ++ left ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ left ++ ")) AND (e.owner=" ++ right ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ right ++ ")) AND " ++ sealed_unrecorded_sql("e.id") ++ ")"
+
+# A finding row is hidden from a reader while a sealed Ensemble that has an
+# unrecorded member holds both the reader and the finding's author as members,
+# the author is another session, and the finding was recorded after the current
+# phase began.
+def sealed_hidden_sql(+reader: String, +row: String) -> String:
+  "EXISTS(SELECT 1 FROM ensembles e JOIN ensemble_members hidden_reader ON hidden_reader.ensemble=e.id AND hidden_reader.session=" ++ reader ++ " JOIN ensemble_members hidden_author ON hidden_author.ensemble=e.id AND hidden_author.session=" ++ row ++ ".author WHERE e.coupling='sealed' AND " ++ row ++ ".author<>" ++ reader ++ " AND " ++ row ++ ".rowid>coalesce(" ++ phase_current_sql("e.id","finding_mark") ++ ",0) AND " ++ sealed_unrecorded_sql("e.id") ++ ")"
+
 def tight_peers(+sender: String, +recipient: String) -> String:
-  "(" ++ peers(sender,recipient) ++ " AND " ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='tight' AND (e.owner=" ++ sender ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ sender ++ ")) AND (e.owner=" ++ recipient ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ recipient ++ "))))"
+  "(" ++ peers(sender,recipient) ++ " AND " ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='tight' AND (e.owner=" ++ sender ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ sender ++ ")) AND (e.owner=" ++ recipient ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ recipient ++ "))) AND NOT " ++ sealed_apart(sender,recipient) ++ ")"
 
 # Two sessions share a loose Ensemble when each owns it or is one of its members.
 def loose_together(+left: String, +right: String) -> String:
@@ -706,9 +750,9 @@ def loose_together(+left: String, +right: String) -> String:
 # Sessions with the same current coordinator form one tier: the Players of one
 # Conductor, the Associate Conductors of one Conductor, and the parentless
 # Conductors of one operator. They exchange messages directly unless a loose
-# Ensemble holds both of them.
+# Ensemble holds both of them or they are sealed apart.
 def tier_peers(+sender: String, +recipient: String) -> String:
-  "(" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ current_coordinator_sql(sender) ++ "=" ++ current_coordinator_sql(recipient) ++ ",0) AND " ++ peers(sender,recipient) ++ " AND NOT " ++ loose_together(sender,recipient) ++ ")"
+  "(" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ current_coordinator_sql(sender) ++ "=" ++ current_coordinator_sql(recipient) ++ ",0) AND " ++ peers(sender,recipient) ++ " AND NOT " ++ loose_together(sender,recipient) ++ " AND NOT " ++ sealed_apart(sender,recipient) ++ ")"
 
 def operator_route(+sender: String, +recipient: String) -> String:
   "((" ++ assigned_role(sender) ++ "='operator' AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ " AND (parent=" ++ sender ++ " OR (parent IS NULL AND " ++ assigned_role(recipient) ++ "='conductor')))) OR (" ++ assigned_role(recipient) ++ "='operator' AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ " AND (parent=" ++ recipient ++ " OR (parent IS NULL AND " ++ assigned_role(sender) ++ "='conductor')))))"
@@ -737,7 +781,7 @@ def matching_message_result_expr(+id: String, +sender: String, +recipient: Strin
 # message passes the insert's own conflict handling whatever the guard says.
 def message_guarded_sql(+id: String, +sender: String, +recipient: String, +kind: String, +body: String, +guard: String) -> String:
   "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ "," ++ q(sender) ++ "," ++ q(recipient) ++ "," ++ q(kind) ++ "," ++ q(body) ++ " WHERE ((" ++ message_route(q(sender),q(recipient)) ++ " AND NOT (" ++ stopped_session_sql(q(recipient)) ++ " AND " ++ execution_input_sql(q(kind)) ++ ")) OR " ++ exact_message(id,sender,recipient,kind,body) ++ ") AND " ++ guard ++ message_upsert() ++ message_conflict_sql(q(id),q(sender),q(recipient),q(kind),q(body),"1")
-  ++ "SELECT json_object('error','message-route-denied','sender'," ++ q(sender) ++ ",'recipient'," ++ q(recipient) ++ ",'condition','Use an immediate parent, a conductor descendant route, a session with your current coordinator that shares no loose Ensemble with you, a tight Ensemble peer, or the operator and top-level conductor route.','next','Inspect session roles and Ensemble membership; send through your immediate conductor when a direct route is unavailable.') WHERE NOT " ++ message_route(q(sender),q(recipient)) ++ " AND NOT " ++ exact_message(id,sender,recipient,kind,body) ++ ";"
+  ++ "SELECT json_object('error','message-route-denied','sender'," ++ q(sender) ++ ",'recipient'," ++ q(recipient) ++ ",'condition','Use an immediate parent, a conductor descendant route, a session with your current coordinator that shares no loose Ensemble with you, a tight Ensemble peer, or the operator and top-level conductor route. Members of a sealed Ensemble exchange no direct message until every member has sent its completion request.','next','Inspect session roles and Ensemble membership; send through your immediate conductor when a direct route is unavailable.') WHERE NOT " ++ message_route(q(sender),q(recipient)) ++ " AND NOT " ++ exact_message(id,sender,recipient,kind,body) ++ ";"
   ++ "SELECT json_object('error','session-stopped','session'," ++ q(recipient) ++ ") WHERE NOT " ++ exact_message(id,sender,recipient,kind,body) ++ " AND " ++ message_route(q(sender),q(recipient)) ++ " AND " ++ stopped_session_sql(q(recipient)) ++ " AND " ++ execution_input_sql(q(kind)) ++ ";" ++ matching_message_result(id,sender,recipient,kind,body)
 
 # The table of native requests. Statements that read unanswered native questions
@@ -772,11 +816,45 @@ def ended_report_sql(+session: String, +key: String, +reason: String) -> String:
 def reserved_kind_sql(+id: String, +sender: String, +recipient: String, +kind: String, +body: String) -> String:
   "SELECT json_object('error','message-route-denied','sender'," ++ q(sender) ++ ",'recipient'," ++ q(recipient) ++ ",'condition','The kind succession is recorded only by the succeed action.','next','Run succeed --from PREDECESSOR as the successor.') WHERE NOT " ++ exact_message(id,sender,recipient,kind,body) ++ ";" ++ matching_message_result(id,sender,recipient,kind,body)
 
+# Phase changes stage the phase each Ensemble leaves in this temporary table of
+# their own transaction: the Ensemble, its schedule and position, and the marks
+# of the phase it leaves.
+def phase_advance_table_sql() -> String:
+  knowledge_table_schema() ++ "DROP TABLE IF EXISTS temp.baton_phase_advance;CREATE TEMP TABLE baton_phase_advance(ensemble TEXT NOT NULL,schedule INTEGER NOT NULL,position INTEGER NOT NULL,message_mark INTEGER NOT NULL,finding_mark INTEGER NOT NULL);"
+
+def phase_marks_sql() -> String:
+  "coalesce((SELECT max(seq) FROM messages),0),coalesce((SELECT max(rowid) FROM knowledge),0)"
+
+# Each staged Ensemble begins the next phase of its schedule, or a tight phase
+# when the schedule states no next phase, and takes that phase's policy as its
+# coupling.
+def phase_advance_sql() -> String:
+  "UPDATE ensemble_phases SET began_at=" ++ phase_time_sql() ++ ",message_mark=coalesce((SELECT max(seq) FROM messages),0),finding_mark=coalesce((SELECT max(rowid) FROM knowledge),0) WHERE began_at IS NULL AND EXISTS(SELECT 1 FROM temp.baton_phase_advance pa WHERE pa.ensemble=ensemble_phases.ensemble AND pa.schedule=ensemble_phases.schedule AND pa.position+1=ensemble_phases.position);"
+  ++ "INSERT INTO ensemble_phases(ensemble,schedule,position,policy,began_at,message_mark,finding_mark) SELECT pa.ensemble,pa.schedule,pa.position+1,'tight'," ++ phase_time_sql() ++ "," ++ phase_marks_sql() ++ " FROM temp.baton_phase_advance pa WHERE NOT EXISTS(SELECT 1 FROM ensemble_phases np WHERE np.ensemble=pa.ensemble AND np.schedule=pa.schedule AND np.position=pa.position+1);"
+  ++ "UPDATE ensembles SET coupling=" ++ phase_current_sql("ensembles.id","policy") ++ " WHERE id IN (SELECT ensemble FROM temp.baton_phase_advance);"
+
+# The records a member receives when the sealed phase ends: every other member's
+# completion request of the phase and the findings it recorded in the phase.
+def sealed_records_body(+member: String) -> String:
+  "json_object('type','sealed-records','ensemble',pa.ensemble,'schedule',pa.schedule,'phase',pa.position,'records',json((SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('member',o.session,'request',r.id,'summary',r.body,'findings',json((SELECT coalesce(json_group_array(json(finding)),json('[]')) FROM (SELECT json_object('id',k.id,'claim',k.claim,'evidence',k.evidence,'limits',k.limits) AS finding FROM knowledge k WHERE k.author=o.session AND k.rowid>pa.finding_mark ORDER BY k.rowid)))) AS item FROM ensemble_members o JOIN messages r ON r.id=(SELECT lr.id FROM messages lr WHERE lr.sender=o.session AND lr.kind='completion-request' AND lr.seq>pa.message_mark ORDER BY lr.seq DESC LIMIT 1) WHERE o.ensemble=pa.ensemble AND o.session<>" ++ member ++ " ORDER BY o.session))),'next','Every member of Ensemble ' || pa.ensemble || ' recorded its judgment. Read phase ' || pa.ensemble || ' for the current coupling.')"
+
+# The completion request of the last unrecorded member of a sealed Ensemble ends
+# the sealed phase in its own transaction: each member receives one message with
+# the other members' records, from the Ensemble owner, and the Ensemble begins
+# its next phase.
+def sealed_release_sql(+sender: String) -> String:
+  phase_advance_table_sql()
+  ++ "INSERT INTO temp.baton_phase_advance(ensemble,schedule,position,message_mark,finding_mark) SELECT e.id,p.schedule,p.position,coalesce(p.message_mark,0),coalesce(p.finding_mark,0) FROM ensembles e JOIN ensemble_phases p ON p.ensemble=e.id AND p.rowid=(SELECT cp.rowid FROM ensemble_phases cp WHERE cp.ensemble=e.id AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1) WHERE e.coupling='sealed' AND EXISTS(SELECT 1 FROM ensemble_members sm WHERE sm.ensemble=e.id AND sm.session=" ++ q(sender) ++ ") AND NOT " ++ sealed_unrecorded_sql("e.id") ++ ";"
+  ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'sealed:' || pa.ensemble || ':' || pa.schedule || ':' || pa.position || ':' || m.session,e.owner,m.session,'sealed-records'," ++ sealed_records_body("m.session") ++ " FROM temp.baton_phase_advance pa JOIN ensembles e ON e.id=pa.ensemble JOIN ensemble_members m ON m.ensemble=pa.ensemble WHERE 1 ORDER BY pa.ensemble,m.session ON CONFLICT(id) DO NOTHING;"
+  ++ phase_advance_sql()
+  ++ "DROP TABLE temp.baton_phase_advance;"
+
 # A confirmation that ends the Player reports its live children and unresolved
 # input to the Player's current coordinator, in the confirmation transaction.
 def message_sql(+id: String, +sender: String, +recipient: String, +kind: String, +body: String) -> String:
   Bool.pick(String,String.eq(kind,"succession"),reserved_kind_sql(id,sender,recipient,kind,body),
-    message_guarded_sql(id,sender,recipient,kind,body,"1") ++ Bool.pick(String,String.eq(kind,"completion-confirmed"),ended_report_sql(recipient,id,"completion"),""))
+    message_guarded_sql(id,sender,recipient,kind,body,"1") ++ Bool.pick(String,String.eq(kind,"completion-confirmed"),ended_report_sql(recipient,id,"completion"),"")
+    ++ Bool.pick(String,String.eq(kind,"completion-request"),sealed_release_sql(sender),""))
 
 # The decision that confirms a request and dispatches the next assignment is one
 # transaction. Both writes pass the ordinary route and stop admission, so a
@@ -860,8 +938,14 @@ def ensemble_row(+row: String) -> String:
 def ensemble_owner_refusal(+id: String, +owner: String) -> String:
   "SELECT json_object('error','ensemble-owner-conflict','ensemble',id,'existingOwner',owner,'requestedOwner'," ++ q(owner) ++ ",'condition','The Ensemble ID is already registered to another owner.','next','Read ensemble ID and retain its recorded owner. Use another Ensemble ID for the requested owner.') FROM ensembles WHERE id=" ++ q(id) ++ " AND owner<>" ++ q(owner) ++ ";"
 
+# A declared coupling that differs from the current phase states a schedule of
+# that one policy, which begins now.
+def coupling_phase_sql(+id: String, +owner: String, +coupling: String) -> String:
+  knowledge_table_schema() ++ "INSERT INTO ensemble_phases(ensemble,schedule,position,policy,began_at,message_mark,finding_mark) SELECT e.id,coalesce((SELECT max(sp.schedule) FROM ensemble_phases sp WHERE sp.ensemble=e.id),0)+1,1,e.coupling," ++ phase_time_sql() ++ "," ++ phase_marks_sql() ++ " FROM ensembles e WHERE e.id=" ++ q(id) ++ " AND e.owner=" ++ q(owner) ++ " AND e.coupling=" ++ q(coupling) ++ " AND coalesce(" ++ phase_current_sql("e.id","policy") ++ ",'')<>e.coupling;"
+
 def ensemble_sql(+id: String, +owner: String, +coupling: String) -> String:
-  "INSERT INTO ensembles(id,owner,coupling) SELECT " ++ q(id) ++ "," ++ q(owner) ++ "," ++ q(coupling) ++ " WHERE " ++ q(coupling) ++ " IN ('loose','tight') ON CONFLICT(id) DO UPDATE SET coupling=excluded.coupling WHERE ensembles.owner=excluded.owner;"
+  "INSERT INTO ensembles(id,owner,coupling) SELECT " ++ q(id) ++ "," ++ q(owner) ++ "," ++ q(coupling) ++ " WHERE " ++ q(coupling) ++ " IN ('loose','tight','sealed') ON CONFLICT(id) DO UPDATE SET coupling=excluded.coupling WHERE ensembles.owner=excluded.owner;"
+  ++ coupling_phase_sql(id,owner,coupling)
   ++ ensemble_owner_refusal(id,owner)
   ++ "SELECT " ++ ensemble_row("ensembles") ++ " FROM ensembles WHERE id=" ++ q(id) ++ " AND owner=" ++ q(owner) ++ " AND coupling=" ++ q(coupling) ++ ";"
 

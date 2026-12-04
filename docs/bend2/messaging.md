@@ -13,8 +13,8 @@ admission path as `message`.
 | Conductor to any descendant | Allowed. |
 | Subordinate agent to its immediate parent | Allowed. |
 | Subordinate agent to a more distant ancestor | Refused. |
-| Non-operator sessions with the same current coordinator | Allowed, unless a loose Ensemble holds both. |
-| Non-operator peers sharing a tight Ensemble | Allowed. |
+| Non-operator sessions with the same current coordinator | Allowed, unless a loose Ensemble holds both or a sealed Ensemble holding both has an unrecorded member. |
+| Non-operator peers sharing a tight Ensemble | Allowed, unless a sealed Ensemble holding both has an unrecorded member. |
 | Peers with different coordinators and no shared tight membership | Refused. |
 | Operator and its immediate child, in any Player role | Allowed in both directions. |
 | Operator and a top-level Conductor | Allowed in both directions. |
@@ -101,6 +101,55 @@ Sections group capability-specific members of an Ensemble. Section membership
 uses its Ensemble owner and existing member records. Public peer routes use
 explicit tight Ensemble membership; knowledge visibility uses session scopes.
 See [terminology](terminology.md) for Section and Orchestra controls.
+
+## Sealed Ensembles and phases
+
+A sealed Ensemble lets each member form its judgment before it reads another
+member's judgment. A member records its judgment by sending its completion
+request. While an Ensemble is sealed and one of its members has sent no
+completion request since the current phase began:
+
+- the two peer routes above refuse a message between any two sessions the
+  Ensemble holds, counting its owner and its members; parent-child,
+  Conductor-descendant, coordinator and operator routes remain;
+- `knowledge` reads of a member omit the findings that another member of the
+  Ensemble recorded after the phase began. The member's own findings and
+  findings recorded before the phase began remain visible.
+
+The completion request of the last unrecorded member ends the sealed phase in
+its own transaction. Baton sends each member one `sealed-records` message from
+the Ensemble owner. Its JSON body lists, for every other member, the ID and
+body of its completion request in this phase and the findings it recorded in
+this phase. The Ensemble then begins its next stated phase, or a tight phase
+when the schedule states no further phase. A `sealed-records` message wakes a
+recipient whose turn has ended, through the same delivery path as any message.
+
+`ensemble ID OWNER sealed` begins a one-phase sealed schedule. `phase` states a
+schedule of several phases:
+
+```sh
+baton2 state.db as lead phase implementation loose sealed tight
+baton2 state.db as lead phase implementation next
+baton2 state.db as lead phase implementation
+```
+
+The first form records the schedule and begins its first phase now. `next`
+begins the phase after the current one, or a tight phase after the last stated
+phase. The owner chooses when to call `next`; the begin time of each phase is
+recorded, so the interval between exchanges is a measured value. A `next` out of
+a sealed phase delivers no `sealed-records` message: the members read each other's
+findings and exchange messages through the new phase's routes. Stating the
+schedule that holds the current phase again changes nothing. Removing a member
+from a sealed Ensemble removes it from the condition above. The read form returns
+the current coupling, schedule number, phase position, the phases of the current
+schedule with their begin times, every begun phase of the Ensemble, and each
+member's completion request in the current phase. Each change takes effect for
+the next message admission and the next knowledge read.
+
+The sealed-records message and the knowledge condition use the message
+sequence number and knowledge row number recorded when the phase began.
+Knowledge relations reads and the user interface view are not filtered by the
+sealed condition.
 
 ## Reports and retained input
 

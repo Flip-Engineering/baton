@@ -448,3 +448,27 @@ law historical_promotions_have_session_destinations:
 
 def historical_promotions_have_session_destinations():
   {==}
+
+# Sealed non-interference on finding reads: in a database that holds Ensemble
+# phases, every finding read of a session excludes the rows that the sealed
+# condition of commands.bend hides from that session.
+law sealed_reads_add_the_sealed_condition:
+  for +reader: String
+  {K.sealed_filter(reader,True{}) == " AND NOT " ++ C.sealed_hidden_sql(C.q(reader),"k") : String}
+
+def sealed_reads_add_the_sealed_condition(reader):
+  {==}
+
+law reads_of_a_database_without_phases_add_no_sealed_condition:
+  for reader: String
+  {K.sealed_filter(reader,False{}) == "" : String}
+
+def reads_of_a_database_without_phases_add_no_sealed_condition(reader):
+  {==}
+
+law the_whole_finding_read_excludes_other_sealed_members_findings_since_the_seal:
+  for +reader: String
+  {K.read_sql(reader) == "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ K.knowledge_item_with_types(True{},True{}) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ K.scope_findings_sql("all","",True{}) ++ K.sealed_filter(reader,True{}) ++ " ORDER BY k.rowid);" : String}
+
+def the_whole_finding_read_excludes_other_sealed_members_findings_since_the_seal(reader):
+  {==}
