@@ -314,12 +314,15 @@ not merge time in MSR 2022.
    `npm run build` repeats Tauri's `beforeBuildCommand` (identical build ID); delivery-sol's
    flip-client #1314 removes it and moves Tauri's fixed `/tmp/app.flip.desktop-server-addr` file
    to the runner temp directory; flip-client #1315 drops a redundant remote npm cache restore
-   (330 s on #1314). Launcher CPU excludes a detached Gradle daemon.
+   (330 s on #1314). Launcher CPU excludes a detached Gradle daemon. In #1314's revised protected
+   job 47263168947 on the legacy runner, Node setup took 1 s and `npm ci` 116 s; the previous job
+   spent about 333 s in Node setup, 330 s of it restoring the npm archive, and 240 s in `npm ci`
+   under higher load (delivery-sol).
 
-   With a kept target, building only the APK (`--apk`) measured 763 s and 909 s against 948 s,
-   694 s and 712 s for the full build, alternating under load 81–157. The AAB pass has no
-   measurable cost once Rust is warm, so `--apk` is not proposed and the gate keeps its AAB
-   packaging coverage.
+   With a kept target, two alternating full-build arms took 948 s and 694 s (mean 821 s) and two
+   APK-only (`--apk`) arms took 763 s and 909 s (mean 836 s), under load 81–157. No speedup from
+   `--apk` is established, so it is not proposed and the gate keeps its AAB packaging coverage.
+   The 712 s warm full build above belongs to the separate warm/clean pair.
 
    With the warm target moved outside the checkout and `CARGO_TARGET_DIR` pointing at it, the
    build succeeded in 419 s (load 67 falling to 50), compiled only the app crate per ABI, linked
