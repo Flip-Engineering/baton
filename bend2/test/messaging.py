@@ -254,6 +254,7 @@ class Messaging(unittest.TestCase):
                   str(self.repo), 'operator-child-branch',
                   str(self.directory / 'operator-child'), 'HEAD')
         self.call('role', 'operator-child', 'associate-conductor')
+        self.call('connect', 'operator-child', '', self.endpoint)
         self.send('operator-recorded-child', 'operator', 'operator-child')
         self.refused('operator-non-child-conductor', 'operator', 'lead-a')
         self.refused('ancestry-grandparent', 'deep-leaf', 'root')
@@ -402,15 +403,24 @@ class Messaging(unittest.TestCase):
         self.assertIsNone(result[2]['delivery']['receipt'])
         self.assertEqual(result[2]['delivery']['body'], "Second recipient's body.")
         self.assertEqual(result[3]['admission']['cause'], 'batchItem:itemNotObject')
-        self.assertEqual(self.endpoint_output().splitlines(), [b'batch-first'])
+        # A failed delivery reports the undelivered input to the recipient's coordinator.
+        # The failed delivery runs detached, so the report arrives after the batch returns.
+        self.eventually(lambda: self.endpoint_output().splitlines() ==
+                        [b'batch-first', b'batch-second:undelivered'],
+                        'The undelivered-input report did not reach the coordinator endpoint.')
+        undelivered = self.call('delivery', 'batch-second:undelivered')
+        self.assertEqual((undelivered['sender'], undelivered['recipient'], undelivered['kind']),
+                         ('leaf-b', 'lead-b', 'report'))
+        self.assertIn('Input batch-second for leaf-b could not be delivered', undelivered['body'])
+        sent = "SELECT count(*) FROM messages WHERE sender='root' AND id LIKE 'batch-%'"
         with closing(sqlite3.connect(self.db)) as db:
-            before = db.execute("SELECT count(*) FROM messages WHERE id LIKE 'batch-%'").fetchone()[0]
+            before = db.execute(sent).fetchone()[0]
         replay = self.call('message-batch', 'root',
                            json.dumps(messages, ensure_ascii=False, separators=(',', ':')))
         self.assertEqual([row['status'] for row in replay],
                          ['admitted', 'refused', 'admitted', 'refused'])
         with closing(sqlite3.connect(self.db)) as db:
-            after = db.execute("SELECT count(*) FROM messages WHERE id LIKE 'batch-%'").fetchone()[0]
+            after = db.execute(sent).fetchone()[0]
         self.assertEqual((before, after), (2, 2))
         outbox = self.call('outbox', 'root')
         self.assertEqual([row['id'] for row in outbox], ['batch-first', 'batch-second'])
