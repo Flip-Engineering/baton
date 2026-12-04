@@ -807,8 +807,12 @@ while True:
         self.assertIsNone(json.loads(self.coord('delivery', 'initial-follow-input'))['receipt'])
 
         second, second_output, second_error = follower('second-follow')
-        self.eventually(lambda: 'codexInboxTurnRetained' in second_output.read_text(),
-                        'the restarted follower did not retain its already-notified pending input')
+        wake_wait.wait_for(
+            lambda: 'codexInboxTurnRetained' in second_output.read_text(),
+            'The restarted follower did not retain its already-notified pending input.',
+            self.owned_processes, self.db,
+            lambda: second_output.read_text() + second_error.read_text() + self.diagnostics(),
+            timeout=120)
         self.assertEqual(len(queued.read_text().splitlines()), 1,
                          'restart retried the unchanged failed input snapshot')
         self.coord('report', 'fresh-after-follower-exit', 'child', 'A genuine newer report after connection recovery.')
