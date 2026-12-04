@@ -375,7 +375,7 @@ def help(action: String) -> String:
     case "range": "range [VARIABLE [LOW HIGH]]\nState or read the range of an essential variable of the current session's Orchestra.\n"
     case "verify": "verify FINDING holds|fails [EVIDENCE]\nRecord the result of executing a finding's evidence again.\n"
     case "inspection": "inspection [PLAYER [I F]]\nState or read the sampling inspection plan of a Player's claims and its current state.\n"
-    case "review": "review start|verdict|read ...\nStart a review round of a Player's settled work, record a verdict, or read a round.\n"
+    case "review": "review start PLAYER ROUTE... [--command EXECUTABLE]\nreview verdict accept|reject PROBABILITY EVIDENCE\nreview read [ROUND] [--costs FALSE_ACCEPT FALSE_REJECT]\nStart fresh reviewer sessions of a Player's settled work, one per HARNESS:MODEL[:EFFORT] route, in a loose Ensemble; record a reviewer's one verdict; read a round with its route error rates, error correlation, effective number of reviewers and escape estimate.\n"
     case "structure": "structure ...\nRead the co-change matrix of the repository and the cost of a partition into assignments.\n"
     case "experiment": "experiment replay|noise|choose ...\nStart a replay from a recorded boundary, a noise audit, or a recorded random choice.\n"
     case "urgent": "urgent ...\nSend or read an urgent message and its delivery time at each level.\n"

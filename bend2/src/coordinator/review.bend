@@ -85,7 +85,7 @@ def start_parts(args: List<String>, +routes: String, +command: String) -> String
   match args:
     case Nil{}: (routes,command)
     case "--command" <> value <> rest: start_parts(rest,routes,value)
-    case head <> rest: start_parts(rest,Bool.pick(String,String.is_empty(routes),J.string_literal(head),routes ++ "," ++ J.string_literal(head)),command)
+    case +head <> rest: start_parts(rest,Bool.pick(String,String.is_empty(routes),J.string_literal(head),routes ++ "," ++ J.string_literal(head)),command)
 
 def snapshot_locked(+db: String, +workspace: String, +id: String, lock: Maybe<U32>) -> IO(String):
   match lock:
@@ -275,7 +275,7 @@ def costs_sql(+fa: String, +fr: String) -> String:
 
 def show(+db: String, +round: String, costs: String) -> IO(Unit):
   do IO<Unit>:
-    saved : String <- IO.try(String,DB.Sql.read(db,read_ctes(C.q(round)) ++ read_select() ++ costs ++ ") FROM review_rounds r WHERE r.id=" ++ C.q(round) ++ ";"))
+    +saved : String <- IO.try(String,DB.Sql.read(db,read_ctes(C.q(round)) ++ read_select() ++ costs ++ ") FROM review_rounds r WHERE r.id=" ++ C.q(round) ++ ";"))
     Bool.pick(IO(Unit),String.is_empty(Tx.trim_nl(saved)),IO.die(Unit,1,"No review round " ++ round ++ " is recorded."),IO.write(saved))
 
 # The round, its loose Ensemble with the Player and the reviewer rows are one
