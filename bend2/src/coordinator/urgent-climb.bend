@@ -136,6 +136,7 @@ def due(counted: Result<&1,&1,U32 & String,String>) -> Bool:
 # no delivery is due or a transaction stores none. A failed read or
 # transaction delivers nothing; the next evaluation derives the same
 # deliveries from the records.
+@unsafe
 def climb_found(+db: String, found: Bool) -> IO(List<String>):
   match found:
     case False{}: IO.pure(List<String>,Nil{})

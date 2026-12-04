@@ -64,28 +64,28 @@ def holds(n: Nat) -> List<Claims.Check>:
 
 law the_remaining_holds_enter_sampling:
   for +i: Nat
-  for held: Nat
   for left: Nat
-  {Claims.fold(i,Claims.Every{held,1n+left},holds(1n+left)) == Claims.Sampling{} : Claims.Phase}
+  for held: Nat
+  {Claims.fold(i,holds(1n+left),Claims.Every{held,1n+left}) == Claims.Sampling{} : Claims.Phase}
 
-def the_remaining_holds_enter_sampling(i,held,left):
+def the_remaining_holds_enter_sampling(i,left,held):
   match left:
     case 0n:
       {==}
     case 1n+rest:
-      the_remaining_holds_enter_sampling(i,1n+held,rest)
+      the_remaining_holds_enter_sampling(i,rest,1n+held)
 
 law clearance_holds_from_the_start_enter_sampling:
   for k: Nat
-  {Claims.fold(1n+k,Claims.start(1n+k),holds(1n+k)) == Claims.Sampling{} : Claims.Phase}
+  {Claims.fold(1n+k,holds(1n+k),Claims.start(1n+k)) == Claims.Sampling{} : Claims.Phase}
 
 def clearance_holds_from_the_start_enter_sampling(k):
-  the_remaining_holds_enter_sampling(1n+k,0n,k)
+  the_remaining_holds_enter_sampling(1n+k,k,0n)
 
 law a_failure_after_any_history_returns_to_count_zero:
   for +i: Nat
   for phase: Claims.Phase
-  {Claims.fold(i,phase,[Claims.Fails{}]) == Claims.Every{0n,i} : Claims.Phase}
+  {Claims.fold(i,[Claims.Fails{}],phase) == Claims.Every{0n,i} : Claims.Phase}
 
 def a_failure_after_any_history_returns_to_count_zero(i,phase):
   {==}
