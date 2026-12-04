@@ -335,13 +335,16 @@ Script `evidence/opus/tools/bench_contracts.sh`, summary `evidence/opus/tools/co
 | 2 candidate | 448 | 993 | 662 | pass | `computer_install_test.sh` 448 s |
 | 3 baseline | 989 | 951 | 645 | fail (see below) | `computer_install_test.sh` 447 s |
 | 4 candidate | 462 | 1,042 | 662 | pass | `computer_install_test.sh` 462 s |
-| 5 baseline | pending | | | | |
+| 5 baseline | 834 | 920 | 622 | pass | `computer_install_test.sh` 375 s |
 
 Arm 1 is excluded from qualification: the tree was switched to `b3846155` for about one minute
 during it. The members running in that window used none of the changed files
 (`evidence/opus/bench-contracts/INCIDENT-tree-switch.txt`).
 
-The candidate halves the step's wall time at the same CPU cost. Its critical path is now the
+Qualifying arms: baselines 3 and 5 (989 s and 834 s, mean 911 s) against candidates 2 and 4
+(448 s and 462 s, mean 455 s). The candidate halves the step's wall time, about 456 s per run, at
+the same CPU cost. Arm 5 ran at a lower host load (28.9–53.5) than arms 2–4, which favours the
+baseline. Its critical path is now the
 `computer_install_test.sh` lane, set by `vm_update_test.py`. Splitting that file by
 `DEPLOY_INTEGRITY_PARTITION` would bring the step down to the serial lane (about 300 s); this is a
 possible follow-up.
