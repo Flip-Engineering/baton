@@ -497,8 +497,23 @@ class BranchBound(unittest.TestCase):
 
     def simulate(self, rates, rounds, generator):
         identity = self.branch_round(['s', 'r'])
-        for _ in range(rounds):
-            self.evaluation_round(identity, {name: generator.random() < rate for name, rate in zip('sr', rates)})
+        # One transaction records every round of the simulation.
+        samples, evaluations, members = [], [], []
+        for k in range(rounds):
+            sample = f'{identity}-sample-{k}'
+            samples.append((sample, identity, json.dumps([sample])))
+            for name, rate in zip('sr', rates):
+                accepted = generator.random() < rate
+                evaluation = f'{sample}-{name}'
+                result = {'argv': ['evaluate'], 'stdout': json.dumps({'accepted': accepted, 'score': int(accepted)}),
+                          'stderr': '', 'waitStatus': 'exit 0', 'cause': ''}
+                evaluations.append((evaluation, identity, f'{identity}-{name}', json.dumps(result)))
+                members.append((evaluation, sample))
+        with sqlite3.connect(self.db) as database:
+            database.executemany('INSERT INTO branch_evaluation_rounds(id,round,inputs) VALUES(?,?,?)', samples)
+            database.executemany("INSERT INTO branch_evaluations(id,round,session,workspace,argv,native,attempt,phase,native_status,result) "
+                                 "VALUES(?,?,?,'/unused','[\"evaluate\"]','native','attempt','exited','exit 0',?)", evaluations)
+            database.executemany('INSERT INTO branch_evaluation_round_members(evaluation,evaluation_round) VALUES(?,?)', members)
         bound = self.bound(identity)
         paths = {}
         for player in 's', 'r':
