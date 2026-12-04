@@ -3371,16 +3371,16 @@ class Receive(unittest.TestCase):
         self.assertEqual(json.loads(current.readline()), {'progress_written': marker})
         log = self.output_log('parent')
         wait_event(lambda: log.exists() and marker in log.read_text(), 'Current native state was not observed.')
-        self.coord('message', 'later-guidance', 'root', 'parent', 'guidance', guidance)
-        self.assertIsNone(observer.poll())
-        observer.kill()
-        self.assertEqual(observer.wait(), -signal.SIGKILL)
         self.action(parent, complete_task=False)
         self.assertEqual(parent.readline(), b'')
         wait_event(lambda: (attempt / 'released').is_file() and (attempt / 'acknowledged').is_file(),
                    'Completed OMP attempt did not settle while the successor was live.')
         self.assertEqual((attempt / 'status').read_text().strip(), '0')
         self.assertTrue(any(p['pid'] == second['pid'] for p in self.owned_processes()))
+        self.assertIsNone(observer.poll())
+        observer.kill()
+        self.assertEqual(observer.wait(), -signal.SIGKILL)
+        self.coord('message', 'later-guidance', 'root', 'parent', 'guidance', guidance)
 
         marker = 'recovery processed the current native response'
         self.action(current, emit_checkpoint_message=marker)
