@@ -294,9 +294,11 @@ print(json.dumps(json.loads(pathlib.Path('result.json').read_text())[sys.argv[1]
         state, streams, starts = self.start(evaluator=('evaluate-round.py',))
         better, worse = list(streams)
         rounds = {'better': {}, 'worse': {}}
+        # Score-based selection needs an accepted evaluation from every branch,
+        # so the outcome comes from the score within its stated range.
         for sample in ('s1', 's2', 's3'):
-            rounds['better'][sample] = {'accepted': True, 'score': 1}
-            rounds['worse'][sample] = {'accepted': False, 'score': 0}
+            rounds['better'][sample] = {'accepted': True, 'score': 1, 'range': [0, 1]}
+            rounds['worse'][sample] = {'accepted': True, 'score': 0, 'range': [0, 1]}
         for player, name in ((better, 'better'), (worse, 'worse')):
             self.assertEqual(self.action(streams[player], write_branch=rounds[name]), {'written': True})
             self.settle(player, streams[player])
