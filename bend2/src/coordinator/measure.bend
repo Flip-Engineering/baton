@@ -85,7 +85,7 @@ def runs_cte() -> String:
 # that span as its service time. A batch with no later event has no service
 # time.
 def service_cte() -> String:
-  "got AS (SELECT m.recipient AS station, m.id, rd.t AS r, rd.t-m.t AS wait FROM m JOIN rd ON "
+  "got AS (SELECT m.recipient AS station, m.id, m.t AS t, rd.t AS r, rd.t-m.t AS wait FROM m JOIN rd ON "
   ++ "rd.id=m.id WHERE m.t IS NOT NULL AND rd.t>=m.t), batch AS (SELECT station, r, count(*) AS k FROM "
   ++ "got GROUP BY station, r), busy AS (SELECT b.station, b.r, b.k, (SELECT min(x) FROM (SELECT s.t AS x "
   ++ "FROM m s WHERE s.sender=b.station AND s.t>b.r UNION ALL SELECT o.r FROM batch o WHERE "
@@ -95,29 +95,49 @@ def service_cte() -> String:
 
 # Principle 6. Each recipient's reading is a station. Arrivals are the messages
 # addressed to it, in commit order; E[A] and c_a^2 come from the gaps between
-# successive commits, E[S] and c_s^2 from the service times above, and the
-# utilization is E[S]/E[A]. Kingman (1961): W = rho/(1-rho) (c_a^2+c_s^2)/2 E[S].
-# The measured wait is commit to first read. The marginal wait is the delay one
-# more arrival adds to the other arrivals, lambda dW/dlambda =
-# rho (c_a^2+c_s^2)/2 E[S] / (1-rho)^2. Both are null when rho >= 1.
+# successive commits, E[S] and c_s^2 from the service times above. The
+# utilization is the share of the station's observed span that it spent in
+# service: its summed service spans over the seconds from its first arrival to
+# the later of its last arrival and the end of its last service span. A read
+# takes every waiting message at once, so the wait of a message is the time to
+# the reader's next read. For arrivals at instants independent of the reads,
+# the mean of that time is the residual of the read cycle, E[G^2]/(2 E[G]) over
+# the gaps G between successive read batches (the vacation term of Fuhrmann and
+# Cooper 1985). The measured wait is commit to first read. It is also given
+# apart for the messages committed while the recipient had a run (a recorded
+# run, or a `running` execution change with no later change) and for the rest.
 def stations_sql() -> String:
   "WITH " ++ times_cte() ++ ", " ++ runs_cte() ++ ", " ++ service_cte()
-  ++ ", arr AS (SELECT recipient AS station, t-lag(t) OVER (PARTITION BY recipient ORDER BY t, seq) AS "
+  ++ ", arr AS (SELECT recipient AS station, t, t-lag(t) OVER (PARTITION BY recipient ORDER BY t, seq) AS "
   ++ "gap FROM m WHERE t IS NOT NULL), ast AS (SELECT station, count(*) AS arrivals, avg(gap) AS ea, "
-  ++ "avg(gap*gap) AS ea2 FROM arr GROUP BY station), sst AS (SELECT station, count(*) AS served, avg(s) "
-  ++ "AS es, avg(s*s) AS es2 FROM svc GROUP BY station), wo AS (SELECT station, wait, row_number() OVER "
+  ++ "avg(gap*gap) AS ea2, min(t) AS first, max(t) AS last FROM arr GROUP BY station), sst AS (SELECT "
+  ++ "station, count(*) AS served, avg(s) AS es, avg(s*s) AS es2 FROM svc GROUP BY station), bst AS (SELECT "
+  ++ "station, sum(span) AS held, max(r+span) AS until FROM busy WHERE span IS NOT NULL GROUP BY station), "
+  ++ "cyc AS (SELECT station, r-lag(r) OVER (PARTITION BY station ORDER BY r) AS g FROM batch), cst AS "
+  ++ "(SELECT station, count(*) AS batches, avg(g) AS eg, avg(g*g) AS eg2 FROM cyc GROUP BY station), live "
+  ++ "AS (SELECT e.session, e.t AS t0 FROM ex e WHERE e.summary LIKE 'running%' AND NOT EXISTS(SELECT 1 FROM "
+  ++ "ex n WHERE n.session=e.session AND n.cid>e.cid)), sp AS (SELECT g.station, g.wait, (EXISTS(SELECT 1 "
+  ++ "FROM run e WHERE e.session=g.station AND e.t0<=g.t AND e.t1>g.t) OR EXISTS(SELECT 1 FROM live l WHERE "
+  ++ "l.session=g.station AND l.t0<=g.t)) AS inrun FROM got g), pst AS (SELECT station, count(*) AS n, "
+  ++ "sum(inrun) AS nin, avg(CASE WHEN inrun THEN wait END) AS win, avg(CASE WHEN NOT inrun THEN wait END) "
+  ++ "AS wout FROM sp GROUP BY station), wo AS (SELECT station, wait, row_number() OVER "
   ++ "(PARTITION BY station ORDER BY wait) AS rn, count(*) OVER (PARTITION BY station) AS n FROM got), st "
   ++ "AS (SELECT a.station, a.arrivals, a.ea, CASE WHEN a.ea>0 THEN a.ea2/(a.ea*a.ea)-1 END AS ca2, "
   ++ "coalesce(s.served,0) AS served, s.es, CASE WHEN s.es>0 THEN s.es2/(s.es*s.es)-1 END AS cs2, CASE "
-  ++ "WHEN a.ea>0 THEN s.es/a.ea END AS rho, (SELECT avg(wait) FROM got g WHERE g.station=a.station) AS "
+  ++ "WHEN max(a.last,coalesce(b.until,a.last))>a.first THEN "
+  ++ "coalesce(b.held,0)/(max(a.last,coalesce(b.until,a.last))-a.first) END AS rho, coalesce(c.batches,0) "
+  ++ "AS batches, c.eg, CASE WHEN c.eg>0 THEN c.eg2/(2*c.eg) END AS cw, coalesce(p.n,0) AS nread, "
+  ++ "coalesce(p.nin,0) AS nin, p.win, p.wout, (SELECT avg(wait) FROM got g WHERE g.station=a.station) AS "
   ++ "wmean, (SELECT wait FROM wo WHERE wo.station=a.station AND wo.rn=(wo.n+1)/2) AS wmed FROM ast a "
-  ++ "LEFT JOIN sst s ON s.station=a.station) SELECT json_object('stations', json((SELECT "
+  ++ "LEFT JOIN sst s ON s.station=a.station LEFT JOIN bst b ON b.station=a.station LEFT JOIN cst c ON "
+  ++ "c.station=a.station LEFT JOIN pst p ON p.station=a.station) SELECT json_object('stations', json((SELECT "
   ++ "json_group_array(json_object('station', station, 'arrivals', arrivals, 'arrivalsPerHour', CASE WHEN "
   ++ "ea>0 THEN round(3600.0/ea,3) END, 'interarrivalSecondsMean', round(ea,1), 'interarrivalScv', "
   ++ "round(ca2,4), 'served', served, 'serviceSecondsMean', round(es,1), 'serviceScv', round(cs2,4), "
-  ++ "'utilization', round(rho,4), 'kingmanWaitSeconds', CASE WHEN rho<1 THEN "
-  ++ "round(rho/(1-rho)*(ca2+cs2)/2*es,1) END, 'marginalWaitSeconds', CASE WHEN rho<1 THEN "
-  ++ "round(rho*(ca2+cs2)/2*es/((1-rho)*(1-rho)),1) END, 'waitSecondsMean', round(wmean,1), "
+  ++ "'utilization', round(rho,4), 'read', nread, 'unread', arrivals-nread, 'readBatches', batches, "
+  ++ "'readCycleSecondsMean', round(eg,1), 'readCycleWaitSeconds', round(cw,1), 'arrivalsInRun', nin, "
+  ++ "'waitSecondsMeanInRun', round(win,1), 'arrivalsOutsideRun', nread-nin, 'waitSecondsMeanOutsideRun', "
+  ++ "round(wout,1), 'waitSecondsMean', round(wmean,1), "
   ++ "'waitSecondsMedian', round(wmed,1))) FROM (SELECT * FROM st ORDER BY station)))) AS measure;"
 
 # Principle 5. Accepted work per window (confirmations) against the number of
@@ -199,24 +219,25 @@ def checkpoint_sql() -> String:
   ++ "round(sqrt(2*delta*mtbf)), 'assignments', json(buckets)) FROM rv WHERE harness IS NULL))) AS " ++ "measure;"
 
 # Principle 17. Per Conductor (a session that is the parent of another): its
-# Players' questions and blocked notices to it per Player running hour q, its
-# mean service hours per escalation h (service as defined above), and Garicano's
-# span 1/(h q).
+# Players' demands on it (their questions, blocked notices and completion
+# requests to it) per Player running hour q, its mean service hours per demand h
+# (service as defined above), and Garicano's span 1/(h q): the Player running
+# hours that one hour of the Conductor's service of demands carried.
 def delegation_sql() -> String:
   "WITH " ++ times_cte() ++ ", " ++ runs_cte() ++ ", " ++ service_cte()
   ++ ", con AS (SELECT DISTINCT parent AS id FROM sessions WHERE parent IS NOT NULL), pl AS (SELECT "
-  ++ "s.parent AS conductor, s.id AS player FROM sessions s WHERE s.parent IS NOT NULL), esc AS (SELECT "
+  ++ "s.parent AS conductor, s.id AS player FROM sessions s WHERE s.parent IS NOT NULL), dem AS (SELECT "
   ++ "p.conductor, m.id FROM pl p JOIN m ON m.sender=p.player AND m.recipient=p.conductor AND m.kind IN "
-  ++ "('question','blocked')), d AS (SELECT c.id AS conductor, (SELECT count(*) FROM pl WHERE "
+  ++ "('question','blocked','completion-request')), d AS (SELECT c.id AS conductor, (SELECT count(*) FROM pl WHERE "
   ++ "pl.conductor=c.id) AS players, (SELECT coalesce(sum(r.seconds),0) FROM run r JOIN pl ON "
-  ++ "pl.player=r.session WHERE pl.conductor=c.id) AS prs, (SELECT count(*) FROM esc WHERE "
-  ++ "esc.conductor=c.id) AS escalations, (SELECT count(*) FROM esc JOIN svc ON svc.id=esc.id AND "
-  ++ "svc.station=esc.conductor WHERE esc.conductor=c.id) AS served, (SELECT avg(svc.s) FROM esc JOIN svc "
-  ++ "ON svc.id=esc.id AND svc.station=esc.conductor WHERE esc.conductor=c.id) AS hs FROM con c), dq AS "
-  ++ "(SELECT *, CASE WHEN prs>0 THEN escalations*3600.0/prs END AS q, hs/3600.0 AS h FROM d) SELECT "
+  ++ "pl.player=r.session WHERE pl.conductor=c.id) AS prs, (SELECT count(*) FROM dem WHERE "
+  ++ "dem.conductor=c.id) AS demands, (SELECT count(*) FROM dem JOIN svc ON svc.id=dem.id AND "
+  ++ "svc.station=dem.conductor WHERE dem.conductor=c.id) AS served, (SELECT avg(svc.s) FROM dem JOIN svc "
+  ++ "ON svc.id=dem.id AND svc.station=dem.conductor WHERE dem.conductor=c.id) AS hs FROM con c), dq AS "
+  ++ "(SELECT *, CASE WHEN prs>0 THEN demands*3600.0/prs END AS q, hs/3600.0 AS h FROM d) SELECT "
   ++ "json_object('conductors', json((SELECT json_group_array(json_object('conductor', conductor, "
-  ++ "'players', players, 'playerRunHours', round(prs/3600.0,4), 'escalations', escalations, "
-  ++ "'escalationsPerPlayerHour', round(q,4), 'servedEscalations', served, 'hoursPerEscalation', "
+  ++ "'players', players, 'playerRunHours', round(prs/3600.0,4), 'demands', demands, "
+  ++ "'demandsPerPlayerHour', round(q,4), 'servedDemands', served, 'hoursPerDemand', "
   ++ "round(h,6), 'span', CASE WHEN h>0 AND q>0 THEN round(1.0/(h*q),2) END)) FROM (SELECT * FROM dq "
   ++ "ORDER BY conductor)))) AS measure;"
 

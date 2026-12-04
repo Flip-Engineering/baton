@@ -448,3 +448,72 @@ law historical_promotions_have_session_destinations:
 
 def historical_promotions_have_session_destinations():
   {==}
+
+# Sealed non-interference on finding reads: in a database that holds Ensemble
+# phases, every finding read of a session excludes the rows that the sealed
+# condition of commands.bend hides from that session.
+law sealed_reads_add_the_sealed_condition:
+  for +reader: String
+  {K.sealed_filter(reader,True{}) == " AND NOT " ++ C.sealed_hidden_sql(C.q(reader),"k") : String}
+
+def sealed_reads_add_the_sealed_condition(reader):
+  {==}
+
+law reads_of_a_database_without_phases_add_no_sealed_condition:
+  for reader: String
+  {K.sealed_filter(reader,False{}) == "" : String}
+
+def reads_of_a_database_without_phases_add_no_sealed_condition(reader):
+  {==}
+
+law the_whole_finding_read_excludes_other_sealed_members_findings_since_the_seal:
+  for +reader: String
+  {K.read_sql(reader) == "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ K.knowledge_item_read(reader,True{},True{},True{}) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ K.scope_findings_sql("all","",True{}) ++ K.sealed_filter(reader,True{}) ++ " ORDER BY k.rowid);" : String}
+
+def the_whole_finding_read_excludes_other_sealed_members_findings_since_the_seal(reader):
+  {==}
+
+# Sealed non-interference on relation reads: a relation is hidden from a member
+# of a sealed Ensemble that has an unrecorded member when another member of that
+# Ensemble recorded it after the current phase began, or when its source or
+# target is a finding that the finding condition hides from the reader.
+law sealed_members_read_no_other_member_relation_since_the_seal_and_no_relation_of_a_hidden_finding:
+  for +reader: String
+  for +row: String
+  {C.sealed_relation_hidden_sql(reader,row) == "(EXISTS(SELECT 1 FROM ensembles e JOIN ensemble_members hidden_reader ON hidden_reader.ensemble=e.id AND hidden_reader.session=" ++ reader ++ " JOIN ensemble_members hidden_author ON hidden_author.ensemble=e.id AND hidden_author.session=" ++ row ++ ".author WHERE e.coupling='sealed' AND " ++ row ++ ".author<>" ++ reader ++ " AND " ++ row ++ ".rowid>coalesce(" ++ C.phase_current_sql("e.id","relation_mark") ++ ",0) AND " ++ C.sealed_unrecorded_sql("e.id") ++ ") OR EXISTS(SELECT 1 FROM knowledge hk WHERE (" ++ row ++ ".source IN(hk.id,'finding:'||hk.id) OR " ++ row ++ ".target IN(hk.id,'finding:'||hk.id)) AND " ++ C.sealed_hidden_sql(reader,"hk") ++ "))" : String}
+
+def sealed_members_read_no_other_member_relation_since_the_seal_and_no_relation_of_a_hidden_finding(reader,row):
+  {==}
+
+law sealed_relation_reads_add_the_sealed_relation_condition:
+  for +reader: String
+  {K.sealed_relation_filter(reader,True{}) == " AND NOT " ++ C.sealed_relation_hidden_sql(C.q(reader),"r") : String}
+
+def sealed_relation_reads_add_the_sealed_relation_condition(reader):
+  {==}
+
+law relation_reads_of_a_database_without_phases_add_no_sealed_condition:
+  for reader: String
+  {K.sealed_relation_filter(reader,False{}) == "" : String}
+
+def relation_reads_of_a_database_without_phases_add_no_sealed_condition(reader):
+  {==}
+
+law the_relation_read_excludes_hidden_relations:
+  for +reader: String
+  for +scope: String
+  for +subject: String
+  for +groups: Bool
+  {K.relations_read_sql(reader,scope,subject,groups,True{},True{}) == "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ K.relation_item(True{}) ++ " AS item FROM knowledge_relations r WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ K.scope_relations_sql(scope,subject,groups) ++ K.sealed_relation_filter(reader,True{}) ++ " ORDER BY r.id);" : String}
+
+def the_relation_read_excludes_hidden_relations(reader,scope,subject,groups):
+  {==}
+
+law the_relations_inside_a_read_finding_exclude_hidden_relations:
+  for +reader: String
+  for +typed: Bool
+  for +groups: Bool
+  {K.knowledge_item_read(reader,typed,groups,True{}) == K.knowledge_item_filtered(typed,groups,K.knowledge_relations_where(K.sealed_relation_filter(reader,True{}))) : String}
+
+def the_relations_inside_a_read_finding_exclude_hidden_relations(reader,typed,groups):
+  {==}
