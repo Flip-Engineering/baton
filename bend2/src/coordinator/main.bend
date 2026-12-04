@@ -23,6 +23,7 @@ import ./ui-view.bend as UiView
 import ./control.bend as Control
 import ./stop-hook.bend as StopHook
 import ./wake.bend as Wake
+import ./phase.bend as Phase
 import ./drain-sweep.bend as DrainSweep
 import ./root-channel.bend as RootChannel
 import ./message-batch.bend as MessageBatch
@@ -335,6 +336,10 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
         run(db,C.Message{id,sender,recipient,kind,body})
     case C.MessageBatch{sender,input}: MessageBatch.send_text(db,sender,input)
     case C.MessageBatchFile{sender,path}: MessageBatch.send_file(db,sender,path)
+    case C.Ensemble{id,owner,coupling}:
+      do IO<Unit>:
+        migrated : Unit <- Phase.ensure_sealed_coupling(db)
+        run(db,C.Ensemble{id,owner,coupling})
     case valid: run(db,valid)
 
 def keeper(directory: String, lock: Maybe<&2,U32>) -> IO(Unit):
