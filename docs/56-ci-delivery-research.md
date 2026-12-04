@@ -18,7 +18,9 @@ GitHub Actions runners write one `_diag/Worker_*.log` per job. It contains the j
 and result. `parse_worker_logs.py` turns each log into one JSON record. The Actions API returned
 403/404 to both seats' tokens for Flip and flip-client, so runner logs are the primary source.
 Step output pages (`_diag/pages`) are mostly deleted after upload; the few retained pages give
-per-member timings.
+per-member timings. The Actions jobs and job-log endpoints for Flip became readable once `gh` was
+given the repository explicitly (`GH_REPO`); the queue and lease sections below use them. The
+runners endpoint still returns 403.
 
 Data and tools: `/mnt/nvme4tb/agent-scratch/ci-delivery-throughput-20261203/evidence/opus/`
 (`tools/parse_worker_logs.py`, `tools/aggregate.py`, `flip-jobs.jsonl`, `flip-client-jobs.jsonl`).
@@ -115,11 +117,39 @@ jobs; scripts `evidence/opus/tools/queue_jobs.sh` and `queue_summary.py`, data i
   queue: the window had 125 distinct pull-request heads on 50 branches.
 - Runner-hours by event: pull requests 80.1 h (90%), pushes to `main` 8.1 h (9%).
 - The deploy, Windows and macOS runners had no queue wait.
-- The host has 64 CPUs. Its `sar` daily mean load average for 2026-12-03 (local time) was about 62, and 175 of 220 GB of
-  memory was in use at 05:43Z. A fifth or sixth general runner would add load to a host already
-  near its CPU count.
+- The host has 64 CPUs. Its `sar` daily mean load average for 2026-12-03 (local time) was about
+  62, and 175 of 220 GB of memory was in use at 05:43Z.
+- Pull-request runner-hours by the PR's state on 2026-12-04 (REST pulls list matched by branch):
+  merged at the head that ran 31.9 h (40%), open at its current head 29.8 h (37%), open at an
+  earlier head 16.0 h (20%), merged at an earlier head 2.4 h (3%). About 23% of pull-request
+  runner time went to heads later replaced on the same branch; those runs finished before the
+  next push.
 
-Each runner-hour removed from a pull-request job shortens this queue. The Contracts change
+**Host-slot lease wait.** Every Flip CI step runs under `bin/ci-with-host-slots`, which takes the
+largest number of free leases up to its request (down to one), sleeps 0.1 s only when none is
+free, and pins the step to 2 CPUs per lease from a pool of 12. Steps under the job default shell
+(`--one`) request one lease. Source: the logs of the 350 general-pool jobs that completed from
+10:00Z on 2026-12-03, streamed through `evidence/opus/tools/lease_waits.py`; each grant line
+(`CI_HOST_WIDTH N cores from K/12 pool leases`) is matched exactly, and its wait is measured from
+the step's `##[group]Run` line, an upper bound that includes shell and Python startup. 2 jobs
+failed to download and 96 printed no grant (82 of them the unwrapped `reference` job).
+
+| Wrapper | Grants | Wait p50 | p90 | p99 | max | Total wait |
+| --- | --- | --- | --- | --- | --- | --- |
+| `--one` (1 lease) | 3,210 | 0.31 s | 0.41 s | 80 s | 720.6 s | 2.37 h |
+| full width | 484 | 0.31 s | 0.39 s | 1.05 s | 78.6 s | 0.07 h |
+
+Lease wait totalled about 2.4 h against 600 h of wait for a runner. 77 grants waited more than
+5 s (2.1 h), mostly in Playwright steps. Full-width grants were narrowed: `mix assets.setup` in
+E2E received 6 leases in 26 of 82 grants and 1–3 leases in 43; the request is not logged. In a
+sample at 07:15–07:16Z all 12 leases were held, and in another at 07:19–07:20Z 4–6 were held
+(delivery-sol).
+
+Each runner-hour removed from a pull-request job shortens the runner queue. A fifth runner would
+add one concurrent job; its steps would share the same 12 leases, so grants would narrow further
+when the pool is full.
+
+The Contracts change
 (#3603) shortened the deploy-integrity step by a mean 7.6 min in the 10-core replay; at the 4-core
 grant of its protected run the estimate is about 4.5 min, unmeasured. The E2E verifier change
 (#3604) removes one verifier run per two shards.
@@ -307,6 +337,22 @@ not merge time in MSR 2022.
    (delivery-sol). delivery-sol is checking whether the verifier's compile into the job-local
    `MIX_BUILD_PATH` matters to shard 2, and the two runs in which the verifier failed. Rollback:
    revert the commit.
+4. **Resolve a prerequisite image before waiting for a database slot (Flip #3626,
+   delivery-sol).** The Electric shapes check waited 35 min 59 s for its isolated PostgreSQL slot
+   and then failed to pull its image. #3626 pulls the image and resolves its digest before
+   `bin/with-ci-postgres`, then runs that digest inside the admitted step. Review (delivery-opus):
+   `tools/host/ci-shard-pool/check-workflows` pinned the old single-line run and failed on the
+   #3626 tree; commit `7ee319d59` (branch `opus/review-3626-check-workflows`) requires the pull
+   line followed by the admitted run and passes, and rejects the old and reversed forms. Remaining
+   exposure: an image pruned during the admission wait is pulled again by digest after admission.
+5. **Archive and upload the Baton Darwin package once (Baton #1579 and #1580, delivery-sol).**
+   #1580 creates the Darwin tarball after provenance binding: the homelab replay of archive
+   assembly fell from 76.49 s to 44.67 s and from 71.54 to 42.99 CPU-seconds, with all 538 members
+   matching by path, type, mode, size, link and content hash. #1579 uploads the verified tarball,
+   manifest, checksum and build evidence instead of the staging tree: the upload ZIP fell from
+   382,033,666 to 296,659,763 bytes and from 63.12/72.71 s to 44.71/43.94 s in replays of the
+   pinned upload-artifact v4.6.2. GitHub upload timing and protected Darwin install
+   qualification are pending.
 
 ### Deferred, with the measurement that decides
 
