@@ -44,10 +44,10 @@ Largest jobs by runner-hours: `Server — Build and Test` 361 h (997 jobs, mean 
 Playwright chat suite 376 h across unsharded and sharded variants, `Contracts — deploy integrity +
 run-reaper` 277 h (982 jobs, mean 16.9 min).
 
-**Main was red for long periods.** In the observed runner sample, the Server job on pushes to
-`main` failed on every push from 2026-11-06 to 2026-11-22 and from 2026-11-30 to 2026-12-01 (128
-failed and 75 passed in the period). Pull-request jobs on those 19 days numbered 3,626, against
-1,043 on the 11 other days. Failed pull-request jobs on red-main days used 350 runner-hours, 31% of
+**The Server job failed on `main` for long periods.** In the observed runner sample, the Server
+job on pushes to `main` failed on every push from 2026-11-06 to 2026-11-22 and from 2026-11-30 to
+2026-12-01 (128 failed and 75 passed in the period). Pull-request jobs on those 19 days numbered 3,626, against
+1,043 on the 11 other days. Failed pull-request jobs on those days used 350 runner-hours, 31% of
 all observed Flip runner-hours. These 350 hours are the comparison pool; none of them is yet
 attributed to a failure inherited from main. Same-commit reruns are too rare (39 jobs) to measure
 flakiness from repeated results.
@@ -125,10 +125,14 @@ jobs; scripts `evidence/opus/tools/queue_jobs.sh` and `queue_summary.py`, data i
   runner time went to heads later replaced on the same branch; those runs finished before the
   next push.
 
-**Host-slot lease wait.** Every Flip CI step runs under `bin/ci-with-host-slots`, which takes the
-largest number of free leases up to its request (down to one), sleeps 0.1 s only when none is
-free, and pins the step to 2 CPUs per lease from a pool of 12. Steps under the job default shell
-(`--one`) request one lease. Source: the logs of the 350 general-pool jobs that completed from
+**Host-slot lease wait.** The CI, E2E and Test Assets workflows set their default shell to
+`bin/ci-with-host-slots --one`, which requests one lease. Steps with an explicit shell of
+`bin/ci-with-host-slots` without `--one` request a width-sized number of leases (8 such shells in
+`ci.yml`, 4 in `e2e.yml`, 1 in `test-assets.yml`), some steps call the wrapper inside their
+script, and steps with a plain `bash` shell (5 in `ci.yml`, 4 in `e2e.yml`) and the Source
+documentation `reference` job take no lease. The wrapper takes the largest number of free leases
+up to its request (down to one), sleeps 0.1 s only when none is free, and pins the step to 2 CPUs
+per lease from a pool of 12. Source: the logs of the 350 general-pool jobs that completed from
 10:00Z on 2026-12-03, streamed through `evidence/opus/tools/lease_waits.py`; each grant line
 (`CI_HOST_WIDTH N cores from K/12 pool leases`) is matched exactly, and its wait is measured from
 the step's `##[group]Run` line, an upper bound that includes shell and Python startup. 2 jobs
@@ -324,7 +328,9 @@ not merge time in MSR 2022.
    Change: Flip #3603 (`6b4e44117`) adds `computer_install_test.sh` and
    `deploy_build_transfer_test.sh` to `DEPLOY_INTEGRITY_PARALLEL_SECONDS` after a fixture review
    (private root, `HOME`, `TMPDIR`, lock path and fake commands in each test). Rollback: revert the
-   commit. Paired measurement: see "Contracts lane replay" below.
+   commit. Paired measurement at 10 cores: mean 911 s to 455 s with one failing baseline arm
+   pooled, or 834 s to 455 s against the passing baseline alone; protected CI at a 4-core grant
+   passed with a 729 s step, unmatched (see "Contracts lane replay" below).
 2. **Remove the synchronous disk inventory from the deploy critical path (Flip #3602,
    delivery-sol).** Local evidence: 182 s of a 12 min 35 s deploy.
 3. **Check commit-level properties once per run (Flip E2E).** Supported by the Shopify overhead
@@ -357,12 +363,12 @@ not merge time in MSR 2022.
 ### Deferred, with the measurement that decides
 
 1. **Keep main green as the throughput precondition.** Sources: Uber SubmitQueue and ICSE 2025,
-   GitHub merge queue, DORA 2025. Local evidence: a pool of 350 failed PR runner-hours on red-main
-   days, not yet attributed. In the 2026-11-13 sample, 72 of 87 PR failure instances matched the
-   merge base's failures by file, test and failure class. The candidate change is a paired verdict:
+   GitHub merge queue, DORA 2025. Local evidence: a pool of 350 failed PR runner-hours on days
+   when the Server job failed on `main`, not yet attributed. In the 2026-11-13 sample, 72 of 87 PR
+   failure instances matched the merge base's failures by file, test and failure class. The candidate change is a paired verdict:
    a PR's failure blocks when the merge base has no failure with the same file, test and failure
    type, and a verdict with incomplete base evidence cannot pass. The next measurement is the same
-   comparison over a larger sample of red-main days. Baton's
+   comparison over a larger sample of days when the Server job failed on `main`. Baton's
    own selected-test rule already works this way. Merge queue batching is deferred: with 43% of
    runner-hours in failed jobs, batches would bisect often, and Mergify's throughput claim depends
    on most PRs passing.
@@ -377,10 +383,13 @@ not merge time in MSR 2022.
    | Warm target (from `fba0c3f7`) | 712 s | 419 | 479 s | 4 (app crate, once per ABI) |
    | Clean target | 3,187 s | 2,040 | 2,843 s | 1,076 |
 
-   Across six builds (the `fba0c3f7` prime and warm, clean, `--apk` and full builds at `70d4ef47`)
-   every one of the 987 APK entries, including `libapp_lib.so` for all four ABIs, matched the
-   clean build except `assets/tauri.conf.json`. That entry parsed to identical JSON each time; only
-   its key order varies between builds, so whole-file APK identity is not a stable property. Each
+   The warm (712 s) and clean (3,187 s) builds at `70d4ef47` produced byte-identical APKs
+   (SHA-256 `992bc1ed…`). Separately, across all eight local builds (the `fba0c3f7` prime build,
+   the warm/clean pair, the four alternating kept-target builds and the external-target build)
+   there are two whole-file APK hashes. They differ only in `assets/tauri.conf.json`, which parses
+   to identical JSON with its keys in a different order; `69ed5b88…` occurs in the `fba0c3f7`
+   prime build and in two of the four alternating kept-target builds. All other 986 entries,
+   including `libapp_lib.so` for all four ABIs, match in every build. Each
    build runs nine Cargo completions: an initial build, an APK Gradle pass
    over four ABIs and an AAB Gradle pass over four ABIs (Tauri 2.11.4 `mobile/android/build.rs`,
    traced by delivery-sol). The pre-merge gate validates only the APK. The workflow's separate
@@ -471,7 +480,7 @@ not merge time in MSR 2022.
 ### Rejected
 
 1. **GPU offload for the measured Flip workloads.** The measured Flip bottlenecks are process
-   starts, serial scheduling and a red main; none is GPU-shaped, and no published measurement
+   starts, serial scheduling and failures of the Server job on `main`; none is GPU-shaped, and no published measurement
    supports GPU offload for compilation, Node, Electron, browser or shell test suites. Transfer
    cost alone does not rule GPU offload out. delivery-sol measured pinned host-to-device and
    device-to-host transfer at 3.31 and 3.37 GB/s on a V100 and 12.67 and 10.41 GB/s on the wider
@@ -483,8 +492,8 @@ not merge time in MSR 2022.
    in CI held V100 contexts and caused Xid 79 and Xid 154 GPU failures on 2026-06-08 and
    2026-06-11. Android emulator rendering with `-gpu host` remains a candidate that would need a
    dedicated runner outside that isolation and a measurement under concurrent GPU load.
-2. **More automatic retries.** Same-commit reruns are rare in Flip, and the dominant failure
-   pattern is a persistently red main.
+2. **More automatic retries.** Same-commit reruns are rare in Flip, and the dominant observed
+   failure pattern is the Server job failing on consecutive pushes to `main`.
 
 ## Contracts lane replay
 
@@ -506,8 +515,11 @@ Arm 1 is excluded from qualification: the tree was switched to `b3846155` for ab
 during it. The members running in that window used none of the changed files
 (`evidence/opus/bench-contracts/INCIDENT-tree-switch.txt`).
 
-Qualifying arms: baselines 3 and 5 (989 s and 834 s, mean 911 s) against candidates 2 and 4
-(448 s and 462 s, mean 455 s). The candidate halves the step's wall time, about 456 s per run.
+Qualifying arms, all at a 10-core width: baselines 3 and 5 (989 s and 834 s, mean 911 s) against
+candidates 2 and 4 (448 s and 462 s, mean 455 s). The 911 s baseline mean pools one failing arm
+(arm 3, see below) with one passing arm. Against the passing baseline alone the comparison is
+834 s to 455 s, 379 s (45%) less. Both comparisons are two-arm replays at 10 cores. The protected
+run at a 4-core grant, described below, is a separate observation and is not matched to them.
 Total CPU (user plus system) rose from a mean of 1,569 CPU-s (1,596 and 1,542) to 1,680 CPU-s
 (1,655 and 1,704), 7% more; against the passing baseline arm 5 alone it is 9% more. Arm 5 ran at
 a lower host load (28.9–53.5) than arms 2–4, which favours the baseline. Arm 5's process tree
