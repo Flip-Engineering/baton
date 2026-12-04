@@ -106,10 +106,6 @@ class Stop(unittest.TestCase):
     def begin(self, harness='omp', resist=False):
         self.configure()
         self.player(harness=harness)
-        # Recruitment registers a receiver endpoint, so committed input would also
-        # start a dispatcher that competes with this test's observer for the
-        # session. An empty endpoint disconnects it.
-        self.coord('connect', 'parent', '', '')
         self.prepare_input('initial', 'parent', 'Make useful progress.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
@@ -567,10 +563,11 @@ class Stop(unittest.TestCase):
         # parent is committed and retained unread; root reads the notice of it.
         self.coord('recruit', 'child', 'parent', 'omp', 'child', 'low', str(self.repo),
                    'child-branch', str(self.checkouts / 'child'), self.base)
-        queued = self.coord('report', 'queued', 'child', 'This retained input must not execute.')
-        self.assertEqual(queued['executionDisposition'], 'retained-for-stopped-session')
+        self.coord('report', 'queued', 'child', 'This retained input must not execute.')
         self.eventually(lambda: receive.read_recorded(self.db, 'stopped-input:' + 'queued'.encode().hex(), 'root'),
                         'root did not read the stopped-recipient notice')
+        self.assertEqual(self.rows("SELECT recipient,receipt FROM messages WHERE id='queued'"),
+                         [{'recipient': 'parent', 'receipt': None}])
         self.assertFalse(receive.read_recorded(self.db, 'queued', 'parent'))
         held_document = json.dumps({
             'schema': 'baton2-usage-read-v1', 'provider': 'kimi-code', 'source': 'fixture',
