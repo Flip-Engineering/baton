@@ -59,9 +59,11 @@ class Branching(unittest.TestCase):
         self.call('ensemble', 'search', 'root', 'tight')
         # Native conversation identity follows the generated Player, even when
         # branches deliberately share one model and effort configuration.
+        # Receiver registration runs the command for its ready frame without a
+        # session, so that run keeps the fixture's model-derived identity.
         fixture = control.FIXTURE.replace(
             "session=config.get('sessions',{}).get(model,model)",
-            "session=os.environ['BATON_SESSION']")
+            "session=os.environ.get('BATON_SESSION') or config.get('sessions',{}).get(model,model)")
         fixture = fixture.replace("    if action.get('output'):", """    if 'write_branch' in action:
         pathlib.Path('result.json').write_text(json.dumps(action['write_branch']))
         reply({'written':True})
@@ -292,9 +294,11 @@ print(json.dumps(json.loads(pathlib.Path('result.json').read_text())[sys.argv[1]
         state, streams, starts = self.start(evaluator=('evaluate-round.py',))
         better, worse = list(streams)
         rounds = {'better': {}, 'worse': {}}
+        # Score-based selection needs an accepted evaluation from every branch,
+        # so the outcome comes from the score within its stated range.
         for sample in ('s1', 's2', 's3'):
-            rounds['better'][sample] = {'accepted': True, 'score': 1}
-            rounds['worse'][sample] = {'accepted': False, 'score': 0}
+            rounds['better'][sample] = {'accepted': True, 'score': 1, 'range': [0, 1]}
+            rounds['worse'][sample] = {'accepted': True, 'score': 0, 'range': [0, 1]}
         for player, name in ((better, 'better'), (worse, 'worse')):
             self.assertEqual(self.action(streams[player], write_branch=rounds[name]), {'written': True})
             self.settle(player, streams[player])
@@ -493,8 +497,23 @@ class BranchBound(unittest.TestCase):
 
     def simulate(self, rates, rounds, generator):
         identity = self.branch_round(['s', 'r'])
-        for _ in range(rounds):
-            self.evaluation_round(identity, {name: generator.random() < rate for name, rate in zip('sr', rates)})
+        # One transaction records every round of the simulation.
+        samples, evaluations, members = [], [], []
+        for k in range(rounds):
+            sample = f'{identity}-sample-{k}'
+            samples.append((sample, identity, json.dumps([sample])))
+            for name, rate in zip('sr', rates):
+                accepted = generator.random() < rate
+                evaluation = f'{sample}-{name}'
+                result = {'argv': ['evaluate'], 'stdout': json.dumps({'accepted': accepted, 'score': int(accepted)}),
+                          'stderr': '', 'waitStatus': 'exit 0', 'cause': ''}
+                evaluations.append((evaluation, identity, f'{identity}-{name}', json.dumps(result)))
+                members.append((evaluation, sample))
+        with sqlite3.connect(self.db) as database:
+            database.executemany('INSERT INTO branch_evaluation_rounds(id,round,inputs) VALUES(?,?,?)', samples)
+            database.executemany("INSERT INTO branch_evaluations(id,round,session,workspace,argv,native,attempt,phase,native_status,result) "
+                                 "VALUES(?,?,?,'/unused','[\"evaluate\"]','native','attempt','exited','exit 0',?)", evaluations)
+            database.executemany('INSERT INTO branch_evaluation_round_members(evaluation,evaluation_round) VALUES(?,?)', members)
         bound = self.bound(identity)
         paths = {}
         for player in 's', 'r':
