@@ -166,7 +166,7 @@ def catalog_outcome(run: T.RunRes) -> String & String:
 # agy prints its catalog as text. A read catalog becomes the JSON catalog form;
 # text without a model line is an invalid catalog.
 def agy_converted(+db: String, outcome: String & String) -> IO(String & String):
-  (cause,out)=outcome
+  (+cause,+out)=outcome
   Bool.pick(IO(String & String),String.is_empty(cause),
     do IO<String & String>:
       +converted : String <- IO.try(String,DB.Sql.read(db,Agy.catalog_sql(out)))
@@ -226,7 +226,7 @@ def route_provider(+harness: String) -> String:
   Bool.pick(String,String.eq(harness,"antigravity"),"antigravity",Windows.harness_provider(harness))
 
 def route_read(+db: String, +harness: String, +account: String, +store: String, +command: String, +declared: String, +providers: String, +seats: String, +registry: String, outcome: String & String) -> IO(List<String>):
-  (cause,out)=outcome
+  (+cause,+out)=outcome
   do IO<List<String>>:
     +selected : String = Bool.pick(String,String.eq(harness,"omp"),providers,"[" ++ J.string_literal(route_provider(harness)) ++ "]")
     answer : String <- IO.try(String,DB.Sql.read(db,route_json_sql(harness,account,store,command,declared,selected,seats,registry,cause,out)))
