@@ -440,6 +440,9 @@ span. A batch with no later event has no service time. `stations` and
   over both sides): about 469 values between false signals and about 10 values
   to detect a shift of one standard deviation. Baton shows the result and acts
   on none of it.
+
+### Structure read
+
 `structure` reads which files change together, the clusters they form, what a
 proposed division of the files among Players cuts, and how much the Players'
 changes overlapped. It derives every value at read time from Git and the session
@@ -523,6 +526,14 @@ refs of its worktrees. Its JSON object contains:
 `cochange` and `partition` give the log to SQLite through a spool file beside
 the database, named `DATABASE.structure-HEX.log`, and remove it before they
 answer.
+
+In a shallow clone, `git log` lists the boundary commit with every file of its
+tree, so that one commit pairs every counted file with every other. On a shallow
+clone of this repository whose boundary commit listed 4,342 files, the matrix
+held more than 9 million pairs and `cochange` failed after about 20 minutes with
+SQLite's "string or blob too big"; a full clone of the repository answered in
+16 seconds. Read a repository with its full history, or pass `--since` a
+revision at or after the boundary commit.
 
 ### Structure proposal
 
