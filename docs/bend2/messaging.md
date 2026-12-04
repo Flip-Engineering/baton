@@ -124,6 +124,13 @@ A refused new route stores no message and invokes no recipient endpoint. The
 refusal names its sender and recipient and directs the caller to inspect roles
 and membership or send through its immediate Conductor.
 
+A range notice is a self-addressed message of kind `range`. The transaction
+that delivers a settled turn's report stores it for the session that stated a
+range when the variable has left that range; its ID is
+`range:TURN:OWNER:VARIABLE`. It is delivered with the turn's report, assignment
+and exit messages, and it stays in the owner's inbox until read. See `range` in
+[agent commands](agent-commands.md).
+
 ## Native delivery
 
 A pending committed message to a non-stopped recipient invokes its endpoint

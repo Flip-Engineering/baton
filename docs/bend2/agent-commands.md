@@ -415,6 +415,57 @@ refs of its worktrees. Its JSON object contains:
 `cochange` and `partition` give the log to SQLite through a spool file beside
 the database, named `DATABASE.structure-HEX.log`, and remove it before they
 answer.
+### Ranges of essential variables
+
+```sh
+baton range abnormal-end-share - 0.2
+baton range largest-recipient-share - 0.5
+baton range answer-seconds
+baton range
+```
+
+`range VARIABLE LOW HIGH` records the range in which an essential variable of
+the current session's Orchestra must stay. The Orchestra is the session and
+every session under it by recorded parent; for a session with the operator
+role it is every session. A bound is a number, and `-` writes an open bound. A
+later statement of the same variable by the same session replaces the earlier
+one. `range VARIABLE` reads one stated range and `range` reads every range the
+session stated. Each answer carries `owner`, `variable`, `low`, `high`, the
+current `value`, `inside` (`null` while no record supports a value) and the
+`stated` time. An unknown variable, a bound that is not a number, or a low bound
+above the high bound is refused with exit status 2; reading a variable with no
+stated range exits with status 1.
+
+Baton derives each variable from its records, over the messages that a member
+of the Orchestra sent or received and the members' native runs:
+
+| Variable | Value |
+| --- | --- |
+| `oldest-unanswered-seconds` | Age of the oldest question, blocked notice or completion request with no later message from its recipient to its sender; 0 when there is none. |
+| `answer-seconds` | Median seconds from such a request sent by a member other than the range's owner to the next message from its recipient to its sender. |
+| `largest-recipient-share` | Share of the Orchestra's messages addressed to the recipient that received the most of them. |
+| `accepted-per-hour` | Confirmed completion requests of members per hour, from the commit of the Orchestra's first message to now. |
+| `abnormal-end-share` | Share of members' native runs that ended with a status other than `exit 0`. |
+
+The variables are one table of name and SQL expression in
+`bend2/src/coordinator/range.bend`; a new variable is a new row. Messages of kind
+`range` are not counted in these values.
+
+The transaction that delivers a settled turn's report evaluates every range
+stated by the settling session, by one of its recorded ancestors or by the
+operator, for owners whose work is not over. When a variable is outside its
+range and was inside at the previous evaluation, the same transaction stores
+one message of kind `range` from the owner to itself. Its body names the
+variable, its value, the range, the turn and the reads `measure`, `structure`
+and `propose`, which give predictions for a change of structure. The turn's
+deliveries deliver it like any other message, so a Conductor that ended its
+turn while its Players work is woken by it. The next notice for the variable
+follows an evaluation that finds it inside the range again. The result of the
+latest evaluation is stored with the range in the same transaction as the
+notice; a new statement clears it, so the first evaluation of a new range
+outside its bounds sends a notice. A value that no record supports keeps the
+previous result. Baton refuses, delays and throttles nothing because of a range;
+evaluation happens only at turn settlement.
 
 `receiver` records an executable and output log for ordinary receive. Its
 optional `--cwd PATH` sets the workspace; omission preserves the recorded
