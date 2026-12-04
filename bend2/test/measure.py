@@ -76,11 +76,17 @@ class Measure(unittest.TestCase):
             self.assertGreaterEqual(row['ageSeconds'], 0)
         self.assertEqual(view['open'][0]['id'], 'stuck')
 
+        # Baton itself may report to the coordinator (an unreadable usage read,
+        # input for a session without a receiver), so the expected counts come
+        # from the retained messages.
+        received = dict(self.rows('SELECT recipient, count(*) FROM messages GROUP BY recipient'))
+        senders = dict(self.rows('SELECT recipient, count(DISTINCT sender) FROM messages GROUP BY recipient'))
+        self.assertGreaterEqual(received['lead'], 3)
         recipients = {row['id']: row for row in view['recipients']}
-        self.assertEqual(recipients['lead']['received'], 3)
-        self.assertEqual(recipients['lead']['senders'], 1)
+        self.assertEqual({key: row['received'] for key, row in recipients.items()}, received)
+        self.assertEqual({key: row['senders'] for key, row in recipients.items()}, senders)
         self.assertEqual(recipients['worker']['received'], 2)
-        self.assertEqual(view['largestRecipientShare'], round(3 / total, 4))
+        self.assertEqual(view['largestRecipientShare'], round(max(received.values()) / total, 4))
 
     def test_a_later_message_from_the_recipient_answers_an_open_request(self):
         self.call('message', 'stuck', 'worker', 'lead', 'blocked', 'The runner refuses the login.')
