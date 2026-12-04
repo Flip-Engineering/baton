@@ -59,9 +59,11 @@ class Branching(unittest.TestCase):
         self.call('ensemble', 'search', 'root', 'tight')
         # Native conversation identity follows the generated Player, even when
         # branches deliberately share one model and effort configuration.
+        # Receiver registration runs the command for its ready frame without a
+        # session, so that run keeps the fixture's model-derived identity.
         fixture = control.FIXTURE.replace(
             "session=config.get('sessions',{}).get(model,model)",
-            "session=os.environ['BATON_SESSION']")
+            "session=os.environ.get('BATON_SESSION') or config.get('sessions',{}).get(model,model)")
         fixture = fixture.replace("    if action.get('output'):", """    if 'write_branch' in action:
         pathlib.Path('result.json').write_text(json.dumps(action['write_branch']))
         reply({'written':True})
