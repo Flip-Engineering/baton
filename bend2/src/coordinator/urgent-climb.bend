@@ -23,34 +23,34 @@ import ../git/text.bend as Tx
 # from the current holder up to the operator, the holder first. An answered
 # message stays with its holder. An unanswered message that the holder passes
 # goes to the next level; the operator, the last level, keeps it.
-def above(holder: String, rest: List<String>) -> List<String>:
+def above(holder: String, rest: List<&2,String>) -> List<&2,String>:
   match rest:
     case Nil{}: Con{holder,Nil{}}
     case next <> higher: Con{next,higher}
 
-def passed(levels: List<String>) -> List<String>:
+def passed(levels: List<&2,String>) -> List<&2,String>:
   match levels:
     case Nil{}: Nil{}
     case holder <> rest: above(holder,rest)
 
-def next_holder(levels: List<String>, answered: Bool) -> List<String>:
+def next_holder(levels: List<&2,String>, answered: Bool) -> List<&2,String>:
   match answered:
     case True{}: levels
     case False{}: passed(levels)
 
 # The chain above a sender: its levels below the operator, then the operator.
-def chain(levels: List<String>, operator: String) -> List<String>:
+def chain(levels: List<&2,String>, operator: String) -> List<&2,String>:
   match levels:
     case Nil{}: Con{operator,Nil{}}
     case level <> rest: Con{level,chain(rest,operator)}
 
-def count(levels: List<String>) -> Nat:
+def count(levels: List<&2,String>) -> Nat:
   match levels:
     case Nil{}: 0n
     case level <> rest: 1n+count(rest)
 
 # The holder after the given number of unanswered passes.
-def climb_steps(steps: Nat, levels: List<String>) -> List<String>:
+def climb_steps(steps: Nat, levels: List<&2,String>) -> List<&2,String>:
   match steps:
     case 0n: levels
     case 1n+rest: climb_steps(rest,passed(levels))
