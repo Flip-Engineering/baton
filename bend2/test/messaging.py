@@ -1,6 +1,7 @@
 """Exercise message admission and retained delivery through the native CLI."""
 import json
 from contextlib import closing
+import os
 import pathlib
 import re
 import sqlite3
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import receive as receive_fixture
 
@@ -25,6 +27,14 @@ class Messaging(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = pathlib.Path(self.temp.name)
         receive_fixture.install_public_queue_codex(self, self.directory)
+        # Recruitment reads the Git series registry named by BATON2_GIT_REGISTRY or
+        # found under HOME. A private HOME keeps the account's registry out of the fixture.
+        private_home = self.directory / 'home'
+        private_home.mkdir()
+        environment = mock.patch.dict(os.environ, {'HOME': str(private_home)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('BATON2_GIT_REGISTRY', None)
         self.db = self.directory / 'state.db'
         self.addCleanup(self.shutdown_idle_database_owner, 'Messaging fixture endpoints did not settle.')
         self.repo = self.directory / 'repo'
