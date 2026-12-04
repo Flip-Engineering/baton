@@ -378,7 +378,7 @@ def help(action: String) -> String:
     case "review": "review start|verdict|read ...\nStart a review round of a Player's settled work, record a verdict, or read a round.\n"
     case "structure": "structure ...\nRead the co-change matrix of the repository and the cost of a partition into assignments.\n"
     case "experiment": "experiment replay|noise|choose ...\nStart a replay from a recorded boundary, a noise audit, or a recorded random choice.\n"
-    case "urgent": "urgent ...\nSend or read an urgent message and its delivery time at each level.\n"
+    case "urgent": "urgent TEXT\nurgent (--text TEXT | --file PATH)\nurgent\nSend an urgent message to your current coordinator. It is delivered and wakes the coordinator like any message, and the inbox lists it first. When the session that holds it cannot run, or ends a turn after reading it without sending you a message, Baton delivers it to that session's own coordinator, and from the root Conductor to the operator. PATH - reads stdin. With no argument, read your urgent messages, sent and held: for each level the session, the delivery time, the first read time and the answer time, and the current holder.\n"
     case "propose": "propose ...\nRead a proposed structure for a task with its predictions.\n"
     case "phase": "phase ENSEMBLE ...\nState or read the coupling of an Ensemble for each phase.\n"
     case "handoff": "handoff [PLAYER]\nRead an assignment's source text, its task text, the share carried verbatim and the Player's restatement.\n"
