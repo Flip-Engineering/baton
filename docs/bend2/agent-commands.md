@@ -437,6 +437,9 @@ span. A batch with no later event has no service time. `stations` and
   over both sides): about 469 values between false signals and about 10 values
   to detect a shift of one standard deviation. Baton shows the result and acts
   on none of it.
+
+### Structure read
+
 `structure` reads which files change together, the clusters they form, what a
 proposed division of the files among Players cuts, and how much the Players'
 changes overlapped. It derives every value at read time from Git and the session
