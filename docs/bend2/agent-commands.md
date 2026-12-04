@@ -231,6 +231,90 @@ and it changes no record. Its JSON object contains:
 
 A value is `null` when no recorded time supports it.
 
+`structure` reads which files change together, the clusters they form, what a
+proposed division of the files among Players cuts, and how much the Players'
+changes overlapped. It derives every value at read time from Git and the session
+records and stores nothing. The repository is the caller's recorded workspace,
+or the current directory when none is recorded.
+
+```
+baton structure cochange [--since REVISION]
+baton structure partition [--since REVISION] (--clusters | NAME=PATH[,PATH...] ...)
+baton structure overlap
+```
+
+`cochange` reads `git log --no-merges --no-renames --name-only` over `HEAD`, or
+over `REVISION..HEAD` with `--since`, and counts only paths in `HEAD`'s tree.
+Merge commits are not read. A commit that changes `n` counted files gives each of
+its `n(n-1)/2` file pairs the weight `2/(n(n-1))`, so each commit that changes
+two or more counted files contributes one unit in total, however many files it
+changes. Its JSON object contains:
+
+- `repository` and `since`: the directory read and the revision given, or `null`.
+- `commits`: the non-merge commits read. `pairedCommits`: those that changed two
+  or more counted files. `totalWeight`: the sum of all pair weights, which equals
+  `pairedCommits`.
+- `files`: each counted file with the number of commits that changed it.
+- `pairs`: each pair of files `a` and `b` that changed together, with `commits`,
+  the number of commits that changed both, and `weight`, in descending weight.
+- `clusters`: the clusters of the weighted co-change graph, numbered by size, each
+  with its `files` and the `weight` of the pairs inside it. A file that never
+  changed together with another file is in no cluster.
+- `modularity`: Newman's modularity `Q = Σ (inside_c/W - (ends_c/2W)²)` of the
+  clusters, where `W` is `totalWeight`.
+
+The clusters maximize modularity by greedy agglomeration (Clauset, Newman and
+Moore 2004, "Finding community structure in very large networks"; Newman 2006,
+"Modularity and community structure in networks"). Every file starts in its own
+cluster. The pair of clusters whose merge raises modularity most is merged, with
+ties broken by cluster number, and merging stops when no merge raises it. The
+method has no threshold or cluster count to choose.
+
+`partition` takes a proposed division. Each `NAME=PATH[,PATH...]` names an
+assignment and the path prefixes it owns. A prefix matches by plain string
+comparison, so `bend2/src/git/` names a directory and `bend2/src/git` also
+matches `bend2/src/github.bend`. A file belongs to the assignment with the
+longest matching prefix; when two assignments give the same prefix, the one
+named first owns the file. Arguments with the same name form one assignment.
+`--clusters` divides the files by the clusters of `cochange`, named
+`cluster-1`, `cluster-2` and so on; each cluster owns exactly its files. Its JSON
+object contains `repository`, `since`, `commits`, `pairedCommits` and
+`totalWeight` as above, and:
+
+- `assignments`: each assignment's `name`, its `paths` (the prefixes given, or the
+  cluster's files), the number of `files` it owns, and the `weight` of the pairs
+  inside it.
+- `crossing`: each pair of assignments `a` and `b` that share at least one pair
+  of files, with the `weight` of the pairs between them and the number of
+  `commits` that changed files of both.
+- `insideWeight`, `crossingWeight` and `crossingShare`, the crossing weight
+  divided by the sum of the two (`null` when both are zero).
+- `unownedWeight`: the weight of the pairs with a file no assignment owns.
+  `unowned`: the files of `HEAD`'s tree that no assignment owns.
+
+The crossing weight counts the co-change dependencies that a division cuts.
+Players whose assignments have crossing weight between them change files that
+have changed together. It is the proposed predictor of the coherency cost `β` of
+the universal scalability law.
+
+`overlap` reads, for each Player whose recorded parent is the caller, the paths
+changed between its recorded `base` and the tip of its recorded `branch`
+(`git diff --name-only BASE BRANCH`). The Player's workspace answers first; when
+Git cannot answer there, the caller's repository answers, which holds the branch
+refs of its worktrees. Its JSON object contains:
+
+- `players`: each Player's `id`, `workspace`, `branch`, `base` and changed
+  `paths`. A Player with no recorded branch or base, or whose diff fails, has
+  `paths` `null` and a `cause`.
+- `shared`: each path that more than one Player changed, with those `players`.
+- `conflicts`: the landing attempts that conflicted. A conflicted landing keeps its
+  worktree at `REPO/.scratch/bend2-land-PLAYER-HEX`; for each such worktree of a
+  Player under the caller, its `worktree` and its unmerged `paths`.
+
+`cochange` and `partition` give the log to SQLite through a spool file beside
+the database, named `DATABASE.structure-HEX.log`, and remove it before they
+answer.
+
 `receiver` records an executable and output log for ordinary receive. Its
 optional `--cwd PATH` sets the workspace; omission preserves the recorded
 workspace. `configure` defaults harness, model, effort and expected route to
