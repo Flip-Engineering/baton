@@ -119,6 +119,9 @@ class Experiment(unittest.TestCase):
     def result_message(self, ident):
         return self.rows('SELECT * FROM messages WHERE id=?', ('experiment-result:' + ident,))
 
+    def coupling(self, ensemble):
+        return self.rows('SELECT coupling FROM ensembles WHERE id=?', (ensemble,))[0]['coupling']
+
     def round_row(self, ident):
         return self.rows('SELECT * FROM branch_rounds WHERE id=?', (ident,))[0]
 
@@ -149,7 +152,7 @@ class Experiment(unittest.TestCase):
                        'includes', 'evaluator', 'direction', 'harness', 'model', 'effort', 'command'):
             self.assertEqual(before[column], after[column], column)
         self.assertEqual((before['ensemble'], after['ensemble']), ('search', ident))
-        self.assertEqual(self.call('ensemble', ident)['coupling'], 'loose')
+        self.assertEqual(self.coupling(ident), 'loose')
         self.assertEqual(set(self.tasks(replayed)), set(self.tasks(recorded)))
         self.assertEqual(len(set(self.tasks(recorded))), 1)
 
@@ -255,8 +258,9 @@ class Experiment(unittest.TestCase):
         self.assertEqual((audit['harness'], audit['model'], audit['effort'], audit['input'], audit['sessions']),
                          ('omp', 'judge-model', 'high', question, 3))
         judges = [row['player'] for row in audit['players']]
-        self.assertEqual(self.call('ensemble', ident)['coupling'], 'loose')
-        self.assertEqual(sorted(self.call('ensemble', ident)['members']), sorted(judges))
+        self.assertEqual(self.coupling(ident), 'loose')
+        self.assertEqual(sorted(row['session'] for row in self.rows(
+            'SELECT session FROM ensemble_members WHERE ensemble=?', (ident,))), sorted(judges))
         streams, starts = self.started(judges)
         self.assertEqual(len({observed['cwd'] for observed in starts.values()}), 3)
         self.assertEqual(len({observed['native'] for observed in starts.values()}), 3)
