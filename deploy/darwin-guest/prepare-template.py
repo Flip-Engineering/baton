@@ -2,28 +2,76 @@
 """Prepare a pinned Tart template on an explicit non-root work volume."""
 
 import argparse
+import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 
-def stop(signum, _frame):
-    raise SystemExit(128 + signum)
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 
-def run_helper(script, args, scratch, log_path):
+def adopt_helper_descendants():
+    # Linux reparents orphaned helper descendants to this process so they can
+    # be reaped before the scratch directory is removed.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def stop_helper(process):
+    if process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+    # This process launches one helper at a time. Any remaining children have
+    # been adopted from that helper, including children that left its session.
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            for child in Path("/proc/thread-self/children").read_text().split():
+                try:
+                    os.kill(int(child), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.01)
+
+
+def run_helper(script, args, scratch, log_path, check_cancel):
+    check_cancel()
     with log_path.open("wb") as log:
-        subprocess.run(
+        process = subprocess.Popen(
             [sys.executable, "-E", str(script), *args],
             cwd=scratch,
             stdout=log,
             stderr=subprocess.STDOUT,
-            check=True,
+            start_new_session=True,
         )
+        try:
+            while process.returncode is None:
+                check_cancel()
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            stop_helper(process)
+        check_cancel()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, process.args)
 
 
 def verify_assembled_guest(guest):
@@ -66,8 +114,20 @@ def main():
     if digest != args.manifest_sha256:
         parser.error("OCI manifest does not match its pinned digest")
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, stop)
+    pending = None
+
+    def cancel(signum, _frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum
+
+    def check_cancel():
+        if pending is not None:
+            raise SystemExit(128 + pending)
+
+    adopt_helper_descendants()
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, cancel)
     run = Path(tempfile.mkdtemp(prefix="darwin-template-", dir=volume))
     print(run, flush=True)
     phase = "manifest"
@@ -79,13 +139,15 @@ def main():
             (scratch / "oci-manifest.json").write_bytes(manifest)
             (scratch / "layers").mkdir()
             phase = "fetch"
-            run_helper(fetch, [], scratch, run / "fetch.log")
+            run_helper(fetch, [], scratch, run / "fetch.log", check_cancel)
             phase = "assemble"
-            run_helper(assemble, [str(scratch)], scratch, run / "assemble.log")
+            run_helper(assemble, [str(scratch)], scratch, run / "assemble.log", check_cancel)
             phase = "verify"
             verify_assembled_guest(scratch / "guest")
+            check_cancel()
             (scratch / "guest").rename(run / "guest")
             phase = "cleanup"
+        check_cancel()
         phase = "complete"
         result = 0
     except subprocess.CalledProcessError as error:
