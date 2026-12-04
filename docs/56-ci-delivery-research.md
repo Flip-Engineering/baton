@@ -294,9 +294,23 @@ not merge time in MSR 2022.
    runner-hours in failed jobs, batches would bisect often, and Mergify's throughput claim depends
    on most PRs passing.
 2. **Persist the Rust build for the flip-client Android gate.** Sources: Bazel in CI (incremental
-   builds about 4 times faster), Bazel and CREEP guidance on cache writers. Measurement: one clean
-   and one warm `tauri android build --ci` on the same runner and commit, plus a byte comparison of
-   the APKs. Constraint: only trusted jobs may write the persisted target, and the release workflow
+   builds about 4 times faster), Bazel and CREEP guidance on cache writers. Measured at `70d4ef47`
+   on CPUs 50–61, nice 10, host load about 127–168 in both arms, with the runner's toolchain
+   (rustc 1.88.0, Node 22.22.3, Temurin 17.0.19, NDK 27.0.12077973) and a private `TMPDIR`. Only
+   `src-tauri/target` differed between the arms:
+
+   | Arm | `tauri android build --ci` wall | Launcher CPU-s | Cargo completions (sum) | Crates compiled |
+   | --- | --- | --- | --- | --- |
+   | Warm target (from `fba0c3f7`) | 712 s | 419 | 479 s | 4 (app crate, once per ABI) |
+   | Clean target | 3,187 s | 2,040 | 2,843 s | 1,076 |
+
+   The two APKs are byte-identical (SHA-256 `992bc1ed…`; 987 entries; `libapp_lib.so` identical
+   for all four ABIs). The run shows nine Cargo completions: an initial build, an APK Gradle pass
+   over four ABIs and an AAB Gradle pass over four ABIs (Tauri 2.11.4 `mobile/android/build.rs`,
+   traced by delivery-sol). The pre-merge gate validates only the APK. The workflow's separate
+   `npm run build` repeats Tauri's `beforeBuildCommand` (identical build ID); delivery-sol's
+   flip-client #1314 removes it and moves Tauri's fixed `/tmp/app.flip.desktop-server-addr` file
+   to the runner temp directory. This is one pair; launcher CPU excludes a detached Gradle daemon. Constraint: only trusted jobs may write the persisted target, and the release workflow
    keeps building from clean. Reducing the PR gate to fewer ABIs is not proposed because the gate
    certifies the exact pre-merge APK.
 3. **Process start cost on the shared host.** Measurement: the same `fork`+`exec` loop at low load
