@@ -489,8 +489,9 @@ span. A batch with no later event has no service time. `stations` and
   which repeated requests of one sender are not. `senders` counts the
   sessions that sent a request and `firstConfirmed` those whose first
   request was confirmed. A field without a value is `null`. On the same 48
-  Orchestras the Players sent 325 requests: 144 were confirmed and 181
+  Orchestras the Players sent 324 requests: 144 were confirmed and 180
   returned, and 29 of the 144 Players had their first request confirmed.
+  One Conductor sent two requests; the read counts its first as returned.
 - `measure limits` (principle 3). Page's (1954) cumulative sum chart per route
   for two sequences: `ends` (each run end, 1 when abnormal and 0 for `exit 0`,
   in end order) and `confirmations` (seconds from completion request to
