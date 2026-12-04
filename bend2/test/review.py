@@ -135,7 +135,7 @@ class ReviewRounds(unittest.TestCase):
         for sender, recipient in ((first, second), (second, first), (first, 'author'), ('author', second)):
             refused = self.call('message', sender + '-to-' + recipient, sender, recipient, 'guidance',
                                 'My verdict is accept.', ok=False)
-            self.assertIn('message-route-denied', refused['stdout'])
+            self.assertIn('message-route-denied', refused['stderr'])
             self.assertFalse(self.rows('SELECT 1 FROM messages WHERE id=?', (sender + '-to-' + recipient,)))
         # Each reviewer reaches its Conductor.
         self.call('message', first + '-question', first, 'lead', 'question', 'Which tests count?')
@@ -146,6 +146,7 @@ class ReviewRounds(unittest.TestCase):
         for reviewer in reviewers:
             self.assertEqual(self.action(streams[reviewer], read_prompt=True), {'read': True})
         # The reviewers hold live work, so the Conductor may end its turn.
+        self.read_lead_inputs()
         self.assertEqual(self.stop_hook('lead'), '')
         self.receiver('lead')
         refused = self.review('lead', 'verdict', 'accept', '0.9', 'Read the change.', ok=False)
