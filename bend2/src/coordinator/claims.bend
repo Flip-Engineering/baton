@@ -294,6 +294,8 @@ def limits_ctes() -> String:
   ++ "CASE WHEN k<i+1 THEN v*((lo+hi)/2.0) ELSE 1.0 END "
   ++ "FROM bisect,params WHERE NOT (k=i+1 AND ((lo+hi)/2.0<=lo OR (lo+hi)/2.0>=hi)))"
 
+# The read wraps this object in json(): the ORDER BY of the last bisection row
+# returns it as text.
 def limits_json() -> String:
   "(SELECT json_object('dodge',json_object('averageOutgoingQualityLimit',(1.0-f)*v/(f*i),'incomingDefectRateAtLimit',1.0-(lo+hi)/2.0),'lieberman',json_object('averageOutgoingQualityLimit',(1.0/f-1.0)/(i+1.0/f))) FROM bisect,params ORDER BY n DESC LIMIT 1)"
 
@@ -301,14 +303,14 @@ def report_sql(+player: String, +phase_text: String) -> String:
   +p = C.q(player)
   "WITH RECURSIVE " ++ plan_ctes(p) ++ ", " ++ limits_ctes() ++ " "
   ++ "SELECT CASE WHEN EXISTS(SELECT 1 FROM sessions WHERE id=" ++ p ++ ") THEN json_object('player'," ++ p ++ ","
-  ++ "'plan',(SELECT json_object('sequence',seq,'clearance',clearance,'fraction',fraction,'statedBy',stated_by,'recordedAt',recorded_at) FROM plan),"
+  ++ "'plan',json((SELECT json_object('sequence',seq,'clearance',clearance,'fraction',fraction,'statedBy',stated_by,'recordedAt',recorded_at) FROM plan)),"
   ++ "'state',json(" ++ C.q(phase_text) ++ "),"
   ++ "'claims',(SELECT count(*) FROM knowledge WHERE author=" ++ p ++ "),"
   ++ "'verifiedClaims',(SELECT count(*) FROM firsts),"
   ++ "'history',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('sequence',v.seq,'finding',v.finding,'verifier',v.verifier,'result',v.result,'evidence',v.evidence,'own'," ++ bool("v.own") ++ ",'counts'," ++ bool(counts("v")) ++ ",'folded'," ++ bool("EXISTS(SELECT 1 FROM counted c WHERE c.seq=v.seq)") ++ ",'recordedAt',v.recorded_at) AS item FROM finding_verifications v WHERE v.author=" ++ p ++ " AND v.seq<=(SELECT seq FROM through) ORDER BY v.seq)),"
   ++ "'due',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('finding',d.finding,'phase',d.phase,'selectionProbability',d.probability,'draw',d.draw,'recordedAt',d.recorded_at) AS item FROM inspection_draws d WHERE d.player=" ++ p ++ " AND d.selected=1 AND NOT EXISTS(SELECT 1 FROM finding_verifications v WHERE v.finding=d.finding AND v.own=0) ORDER BY d.rowid)),"
   ++ "'draws',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('finding',d.finding,'plan',d.plan,'phase',d.phase,'held',d.held,'selectionProbability',d.probability,'draw',d.draw,'selected'," ++ bool("d.selected=1") ++ ",'recordedAt',d.recorded_at) AS item FROM inspection_draws d WHERE d.player=" ++ p ++ " ORDER BY d.rowid)),"
-  ++ "'limits'," ++ limits_json() ++ ") "
+  ++ "'limits',json(" ++ limits_json() ++ ")) "
   ++ "ELSE json_object('error','player-missing','player'," ++ p ++ ",'condition','No session with this ID is registered.') END;"
 
 def state_text(context: Context) -> String:
