@@ -6,6 +6,7 @@ provenance; only a registered destination owner may promote from the author or
 a destination recorded for that finding. Every call below is its own process.
 """
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -14,7 +15,7 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
 
 
 class Knowledge(unittest.TestCase):
