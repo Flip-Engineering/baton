@@ -455,15 +455,15 @@ baton structure partition [--since REVISION] (--clusters | NAME=PATH[,PATH...] .
 baton structure overlap
 ```
 
-`cochange` reads `git log --no-merges --no-renames --name-only` over `HEAD`, or
-over `REVISION..HEAD` with `--since`, and counts only paths in `HEAD`'s tree.
-Merge commits are not read. A commit that changes `n` counted files gives each of
-its `n(n-1)/2` file pairs the weight `2/(n(n-1))`, so each commit that changes
-two or more counted files contributes one unit in total, however many files it
-changes. Its JSON object contains:
+`cochange` reads `git log --no-merges --min-parents=1 --no-renames --name-only`
+over `HEAD`, or over `REVISION..HEAD` with `--since`, and counts only paths in
+`HEAD`'s tree. Merge commits and commits without a parent are not read. A commit
+that changes `n` counted files gives each of its `n(n-1)/2` file pairs the
+weight `2/(n(n-1))`, so each commit that changes two or more counted files
+contributes one unit in total, however many files it changes. Its JSON object contains:
 
 - `repository` and `since`: the directory read and the revision given, or `null`.
-- `commits`: the non-merge commits read. `pairedCommits`: those that changed two
+- `commits`: the commits read. `pairedCommits`: those that changed two
   or more counted files. `totalWeight`: the sum of all pair weights, which equals
   `pairedCommits`.
 - `files`: each counted file with the number of commits that changed it.
@@ -527,13 +527,13 @@ refs of its worktrees. Its JSON object contains:
 the database, named `DATABASE.structure-HEX.log`, and remove it before they
 answer.
 
-In a shallow clone, `git log` lists the boundary commit with every file of its
-tree, so that one commit pairs every counted file with every other. On a shallow
-clone of this repository whose boundary commit listed 4,342 files, the matrix
-held more than 9 million pairs and `cochange` failed after about 20 minutes with
-SQLite's "string or blob too big"; a full clone of the repository answered in
-16 seconds. Read a repository with its full history, or pass `--since` a
-revision at or after the boundary commit.
+The log reads only commits with one parent (`--no-merges --min-parents=1`). A
+root commit and the boundary commit of a shallow clone, whose parent Git hides,
+list every file of their tree and record no change against an earlier state, so
+they are not read. A shallow clone therefore gives the matrix of the commits it
+holds after its boundary. Before this rule, a shallow clone of this repository
+whose boundary commit listed 4,342 files gave more than 9 million pairs, and
+`cochange` failed after about 20 minutes with SQLite's "string or blob too big".
 
 ### Structure proposal
 
