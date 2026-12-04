@@ -6,6 +6,19 @@ The `darwin-arm64-install` job selects the existing Linux cross-build capability
 
 The two eligible runners on `atari-homelab` use the same software-emulated VM image. Prepare a clean, shut-down macOS template from an approved, pinned source. Keep it outside runner workspaces. Populate `~/baton-ci-tools/bin` in the template with Python 3.11 or later, Node.js 22 or later, and Git. The `admin` user accepts a dedicated SSH public key. Pin the guest's Ed25519 host key under the name `baton-darwin-guest`. Leave `~/baton-run` available for the job to create. Preparation and future template updates take place before candidate code runs.
 
+For a Tart template pull on the homelab, use `prepare-template.py` with an explicit work directory on `/tank`. Supply the pinned OCI manifest and the approved Python fetch and assembly helpers. The fetch helper uses its working directory for `oci-manifest.json` and `layers/`. The assembly helper receives that directory as its argument and writes the verified disk, auxiliary image, configuration and `assembled` marker to `guest/`.
+
+```sh
+python3 deploy/darwin-guest/prepare-template.py \\
+  --work-volume /tank/path/to/your/darwin-prep \\
+  --manifest /path/to/oci-manifest.json \\
+  --manifest-sha256 'sha256:<pinned-digest>' \\
+  --fetch /path/to/approved/fetch.py \\
+  --assemble /path/to/approved/assemble.py
+```
+
+The command prints a private run directory containing the exact manifest, helper logs and preparation receipt. It removes the layer cache and incomplete assembly on success, failure, or an INT or TERM signal. A verified `guest/` remains in the run directory on success. Store the later boot and package qualification receipts alongside it before publishing the sealed template. The per-job dispatcher consumes that sealed template.
+
 Install the following files together in `/opt/baton2-darwin-guest` on the Linux host. Root owns the directory and its files. Grant the two eligible runner service users read access, directory traversal and execute access for `dispatch` and QEMU. Grant the same users read access to the guest-only SSH identity. Share this one directory and inode for `image-id` across their service mount namespaces. Their private `/tmp` must have room for the job writes. The Linux host supplies `qemu-img`, util-linux `flock` and `setpriv`, OpenSSH, Unix-socket-capable `nc`, Git, Python, tar, and gzip.
 
 | File | Content |
