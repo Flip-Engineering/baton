@@ -74,7 +74,12 @@ class Handoff(unittest.TestCase):
         self.assertEqual(none['missingLines'], ['Line A', 'Line B', 'Line C', 'Line D'])
 
     def test_the_first_report_after_the_dispatch_stands_beside_the_source(self):
+        # Baton reports in part's name that to-part has no route; part has not read it.
+        with sqlite3.connect(self.db) as db:
+            notices = db.execute("SELECT id FROM messages WHERE sender='part' AND recipient='lead'").fetchall()
+        self.assertTrue(notices)
         self.assertIsNone(self.call('as', 'lead', 'handoff', 'part')['firstReport'])
+        self.call('as', 'part', 'read', 'to-part')
         self.call('message', 'restated', 'part', 'lead', 'report', 'I will carry Line A and Line D.')
         self.call('message', 'later', 'part', 'lead', 'report', 'A later report.')
         read = self.call('as', 'lead', 'handoff', 'part')
