@@ -149,6 +149,21 @@ class PracticeRecord(unittest.TestCase):
                         # A search node merges the index and the whole finding.
                         self.assertEqual(list(items[ident])[-1], 'practice', (read, ident))
 
+    def test_the_verifications_of_a_finding_are_found_through_an_index(self):
+        # A knowledge read derives the record of every finding it prints from
+        # finding_verifications by finding, by own and by sequence; without an
+        # index on those columns each finding scans the whole table.
+        self.claim('stated', probability='0.7')
+        self.verify('checker', 'stated', 'holds', 'replay')
+        with sqlite3.connect(self.db) as db:
+            indexes = {name: [row[2] for row in db.execute(f'PRAGMA index_info({name})')]
+                       for _, name, *rest in db.execute('PRAGMA index_list(finding_verifications)')}
+            plan = ' '.join(row[3] for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT count(*) FROM finding_verifications v "
+                "WHERE v.finding='stated' AND v.own=0 AND v.seq<10"))
+        self.assertIn(['finding', 'own', 'seq'], indexes.values(), indexes)
+        self.assertIn('USING COVERING INDEX', plan, plan)
+
     def test_the_record_follows_the_fields_in_their_order(self):
         self.claim('stated', probability='0.7')
         [item] = self.call('knowledge', 'lead')
