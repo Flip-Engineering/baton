@@ -226,7 +226,7 @@ def route_provider(+harness: String) -> String:
   Bool.pick(String,String.eq(harness,"antigravity"),"antigravity",Windows.harness_provider(harness))
 
 def route_read(+db: String, +harness: String, +account: String, +store: String, +command: String, +declared: String, +providers: String, +seats: String, +registry: String, outcome: String & String) -> IO(List<String>):
-  (+cause,+out)=outcome
+  (cause,out)=outcome
   do IO<List<String>>:
     +selected : String = Bool.pick(String,String.eq(harness,"omp"),providers,"[" ++ J.string_literal(route_provider(harness)) ++ "]")
     answer : String <- IO.try(String,DB.Sql.read(db,route_json_sql(harness,account,store,command,declared,selected,seats,registry,cause,out)))
