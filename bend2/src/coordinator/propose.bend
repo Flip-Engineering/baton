@@ -207,7 +207,7 @@ def record(+db: String, +session: String, +target: String, fields: List<String>)
       shown(saved)
     case other: IO.die(Unit,1,"The division read produced no answer.")
 
-def make_checked(+db: String, +session: String, +since: String, +target: String, clusters: Bool, +names: List<&2,String>) -> IO(Unit):
+def make_checked(+db: String, +session: String, +since: String, +target: String, +clusters: Bool, +names: List<&2,String>) -> IO(Unit):
   do IO<Unit>:
     ensured : Unit <- ensure(db)
     +bad : String <- IO.try(String,DB.Sql.query(":memory:",Structure.malformed_sql(names)))
@@ -221,13 +221,13 @@ def make_checked(+db: String, +session: String, +since: String, +target: String,
           division : String <- IO.try(String,Structure.matrix_result(db,repo,since,division_sql(repo,since,clusters,names)))
           record(db,session,target,Tx.split_tabs(Tx.trim_nl(division))))))
 
-def make_run(+db: String, +session: String, +since: String, +target: String, clusters: Bool, +names: List<&2,String>) -> IO(Unit):
+def make_run(+db: String, +session: String, +since: String, +target: String, +clusters: Bool, +names: List<&2,String>) -> IO(Unit):
   +empty = List.is_empty(&2,String,names)
   Bool.pick(IO(Unit),Bool.or(Bool.and(clusters,Bool.not(empty)),Bool.and(Bool.not(clusters),empty)),
     IO.die(Unit,2,"Give propose either --clusters or one or more NAME=PATH[,PATH...] assignments."),
     make_checked(db,session,since,target,clusters,names))
 
-def make(args: List<String>, +db: String, +session: String, +since: String, +target: String, clusters: Bool, +names: List<&2,String>) -> IO(Unit):
+def make(args: List<String>, +db: String, +session: String, +since: String, +target: String, +clusters: Bool, +names: List<&2,String>) -> IO(Unit):
   match args:
     case Nil{}: make_run(db,session,since,target,clusters,List.reverse(&2,String,names))
     case "--since" <> +revision <> rest: make(rest,db,session,revision,target,clusters,names)

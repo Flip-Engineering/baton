@@ -183,7 +183,7 @@ def value(+rounds: List<&2, Round>) -> Ratio:
   match rounds:
     case Nil{}:
       one()
-    case Con{round, earlier}:
+    case Con{round, +earlier}:
       times(value(earlier), factor(bet_after(sums(earlier)), round))
 
 def pair_bound(+rounds: List<&2, Round>) -> Ratio:
