@@ -17,8 +17,7 @@ spec.loader.exec_module(receive)
 
 # The fixture acknowledges TERM only when a test explicitly requests resistance.
 # Its socket commands establish process state before each stop or force request.
-FIXTURE = receive.FIXTURE.replace('import json,os,pathlib,re,socket,subprocess,sys',
-                                 'import json,os,pathlib,re,signal,socket,subprocess,sys')
+FIXTURE = 'import signal\n' + receive.FIXTURE
 FIXTURE = FIXTURE.replace("""    json.loads(sys.stdin.readline())
     state=json.loads(sys.stdin.readline())
     prompt=json.loads(sys.stdin.readline())['message']""", """    state=None
@@ -89,7 +88,8 @@ class Stop(unittest.TestCase):
                        check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.repo), 'remote', 'add', 'origin', str(origin)],
                        check=True, capture_output=True)
-        (self.directory / 'omp').symlink_to(self.fixture)
+        for command in ('omp', 'dsh'):
+            (self.directory / command).symlink_to(self.fixture)
         private_home = self.directory / 'home'
         private_home.mkdir()
         self.environment = dict(os.environ, HOME=str(private_home))
@@ -144,12 +144,14 @@ class Stop(unittest.TestCase):
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
                                             'Stop observer exited before native startup')
+        self.eventually(lambda: self.rows(
+            "SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+            "WHERE s.id='parent' AND s.native=? AND e.phase='running'", [started['native']]),
+            'The fixture native and its running execution were not recorded.')
         self.action(stream, read_only=True)
         self.assertEqual(json.loads(stream.readline()), {'read': True})
         self.action(stream, progress='output before terminal stop')
         self.assertEqual(json.loads(stream.readline()), {'progress_written': 'output before terminal stop'})
-        self.eventually(lambda: self.coord('player', 'parent')['native'] == started['native'],
-                        'native identity was not recorded')
         if resist:
             self.action(stream, resist_term=True)
             self.assertEqual(json.loads(stream.readline()), {'resists_term': True})
