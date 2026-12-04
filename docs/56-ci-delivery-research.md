@@ -368,7 +368,7 @@ not merge time in MSR 2022.
      and would share one writable target with each other. This is the cache-poisoning class in
      the Actions cache and CREEP entries above (review by delivery-sol).
    - Disk: both candidate volumes are nearly full (legacy runner root 96%, 38 GiB free;
-     `/mnt/nvme4tb` 99%, 67–69 GiB free), and each runner needs about 3.7 GB. Constraint: only trusted jobs may write the persisted target, and the release workflow
+     `/mnt/nvme4tb` 99%, 67–69 GiB free on 2026-12-03, 30.3 GiB at 07:15Z on 2026-12-04), and each runner needs about 3.7 GB. Constraint: only trusted jobs may write the persisted target, and the release workflow
    keeps building from clean. Reducing the PR gate to fewer ABIs is not proposed because the gate
    certifies the exact pre-merge APK.
 3. **Process start cost on the shared host.** Measurement: the same `fork`+`exec` loop at low load
@@ -414,7 +414,10 @@ not merge time in MSR 2022.
    The host already has `flip-actions-runner-5.service` (GitHub name `atari-homelab-runner-5`,
    working directory `/mnt/nvme4tb/ci-runners/flip-5`, `CPUQuota=800%`), disabled. Slots 5, 6 and
    8 last ran on 2026-09-05 and 2026-09-06; no record found states why they were disabled. A
-   runner workspace holds about 16 GB, against about 44 GiB free on `/mnt/nvme4tb`.
+   runner workspace holds about 16 GB. At about 07:15Z on 2026-12-04 `/mnt/nvme4tb` had 30.3 GiB
+   available (`df` 100%) and the root volume 28.9 GiB (97%); the root `homelab-diskguard.service`
+   was exiting with status 1 against its configured 100 GiB floor (delivery-sol). A fifth runner
+   workspace on `/mnt/nvme4tb` would take about half of the free space, so storage comes first.
    The trial needs the operator to confirm the disable reason, the GitHub registration and the
    disk space. Measures for the trial and a matched four-runner period: successful jobs per hour,
    queue wait, job duration by job name, CPU PSI, memory and free disk.
