@@ -46,10 +46,11 @@ class ReviewRounds(unittest.TestCase):
         self.root()
         self.call('connect', 'root', 'saved-root', json.dumps(['/usr/bin/true']))
         # The native identity follows the session, so two reviewers on one
-        # harness keep separate conversations.
+        # harness keep separate conversations. A receiver's probe runs the
+        # fixture without a session and keeps the model's identity.
         fixture = control.FIXTURE.replace(
             "session=config.get('sessions',{}).get(model,model)",
-            "session=os.environ['BATON_SESSION']")
+            "session=os.environ.get('BATON_SESSION') or model")
         self.fixture.write_text('#!' + sys.executable + '\n' + fixture)
         # The Conductor is an Associate Conductor of the root. Until the
         # round's notice, its endpoint launches nothing that the test drives.
