@@ -141,6 +141,14 @@ Player in that Ensemble, or the current Conductor before any selection; the
 source needs a recorded Git workspace and settled native custody. `evaluate`
 records evidence; `select` without `--player` chooses the unique accepted best
 score after every branch settles successfully. Direction defaults to `max`.
+Each `evaluate` is one evaluation round over every settled branch;
+`--inputs '["argument"]'` appends the round's inputs to the evaluator's argv so
+that repeated rounds evaluate fresh samples. `status` and `select` print `bound`:
+for the selected branch and for each branch taken as the selection, a bound on
+the probability that it is no better than a rejected branch, valid at every look
+at the rounds, with each pair's value and paired rounds. With no paired round,
+or one evaluation per branch, the bound is null with its reason. Selection does
+not depend on the bound.
 
 Use `baton help role`, `baton help ensemble`, `baton help section` and
 `baton help branch` for usage. `baton branch --help` also shows branch usage.
