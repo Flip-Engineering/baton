@@ -111,7 +111,7 @@ class Experiment(unittest.TestCase):
         state = self.call('as', 'root', 'branch', 'start', '--ensemble', 'search', '--from', 'source',
                           '--count', str(count), '--text', self.task_body,
                           '--evaluator', json.dumps([sys.executable, '-c', 'print(1)']),
-                          '--knowledge', json.dumps(['source-finding']))
+                          '--knowledge', json.dumps(['source-finding']), env=self.route_environment)
         players = [row['state']['player'] for row in state['candidates']]
         streams, starts = self.started(players)
         return state, players, streams, starts
