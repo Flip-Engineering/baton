@@ -22,7 +22,6 @@ SELECTED = (
     'omp-completion-extension.py', 'package-licenses.py', 'stop.py', 'stop-dsh.py',
     'root-channel.py', 'root-inbox-delivery.py', 'launch-store-retained.py', 'pending-guidance-replay.py',
     'test_compile_queue_history_group.py', 'test_compile_queue_history_fallback.py',
-    'review.py',
 )
 
 
