@@ -201,7 +201,7 @@ class Stop(unittest.TestCase):
         completed = self.completed()
         self.assertEqual(completed['nativeStatus'], 'signal 15')
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.stopId')=?", [completed['stopId']])
+                            "AND json_extract(body,'$.stopId')=?", [completed['id']])
         self.assertEqual(len(reports), 1)
         by_type = {json.loads(row['body'])['type']: row for row in reports}
         self.assertEqual(set(by_type), {'session-stopped'})
@@ -265,7 +265,7 @@ class Stop(unittest.TestCase):
         completed = self.completed()
         self.assertEqual(completed['status'], 'stopped')
         self.assertEqual(len(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                       "AND json_extract(body,'$.stopId')=?", [completed['stopId']])), 1)
+                                       "AND json_extract(body,'$.stopId')=?", [completed['id']])), 1)
         self.shutdown_idle_database_owner('launch-window stop left processes running')
 
     def test_recover_observer_restores_missing_stop_and_delivers_signal_before_exit(self):
@@ -300,7 +300,7 @@ class Stop(unittest.TestCase):
         completed = self.completed()
         self.assertEqual(completed['status'], 'stopped')
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.stopId')=?", [completed['stopId']])
+                            "AND json_extract(body,'$.stopId')=?", [completed['id']])
         self.assertEqual(len(reports), 2)
         by_type = {json.loads(row['body'])['type']: row for row in reports}
         self.assertEqual(set(by_type), {'session-stop-custody-missing', 'session-stopped'})
