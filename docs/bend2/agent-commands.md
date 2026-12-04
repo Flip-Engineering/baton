@@ -257,8 +257,10 @@ are Baton's own text and are left out. The JSON object contains:
   verbatim; `verbatimShare`: their ratio to four decimals, `null` when the source
   has no line.
 - `missingLines`: the source lines the task text does not contain, in source order.
-- `firstReport`: the first message the Player sent the dispatcher after the
-  dispatch (`id`, `kind`, `body`), or `null`.
+- `firstReport`: the first message the Player sent the dispatcher after its
+  first read of the assignment (`id`, `kind`, `body`), or `null`. Notices that
+  Baton writes in the Player's name before that read, such as the report that
+  the assignment has no delivery route, are not reports of the Player.
 
 `handoff` without PLAYER returns one row per session with an assignment:
 `player`, `assignmentId`, `dispatcher`, `sourceLines`, `carriedLines` and
