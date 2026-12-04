@@ -173,14 +173,16 @@ def later_result(+r: String) -> String:
 # misses it independently with probability mu = (m - c) / (1 - c). Routes are
 # independent of each other. The square root of the correlation denominator is
 # Newton's iteration from above, which stops when the next value is no smaller.
+# The later results, reviewer routes, judged verdicts and verdict pairs are
+# materialized once; every route and pair statistic reads them.
 def read_ctes(+round: String) -> String:
-  "WITH RECURSIVE rr AS (SELECT r.id, "
+  "WITH RECURSIVE rr AS MATERIALIZED (SELECT r.id, "
   ++ later_result("r")
-  ++ " AS good FROM review_rounds r), rv AS (SELECT x.round, x.ordinal, x.session, x.harness, x.model, x.e"
-  ++ "ffort, x.harness||':'||x.model||':'||x.effort AS route FROM review_reviewers x), v AS (SELECT x.roun"
+  ++ " AS good FROM review_rounds r), rv AS MATERIALIZED (SELECT x.round, x.ordinal, x.session, x.harness, x.model, x.e"
+  ++ "ffort, x.harness||':'||x.model||':'||x.effort AS route FROM review_reviewers x), v AS MATERIALIZED (SELECT x.roun"
   ++ "d, x.session, x.route, d.verdict, rr.good, CASE WHEN rr.good=0 AND d.verdict='accept' THEN 1 ELSE 0 "
   ++ "END AS fa, CASE WHEN rr.good=1 AND d.verdict='reject' THEN 1 ELSE 0 END AS fr FROM rv x JOIN review_"
-  ++ "verdicts d ON d.session=x.session JOIN rr ON rr.id=x.round WHERE rr.good IS NOT NULL), pair AS (SELE"
+  ++ "verdicts d ON d.session=x.session JOIN rr ON rr.id=x.round WHERE rr.good IS NOT NULL), pair AS MATERIALIZED (SELE"
   ++ "CT a.round, a.route AS ra, b.route AS rb, a.good, a.verdict AS va, b.verdict AS vb, a.fa+a.fr AS ea,"
   ++ " b.fa+b.fr AS eb FROM v a JOIN v b ON a.round=b.round AND a.session<>b.session), here AS (SELECT rou"
   ++ "te, harness, model, effort, count(*) AS k FROM rv WHERE round="
