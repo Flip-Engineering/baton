@@ -839,8 +839,13 @@ automatically. Use `--route NAME` for a
 named saved route, and explicit provider fields to override it. The printed JSON
 result starts with `session`, `route` (`harness`, `model`, `effort` and the route
 `name`) and `verbatim` (`share`, `sourceLines` and `carriedLines` of the hand-off,
-present when the dispatched text holds the session's current assignment), then
-`status`, `task`, `kind`, `requestId`, `next` and, where they apply, `taken`,
+present when the dispatched text holds the session's current assignment) and,
+for a task that a session dispatched and Baton admitted, `turnEnd`: one sentence
+that the dispatching session can end its turn now and that the new session's
+next message to it (a completion request, a blocked report, a question or the
+report of a failed turn) starts its next turn. The dispatching session is the
+coordinator of the new assignment, which holds live work for it while it is
+open. Then follow `status`, `task`, `kind`, `requestId`, `next` and, where they apply, `taken`,
 `wait`, `notify` and `error`. `read.record` is the command that prints the
 complete input request and setup outcome retained in the database, and
 `read.handoff` the command that prints the hand-off. A result that the database

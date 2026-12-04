@@ -35,7 +35,9 @@ for configuration. Explicit harness, model and effort override those values.
 An existing receiver remains selected until an explicit command changes it.
 New sessions resolve codex, omp, muse, dsh, antigravity or claude through the current PATH.
 The result names the session, its route and the share of the sender's source
-lines that the task text carries verbatim, then the outcome. The complete input
+lines that the task text carries verbatim. A dispatch by a session that Baton
+admits adds turnEnd: the dispatching session can end its turn, and the next
+message of the new session to it starts its next turn. The outcome follows. The complete input
 and setup results are stored in the database; the read commands in the result
 print the stored record and the hand-off.
 A dispatch by the operator returns wait: one command that blocks until the next
@@ -255,14 +257,24 @@ export function verbatimShare(call, database, sender, sessionId, id) {
   return { share: read.verbatimShare, sourceLines: read.sourceLines, carriedLines: read.carriedLines };
 }
 
-// The printed result of a stored dispatch: the session's identity, route and
-// verbatim share first, then the outcome and the commands that read the
+// The session that dispatched an admitted task is the coordinator of its open
+// assignment. While that assignment is open the new session holds live work for
+// it (live_worker_sql in commands.bend): the dispatching session's turn may end,
+// and the new session's next message to it wakes it.
+export function turnEndSentence(sessionId) {
+  return `This session can end its turn now. While ${sessionId} holds this task, its next message to this session`
+    + ' (a completion request, a blocked report, a question or the report of a failed turn) starts this session\'s next turn.';
+}
+
+// The printed result of a stored dispatch: the session's identity, route,
+// verbatim share and turn-end sentence first, then the outcome and the commands that read the
 // complete stored record and the hand-off. The database keeps the complete
 // result (task-input-result).
 export function printedResult(executable, result) {
   const route = result.route && { harness: result.route.harness, model: result.route.model,
     effort: result.route.effort, name: result.route.name };
-  const shown = { session: result.session, route, verbatim: result.verbatim, status: result.status,
+  const shown = { session: result.session, route, verbatim: result.verbatim,
+    turnEnd: result.turnEnd, status: result.status,
     task: result.task, kind: result.kind, requestId: result.requestId, next: result.next,
     taken: result.taken, wait: result.wait, notify: result.notify, error: result.error,
     exitCode: result.exitCode, inputRecordError: result.inputRecordError,
@@ -529,6 +541,7 @@ export function startTask(executable, database, argv) {
       'Inspect the recorded input and recipient receipt; admission does not establish task completion.';
     const handoff = verbatimShare(call, database, sender, sessionId, id);
     if (handoff) result.verbatim = handoff;
+    if (sender !== 'operator' && result.status === 'admitted') result.turnEnd = turnEndSentence(sessionId);
     if (taken) {
       result.taken = taken;
       result.next += taken === 'after-next-tool-call'

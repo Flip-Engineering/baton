@@ -86,7 +86,9 @@ the complete input request and setup outcome through `task-input-record` and
 
 The printed result of a stored dispatch holds the head of that record: `session`,
 `route`, `verbatim` (the hand-off's verbatim share when the dispatched text holds
-the session's current assignment), `status`, `task`, `kind`, `requestId`, `next`,
+the session's current assignment), `turnEnd` (for a task that a session dispatched
+and Baton admitted: the dispatching session can end its turn, and the next message
+of the new session to it starts its next turn), `status`, `task`, `kind`, `requestId`, `next`,
 the applicable `taken`, `wait`, `notify`, `error` and `exitCode`, and `read`, whose
 `record` command prints the stored record and whose `handoff` command prints the
 hand-off. Issue #1583 measured the complete result at 29.9 to 37 KB per new
