@@ -1039,21 +1039,29 @@ class ObserverMonitor(unittest.TestCase):
         return observer, birth, manifest
 
     def test_invalid_monitor_checkpoint_state_is_rejected_without_writes(self):
+        self.assert_monitor_checkpoint_state_is_rejected(b'{}')
+
+    def test_newline_monitor_checkpoint_state_is_rejected_without_writes(self):
+        self.assert_monitor_checkpoint_state_is_rejected(b'\n')
+
+    def assert_monitor_checkpoint_state_is_rejected(self, state):
         first_line = 'monitor-line\n'
         observer, birth, manifest = self.start_checkpointed_monitor(first_line)
 
         # The host record is valid at the nonzero cursor and its checksum is
         # rebuilt for the new state, so only the observer validity check can
-        # refuse it. The state is valid JSON without the observer fields.
+        # refuse it.
         valid = (self.attempt / 'checkpoint').read_bytes()
         header = valid[:104]
-        rejected = checkpoint_record(header, b'{}')
+        rejected = checkpoint_record(header, state)
         (self.attempt / 'checkpoint').write_bytes(rejected)
         custody = (self.attempt / 'custody').read_bytes()
         self.assertEqual(custody_offset(self.attempt), len(first_line.encode()))
 
         recovered = self.recover(observer, timeout=60)
         self.assertNotEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertEqual(self.row("SELECT phase,status FROM executions WHERE session='parent'"),
+                         ('exited', 'checkpoint rejected'))
         # The first recovery writes a replay diagnostic before any checkpoint
         # exists. The host refusal of a record is a separate diagnostic.
         diagnostic = self.attempt / 'checkpoint-error'

@@ -275,7 +275,7 @@ def decode(db: String, handle: U32, +value: String, monitor: Bool) -> IO(Restore
 def restore(db: String, +handle: U32, monitor: Bool) -> IO(RestoreOutcome):
   do IO<RestoreOutcome>:
     saved : String <- IO.try(String,Custody.Instance.restore(handle,schema_version()))
-    decode(db,handle,without_query_newline(saved),monitor)
+    decode(db,handle,saved,monitor)
 
 # Keep the materialized held projection for the next iteration only after
 # its checkpoint is durable. A failed or skipped checkpoint retains the raw
