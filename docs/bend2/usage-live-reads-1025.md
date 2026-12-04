@@ -54,6 +54,12 @@ has expired and the file holds no refresh token. Lock contention, a rejected or
 lost renewal, a failed save and provider responses leave `credential` unset,
 because a later read or Claude Code itself can still succeed. On macOS the field
 is not set, because the login can be held in Keychain instead of the file.
+`baton models` lists an account whose login needs a new sign-in under
+`diagnostics` and lists no models for its routes. `subscriptions` holds the
+accounts funded by a subscription whose login is set up, with their read or
+unavailable allowance. Vibe accounts with API funding, or with funding that
+the account read did not identify, and DeepSeek credit balances are listed
+under `diagnostics`.
 The Linux writer uses an unnamed staging file when the filesystem supports
 it. A later locked renewal clears any owner-only staging file left by an
 interruption before rename. The credential store on macOS can use Keychain.

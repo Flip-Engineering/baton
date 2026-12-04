@@ -42,11 +42,23 @@ def main() -> IO(Unit):
       ++ "},{\"provider\":\"claude\",\"account\":\"fixture\",\"store\":\"/private/b\",\"harness\":\"claude-code\",\"route\":" ++ route ++ "}]"
     pools : Unit <- check("Shared store keys agree and different stores have different keys",
       Models.keyed_routes_sql(routes) ++ " SELECT count(*)=3 AND count(DISTINCT key)=2 AND count(DISTINCT CASE WHEN store='/private/a' THEN key END)=1 FROM r;")
-    +subscriptions : String = "[{\"key\":\"claude/fixture/profile-1\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"loginRequired\"}},{\"key\":\"claude/fixture/profile-2\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"providerReadUnavailable\"}}]"
+    +subscriptions : String = "[{\"key\":\"claude/fixture/profile-1\",\"funding\":\"subscription\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"loginRequired\"}},{\"key\":\"claude/fixture/profile-2\",\"funding\":\"subscription\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"providerReadUnavailable\"}}]"
     login : Unit <- check("Login-required pool suppresses models for all its routes",
       "WITH document(d) AS (" ++ Models.document_sql(subscriptions,routes) ++ "), routes(r) AS (SELECT value FROM document,json_each(d,'$.routes'))"
-      ++ " SELECT count(*)=3 AND sum(json_type(r,'$.loginRequired')='true' AND r->>'$.catalog'='read' AND json_array_length(r,'$.models')=0)=2"
+      ++ " SELECT count(*)=3 AND sum(json_type(r,'$.loginRequired')='true' AND r->>'$.catalog'='read' AND json_array_length(r,'$.models')=0"
+      ++ " AND r->>'$.diagnostic'='claude/fixture/profile-1' AND json_type(r,'$.subscription') IS NULL)=2"
       ++ " AND sum(r->>'$.subscription'='claude/fixture/profile-2' AND r->>'$.models[0].model'='fixture-model' AND json_type(r,'$.loginRequired') IS NULL)=1 FROM routes;")
+    +funded : String = "[{\"key\":\"claude/read\",\"funding\":\"subscription\",\"allowance\":{\"state\":\"read\",\"windows\":[]}},"
+      ++ "{\"key\":\"mistral/api\",\"funding\":\"api\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"noSubscriptionAllowance\"}},"
+      ++ "{\"key\":\"mistral/unknown\",\"funding\":\"unknown\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"providerReadUnavailable\"}},"
+      ++ "{\"key\":\"mistral/setup\",\"funding\":\"unknown\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"credentialSetupRequired\"}},"
+      ++ "{\"key\":\"deepseek/credit\",\"funding\":\"api-credit\",\"allowance\":{\"state\":\"read\",\"windows\":[]}},"
+      ++ "{\"key\":\"codex/unread\",\"funding\":\"subscription\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"providerReadUnavailable\"}}]"
+    capacity : Unit <- check("Only subscription-funded accounts with a set-up login count as subscriptions",
+      "WITH document(d) AS (" ++ Models.document_sql(funded,"[]") ++ ")"
+      ++ " SELECT (SELECT group_concat(value->>'$.key',',') FROM json_each(d,'$.subscriptions'))='claude/read,codex/unread'"
+      ++ " AND (SELECT group_concat(value->>'$.key',',') FROM json_each(d,'$.diagnostics'))='mistral/api,mistral/unknown,mistral/setup,deepseek/credit'"
+      ++ " FROM document;")
     +api : String <- IO.try(String,DB.Sql.query(":memory:",Models.subscription_json_sql("mistral","fixture","[\"vibe\"]","[]","mistral/fixture","{\"state\":\"unavailable\",\"cause\":\"noSubscriptionAllowance\",\"funding\":\"api\",\"windows\":[]}")))
     +unknown : String <- IO.try(String,DB.Sql.query(":memory:",Models.subscription_json_sql("mistral","fixture","[\"vibe\"]","[]","mistral/fixture","{\"state\":\"unavailable\",\"cause\":\"credentialSetupRequired\",\"windows\":[]}")))
     check("Vibe account funding is projected once and only when identified",

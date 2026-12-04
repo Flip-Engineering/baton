@@ -81,6 +81,7 @@ class ModelDiscoveryCLI(unittest.TestCase):
             answer = json.loads(output)
             self.assertEqual(answer["schema"], "baton2-models-v1")
             self.assertEqual(answer["subscriptions"], [])
+            self.assertEqual(answer["diagnostics"], [])
             self.assertEqual(answer["routes"], [])
 
     def test_explicit_session_catalog(self):
@@ -115,7 +116,13 @@ class ModelDiscoveryCLI(unittest.TestCase):
 
         def route():
             answer = json.loads(self.call("models"))
-            return next(entry for entry in answer["routes"] if entry["harness"] == "vibe")
+            # The fixture answers no account read, so the Vibe funding is unidentified.
+            self.assertEqual(answer["subscriptions"], [])
+            self.assertEqual([entry["funding"] for entry in answer["diagnostics"]], ["unknown"])
+            vibe = next(entry for entry in answer["routes"] if entry["harness"] == "vibe")
+            self.assertEqual(vibe["diagnostic"], answer["diagnostics"][0]["key"])
+            self.assertNotIn("subscription", vibe)
+            return vibe
 
         listed = route()
         self.assertEqual([entry["model"] for entry in listed["models"]], ["deepseek-v4-1-flash-1017"])

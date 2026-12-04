@@ -1,5 +1,7 @@
 # `baton models` lists the subscription routes of this project, the exact models
 # each route can dispatch, and the remaining allowance of each subscription.
+# Accounts funded through an API or credit, and accounts whose login is not set
+# up, are listed under diagnostics with their read state.
 #
 # A route is a harness and an account label. Routes come from DATABASE.profiles,
 # from each session's account or profile binding, and from active subscription
@@ -317,11 +319,25 @@ def subscription_entries(+db: String, +helper: String, lines: List<String>) -> I
 def array_of(items: List<String>) -> String:
   "[" ++ Tx.join(",",items) ++ "]"
 
+# subscriptions holds the accounts whose funding is a subscription and whose
+# login is set up; their allowance is subscription capacity, read or
+# unavailable. diagnostics holds the other accounts: API or credit funding,
+# Vibe funding that the account read did not identify, and signed-out or
+# unconfigured logins. A route names its account under subscription or
+# diagnostic.
+def verified_sql() -> String:
+  "verified(k) AS (SELECT p.value->>'$.key' FROM pools,json_each(pools.d) p"
+  ++ " WHERE p.value->>'$.funding'='subscription'"
+  ++ " AND coalesce(p.value->>'$.allowance.cause','') NOT IN ('loginRequired','credentialSetupRequired','noSubscriptionAllowance'))"
+
 def document_sql(+subscriptions: String, +routes: String) -> String:
   keyed_routes_sql(routes)
-  ++ ", pools(d) AS (VALUES(" ++ C.q(subscriptions) ++ "))"
-  ++ " SELECT json_object('schema','baton2-models-v1','observedAt',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'subscriptions',json(pools.d),"
-  ++ "'routes',(SELECT json_group_array(json_patch(json_patch(v->'$.route',json_object('subscription',r.key)),"
+  ++ ", pools(d) AS (VALUES(" ++ C.q(subscriptions) ++ ")), " ++ verified_sql()
+  ++ " SELECT json_object('schema','baton2-models-v1','observedAt',strftime('%Y-%m-%dT%H:%M:%SZ','now'),"
+  ++ "'subscriptions',(SELECT json_group_array(json(p.value)) FROM json_each(pools.d) p WHERE p.value->>'$.key' IN (SELECT k FROM verified)),"
+  ++ "'diagnostics',(SELECT json_group_array(json(p.value)) FROM json_each(pools.d) p WHERE p.value->>'$.key' NOT IN (SELECT k FROM verified)),"
+  ++ "'routes',(SELECT json_group_array(json_patch(json_patch(v->'$.route',"
+  ++ " json_object(CASE WHEN s.value IS NULL OR r.key IN (SELECT k FROM verified) THEN 'subscription' ELSE 'diagnostic' END,r.key)),"
   ++ " CASE WHEN s.value->>'$.allowance.cause'='loginRequired' THEN json_object('loginRequired',json('true'),'models',json('[]')) ELSE '{}' END))"
   ++ " FROM r LEFT JOIN json_each(pools.d) s ON s.value->>'$.key'=r.key)) FROM pools"
 
