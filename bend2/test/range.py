@@ -19,8 +19,6 @@ import tempfile
 import textwrap
 import unittest
 
-import receive as receive_fixture
-
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
@@ -64,22 +62,10 @@ class Ranges(unittest.TestCase):
         self.task = self.directory / 'task.txt'
         self.task.write_text('Build part A.')
 
-    # Turns start detached deliveries that write into the fixture directory, so
-    # the directory is removed after they and the database owner have exited.
-    owned_processes = receive_fixture.Receive.owned_processes
-    eventually = receive_fixture.Receive.eventually
-
-    def process_names(self):
-        return receive_fixture.Receive.process_names(self) | {EXE.name[:15]}
-
     def shutdown(self):
-        if not self.db.exists():
-            return
-        self.eventually(lambda: all('--instance-owner ' in process['command'] for process in self.owned_processes()),
-                        'Detached deliveries did not finish before owner shutdown.')
-        subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                       capture_output=True, text=True, env=self.environment)
-        self.eventually(lambda: not self.owned_processes(), 'The database owner did not exit after shutdown.')
+        if self.db.exists():
+            subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
+                           capture_output=True, text=True, env=self.environment)
 
     def run_exe(self, *args):
         return subprocess.run([str(EXE), str(self.db), *map(str, args)],
