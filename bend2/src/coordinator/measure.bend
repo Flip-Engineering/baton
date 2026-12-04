@@ -242,98 +242,136 @@ def delegation_sql() -> String:
   ++ "ORDER BY conductor)))) AS measure;"
 
 # Principle 6 and the critical path (Kelley and Walker 1959; the overall
-# planning method of Hua 1965). The path of a completion request of a session that has Players. The
-# start is the latest task or task-assignment message to the session before the
-# request. The last Player request is the latest completion request that one of
-# its Players sent it between the start and the request, and the dispatch is
+# planning method of Hua 1965). The path of a completion request of a session
+# that has Players. Sequence orders the messages, and messages a session sends
+# itself are left out. A message's instant is its commit time in whole
+# milliseconds; a message without a commit record, or with a commit time
+# earlier than that of a message before it, takes the latest commit time
+# before it, and adjustedInstants counts those messages. The assignment is the
+# latest task or task-assignment message to the session before the request.
+# The last Player request is the latest completion request that one of its
+# Players sent it between the assignment and the request, and the dispatch is
 # the latest task or task-assignment message the session sent that Player
-# before it. Six instants in order: the start's commit, its first read, the
-# dispatch's commit, its first read, the last Player request's commit and its
-# first read; a read that is missing or lies outside its neighbours takes the
-# nearer neighbour. Between the dispatch's read and the last Player request,
-# the answer seconds are the time in which a question, blocked notice or
-# completion request of that Player to the session waited for the session's
-# next message to the Player, counted from the earliest such request since the
-# session's previous message to it; the Player seconds are the rest. The seven
-# segments sum to the seconds from the start to the request. The slack of
-# another Player is the seconds from its own latest completion request in the
-# same span to the last Player request. A request with no Player request in its
-# span is counted apart.
+# between the assignment and that request; dispatches counts those messages,
+# and with more than one the seconds before the dispatch hold the Player's
+# earlier rounds. A message is received at its
+# earliest recorded read or at its recipient's next message to its sender that
+# is not a report, whichever is earlier, and no later than the next instant of
+# the path. Between the dispatch's receipt and the last Player request, a wait
+# opens at a question, blocked notice or completion request of that Player to
+# the session when none is open, and closes at the session's next message to
+# the Player or at the last Player request. The wait seconds are the sum of
+# the waits, in which the session owed the Player a message; the record does
+# not say whether the Player worked in them. The Player seconds are the rest.
+# The seven segments are whole milliseconds and sum to the seconds from the
+# assignment to the request. The record does not say which Player's work a
+# request used. The read takes the request to have waited for every Player's
+# last request; under that reading the slack of another Player is the seconds
+# from its own latest completion request in the span to the last Player
+# request. Requests with no assignment before them, with no Player request in
+# their span, and with no dispatch of the last Player in their span are
+# counted apart.
 def path_sql() -> String:
-  "WITH " ++ times_cte()
-  ++ ", asg AS (SELECT a.seq, a.id, a.sender, a.recipient, a.t FROM m a WHERE a.kind IN "
-  ++ "('task','task-assignment') AND a.t IS NOT NULL), req AS (SELECT r.seq, r.id, r.sender, r.recipient, "
-  ++ "r.t FROM m r WHERE r.kind='completion-request' AND r.sender<>r.recipient AND r.t IS NOT NULL), p0 AS "
-  ++ "(SELECT r.sender AS session, r.id AS request, r.seq AS rseq, r.t AS tr, (SELECT a.seq FROM asg a "
-  ++ "WHERE a.recipient=r.sender AND a.seq<r.seq ORDER BY a.seq DESC LIMIT 1) AS aseq FROM req r WHERE "
-  ++ "EXISTS(SELECT 1 FROM sessions s WHERE s.parent=r.sender)), p1 AS (SELECT p.*, (SELECT l.seq FROM req "
-  ++ "l JOIN sessions s ON s.id=l.sender WHERE s.parent=p.session AND l.recipient=p.session AND "
+  "WITH "
+  ++ times_cte()
+  ++ ", mi AS MATERIALIZED (SELECT seq, id, sender, recipient, kind, tms, max(tms) OVER (ORDER BY seq "
+  ++ "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS ti FROM (SELECT seq, id, sender, recipient, "
+  ++ "kind, CAST(round(t*1000.0) AS INTEGER) AS tms FROM m)), ri AS MATERIALIZED (SELECT id, "
+  ++ "CAST(round(t*1000.0) AS INTEGER) AS t FROM rd), asg AS MATERIALIZED (SELECT seq, id, sender, "
+  ++ "recipient, ti AS t FROM mi WHERE kind IN ('task','task-assignment') AND sender<>recipient AND ti IS "
+  ++ "NOT NULL), req AS MATERIALIZED (SELECT seq, id, sender, recipient, ti AS t FROM mi WHERE "
+  ++ "kind='completion-request' AND sender<>recipient AND ti IS NOT NULL), p0 AS (SELECT r.sender AS "
+  ++ "session, r.id AS request, r.seq AS rseq, r.t AS tr, (SELECT a.seq FROM asg a WHERE "
+  ++ "a.recipient=r.sender AND a.seq<r.seq ORDER BY a.seq DESC LIMIT 1) AS aseq FROM req r WHERE "
+  ++ "EXISTS(SELECT 1 FROM sessions s WHERE s.parent=r.sender)), p1 AS (SELECT p.*, (SELECT l.seq FROM "
+  ++ "req l JOIN sessions s ON s.id=l.sender WHERE s.parent=p.session AND l.recipient=p.session AND "
   ++ "l.seq>p.aseq AND l.seq<p.rseq ORDER BY l.seq DESC LIMIT 1) AS lseq FROM p0 p WHERE p.aseq IS NOT "
-  ++ "NULL), p2 AS (SELECT p.*, l.sender AS player, l.id AS lid, l.t AS tl, (SELECT d.seq FROM asg d WHERE "
-  ++ "d.recipient=l.sender AND d.sender=p.session AND d.seq>p.aseq AND d.seq<l.seq ORDER BY d.seq DESC "
-  ++ "LIMIT 1) AS dseq FROM p1 p JOIN req l ON l.seq=p.lseq), p3 AS (SELECT p.*, a.id AS aid, a.t AS t0, "
-  ++ "(SELECT rd.t FROM rd WHERE rd.id=a.id) AS ra, d.id AS did, d.t AS td, (SELECT rd.t FROM rd WHERE "
-  ++ "rd.id=d.id) AS rdd, (SELECT rd.t FROM rd WHERE rd.id=p.lid) AS rl FROM p2 p JOIN asg a ON "
-  ++ "a.seq=p.aseq LEFT JOIN asg d ON d.seq=p.dseq), p4 AS (SELECT *, max(t0,min(coalesce(ra,t0),"
-  ++ "coalesce(td,tl),tl)) AS t1 FROM p3), p5 AS (SELECT *, max(t1,min(coalesce(td,t1),tl)) AS t2 FROM "
-  ++ "p4), p6 AS (SELECT *, max(t2,min(coalesce(rdd,t2),tl)) AS t3, max(tl,min(coalesce(rl,tr),tr)) AS t5 "
-  ++ "FROM p5), hold AS (SELECT p.rseq, g.t AS tg, (SELECT max(p.t3,min(q.t)) FROM m q WHERE "
-  ++ "q.sender=p.player AND q.recipient=p.session AND q.kind IN ('question','blocked','completion-request') "
-  ++ "AND q.t IS NOT NULL AND q.seq<g.seq AND q.seq>coalesce((SELECT max(h.seq) FROM m h WHERE "
-  ++ "h.sender=p.session AND h.recipient=p.player AND h.seq<g.seq),0)) AS ts FROM p6 p JOIN m g ON "
-  ++ "g.sender=p.session AND g.recipient=p.player AND g.t IS NOT NULL AND g.seq<p.lseq AND "
-  ++ "g.seq>coalesce(p.dseq,p.aseq)), ans AS (SELECT rseq, count(*) AS n, sum(max(0,tg-ts)) AS s FROM hold "
-  ++ "WHERE ts IS NOT NULL GROUP BY rseq), p7 AS (SELECT p6.*, coalesce(ans.n,0) AS an, "
-  ++ "min(coalesce(ans.s,0),p6.tl-p6.t3) AS asec FROM p6 LEFT JOIN ans ON ans.rseq=p6.rseq) SELECT "
-  ++ "json_object('paths', json((SELECT coalesce(json_group_array(json_object('session', "
-  ++ "session, 'request', request, 'assignment', aid, 'player', player, 'dispatch', did, 'playerRequest', "
-  ++ "lid, 'seconds', round(tr-t0,3), 'assignmentUnreadSeconds', round(t1-t0,3), 'beforeDispatchSeconds', "
-  ++ "round(t2-t1,3), 'dispatchUnreadSeconds', round(t3-t2,3), 'playerSeconds', round(tl-t3-asec,3), "
-  ++ "'answers', an, 'answerSeconds', round(asec,3), "
-  ++ "'resultUnreadSeconds', round(t5-tl,3), 'afterLastResultSeconds', round(tr-t5,3), 'slack', "
-  ++ "json((SELECT coalesce(json_group_array(json_object('player', x.player, 'seconds', "
-  ++ "round(x.seconds,3))),json('[]')) FROM (SELECT o.sender AS player, p6.tl-max(o.t) AS seconds FROM req "
-  ++ "o JOIN sessions s ON s.id=o.sender WHERE s.parent=p6.session AND o.recipient=p6.session AND "
-  ++ "o.sender<>p6.player AND o.seq>p6.aseq AND o.seq<p6.rseq GROUP BY o.sender ORDER BY o.sender) "
-  ++ "x)))),json('[]')) FROM (SELECT * FROM p7 ORDER BY rseq) p6)), 'withoutPlayerRequest', (SELECT "
-  ++ "count(*) FROM p1 WHERE lseq IS NULL), 'withoutAssignment', (SELECT count(*) FROM p0 WHERE aseq IS "
-  ++ "NULL)) AS measure;"
+  ++ "NULL), p2 AS (SELECT p.*, l.sender AS player, l.id AS lid, l.t AS tl, (SELECT d.seq FROM asg d "
+  ++ "WHERE d.recipient=l.sender AND d.sender=p.session AND d.seq>p.aseq AND d.seq<l.seq ORDER BY d.seq "
+  ++ "DESC LIMIT 1) AS dseq FROM p1 p JOIN req l ON l.seq=p.lseq), p3 AS (SELECT p.*, a.id AS aid, a.t AS "
+  ++ "t0, d.id AS did, d.t AS td, (SELECT ri.t FROM ri WHERE ri.id=a.id) AS ra, (SELECT min(x.ti) FROM mi "
+  ++ "x WHERE x.sender=p.session AND x.recipient=a.sender AND x.kind<>'report' AND x.seq>p.aseq AND "
+  ++ "x.seq<p.rseq) AS xa, (SELECT ri.t FROM ri WHERE ri.id=d.id) AS rdd, (SELECT min(x.ti) FROM mi x "
+  ++ "WHERE x.sender=p.player AND x.recipient=p.session AND x.kind<>'report' AND x.seq>p.dseq AND "
+  ++ "x.seq<=p.lseq) AS xd, (SELECT ri.t FROM ri WHERE ri.id=p.lid) AS rl, (SELECT min(x.ti) FROM mi x "
+  ++ "WHERE x.sender=p.session AND x.recipient=p.player AND x.kind<>'report' AND x.seq>p.lseq AND "
+  ++ "x.seq<p.rseq) AS xl, (SELECT count(*) FROM asg x WHERE x.sender=p.session AND x.recipient=p.player "
+  ++ "AND x.seq>p.aseq AND x.seq<p.lseq) AS nd FROM p2 p JOIN asg a ON a.seq=p.aseq JOIN asg d ON "
+  ++ "d.seq=p.dseq), p4 AS MATERIALIZED (SELECT *, max(t0,min(coalesce(ra,td),coalesce(xa,td),td)) AS t1, "
+  ++ "max(td,min(coalesce(rdd,tl),coalesce(xd,tl),tl)) AS t3, "
+  ++ "max(tl,min(coalesce(rl,tr),coalesce(xl,tr),tr)) AS t5 FROM p3), ev AS (SELECT p.rseq, p.tl, x.seq, "
+  ++ "x.ti, x.sender=p.session AS fromc FROM p4 p JOIN mi x ON x.seq>p.dseq AND x.seq<p.lseq AND "
+  ++ "(x.sender=p.player AND x.recipient=p.session AND x.kind IN "
+  ++ "('question','blocked','completion-request') OR x.sender=p.session AND x.recipient=p.player)), evl "
+  ++ "AS (SELECT rseq, tl, ti, fromc, lag(fromc,1,1) OVER (PARTITION BY rseq ORDER BY seq) AS prev, "
+  ++ "min(CASE WHEN fromc THEN ti END) OVER (PARTITION BY rseq ORDER BY seq DESC ROWS BETWEEN UNBOUNDED "
+  ++ "PRECEDING AND 1 PRECEDING) AS nxt FROM ev), ans AS (SELECT rseq, count(*) AS n, "
+  ++ "sum(coalesce(nxt,tl)-ti) AS s FROM evl WHERE NOT fromc AND prev GROUP BY rseq), p7 AS (SELECT p4.*, "
+  ++ "coalesce(ans.n,0) AS wn, coalesce(ans.s,0) AS ws FROM p4 LEFT JOIN ans ON ans.rseq=p4.rseq) SELECT "
+  ++ "json_object('paths', json((SELECT coalesce(json_group_array(json_object('session', session, "
+  ++ "'request', request, 'assignment', aid, 'player', player, 'dispatch', did, 'dispatches', nd, "
+  ++ "'playerRequest', lid, 'seconds', (tr-t0)/1000.0, 'assignmentUnreadSeconds', (t1-t0)/1000.0, "
+  ++ "'beforeDispatchSeconds', (td-t1)/1000.0, 'dispatchUnreadSeconds', (t3-td)/1000.0, 'playerSeconds', "
+  ++ "(tl-t3-ws)/1000.0, 'waits', wn, 'waitSeconds', ws/1000.0, 'resultUnreadSeconds', (t5-tl)/1000.0, "
+  ++ "'afterLastResultSeconds', (tr-t5)/1000.0, 'slack', json((SELECT "
+  ++ "coalesce(json_group_array(json_object('player', x.player, 'seconds', x.ms/1000.0)),json('[]')) FROM "
+  ++ "(SELECT o.sender AS player, p6.tl-max(o.t) AS ms FROM req o JOIN sessions s ON s.id=o.sender WHERE "
+  ++ "s.parent=p6.session AND o.recipient=p6.session AND o.sender<>p6.player AND o.seq>p6.aseq AND "
+  ++ "o.seq<p6.rseq GROUP BY o.sender ORDER BY o.sender) x)))),json('[]')) FROM (SELECT * FROM p7 ORDER "
+  ++ "BY rseq) p6)), 'withoutPlayerRequest', (SELECT count(*) FROM p1 WHERE lseq IS NULL), "
+  ++ "'withoutAssignment', (SELECT count(*) FROM p0 WHERE aseq IS NULL), 'withoutDispatch', (SELECT "
+  ++ "count(*) FROM p2 WHERE dseq IS NULL), 'adjustedInstants', (SELECT count(*) FROM mi WHERE tms IS "
+  ++ "NULL OR tms<ti)) AS measure;"
 
-# Principle 12. Per route (harness and model of the sender) and overall: the
-# completion requests, how many were confirmed, how many were returned and how
-# many are open. A request is confirmed by a completion-confirmed message to
-# its sender whose body is the request. A request without one is returned when
-# its sender later sent another completion request or later received a task,
-# guidance, recovery or task-assignment message from another session, and it is
-# open otherwise. The yield is the confirmed share of the confirmed and
-# returned requests (the first-pass yield), with Wilson's (1927)
-# interval at the 0.975 quantile of the standard normal distribution.
+# Principle 12. Per route (harness and model of the sender) that sent one,
+# and overall: the completion requests to another session, how many were
+# confirmed, how many were returned and how many are open. A request is
+# confirmed by a later completion-confirmed message to its sender whose body
+# is the request. A request without one is returned when its sender later sent
+# another completion request or later received guidance from another session,
+# whatever the reason, and it is open otherwise. A repeated request therefore
+# counts as a return of the one before it, and a request followed only by new
+# work is open. The yield is the confirmed share of the confirmed and returned
+# requests, with Wilson's (1927) interval at the 0.975 quantile of the
+# standard normal distribution; the interval takes the requests as independent
+# trials, which repeated requests of one sender are not. senders counts the
+# sessions that sent a request and firstConfirmed those whose first request
+# was confirmed.
 def normal_quantile() -> String:
   "1.959963984540054"
 
+def yield_fields() -> String:
+  "'requests', requests, 'confirmed', k, 'returned', returned, 'open', requests-k-returned, 'yield', "
+  ++ "round(p,4), 'yieldLow', round(max(0.0,(p+z*z/(2*n)-z*sqrt(p*(1-p)/n+z*z/(4.0*n*n)))/(1+z*z/n)),4), "
+  ++ "'yieldHigh', round(min(1.0,(p+z*z/(2*n)+z*sqrt(p*(1-p)/n+z*z/(4.0*n*n)))/(1+z*z/n)),4), "
+  ++ "'requestsPerConfirmation', CASE WHEN k>0 THEN round(n*1.0/k,4) END, 'senders', senders, "
+  ++ "'firstConfirmed', firstok"
+
 def yield_sql() -> String:
-  "WITH " ++ times_cte()
-  ++ ", req AS (SELECT r.seq, r.id, r.sender FROM m r WHERE r.kind='completion-request' AND "
-  ++ "r.sender<>r.recipient), st AS (SELECT r.sender, EXISTS(SELECT 1 FROM m c WHERE "
-  ++ "c.kind='completion-confirmed' AND c.body=r.id AND c.recipient=r.sender AND c.sender<>c.recipient) AS "
-  ++ "ok, EXISTS(SELECT 1 FROM m n WHERE n.seq>r.seq AND n.sender<>n.recipient AND (n.sender=r.sender AND "
-  ++ "n.kind='completion-request' OR n.recipient=r.sender AND n.kind IN "
-  ++ "('task','guidance','recovery','task-assignment'))) AS later FROM req r), g AS (SELECT DISTINCT "
-  ++ "harness, model FROM sessions UNION ALL SELECT NULL, NULL), c AS (SELECT g.harness, g.model, (SELECT "
-  ++ "count(*) FROM st LEFT JOIN sessions s ON s.id=st.sender WHERE g.harness IS NULL OR "
-  ++ "(s.harness=g.harness AND s.model=g.model)) AS requests, (SELECT count(*) FROM st LEFT JOIN sessions s "
-  ++ "ON s.id=st.sender WHERE st.ok AND (g.harness IS NULL OR (s.harness=g.harness AND s.model=g.model))) "
-  ++ "AS k, (SELECT count(*) FROM st LEFT JOIN sessions s ON s.id=st.sender WHERE NOT st.ok AND st.later "
-  ++ "AND (g.harness IS NULL OR (s.harness=g.harness AND s.model=g.model))) AS returned FROM g), w AS "
-  ++ "(SELECT *, k+returned AS n, " ++ normal_quantile() ++ " AS z FROM c), v AS (SELECT *, CASE WHEN n>0 "
-  ++ "THEN k*1.0/n END AS p FROM w), row AS (SELECT harness, model, json_object('requests', requests, "
-  ++ "'confirmed', k, 'returned', returned, 'open', requests-k-returned, 'yield', round(p,4), 'yieldLow', "
-  ++ "round((p+z*z/(2*n)-z*sqrt(p*(1-p)/n+z*z/(4.0*n*n)))/(1+z*z/n),4), 'yieldHigh', "
-  ++ "round((p+z*z/(2*n)+z*sqrt(p*(1-p)/n+z*z/(4.0*n*n)))/(1+z*z/n),4), 'requestsPerConfirmation', CASE "
-  ++ "WHEN k>0 THEN round(n*1.0/k,4) END) AS j FROM v) SELECT json_object('routes', json((SELECT "
-  ++ "coalesce(json_group_array(json_patch(json_object('harness', harness, 'model', model), "
-  ++ "j)),json('[]')) FROM (SELECT * FROM row WHERE harness IS NOT NULL AND json_extract(j,'$.requests')>0 "
-  ++ "ORDER BY harness, model))), 'overall', json((SELECT j FROM row WHERE harness IS NULL))) AS measure;"
+  "WITH req AS MATERIALIZED (SELECT r.seq, r.id, r.sender FROM messages r WHERE "
+  ++ "r.kind='completion-request' AND r.sender<>r.recipient), conf AS MATERIALIZED (SELECT c.body, "
+  ++ "c.recipient, max(c.seq) AS seq FROM messages c WHERE c.kind='completion-confirmed' AND "
+  ++ "c.sender<>c.recipient GROUP BY c.body, c.recipient), sig AS MATERIALIZED (SELECT s, max(q) AS q "
+  ++ "FROM (SELECT sender AS s, max(seq) AS q FROM req GROUP BY sender UNION ALL SELECT recipient, "
+  ++ "max(seq) FROM messages WHERE kind='guidance' AND sender<>recipient GROUP BY recipient) GROUP BY s), "
+  ++ "fst AS MATERIALIZED (SELECT sender, min(seq) AS q FROM req GROUP BY sender), st AS MATERIALIZED "
+  ++ "(SELECT r.sender, coalesce(c.seq>r.seq,0) AS ok, coalesce(g.q>r.seq,0) AS later, r.seq=f.q AS first "
+  ++ "FROM req r LEFT JOIN conf c ON c.body=r.id AND c.recipient=r.sender LEFT JOIN sig g ON g.s=r.sender "
+  ++ "JOIN fst f ON f.sender=r.sender), c AS (SELECT 0 AS whole, s.harness, s.model, count(*) AS "
+  ++ "requests, sum(st.ok) AS k, sum(NOT st.ok AND st.later) AS returned, sum(st.first) AS senders, "
+  ++ "sum(st.first AND st.ok) AS firstok FROM st JOIN sessions s ON s.id=st.sender GROUP BY s.harness, "
+  ++ "s.model UNION ALL SELECT 1, NULL, NULL, count(*), coalesce(sum(ok),0), coalesce(sum(NOT ok AND "
+  ++ "later),0), coalesce(sum(first),0), coalesce(sum(first AND ok),0) FROM st), w AS (SELECT *, "
+  ++ "k+returned AS n, "
+  ++ normal_quantile()
+  ++ " AS z FROM c), v AS (SELECT *, CASE WHEN n>0 THEN k*1.0/n END AS p FROM w) SELECT "
+  ++ "json_object('routes', json((SELECT coalesce(json_group_array(json_object('harness', harness, "
+  ++ "'model', model, "
+  ++ yield_fields()
+  ++ ")),json('[]')) FROM (SELECT * FROM v WHERE whole=0 ORDER BY harness, model))), 'overall', "
+  ++ "json((SELECT json_object("
+  ++ yield_fields()
+  ++ ") FROM v WHERE whole=1))) AS measure;"
 
 # A session holds work while its assignment is open and it has no starting or
 # running execution.
