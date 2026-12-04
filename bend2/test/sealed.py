@@ -18,6 +18,8 @@ import tempfile
 import time
 import unittest
 
+import fixture_teardown
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
 MEMBERS = ('a', 'b', 'c')
@@ -72,8 +74,7 @@ class Sealed(unittest.TestCase):
         return result.stdout + result.stderr
 
     def shutdown(self):
-        if self.db.exists():
-            self.run_coord('--instance-shutdown', self.db)
+        fixture_teardown.shut_down(EXE, self.db, self.home, self.env)
 
     def rows(self, sql, *params):
         with sqlite3.connect(self.db) as db:

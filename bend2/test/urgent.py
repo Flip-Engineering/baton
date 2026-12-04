@@ -22,6 +22,8 @@ import textwrap
 import time
 import unittest
 
+import fixture_teardown
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
@@ -56,9 +58,7 @@ class Urgent(unittest.TestCase):
         self.assign('worker-task', 'lead', 'worker', 'Build part A.')
 
     def shutdown(self):
-        if self.db.exists():
-            subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                           capture_output=True, text=True, env=self.environment)
+        fixture_teardown.shut_down(EXE, self.db, self.directory, self.environment)
 
     def endpoint(self, session):
         """A receiver that records each message identity it is given."""

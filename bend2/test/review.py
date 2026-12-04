@@ -12,6 +12,8 @@ import sys
 import tempfile
 import unittest
 
+import fixture_teardown
+
 import control
 
 # BATON2_EXE selects the coordinator under test; the control fixture reads it
@@ -326,8 +328,7 @@ class ReviewRead(unittest.TestCase):
         self.db = pathlib.Path(temp.name) / 'state.db'
         self.environment = {key: value for key, value in os.environ.items() if not key.startswith('BATON')}
         self.environment['HOME'] = temp.name
-        self.addCleanup(lambda: subprocess.run([str(exe), '--instance-shutdown', str(self.db)],
-                                               capture_output=True, text=True, env=self.environment))
+        self.addCleanup(lambda: fixture_teardown.shut_down(exe, self.db, temp.name, self.environment))
         self.call('attach', 'lead', 'claude-code', '', '')
         # The first review action creates the review tables; no round exists yet.
         refused = self.call('as', 'lead', 'review', 'read', ok=False)

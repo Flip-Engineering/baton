@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+import fixture_teardown
+
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
@@ -52,8 +54,7 @@ class Handoff(unittest.TestCase):
         return json.loads(result.stdout)
 
     def shutdown(self):
-        if self.db.exists():
-            self.run_coord('--instance-shutdown', self.db)
+        fixture_teardown.shut_down(EXE, self.db, self.db.parent, self.env)
 
     def test_the_share_counts_source_lines_carried_whole_in_part_and_not_at_all(self):
         whole = self.call('as', 'lead', 'handoff', 'whole')

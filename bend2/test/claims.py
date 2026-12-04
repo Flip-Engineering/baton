@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+import fixture_teardown
+
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
@@ -80,8 +82,7 @@ class Claims(unittest.TestCase):
         return result
 
     def shutdown(self):
-        if self.db.exists():
-            self.run_coord('--instance-shutdown', self.db)
+        fixture_teardown.shut_down(EXE, self.db, self.db.parent, self.env)
 
     def rows(self, sql, *params):
         with sqlite3.connect(self.db) as db:
