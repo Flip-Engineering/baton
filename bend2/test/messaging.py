@@ -249,7 +249,8 @@ class Messaging(unittest.TestCase):
         self.call('ensemble-member', 'null-peers', 'root', 'operator', 'add', success=False)
 
     def test_operator_guidance_reaches_its_recorded_associate_conductor_child(self):
-        self.call('recruit', 'operator-child', 'operator', 'fixture', 'model', 'low',
+        # The stop below requires a harness that stop supports.
+        self.call('recruit', 'operator-child', 'operator', 'codex', 'model', 'low',
                   str(self.repo), 'operator-child-branch',
                   str(self.directory / 'operator-child'), 'HEAD')
         self.call('role', 'operator-child', 'associate-conductor')
