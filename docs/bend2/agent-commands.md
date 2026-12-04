@@ -921,7 +921,7 @@ option returns its existing fields.
 ## Claims, verification and sampling inspection
 
 ```sh
-baton verify finding-one holds 'pytest bend2/test/claims.py: 13 passed'
+baton verify finding-one holds 'python3 bend2/test/claims.py: OK'
 baton verify finding-two fails file:src/cache.py:41
 baton verify
 baton inspection worker 5 0.2
