@@ -14,6 +14,7 @@ SELECTED = (
     'root-wake.py', 'coordinator.py', 'receive.py', 'turn.py',
     'receive-output.py', 'fixed-coordinator.py',
     'agent-actions.py', 'agent-input.py', 'measure.py', 'urgent.py', 'range.py', 'handoff.py',
+    'claims.py', 'review.py', 'sealed.py', 'structure.py', 'experiment.py', 'propose.py',
     'task-start.py', 'mcp-command.py',
     'mcp-contract.py', 'mcp-root.py', 'stop-hook-entry.py', 'completion-identity.py',
     'control.py', 'control-identity.py', 'configure.py', 'account-credits.py',
