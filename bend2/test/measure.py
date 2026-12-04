@@ -1,5 +1,7 @@
 """Exercise the coordination measurement read through the Baton CLI."""
+from datetime import datetime, timedelta, timezone
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -74,11 +76,17 @@ class Measure(unittest.TestCase):
             self.assertGreaterEqual(row['ageSeconds'], 0)
         self.assertEqual(view['open'][0]['id'], 'stuck')
 
+        # Baton itself may report to the coordinator (an unreadable usage read,
+        # input for a session without a receiver), so the expected counts come
+        # from the retained messages.
+        received = dict(self.rows('SELECT recipient, count(*) FROM messages GROUP BY recipient'))
+        senders = dict(self.rows('SELECT recipient, count(DISTINCT sender) FROM messages GROUP BY recipient'))
+        self.assertGreaterEqual(received['lead'], 3)
         recipients = {row['id']: row for row in view['recipients']}
-        self.assertEqual(recipients['lead']['received'], 3)
-        self.assertEqual(recipients['lead']['senders'], 1)
+        self.assertEqual({key: row['received'] for key, row in recipients.items()}, received)
+        self.assertEqual({key: row['senders'] for key, row in recipients.items()}, senders)
         self.assertEqual(recipients['worker']['received'], 2)
-        self.assertEqual(view['largestRecipientShare'], round(3 / total, 4))
+        self.assertEqual(view['largestRecipientShare'], round(max(received.values()) / total, 4))
 
     def test_a_later_message_from_the_recipient_answers_an_open_request(self):
         self.call('message', 'stuck', 'worker', 'lead', 'blocked', 'The runner refuses the login.')
@@ -123,6 +131,489 @@ class Measure(unittest.TestCase):
         result = self.run_coord(self.db, 'as', 'lead', 'measure', 'extra')
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
+
+
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+WINDOW = 600
+
+
+def stamp(offset):
+    return (T0 + timedelta(seconds=offset)).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+
+
+def seconds(text):
+    return datetime.strptime(text, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc).timestamp()
+
+
+def median(values):
+    ordered = sorted(values)
+    return ordered[(len(ordered) + 1) // 2 - 1] if ordered else None
+
+
+def mean(values):
+    return sum(values) / len(values) if values else None
+
+
+class FlowMeasure(unittest.TestCase):
+    """Recompute every flow measurement from the raw records in Python."""
+
+    # (offset, sender, recipient, kind, name); a completion-confirmed body
+    # names the request by its name.
+    MESSAGES = [
+        (1, 'operator', 'lead', 'task', 'lead-task'),
+        (5, 'lead', 'w1', 'task', 'a1'),
+        (120, 'w1', 'lead', 'question', 'q1'),
+        (180, 'lead', 'w1', 'guidance', 'g1'),
+        (400, 'w1', 'lead', 'completion-request', 'r1'),
+        (500, 'lead', 'w1', 'completion-confirmed', 'r1'),
+        (595, 'lead', 'w1', 'task', 'a2'),
+        (605, 'lead', 'w2', 'task', 'b1'),
+        (700, 'w2', 'lead', 'report', 'p1'),
+        (900, 'w1', 'lead', 'completion-request', 'r2'),
+        (950, 'w2', 'lead', 'completion-request', 'r3'),
+        (1000, 'lead', 'w1', 'completion-confirmed', 'r2'),
+        (1100, 'lead', 'w2', 'completion-confirmed', 'r3'),
+        (1195, 'lead', 'w1', 'task', 'a3'),
+        (1205, 'lead', 'w1', 'task', 'a4'),
+        (1207, 'lead', 'w2', 'task', 'b2'),
+        (1215, 'lead', 'w3', 'task', 'c1'),
+        (1250, 'w1', 'lead', 'blocked', 'k1'),
+        (1300, 'lead', 'w1', 'guidance', 'g2'),
+        (1400, 'w1', 'lead', 'completion-request', 'r4'),
+        (1450, 'w3', 'lead', 'completion-request', 'r5'),
+        (1500, 'lead', 'w1', 'completion-confirmed', 'r4'),
+        (1520, 'w2', 'lead', 'question', 'q2'),
+        (1560, 'lead', 'w2', 'guidance', 'g3'),
+        (1650, 'w2', 'lead', 'completion-request', 'r6'),
+        (1700, 'lead', 'w3', 'completion-confirmed', 'r5'),
+        (1720, 'lead', 'w2', 'completion-confirmed', 'r6'),
+        (1805, 'lead', 'w1', 'task', 'a5'),
+        (1806, 'lead', 'w2', 'task', 'b3'),
+        (1808, 'lead', 'w3', 'task', 'c2'),
+        (1850, 'w1', 'lead', 'completion-request', 'r7'),
+        (1880, 'w2', 'lead', 'completion-request', 'r8'),
+        (1900, 'lead', 'w1', 'completion-confirmed', 'r7'),
+        (2000, 'lead', 'w2', 'completion-confirmed', 'r8'),
+        (2100, 'w3', 'lead', 'report', 'p2'),
+        (2300, 'lead', 'operator', 'completion-request', 'r9'),
+        (2385, 'w3', 'lead', 'question', 'q3'),
+        (2386, 'w2', 'lead', 'blocked', 'k2'),
+    ]
+    # Instants at which lead reads every message committed before it.
+    LEAD_READS = [130, 410, 720, 960, 1260, 1460, 1530, 1660, 1860, 1890, 2110]
+    RUNS = [
+        ('w1', 10, 590, 'exit 0'), ('w1', 600, 1190, 'exit 0'), ('w1', 1200, 1790, 'exit 1'),
+        ('w1', 1800, 2390, 'exit 0'), ('w2', 610, 1180, 'exit 0'), ('w2', 1210, 1780, 'exit 0'),
+        ('w2', 1810, 2380, 'exit 0'), ('w3', 1220, 1770, 'exit 0'), ('w3', 1820, 2370, 'exit 1'),
+        ('lead', 1830, 2390, 'exit 0'),
+    ]
+    ROUTES = {'operator': 'model-o', 'lead': 'model-a', 'w1': 'model-a', 'w2': 'model-a', 'w3': 'model-b'}
+    PHASES = {'lead': 'exited', 'w1': 'exited', 'w2': 'running', 'w3': 'exited'}
+
+    def setUp(self):
+        work = ROOT / '.scratch/bend2'
+        work.mkdir(parents=True, exist_ok=True)
+        temp = tempfile.TemporaryDirectory(dir=work, prefix='measure-flow-')
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / 'state.db'
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith('BATON')}
+        self.env.update(BATON_DATABASE=str(self.db), BATON_SESSION='lead')
+        self.addCleanup(self.shutdown)
+        for actor in ('operator', 'lead', 'w1', 'w2', 'w3'):
+            self.call('attach', actor, 'claude-code', '', '')
+        self.call('role', 'operator', 'operator')
+        self.call('role', 'lead', 'principal-conductor')
+        with sqlite3.connect(self.db) as db:
+            self.record(db)
+
+    def record(self, db):
+        for session, model in self.ROUTES.items():
+            db.execute('UPDATE sessions SET model=? WHERE id=?', (model, session))
+        for worker in ('w1', 'w2', 'w3'):
+            db.execute('UPDATE sessions SET parent=? WHERE id=?', ('lead', worker))
+        for session, phase in self.PHASES.items():
+            db.execute("INSERT INTO executions(session,id,mode,directory,phase,status) "
+                       "VALUES(?,?,'retained','/work',?,'')", (session, 'x-' + session, phase))
+        db.execute("DELETE FROM native_changes WHERE entity IN ('execution','message')")
+        self.ids = {}
+        for offset, sender, recipient, kind, name in self.MESSAGES:
+            ident = f'{name}:{kind}' if kind == 'completion-confirmed' else name
+            body = self.ids[name] if kind == 'completion-confirmed' else f'{kind} {name}'
+            if kind != 'completion-confirmed':
+                self.ids[name] = ident
+            db.execute('INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)',
+                       (ident, sender, recipient, kind, body))
+            db.execute("UPDATE native_changes SET recorded_at=? WHERE entity='message' "
+                       "AND operation='insert' AND entity_id=?", (stamp(offset), ident))
+        reads = []
+        for offset, sender, recipient, kind, name in self.MESSAGES:
+            ident = f'{name}:{kind}' if kind == 'completion-confirmed' else name
+            if recipient == 'lead':
+                instant = next((r for r in self.LEAD_READS if r > offset), None)
+                if instant is not None:
+                    reads.append((instant, ident, recipient))
+            elif recipient != 'operator':
+                reads.append((offset + 3, ident, recipient))
+        changes = [(t0, 'execution', s, 'update', 'execution', 'running ') for s, t0, t1, end in self.RUNS]
+        changes += [(t1, 'execution', s, 'update', 'execution', 'exited ' + end) for s, t0, t1, end in self.RUNS]
+        changes += [(t, 'message', ident, 'update', 'read', 'read') for t, ident, recipient in reads]
+        for offset, entity, entity_id, operation, kind, summary in sorted(changes, key=lambda c: c[0]):
+            session = next((r for t, i, r in reads if i == entity_id), entity_id)
+            db.execute('INSERT INTO native_changes(recorded_at,entity,entity_id,session_id,operation,kind,summary) '
+                       'VALUES(?,?,?,?,?,?,?)', (stamp(offset), entity, entity_id, session, operation, kind, summary))
+
+    def run_coord(self, *args, **kwargs):
+        return subprocess.run([str(EXE), *map(str, args)], env=self.env,
+                              text=True, capture_output=True, **kwargs)
+
+    def call(self, *args, **kwargs):
+        result = self.run_coord(self.db, *args, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def shutdown(self):
+        if self.db.exists():
+            self.run_coord('--instance-shutdown', self.db)
+
+    def close(self, got, want, places):
+        if want is None:
+            self.assertIsNone(got)
+            return
+        self.assertIsNotNone(got)
+        self.assertLessEqual(abs(got - want), 10 ** -places + 1e-9 * max(1, abs(want)), (got, want))
+
+    # Independent pass over the raw records.
+    def records(self):
+        with sqlite3.connect(self.db) as db:
+            messages = db.execute('SELECT seq,id,sender,recipient,kind,body FROM messages ORDER BY seq').fetchall()
+            changes = db.execute('SELECT change_id,recorded_at,entity,entity_id,operation,kind,summary '
+                                 'FROM native_changes ORDER BY change_id').fetchall()
+            sessions = db.execute('SELECT id,parent,harness,model FROM sessions').fetchall()
+            phases = dict(db.execute('SELECT session,phase FROM executions').fetchall())
+        commit, read = {}, {}
+        for cid, at, entity, ident, operation, kind, summary in changes:
+            if entity == 'message' and operation == 'insert' and ident not in commit:
+                commit[ident] = seconds(at)
+            if entity == 'message' and operation == 'update' and kind == 'read':
+                read[ident] = min(read.get(ident, seconds(at)), seconds(at))
+        msgs = [dict(seq=q, id=i, sender=s, recipient=r, kind=k, body=b, t=commit.get(i))
+                for q, i, s, r, k, b in messages]
+        runs, last = [], {}
+        for cid, at, entity, ident, operation, kind, summary in changes:
+            if entity != 'execution':
+                continue
+            prev = last.get(ident)
+            if prev and summary.startswith('exited ') and prev[1].startswith('running'):
+                runs.append(dict(cid=cid, session=ident, t0=prev[0], t1=seconds(at),
+                                 status=summary[7:].strip()))
+            last[ident] = (seconds(at), summary)
+        byid = {m['id']: m for m in msgs}
+        confs = []
+        for c in msgs:
+            r = byid.get(c['body'])
+            if (c['kind'] == 'completion-confirmed' and c['sender'] != c['recipient'] and c['t'] is not None
+                    and r and r['kind'] == 'completion-request' and r['sender'] == c['recipient']
+                    and r['t'] is not None):
+                confs.append(dict(session=r['sender'], seq=c['seq'], t=c['t'], d=c['t'] - r['t']))
+        route = {i: (h, m) for i, p, h, m in sessions}
+        parent = {i: p for i, p, h, m in sessions}
+        return msgs, read, runs, confs, route, parent, phases
+
+    def services(self, msgs, read, runs):
+        got = [dict(station=m['recipient'], id=m['id'], r=read[m['id']], wait=read[m['id']] - m['t'])
+               for m in msgs if m['t'] is not None and m['id'] in read and read[m['id']] >= m['t']]
+        batches = {}
+        for g in got:
+            batches.setdefault((g['station'], g['r']), []).append(g)
+        service = {}
+        for (station, r), members in batches.items():
+            ends = [m['t'] for m in msgs if m['sender'] == station and m['t'] is not None and m['t'] > r]
+            ends += [r2 for (s2, r2) in batches if s2 == station and r2 > r]
+            ends += [run['t1'] for run in runs if run['session'] == station and run['t0'] <= r < run['t1']]
+            if ends:
+                for g in members:
+                    service[(station, g['id'])] = (min(ends) - r) / len(members)
+        return got, service
+
+    def test_stations_follow_kingman_from_the_recorded_times(self):
+        view = self.call('as', 'lead', 'measure', 'stations')
+        msgs, read, runs, confs, route, parent, phases = self.records()
+        got, service = self.services(msgs, read, runs)
+        stations = {row['station']: row for row in view['stations']}
+        expected = sorted({m['recipient'] for m in msgs if m['t'] is not None})
+        self.assertEqual(sorted(stations), expected)
+        lead = stations['lead']
+        self.assertGreater(lead['served'], 0)
+        self.assertIsNotNone(lead['kingmanWaitSeconds'])
+        for station in expected:
+            row = stations[station]
+            times = sorted(m['t'] for m in msgs if m['recipient'] == station and m['t'] is not None)
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            ea = mean(gaps)
+            ca2 = mean([g * g for g in gaps]) / (ea * ea) - 1 if ea else None
+            svc = [v for (s, i), v in service.items() if s == station]
+            es = mean(svc)
+            cs2 = mean([v * v for v in svc]) / (es * es) - 1 if es else None
+            rho = es / ea if ea and es is not None else None
+            waits = [g['wait'] for g in got if g['station'] == station]
+            self.assertEqual(row['arrivals'], len(times))
+            self.assertEqual(row['served'], len(svc))
+            self.close(row['arrivalsPerHour'], 3600 / ea if ea else None, 3)
+            self.close(row['interarrivalSecondsMean'], ea, 1)
+            self.close(row['interarrivalScv'], ca2, 4)
+            self.close(row['serviceSecondsMean'], es, 1)
+            self.close(row['serviceScv'], cs2, 4)
+            self.close(row['utilization'], rho, 4)
+            stable = rho is not None and rho < 1
+            self.close(row['kingmanWaitSeconds'],
+                       rho / (1 - rho) * (ca2 + cs2) / 2 * es if stable else None, 1)
+            self.close(row['marginalWaitSeconds'],
+                       rho * (ca2 + cs2) / 2 * es / (1 - rho) ** 2 if stable else None, 1)
+            self.close(row['waitSecondsMean'], mean(waits), 1)
+            self.close(row['waitSecondsMedian'], median(waits), 1)
+
+    def fit(self, window):
+        msgs, read, runs, confs, route, parent, phases = self.records()
+        lo = min(r['t0'] for r in runs)
+        hi = max(max(r['t1'] for r in runs), max(c['t'] for c in confs))
+        points, i = [], 0
+        while True:
+            start, end = lo + i * window, lo + (i + 1) * window
+            n = len({r['session'] for r in runs if r['t0'] < end and r['t1'] > start})
+            done = sum(1 for c in confs if start <= c['t'] < end)
+            points.append((start, n, done))
+            if lo + (i + 1) * window > hi:
+                break
+            i += 1
+        rows = [(n, n / (done * 3600 / window)) for start, n, done in points if n > 0 and done > 0]
+        return points, rows
+
+    @staticmethod
+    def solve(rows):
+        # Normal equations of y = a + b(N-1) + cN(N-1), by Gaussian elimination.
+        xs = [(1.0, n - 1.0, n * (n - 1.0), y) for n, y in rows]
+        a = [[sum(x[i] * x[j] for x in xs) for j in range(3)] + [sum(x[i] * x[3] for x in xs)]
+             for i in range(3)]
+        for col in range(3):
+            pivot = max(range(col, 3), key=lambda r: abs(a[r][col]))
+            a[col], a[pivot] = a[pivot], a[col]
+            for r in range(3):
+                if r != col:
+                    f = a[r][col] / a[col][col]
+                    a[r] = [v - f * w for v, w in zip(a[r], a[col])]
+        return [a[i][3] / a[i][i] for i in range(3)]
+
+    def test_scalability_fits_the_universal_law_on_accepted_work(self):
+        view = self.call('as', 'lead', 'measure', 'scalability', str(WINDOW))
+        points, rows = self.fit(WINDOW)
+        self.assertEqual(view['windowSeconds'], WINDOW)
+        self.assertEqual([(p['sessions'], p['accepted']) for p in view['points']],
+                         [(n, done) for start, n, done in points])
+        self.assertEqual([p['start'] for p in view['points']],
+                         [stamp(start - T0.timestamp()) for start, n, done in points])
+        self.assertEqual(view['fitted'], len(rows))
+        self.assertEqual(view['sessionCounts'], len({n for n, y in rows}))
+        self.assertGreaterEqual(view['sessionCounts'], 3)
+        self.assertTrue(view['identified'])
+        self.assertIsNone(view['reason'])
+        a, b, c = self.solve(rows)
+        alpha, beta = b / a, c / a
+        self.close(view['lambdaPerHour'], 1 / a, 4)
+        self.close(view['alpha'], alpha, 6)
+        self.close(view['beta'], beta, 6)
+        self.close(view['maxThroughputSessions'],
+                   ((1 - alpha) / beta) ** 0.5 if beta > 0 and alpha < 1 else None, 2)
+        n = [p[1] for p in points if p[1] > 0][-1]
+        x = lambda k: k / (a + b * (k - 1) + c * k * (k - 1))
+        self.assertEqual(view['atSessions'], n)
+        self.close(view['throughputPerHour'], x(n), 4)
+        self.close(view['gainPerHour'], x(n + 1) - x(n), 4)
+        rms = (sum((y - (a + b * (k - 1) + c * k * (k - 1))) ** 2 for k, y in rows) / len(rows)) ** 0.5
+        self.close(view['residualRms'], rms, 4)
+
+    def test_scalability_states_when_the_fit_is_not_identified(self):
+        view = self.call('as', 'lead', 'measure', 'scalability')
+        points, rows = self.fit(3600)
+        self.assertEqual(view['windowSeconds'], 3600)
+        self.assertEqual(view['sessionCounts'], len({n for n, y in rows}))
+        self.assertLess(view['sessionCounts'], 3)
+        self.assertFalse(view['identified'])
+        self.assertIn('three distinct session counts', view['reason'])
+        for key in ('lambdaPerHour', 'alpha', 'beta', 'maxThroughputSessions', 'gainPerHour'):
+            self.assertIsNone(view[key], key)
+
+    def test_checkpoint_interval_follows_young_per_route(self):
+        view = self.call('as', 'lead', 'measure', 'checkpoint')
+        msgs, read, runs, confs, route, parent, phases = self.records()
+        ended = []
+        for a in msgs:
+            if a['kind'] not in ('task', 'task-assignment') or a['t'] is None:
+                continue
+            later = [n for n in msgs if n['recipient'] == a['recipient'] and n['kind'] in ('task', 'task-assignment')
+                     and n['seq'] > a['seq']]
+            limit = min((n['seq'] for n in later), default=None)
+            ok = [c['t'] for c in msgs if c['recipient'] == a['recipient'] and c['sender'] != c['recipient']
+                  and c['kind'] == 'completion-confirmed' and c['seq'] > a['seq']
+                  and (limit is None or c['seq'] < limit)]
+            lost = [n['t'] for n in later]
+            if ok:
+                ended.append((a['recipient'], 1, min(ok) - a['t']))
+            elif lost:
+                ended.append((a['recipient'], 0, min(lost) - a['t']))
+        self.assertIn(0, [s for r, s, d in ended])
+
+        def expect(keep):
+            rs = [r for r in runs if keep(r['session'])]
+            bad = sum(1 for r in rs if r['status'] != 'exit 0')
+            secs = sum(r['t1'] - r['t0'] for r in rs)
+            ds = [c['d'] for c in confs if keep(c['session'])]
+            m = secs / bad if bad else None
+            delta = mean(ds)
+            buckets = {}
+            for session, success, d in ended:
+                if keep(session):
+                    k = math.floor(math.log2(max(d, 1.0)))
+                    buckets.setdefault(k, []).append(success)
+            return dict(runs=len(rs), runSeconds=round(secs), abnormalEnds=bad, M=m, confirmations=len(ds),
+                        delta=delta, tau=(2 * delta * m) ** 0.5 if m and delta is not None else None,
+                        assignments=[dict(fromSeconds=2 ** k, toSeconds=2 ** (k + 1), ended=len(v),
+                                          confirmed=sum(v), share=round(sum(v) / len(v), 4))
+                                     for k, v in sorted(buckets.items())])
+
+        def check(row, want):
+            for key in ('runs', 'abnormalEnds', 'confirmations', 'assignments'):
+                self.assertEqual(row[key], want[key], key)
+            self.close(row['runSeconds'], want['runSeconds'], 0)
+            self.close(row['secondsPerAbnormalEnd'], want['M'], 0)
+            self.close(row['confirmSecondsMean'], want['delta'], 1)
+            self.close(row['checkpointSeconds'], want['tau'], 0)
+
+        check(view['overall'], expect(lambda s: True))
+        routes = {(row['harness'], row['model']): row for row in view['routes']}
+        self.assertIn(('claude-code', 'model-a'), routes)
+        self.assertIn(('claude-code', 'model-b'), routes)
+        for key, row in routes.items():
+            check(row, expect(lambda s, key=key: route[s] == key))
+
+    def test_delegation_gives_garicano_span_per_conductor(self):
+        view = self.call('as', 'lead', 'measure', 'delegation')
+        msgs, read, runs, confs, route, parent, phases = self.records()
+        got, service = self.services(msgs, read, runs)
+        conductors = sorted({p for p in parent.values() if p is not None})
+        self.assertEqual([row['conductor'] for row in view['conductors']], conductors)
+        for row in view['conductors']:
+            c = row['conductor']
+            players = [s for s, p in parent.items() if p == c]
+            hours = sum(r['t1'] - r['t0'] for r in runs if r['session'] in players) / 3600
+            esc = [m['id'] for m in msgs if m['sender'] in players and m['recipient'] == c
+                   and m['kind'] in ('question', 'blocked')]
+            svc = [service[(c, i)] for i in esc if (c, i) in service]
+            q = len(esc) / hours if hours > 0 else None
+            h = mean(svc) / 3600 if svc else None
+            self.assertEqual(row['players'], len(players))
+            self.assertEqual(row['escalations'], len(esc))
+            self.assertEqual(row['servedEscalations'], len(svc))
+            self.close(row['playerRunHours'], hours, 4)
+            self.close(row['escalationsPerPlayerHour'], q, 4)
+            self.close(row['hoursPerEscalation'], h, 6)
+            self.close(row['span'], 1 / (h * q) if h and q else None, 2)
+        self.assertIsNotNone(view['conductors'][0]['span'])
+
+    def test_order_ranks_open_requests_by_cost_of_delay_over_service_time(self):
+        view = self.call('as', 'lead', 'measure', 'order')
+        msgs, read, runs, confs, route, parent, phases = self.records()
+        # In this fixture a session's assignment is open when its latest task
+        # has no later completion confirmation; no session is stopped.
+        def open_assignment(s):
+            tasks = [m['seq'] for m in msgs if m['recipient'] == s and m['kind'] == 'task']
+            return bool(tasks) and not any(m['recipient'] == s and m['kind'] == 'completion-confirmed'
+                                           and m['seq'] > max(tasks) for m in msgs)
+        held = lambda s: open_assignment(s) and phases.get(s) not in ('starting', 'running')
+        asks = [m for m in msgs if m['kind'] in ('question', 'blocked', 'completion-request')]
+        answered = {a['id']: min((b['t'] for b in msgs if b['sender'] == a['recipient']
+                                  and b['recipient'] == a['sender'] and b['seq'] > a['seq']
+                                  and b['t'] is not None), default=None) for a in asks}
+        waits = {}
+        for a in asks:
+            if answered[a['id']] is not None:
+                waits.setdefault((a['recipient'], a['kind']), []).append(answered[a['id']] - a['t'])
+        expected = {}
+        for a in asks:
+            if answered[a['id']] is not None:
+                continue
+            cost = int(held(a['sender'])) + sum(1 for s, p in parent.items() if p == a['sender'] and held(s))
+            es = median(waits.get((a['recipient'], a['kind']), []))
+            index = cost / es if es else None
+            expected.setdefault(a['recipient'], []).append((a, cost, es, index))
+        for rows in expected.values():
+            rows.sort(key=lambda e: (e[3] is None, -(e[3] or 0), e[0]['seq']))
+        self.assertEqual([row['recipient'] for row in view['recipients']], sorted(expected))
+        for row in view['recipients']:
+            want = expected[row['recipient']]
+            self.assertEqual([r['id'] for r in row['requests']], [e[0]['id'] for e in want])
+            for r, (a, cost, es, index) in zip(row['requests'], want):
+                self.assertEqual((r['sequence'], r['sender'], r['kind'], r['costOfDelay']),
+                                 (a['seq'], a['sender'], a['kind'], cost))
+                self.close(r['expectedServiceSeconds'], es, 1)
+                self.close(r['index'], index, 6)
+                self.assertGreaterEqual(r['ageSeconds'], 0)
+        lead = [r['id'] for r in next(x for x in view['recipients'] if x['recipient'] == 'lead')['requests']]
+        self.assertEqual(lead, ['q3', 'k2'])
+        operator = next(x for x in view['recipients'] if x['recipient'] == 'operator')['requests']
+        self.assertEqual(operator[0]['costOfDelay'], 2)
+
+    def test_limits_give_page_cumulative_sums_per_route(self):
+        view = self.call('as', 'lead', 'measure', 'limits')
+        msgs, read, runs, confs, route, parent, phases = self.records()
+        k, h = 0.5, 5.0
+        self.assertEqual((view['referenceValue'], view['decisionInterval']), (k, h))
+        b = h + 1.166
+        arl = lambda d: (math.exp(-2 * d * b) + 2 * d * b - 1) / (2 * d * d)
+        self.close(view['averageRunLengthInControl'], 1 / (1 / arl(-k) + 1 / arl(-k)), 1)
+        self.close(view['averageRunLengthOneSigmaShift'], 1 / (1 / arl(1 - k) + 1 / arl(-1 - k)), 1)
+        series = {}
+        for r in sorted(runs, key=lambda r: r['cid']):
+            series.setdefault((route[r['session']], 'ends'), []).append(1.0 if r['status'] != 'exit 0' else 0.0)
+        for c in sorted(confs, key=lambda c: c['seq']):
+            series.setdefault((route[c['session']], 'confirmations'), []).append(c['d'])
+        routes = {(row['harness'], row['model']): row for row in view['routes']}
+        self.assertEqual(sorted(routes), sorted({key for key, name in series}))
+        inside = []
+        for (key, name), xs in series.items():
+            row = routes[key][name]
+            mu = mean(xs)
+            sd = mean([(x - mu) ** 2 for x in xs]) ** 0.5
+            up, lo, ups, los = 0.0, 0.0, [], []
+            for x in xs:
+                z = (x - mu) / sd if sd > 0 else 0.0
+                up, lo = max(0.0, up + z - k), max(0.0, lo - z - k)
+                ups.append(up)
+                los.append(lo)
+            self.assertEqual(row['count'], len(xs))
+            self.close(row['mean'], mu, 4)
+            self.close(row['sd'], sd, 4)
+            self.assertEqual(len(row['upper']), len(xs))
+            for got, want in zip(row['upper'] + row['lower'], ups + los):
+                self.close(got, want, 4)
+            self.close(row['latest']['value'], xs[-1], 4)
+            self.assertEqual(row['latest']['inside'], ups[-1] <= h and los[-1] <= h)
+            inside.append(row['latest']['inside'])
+        self.assertIn(1.0, series[(('claude-code', 'model-b'), 'ends')])
+        self.assertTrue(all(inside))
+
+    def test_topics_change_no_record(self):
+        before = sqlite3.connect(self.db).execute('SELECT count(*), max(change_id) FROM native_changes').fetchall()
+        for topic in ('stations', 'scalability', 'checkpoint', 'delegation', 'order', 'limits'):
+            self.call('as', 'lead', 'measure', topic)
+        after = sqlite3.connect(self.db).execute('SELECT count(*), max(change_id) FROM native_changes').fetchall()
+        self.assertEqual(after, before)
+
+    def test_unknown_topics_and_misplaced_windows_are_refused(self):
+        for args in (('unknown',), ('stations', '60'), ('scalability', '0'), ('scalability', '1x'),
+                     ('scalability', '60', '60')):
+            result = self.run_coord(self.db, 'as', 'lead', 'measure', *args)
+            self.assertEqual(result.returncode, 2, (args, result.stdout + result.stderr))
 
 if __name__ == '__main__':
     unittest.main()

@@ -111,6 +111,34 @@ def ended_report_id(command: C.Command) -> String:
     case C.Message{+id,sender,recipient,+kind,body}: Bool.pick(String,String.eq(kind,"completion-confirmed"),"ended:" ++ id,"")
     case other: ""
 
+# The completion request of the last member of a sealed Ensemble delivers the
+# other members' records to every member in its own transaction. Each such
+# message that is still owed wakes its recipient the same way.
+def sealed_request_id(command: C.Command) -> String:
+  match command:
+    case C.Message{id,sender,recipient,kind,body}: Bool.pick(String,String.eq(kind,"completion-request"),id,"")
+    case _: ""
+
+def sealed_records_sql(+id: String) -> String:
+  "SELECT m.id FROM messages m WHERE m.kind='sealed-records' AND m.seq>(SELECT r.seq FROM messages r WHERE r.id=" ++ C.q(id) ++ ") AND " ++ C.owed_sql("m") ++ " ORDER BY m.seq;"
+
+def drive_ids(+db: String, ids: List<String>) -> IO(Unit):
+  match ids:
+    case Nil{}: IO.pure(Unit,Unit{})
+    case id <> rest: do IO<Unit>:
+      driven : Result<&1,&1,U32 & String,Unit> <- drive_id(db,id)
+      drive_ids(db,rest)
+
+def drive_sealed_found(+db: String, +id: String, empty: Bool) -> IO(Unit):
+  match empty:
+    case True{}: IO.pure(Unit,Unit{})
+    case False{}: do IO<Unit>:
+      found : String <- IO.try(String,DB.Sql.read(db,sealed_records_sql(id)))
+      drive_ids(db,Tx.split_lines(found))
+
+def drive_sealed(+db: String, +id: String) -> IO(Unit):
+  drive_sealed_found(db,id,String.is_empty(id))
+
 def command_saved(saved: String, wake: Result<&1,&1,U32 & String,Unit>) -> Result<&1,&1,U32 & String,String>:
   match wake:
     case Fail{error}: Fail{error}
@@ -130,7 +158,9 @@ def command_result(+db: String, +command: C.Command, answer: Result<&1,&1,U32 & 
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
     case Done{saved}: do IO<Result<&1,&1,U32 & String,String>>:
       root : Bool <- RootChannel.message_root(db,admitted_message_id(command),"1")
-      command_result_selected(db,command,saved,root)
+      result : Result<&1,&1,U32 & String,String> <- command_result_selected(db,command,saved,root)
+      sealed : Unit <- drive_sealed(db,sealed_request_id(command))
+      IO.pure(Result<&1,&1,U32 & String,String>,result)
 
 # Callers that only need wake completion retain the Unit result.
 def drive_command(+db: String, +command: C.Command, answer: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,Unit>):

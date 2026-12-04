@@ -21,6 +21,14 @@ has its own result. Baton records a real read event internally when the recipien
 reads the input; the read persists even if the turn later fails or is
 interrupted. Pending input means delivered but not yet read.
 
+`inbox` records the read of every message it prints, and a later `inbox` call
+does not print that message again. A shell pipeline that reduces the output of
+`inbox` to a count therefore reads the messages and discards their text
+(issue #1582 records 24 Orchestras whose Conductors did this in a polling
+loop). `pending` prints the same messages and leaves them pending. A seat
+whose own worker holds live work can end its turn; Baton starts the seat's
+next turn with the worker's next message as its input.
+
 `report` and `ask` address the recorded coordinator. `send PLAYER TEXT` sends a
 report; `guide PLAYER TEXT` sends guidance. Baton creates the action identities.
 The named forms retain explicit kinds and independent message clauses:
@@ -127,7 +135,9 @@ coordinates a delegated subtask. An Ensemble records a team owner and members.
 Sessions with the same current coordinator exchange messages directly.
 Tight coupling additionally permits non-operator peers sharing the Ensemble to
 exchange messages, including peers with different parents. Loose coupling
-removes the same-coordinator route between the sessions the Ensemble holds. Peers have no ancestor
+removes the same-coordinator route between the sessions the Ensemble holds. Sealed
+coupling removes both peer routes between those sessions until every member has
+sent its completion request in the current phase. Peers have no ancestor
 relationship; operators use the top-level Conductor route. The recorded Ensemble
 owner manages membership. A Section supplies capability labels and member subsets
 for work organization; routing, knowledge visibility and branching use Ensemble
@@ -141,10 +151,105 @@ Player in that Ensemble, or the current Conductor before any selection; the
 source needs a recorded Git workspace and settled native custody. `evaluate`
 records evidence; `select` without `--player` chooses the unique accepted best
 score after every branch settles successfully. Direction defaults to `max`.
+Each `evaluate` is one evaluation round over every settled branch;
+`--inputs '["argument"]'` appends the round's inputs to the evaluator's argv so
+that repeated rounds evaluate fresh samples. `status` and `select` print `bound`:
+for the selected branch and for each branch taken as the selection, a bound on
+the probability that it is no better than a rejected branch, valid at every look
+at the rounds, with each pair's value and paired rounds. With no paired round,
+or one evaluation per branch, the bound is null with its reason. Selection does
+not depend on the bound.
+
+A review round asks fresh reviewer sessions to judge a Player's settled work.
+`review start PLAYER ROUTE... [--command EXECUTABLE]` is called by the Player's
+current coordinator. Each route is `HARNESS:MODEL` or `HARNESS:MODEL:EFFORT`
+and gives one reviewer. Baton snapshots the Player's workspace, creates the
+reviewers at the snapshot in a new loose Ensemble that also holds the Player,
+and dispatches to each reviewer the Player's assignment text and the change from
+the assignment's base to the snapshot. A reviewer records
+`review verdict accept|reject PROBABILITY EVIDENCE` once; the last verdict of
+the round sends the Conductor one report with every verdict, which wakes it.
+`review read [ROUND] [--costs FALSE_ACCEPT FALSE_REJECT]` prints the round with
+route error rates, error correlation, the effective number of reviewers, the
+escape estimate and, with `--costs`, the expected costs of the two acceptance
+rules. The [branching guide](branching-ensembles.md#review-rounds) describes the
+measures.
 
 Use `baton help role`, `baton help ensemble`, `baton help section` and
-`baton help branch` for usage. `baton branch --help` also shows branch usage.
+`baton help branch` for usage; `baton review --help` shows review usage. `baton branch --help` also shows branch usage.
 The [branching guide](branching-ensembles.md) describes selection and recovery.
+
+## Experiments
+
+`experiment` tests a management rule on the Orchestra's own records. Its
+results are JSON on standard output.
+
+```sh
+baton experiment replay BOUNDARY (--coupling POLICY | --route ROUTE)
+baton experiment noise ROUTE K (--text TEXT | --file PATH)
+baton experiment choose NAME OPTION OPTION...
+baton experiment read [ID]
+baton experiment record ID
+```
+
+`replay` starts a fresh Ensemble from a recorded branch round. BOUNDARY is the
+round ID that `branch status` prints. The new round has the recorded workspace
+snapshot, complete task text, inherited task inputs, selected findings, Player
+count, evaluator and direction. Exactly one rule differs. `--coupling POLICY`
+creates the new Ensemble with that policy; the Ensemble code accepts or refuses
+the name, and a refused policy creates nothing. `--route ROUTE` reads the named
+route from the project settings (`.git/baton2/settings.json` of the boundary's
+repository): its harness, model and effort, its subscription profile, which is
+bound to each new Player before its task is dispatched, and the harness
+executable found in `PATH`. With `--route` the new Ensemble keeps the recorded
+coupling. The recorded round is the replay's pair. Replay and noise require an
+unstopped Conductor; the caller owns the new Ensemble and is the new Players'
+parent.
+
+`noise` gives one input to `K` fresh sessions on `ROUTE`. Each session runs in
+its own worktree at a snapshot of the caller's recorded workspace and in its own
+conversation. The sessions are members of a new loose Ensemble, so no session can
+send a message to another. Each session's completion summary is its answer.
+`branch status --ensemble ID` shows the round of a replay or an audit.
+
+`choose` picks one of two or more distinct options with equal probability
+(rejection sampling over 31-bit draws). It records the options, the probability
+`1/n`, the pick and the draw, and prints them. With `BATON_EXPERIMENT_SEED` set to
+a nonnegative integer `s`, picks follow the Park-Miller minimal standard sequence
+`x' = 16807 x mod (2^31 - 1)`, which starts at `1 + s mod (2^31 - 2)` and continues
+from the last pick recorded with the same seed; the pick is option `(x - 1) mod n`,
+and an `x - 1` at or above the largest multiple of `n` below `2^31 - 2` is drawn
+again. The read marks seeded picks.
+
+`read` without ID lists every experiment and every choice. `read ID` gives one
+choice, or the read of one experiment:
+
+- A replay has `recorded` and `replay` sides. Each side names its round, Ensemble,
+  coupling, harness, model, effort, snapshot, Conductor and Players. The coupling
+  of a side in a `--coupling` replay is the policy that side ran under: the
+  recorded value and the replayed value. A sealed Ensemble moves to its next
+  phase when its last member sends its completion request, and the read keeps
+  `sealed` for that side. Each side gives messages and characters from Players to the Conductor (completion requests and
+  turn reports excluded), from the Conductor to Players (tasks and completion
+  confirmations excluded) and between Players; the number of completion requests
+  and turn reports; seconds from the round's first message to a Player until every
+  Player had sent a completion request, and until the Conductor sent one; abnormal
+  ends (a run that left the running phase with a status other than `exit 0`); and
+  the provider usage that `branch evaluate` recorded for each Player.
+- An audit gives each session's answer (its latest completion summary with
+  surrounding white space removed), the distinct answers with their counts, the
+  share of answer pairs that differ, and, when every answer is a JSON number, the
+  mean and the sample standard deviation.
+
+When every session of a replay or an audit has sent a completion request, the
+transaction that stores the last request also stores one `report` from that
+session to the caller with the read. A Conductor can end its turn after starting
+an experiment; the completion requests wake it.
+
+`record ID` writes the read of an experiment as a finding through the knowledge
+record operation: the claim states the measured values of both sides, the
+evidence names both rounds and their Players and carries the complete read, and
+the limits state that each side is one run.
 
 ## Named action batches
 
@@ -201,7 +306,18 @@ baton continue-task --session worker
 reads complete turn history, and `outbox` reads authored messages and their
 recipient read state. These reads retain the existing task and read state.
 
-`status` and `orchestra` read their existing database projections. `pending`
+`status` and `orchestra` read their existing database projections. The
+`orchestra` object also has `state`: one row per Player (every session that is
+not an operator) with `id`, its current `coordinator`, `assignment` (the message
+that holds its current assignment: `id`, `sender` and `firstLine`, the first
+non-blank line of its text), `running` (a native attempt of the Player is in the
+`running` phase), `completionRequest` (its current completion request with
+`ageSeconds`), `confirmedResult` (the last completion request of the Player that a
+coordinator confirmed: `id`, `body` and the `confirmation` message) and
+`openRequests` (its questions and blocked notices that no message from their
+recipient to the Player has followed, with `body` and `ageSeconds`). One read
+returns this state for every Player.
+`pending`
 reads complete pending input. `pending --index` enables native metadata filters:
 `--sender`, `--recipient`, `--kind`, `--state`, `--after-seq` and `--through-seq`.
 Native sequence bounds and stopped-input disposition apply to these reads.
@@ -230,6 +346,363 @@ and it changes no record. Its JSON object contains:
   recorded `running` execution change and the `exited` change that follows it.
 
 A value is `null` when no recorded time supports it.
+
+### Flow measurements
+
+`measure TOPIC` reads one flow measurement. Each topic is derived when asked
+from the same records as `measure`: message commit and
+first-read times in `native_changes`, native runs (a recorded `running`
+execution change and the `exited` change that follows it), completion
+confirmations (a `completion-confirmed` message whose body names a completion
+request of its recipient), and the current `executions` rows. The read changes
+no record, stores no metric and gates nothing. Times are seconds; a value is
+`null` when the records do not support it.
+
+Service time at a reader. Messages that a recipient first read at the same
+instant form one read batch. The batch is in service from that instant until the
+earliest of the recipient's next send, its next read batch and the end of the
+run that holds the read. Each message of the batch takes an equal share of that
+span. A batch with no later event has no service time. `stations` and
+`delegation` use this definition.
+
+- `measure stations` (principle 6). Each recipient's reading is a station. For
+  each: `arrivals` (messages addressed to it with a commit time),
+  `arrivalsPerHour` and `interarrivalSecondsMean` `E[A]` from the gaps between
+  successive commits, `interarrivalScv` `c_a² = Var(A)/E[A]²`, `served`,
+  `serviceSecondsMean` `E[S]`, `serviceScv` `c_s²`, `utilization`
+  `ρ = E[S]/E[A]`, `kingmanWaitSeconds`
+  `W = ρ/(1−ρ) · (c_a²+c_s²)/2 · E[S]` (Kingman 1961), the measured wait from
+  commit to first read (`waitSecondsMean`, `waitSecondsMedian`), and
+  `marginalWaitSeconds`, the delay that one more arrival adds to the other
+  arrivals, `λ·dW/dλ = ρ · (c_a²+c_s²)/2 · E[S] / (1−ρ)²`. Both predictions are
+  `null` when `ρ ≥ 1`. Kingman's formula holds for stationary arrivals; a
+  predicted wait far from the measured wait shows that the arrivals or the
+  reader's presence were not stationary. Baton records no landing time in its
+  database (`land.bend` writes no row), so landing is not a station of this
+  read.
+- `measure scalability [SECONDS]` (principle 5). Accepted work is the number of
+  confirmations in each window of `SECONDS` (default 3600) from the first run;
+  `N` is the number of sessions with a run in the window. Gunther's universal
+  scalability law `X(N) = λN / (1 + α(N−1) + βN(N−1))` in its linear form
+  `N/X = a + b(N−1) + cN(N−1)` is fitted by least squares over the windows with
+  a running session and accepted work, with `λ = 1/a`, `α = b/a`, `β = c/a`.
+  The object gives `windowSeconds`, `windows` (with a running session),
+  `fitted`, `sessionCounts` (distinct `N` among the fitted windows),
+  `identified`, `lambdaPerHour`, `alpha`, `beta`, `maxThroughputSessions`
+  `N* = √((1−α)/β)` (when `β > 0` and `α < 1`), `atSessions` (the `N` of the
+  latest window with a running session), `throughputPerHour` `X(N)` there,
+  `gainPerHour` `X(N+1) − X(N)`, `residualRms` of `N/X`, and `points` (each
+  window's `start`, `sessions` and `accepted`). The fit has three unknowns:
+  with fewer than three distinct `N`, `identified` is `false` and `reason`
+  says so. Landings are not recorded, so confirmations are the accepted work.
+- `measure checkpoint` (principle 8). Per route (`harness` and `model` of the
+  session) in `routes`, and in `overall`: `runs`, `runSeconds`,
+  `abnormalEnds` (runs that ended with a status other than `exit 0`),
+  `secondsPerAbnormalEnd` `M`, `confirmations`, `confirmSecondsMean` `δ` (from
+  completion request to confirmation), and `checkpointSeconds`
+  `τ* = √(2δM)` (Young 1974). `assignments` gives the success share of
+  assignments by duration, in powers of two seconds (`fromSeconds`,
+  `toSeconds`, `ended`, `confirmed`, `share`). An assignment is a `task` or
+  `task-assignment` message. It succeeds when its recipient receives a
+  completion confirmation before its next assignment, and it fails when a next
+  assignment or a stop of the recipient comes first; its duration runs to that
+  event. Open assignments are left out.
+- `measure delegation` (principle 17). For each Conductor (a session that is
+  the parent of another): `players`, `playerRunHours`, `escalations` (questions
+  and blocked notices from its Players to it), `escalationsPerPlayerHour` `q`,
+  `servedEscalations`, `hoursPerEscalation` `h` (the mean service time of those
+  escalations at the Conductor), and `span` `n = 1/(h·q)` (Garicano 2000).
+- `measure order` (principle 7). For each recipient with open requests (the
+  `open` list of `measure`), `requests` in descending `index`, the cost of delay
+  divided by the expected service time (Smith 1956; the `cμ` rule of Cox and
+  Smith 1961). `costOfDelay` is the number of sessions the request holds: its
+  sender when the sender's assignment is open and the sender has no starting or
+  running execution, plus each worker of the sender in that state.
+  `expectedServiceSeconds` is the recipient's median answer time for the
+  request kind. Requests without an expected service time follow in sequence
+  order. Each entry also gives `sequence`, `id`, `sender`, `kind` and
+  `ageSeconds`.
+- `measure limits` (principle 3). Page's (1954) cumulative sum chart per route
+  for two sequences: `ends` (each run end, 1 when abnormal and 0 for `exit 0`,
+  in end order) and `confirmations` (seconds from completion request to
+  confirmation, in confirmation order). The reference mean and the standard
+  deviation come from the route's own sequence, and each value is
+  standardized, `z = (x − mean)/sd`. The sums are
+  `upper_i = max(0, upper_{i−1} + z_i − k)` and
+  `lower_i = max(0, lower_{i−1} − z_i − k)` with reference value `k = 0.5` and
+  decision interval `h = 5` standard deviations, the design for detecting a
+  shift of one standard deviation given by Montgomery, *Introduction to
+  Statistical Quality Control*, section 9.1. `latest` states whether the
+  latest value is inside the limits (both sums at most `h`). The object
+  reports `averageRunLengthInControl` and `averageRunLengthOneSigmaShift` from
+  Siegmund's approximation (Siegmund 1985,
+  `ARL = (e^{−2Δb} + 2Δb − 1)/(2Δ²)` per side with `b = h + 1.166`, combined
+  over both sides): about 469 values between false signals and about 10 values
+  to detect a shift of one standard deviation. Baton shows the result and acts
+  on none of it.
+
+### Structure read
+
+`structure` reads which files change together, the clusters they form, what a
+proposed division of the files among Players cuts, and how much the Players'
+changes overlapped. It derives every value at read time from Git and the session
+records and stores nothing. The repository is the caller's recorded workspace,
+or the current directory when none is recorded.
+
+```
+baton structure cochange [--since REVISION]
+baton structure partition [--since REVISION] (--clusters | NAME=PATH[,PATH...] ...)
+baton structure overlap
+```
+
+`cochange` reads `git log --no-merges --no-renames --name-only` over `HEAD`, or
+over `REVISION..HEAD` with `--since`, and counts only paths in `HEAD`'s tree.
+Merge commits are not read. A commit that changes `n` counted files gives each of
+its `n(n-1)/2` file pairs the weight `2/(n(n-1))`, so each commit that changes
+two or more counted files contributes one unit in total, however many files it
+changes. Its JSON object contains:
+
+- `repository` and `since`: the directory read and the revision given, or `null`.
+- `commits`: the non-merge commits read. `pairedCommits`: those that changed two
+  or more counted files. `totalWeight`: the sum of all pair weights, which equals
+  `pairedCommits`.
+- `files`: each counted file with the number of commits that changed it.
+- `pairs`: each pair of files `a` and `b` that changed together, with `commits`,
+  the number of commits that changed both, and `weight`, in descending weight.
+- `clusters`: the clusters of the weighted co-change graph, numbered by size, each
+  with its `files` and the `weight` of the pairs inside it. A file that never
+  changed together with another file is in no cluster.
+- `modularity`: Newman's modularity `Q = Σ (inside_c/W - (ends_c/2W)²)` of the
+  clusters, where `W` is `totalWeight`.
+
+The clusters maximize modularity by greedy agglomeration (Clauset, Newman and
+Moore 2004, "Finding community structure in very large networks"; Newman 2006,
+"Modularity and community structure in networks"). Every file starts in its own
+cluster. The pair of clusters whose merge raises modularity most is merged, with
+ties broken by cluster number, and merging stops when no merge raises it. The
+method has no threshold or cluster count to choose.
+
+`partition` takes a proposed division. Each `NAME=PATH[,PATH...]` names an
+assignment and the path prefixes it owns. A prefix matches by plain string
+comparison, so `bend2/src/git/` names a directory and `bend2/src/git` also
+matches `bend2/src/github.bend`. A file belongs to the assignment with the
+longest matching prefix; when two assignments give the same prefix, the one
+named first owns the file. Arguments with the same name form one assignment.
+`--clusters` divides the files by the clusters of `cochange`, named
+`cluster-1`, `cluster-2` and so on; each cluster owns exactly its files. Its JSON
+object contains `repository`, `since`, `commits`, `pairedCommits` and
+`totalWeight` as above, and:
+
+- `assignments`: each assignment's `name`, its `paths` (the prefixes given, or the
+  cluster's files), the number of `files` it owns, and the `weight` of the pairs
+  inside it.
+- `crossing`: each pair of assignments `a` and `b` that share at least one pair
+  of files, with the `weight` of the pairs between them and the number of
+  `commits` that changed files of both.
+- `insideWeight`, `crossingWeight` and `crossingShare`, the crossing weight
+  divided by the sum of the two (`null` when both are zero).
+- `unownedWeight`: the weight of the pairs with a file no assignment owns.
+  `unowned`: the files of `HEAD`'s tree that no assignment owns.
+
+The crossing weight counts the co-change dependencies that a division cuts.
+Players whose assignments have crossing weight between them change files that
+have changed together. It is the proposed predictor of the coherency cost `β` of
+the universal scalability law.
+
+`overlap` reads, for each Player whose recorded parent is the caller, the paths
+changed between its recorded `base` and the tip of its recorded `branch`
+(`git diff --name-only BASE BRANCH`). The Player's workspace answers first; when
+Git cannot answer there, the caller's repository answers, which holds the branch
+refs of its worktrees. Its JSON object contains:
+
+- `players`: each Player's `id`, `workspace`, `branch`, `base` and changed
+  `paths`. A Player with no recorded branch or base, or whose diff fails, has
+  `paths` `null` and a `cause`.
+- `shared`: each path that more than one Player changed, with those `players`.
+- `conflicts`: the landing attempts that conflicted. A conflicted landing keeps its
+  worktree at `REPO/.scratch/bend2-land-PLAYER-HEX`; for each such worktree of a
+  Player under the caller, its `worktree` and its unmerged `paths`.
+
+`cochange` and `partition` give the log to SQLite through a spool file beside
+the database, named `DATABASE.structure-HEX.log`, and remove it before they
+answer.
+
+In a shallow clone, `git log` lists the boundary commit with every file of its
+tree, so that one commit pairs every counted file with every other. On a shallow
+clone of this repository whose boundary commit listed 4,342 files, the matrix
+held more than 9 million pairs and `cochange` failed after about 20 minutes with
+SQLite's "string or blob too big"; a full clone of the repository answered in
+16 seconds. Read a repository with its full history, or pass `--since` a
+revision at or after the boundary commit.
+
+### Structure proposal
+
+```text
+baton propose [--since REVISION] [--target RATE] (--clusters | NAME=PATH[,PATH...] ...)
+baton propose score [ID]
+baton propose
+```
+
+`propose` with a division records a proposal for the caller and prints it. The
+division is the one `structure partition` takes: stated assignments, or
+`--clusters`. `RATE` is the target rate of outgoing defects, a decimal number
+above 0 and below 1. The answer has `id`, `owner`, `recordedAt` and `proposal`,
+which contains:
+
+- `partition`: the answer of `structure partition` for the division.
+- `coupling`: `pairs`, each pair of assignments with crossing weight, its
+  `weight`, the weight `expectedByChance` and `coupling`. With `W` the co-change
+  weight among owned files and `a` an assignment's share of all pair ends, a
+  random graph with the same shares gives the pair `2 W a_i a_j` (Newman 2006).
+  A pair above that weight is `tight`, any other pair is `loose`. `tight` lists
+  the groups that tight pairs connect and `loose` the assignments in no group.
+  `review` is `sealed`: reviewers of one piece of work record their verdicts
+  before they see each other's.
+- `routes`: `history`, one row per route (harness and model) with its `runs`,
+  `abnormalEnds`, `runHours`, `accepted` completions, `verifiedClaims`,
+  `failedClaims`, `failedShare`, `reviewVerdicts` and `reviewRejects`. `author`
+  is the route with the lowest `failedShare` among routes with a verified claim
+  (more verified claims first on a tie). `reviewers` lists the routes whose
+  model differs from the author route's, most review verdicts first. Without a
+  verified claim `author` is `null`, `reviewers` is empty and `authorReason`
+  says so.
+- `verification`: `target`, the author route's `observedFailedShare` and
+  `plans`, one CSP-1 plan for each sampling fraction of Dodge's table (1/2, 1/3,
+  1/4, 1/5, 1/7, 1/10, 1/15, 1/25, 1/50, 1/100, 1/200). A plan's `clearance` is
+  the smallest clearance number whose average outgoing quality limit
+  (`dodgeLimit`) is at or below the target. `liebermanLimit` is the limit that
+  holds without a constant defect rate. `expectedVerifiedShare` is
+  `f / (f + (1 - f) q^i)` at `q = 1 - observedFailedShare`. `plan` is the plan
+  with the lowest expected share. Without a target `plans` is empty; without a
+  verified claim `plan` is `null`; `planReason` states which.
+- `predictions`: `sessions`, one for each assignment and one for the caller.
+  `acceptedPerHour` is the fit of `measure scalability` at that number of
+  sessions, `null` with `acceptedPerHourReason` when the records do not identify
+  the fit; `scalability` is that fit. `outgoingDefectBound` holds the two limits
+  of `plan`. `usage` has one row per harness, account and usage window: the
+  recorded rise of the used fraction (`riseRecorded`, summed over reset
+  periods), the completions accepted from that harness's sessions between the
+  first and last usage record (`acceptedRecorded`), `risePerAccepted` and
+  `predictedRise`, the rise per accepted completion times the number of
+  assignments.
+
+Baton stores the proposal and changes nothing else. The caller creates the
+Ensembles, dispatches the assignments and states the inspection plans it
+chooses.
+
+`propose score` compares a proposal with the records made after it by its owner
+and every session under the owner by recorded parent. Without `ID` it scores the
+caller's latest proposal. Its JSON object contains:
+
+- `sessions`: the `predicted` number and the number that `ran`.
+- `acceptedPerHour`: the `predicted` rate, the completions `accepted`, the
+  `hours` from the proposal to the last message one of those sessions sent or
+  received, and the `actual` rate.
+- `outgoingDefects`: the `target`, the `predictedBound`, the `claims` recorded,
+  `verifiedClaims` and `failedClaims` (a claim's outcome is its first
+  verification by another session), and for claims that their inspection draw
+  did not select, `unselectedVerified`, `unselectedFailed` and `escapedShare`.
+- `usage`: the `predicted` rows and the `actual` rise of each harness, account
+  and window since the proposal.
+
+`propose` without arguments lists the caller's proposals, newest first, each with
+its `id`, `recordedAt`, `sessions`, `target`, number of `assignments`,
+`crossingShare` and `predictions`.
+
+### Ranges of essential variables
+
+```sh
+baton range abnormal-end-share - 0.2
+baton range largest-recipient-share - 0.5
+baton range answer-seconds
+baton range
+```
+
+`range VARIABLE LOW HIGH` records the range in which an essential variable of
+the current session's Orchestra must stay. The Orchestra is the session and
+every session under it by recorded parent; for a session with the operator
+role it is every session. A bound is a number, and `-` writes an open bound. A
+later statement of the same variable by the same session replaces the earlier
+one. `range VARIABLE` reads one stated range and `range` reads every range the
+session stated. Each answer carries `owner`, `variable`, `low`, `high`, the
+current `value`, `inside` (`null` while no record supports a value) and the
+`stated` time. An unknown variable, a bound that is not a number, or a low bound
+above the high bound is refused with exit status 2; reading a variable with no
+stated range exits with status 1.
+
+Baton derives each variable from its records, over the messages that a member
+of the Orchestra sent or received, the members' native runs and the verifications
+of the members' claims:
+
+| Variable | Value |
+| --- | --- |
+| `oldest-unanswered-seconds` | Age of the oldest question, blocked notice or completion request with no later message from its recipient to its sender; 0 when there is none. |
+| `answer-seconds` | Median seconds from such a request sent by a member other than the range's owner to the next message from its recipient to its sender. |
+| `largest-recipient-share` | Share of the Orchestra's messages addressed to the recipient that received the most of them. |
+| `accepted-per-hour` | Confirmed completion requests of members per hour, from the commit of the Orchestra's first message to now. |
+| `abnormal-end-share` | Share of members' native runs that ended with a status other than `exit 0`. |
+| `escaped-defect-share` | Share of members' claims that failed among the claims no inspection draw selected for verification; a claim's outcome is its first verification by another session. |
+
+The variables are one table of name and SQL expression in
+`bend2/src/coordinator/range.bend`; a new variable is a new row. Messages of kind
+`range` are not counted in these values.
+
+The transaction that delivers a settled turn's report evaluates every range
+stated by the settling session, by one of its recorded ancestors or by the
+operator, for owners whose work is not over. When a variable is outside its
+range and was inside at the previous evaluation, the same transaction stores
+one message of kind `range` from the owner to itself. Its body names the
+variable, its value, the range, the turn and the reads `measure`, `structure`
+and `propose`, which give predictions for a change of structure. The turn's
+deliveries deliver it like any other message, so a Conductor that ended its
+turn while its Players work is woken by it. The next notice for the variable
+follows an evaluation that finds it inside the range again. The result of the
+latest evaluation is stored with the range in the same transaction as the
+notice; a new statement clears it, so the first evaluation of a new range
+outside its bounds sends a notice. A value that no record supports keeps the
+previous result. Baton refuses, delays and throttles nothing because of a range;
+evaluation happens only at turn settlement.
+`urgent TEXT`, `urgent --text TEXT` and `urgent --file PATH` send an urgent
+message to the current session's coordinator; `PATH` `-` reads stdin. The
+message is delivered and wakes the coordinator like any message, and `inbox`
+lists it first. When the session that holds it cannot run, or an attempt of
+that session exits after it read the message and no level has sent the
+original sender a message since its delivery, Baton delivers it to that
+session's own coordinator, and from the root Conductor to the operator. The
+result is a JSON object with `sent`, the admission result of the first
+delivery, and `urgent`, the message as the read shows it. `urgent` with no
+argument reads the current session's urgent messages, sent and held, with the
+session, delivery time, first read time and answer time of each level and the
+current holder. [Messaging](messaging.md#urgent-messages) states the rule.
+
+`handoff PLAYER` reads the hand-off of the Player's current assignment. The task
+text is the message that holds the assignment. Its source is the text the
+sender held at the dispatch: the sender's own assignment at that time and each
+message to the sender, after that assignment, whose recorded read precedes the
+dispatch in `native_changes`. Messages a session sent itself and usage notices
+are Baton's own text and are left out. The JSON object contains:
+
+- `player`, `dispatcher` and `assignment` (`id`, `kind` and the complete `body`).
+- `source`: each source message with `id`, `part` (`assignment` or `read`),
+  `kind`, `sender` and `body`, in sequence order.
+- `sourceLines`: the distinct non-empty source lines, each trimmed of spaces,
+  tabs and carriage returns; `carriedLines`: those the task text contains
+  verbatim; `verbatimShare`: their ratio to four decimals, `null` when the source
+  has no line.
+- `missingLines`: the source lines the task text does not contain, in source order.
+- `firstReport`: the first message the Player sent the dispatcher after its
+  first read of the assignment (`id`, `kind`, `body`), or `null`. Notices that
+  Baton writes in the Player's name before that read, such as the report that
+  the assignment has no delivery route, are not reports of the Player.
+
+`handoff` without PLAYER returns one row per session with an assignment:
+`player`, `assignmentId`, `dispatcher`, `sourceLines`, `carriedLines` and
+`verbatimShare`. A Player without an assignment exits with status 1.
+
+```sh
+baton handoff worker
+baton handoff
+```
 
 `receiver` records an executable and output log for ordinary receive. Its
 optional `--cwd PATH` sets the workspace; omission preserves the recorded
@@ -363,8 +836,15 @@ empty endpoint disconnects it.
 `baton dispatch --file PATH` own complete task input and routine native setup.
 Use `--to SESSION` for an existing assignment; Baton selects continuation
 automatically. Use `--route NAME` for a
-named saved route, and explicit provider fields to override it. The result names
-the complete input request and setup outcome retained in the database.
+named saved route, and explicit provider fields to override it. The printed JSON
+result starts with `session`, `route` (`harness`, `model`, `effort` and the route
+`name`) and `verbatim` (`share`, `sourceLines` and `carriedLines` of the hand-off,
+present when the dispatched text holds the session's current assignment), then
+`status`, `task`, `kind`, `requestId`, `next` and, where they apply, `taken`,
+`wait`, `notify` and `error`. `read.record` is the command that prints the
+complete input request and setup outcome retained in the database, and
+`read.handoff` the command that prints the hand-off. A result that the database
+could not store is printed whole.
 `task-input-read --current` selects the actor's latest request without copying
 its identity. Native
 transcripts are runtime files; scratchpads are deliberately authored working
@@ -445,6 +925,108 @@ Search accepts `--query` or `--query-file`. Promotion preserves the existing
 source holding, destination owner and notice delivery rules. Bare `knowledge`
 reads the actor's visible findings.
 
+`knowledge record --probability P` stores the probability, from 0 to 1, that
+the claim holds. `knowledge record --unknown FACT` records the claim as unknown
+with the fact that would settle it. A record accepts one of the two. The stored
+probability or unknown, with the author's harness and model at record time, is
+returned in the answer as `probability` or `unknown`. A record without either
+option returns its existing fields.
+
+## Claims, verification and sampling inspection
+
+```sh
+baton verify finding-one holds 'python3 bend2/test/claims.py: OK'
+baton verify finding-two fails file:src/cache.py:41
+baton verify
+baton inspection worker 5 0.2
+baton inspection worker
+baton inspection
+```
+
+`verify FINDING holds|fails [EVIDENCE]` records that the current session
+executed the finding's evidence again, whether the claim holds or fails, and the
+evidence of that execution: the selected checks on target and candidate, a
+command with its retained output, or a file and line. The answer contains
+`sequence`, `finding`, `author`, `verifier`, `result`, `evidence`, `own`,
+`counts` and `recordedAt`. `own` is true when the verifier is the finding's
+author. The first verification of a finding by a session other than its author
+is the finding's outcome and has `counts` true. An own verification and a later
+verification of the same finding are recorded with `counts` false; no score and
+no plan state uses them. A finding ID that is not recorded returns
+`finding-missing`.
+
+`verify` without arguments reads the calibration of each author route, the
+harness and model of the author when the probability was recorded. Each entry of
+`routes` contains:
+
+- `claims`: findings recorded with a probability or an unknown.
+- `verified`: those with an outcome. `unknown`: verified unknowns, scored as
+  probability 0.5.
+- `brier`: the mean of (p − o)² over verified claims, with o = 1 when the claim
+  held and 0 when it failed; `null` without a verified claim.
+- `groups`: for each distinct stated probability, the verified `claims`, the
+  number that `held` and their `share`. `unknownGroup` gives the same for
+  unknowns.
+- `authorVerifiedOnly`: claims whose only verifications are the author's own.
+
+A route that states 0.99 for every claim, half of which fail, scores
+0.5 · 0.01² + 0.5 · 0.99² = 0.4901.
+
+`inspection PLAYER I F` states the continuous sampling plan CSP-1 (Dodge 1943)
+for the Player's claims: verify every claim until `I` claims in a row hold, then
+verify a fraction `F` of claims, and verify every claim again after one fails.
+`I` is a whole number of at least 1 and `F` is a decimal number above 0 and at
+most 1. A plan starts in the every-claim state with count zero. A later plan for
+the same Player replaces the earlier one and starts again. The answer is the
+Player's inspection read.
+
+When the Player records a finding under a plan, Baton draws a number uniform on
+[0, 1) and selects the finding for verification when the draw is below the
+selection probability: 1 in the every-claim state and `F` in the sampling state.
+The draw, its probability, the state and the plan are recorded with the finding.
+A selected finding without an outcome is due. A due finding blocks no command.
+
+`inspection PLAYER` reads:
+
+- `plan`: `sequence`, `clearance` (I), `fraction` (F), `statedBy` and
+  `recordedAt`; `null` without a plan.
+- `state`: `{"phase":"every","held":N,"clearance":I}` or
+  `{"phase":"sampling","fraction":F}`. It is the fold of the CSP-1 transition
+  over the outcomes of the Player's findings recorded after the plan, in
+  recorded order. `claims-laws.bend` proves the transition equations.
+- `claims` and `verifiedClaims`: the Player's findings and those with an
+  outcome.
+- `history`: every verification of the Player's findings with `own`, `counts`,
+  and `folded`, which marks the outcomes that enter the state.
+- `due`: selected findings without an outcome, in recorded order.
+- `draws`: every recorded draw with `phase`, `held`, `selectionProbability`,
+  `draw` and `selected`.
+- `limits`: the plan's bounds on the share of defective claims that pass without
+  verification.
+
+`limits.dodge.averageOutgoingQualityLimit` is the AOQL of CSP-1 under Dodge's
+assumptions: a constant defect rate p, q = 1 − p, and a defect found by
+verification is removed. The average outgoing quality is
+AOQ(p) = p(1 − f)qⁱ / (f + (1 − f)qⁱ) (McShane and Turnbull 1991, eq. 1, from
+Dodge 1943), and the AOQL is its maximum over p. At the maximum, x = q solves
+f·i·(1 − x) = f·x + (1 − f)·x^(i+1), and AOQL = (1 − f)·x^(i+1) / (f·i). Baton
+finds x by bisection and reports `incomingDefectRateAtLimit` = 1 − x.
+`limits.lieberman.averageOutgoingQualityLimit` is Lieberman's (1953) bound for
+any sequence of defects: UAOQL = (1/f − 1) / (i + 1/f) (McShane and Turnbull
+1991, eq. 3a).
+
+`inspection` without arguments returns `{"players":[...]}` with the read of each
+Player that has a plan. The reads change no record.
+
+Sources:
+
+- H. F. Dodge, "A Sampling Inspection Plan for Continuous Production", *Annals
+  of Mathematical Statistics* 14(3), 264–279, 1943.
+- G. J. Lieberman, "A Note on Dodge's Continuous Inspection Plan", *Annals of
+  Mathematical Statistics* 24(3), 480–484, 1953.
+- R. M. McShane and B. W. Turnbull, "Probability Limits on Outgoing Quality for
+  Continuous Sampling Plans", *Technometrics* 33(4), 393–404, 1991.
+
 ## Roles and groups
 
 ```sh
@@ -462,13 +1044,32 @@ Principal Conductor and operator require no parent; Associate Conductor requires
 a parent. Assignment updates the responsibility used by message routing and
 Conductor operations. Parentage, Ensemble ownership, live work and accepted input
 remain retained. `ensemble --id ID` reads a group. `--owner SESSION` ensures it
-for the named owner, and `--coupling loose|tight` creates or configures its coupling. An omitted
+for the named owner, and `--coupling loose|tight|sealed` creates or configures its coupling. An omitted
 configuration owner selects the current actor. `section` reads the named Section;
 `--capability TEXT` creates or configures it for `--owner`, which also defaults
 to the current actor. Membership actions require `--player` and `--action add|remove`.
 Native recorded-owner, role, Ensemble membership and Section membership checks
 apply to every item. An ownership refusal retains the group and later batch
 results.
+
+```sh
+baton phase review-team loose sealed tight
+baton phase review-team next
+baton phase review-team
+```
+
+`phase ENSEMBLE POLICY...` states the coupling schedule of an Ensemble, one
+policy (`loose`, `tight` or `sealed`) per phase, and begins its first phase.
+`phase ENSEMBLE next` begins the next phase, or a tight phase after the last
+stated phase. Only the recorded owner states the schedule or calls `next`; any
+other session receives a `phase-refused` JSON error and exit status 2. A sealed
+phase also ends when every member has sent its completion request: each member
+receives one `sealed-records` message with the other members' completion
+requests and findings, and the next phase begins. `phase ENSEMBLE` returns the
+current coupling, schedule number, phase position, the phases of the current
+schedule and their begin times (`beganAt`), the history of begun phases, and
+each member's completion request in the current phase. See
+[messaging](messaging.md#sealed-ensembles-and-phases).
 
 ## Project settings
 
