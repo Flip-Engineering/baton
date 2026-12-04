@@ -52,7 +52,10 @@ class Stop(unittest.TestCase):
                        check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.repo), 'remote', 'add', 'origin', str(origin)],
                        check=True, capture_output=True)
-        (self.directory / 'omp').symlink_to(self.fixture)
+        # Recruitment resolves the harness command on PATH; the fixture serves as
+        # the OMP and DSH command so the test does not depend on installed CLIs.
+        for command in ('omp', 'dsh'):
+            (self.directory / command).symlink_to(self.fixture)
         private_home = self.directory / 'home'
         private_home.mkdir()
         self.environment = dict(os.environ, HOME=str(private_home))
