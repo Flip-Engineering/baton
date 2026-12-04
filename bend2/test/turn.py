@@ -217,7 +217,7 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         self.assertIn(os.strerror(errno.ENOENT),diagnostic)
 
     def test_exit_without_result_reports_failure_and_keeps_logs(self):
-        self.player.write_text('#!'+sys.executable+'\nimport sys;sys.stdin.read();print("unframed startup failure");sys.stderr.write("diagnosis");raise SystemExit(7)\n')
+        self.player.write_text('#!'+sys.executable+'\nimport sys;sys.stdin.readline();print("unframed startup failure");sys.stderr.write("diagnosis");raise SystemExit(7)\n')
         self.run_turn()
         inbox=json.loads(self.call('inbox','root'))
         self.assertTrue(any('without a native result' in m['body'] for m in inbox))
