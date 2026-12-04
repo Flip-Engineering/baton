@@ -9,11 +9,11 @@ The two eligible runners on `atari-homelab` use the same software-emulated VM im
 For a Tart template pull on the homelab, use `prepare-template.py` with an explicit work directory on `/tank`. Supply the pinned OCI manifest and the approved Python fetch and assembly helpers. The fetch helper uses its working directory for `oci-manifest.json` and `layers/`. The assembly helper receives that directory as its argument and writes the verified disk, auxiliary image, configuration and `assembled` marker to `guest/`.
 
 ```sh
-python3 deploy/darwin-guest/prepare-template.py \\
-  --work-volume /tank/path/to/your/darwin-prep \\
-  --manifest /path/to/oci-manifest.json \\
-  --manifest-sha256 'sha256:<pinned-digest>' \\
-  --fetch /path/to/approved/fetch.py \\
+python3 deploy/darwin-guest/prepare-template.py \
+  --work-volume /tank/path/to/your/darwin-prep \
+  --manifest /path/to/oci-manifest.json \
+  --manifest-sha256 'sha256:<pinned-digest>' \
+  --fetch /path/to/approved/fetch.py \
   --assemble /path/to/approved/assemble.py
 ```
 
