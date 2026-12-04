@@ -31,7 +31,10 @@ class PrepareTemplateTest(unittest.TestCase):
     def test_terminate_downloader_in_separate_session(self):
         self.check_downloader(detached=True)
 
-    def check_downloader(self, detached):
+    def test_terminal_hangup_terminates_detached_fetch_and_downloader(self):
+        self.check_downloader(detached=True, stop_signal=signal.SIGHUP)
+
+    def check_downloader(self, detached, stop_signal=signal.SIGTERM):
         with tempfile.TemporaryDirectory(prefix="darwin-downloader-test-", dir=self.volume) as directory:
             root = Path(directory)
             manifest = root / "manifest.json"
@@ -55,9 +58,13 @@ with Path("layers/0.partial").open("wb") as layer, (run / "download.lock").open(
     time.sleep(60)
 """)
             fetch = root / "fetch.py"
-            fetch.write_text(f"""import subprocess
+            fetch.write_text(f"""import os
+from pathlib import Path
+import subprocess
 import sys
 
+run = Path.cwd().parent
+(run / "fetch.pid").write_text(str(os.getpid()))
 process = subprocess.Popen([sys.executable, {str(downloader)!r}], start_new_session={detached!r})
 sys.exit(process.wait())
 """)
@@ -72,8 +79,8 @@ sys.exit(process.wait())
                 "--assemble", str(assemble),
             ]
 
-            with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as wrapper:
-                pidfd = None
+            with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, start_new_session=True) as wrapper:
+                processes = {}
                 try:
                     self.assertTrue(select.select([wrapper.stdout], [], [], 5)[0])
                     run = Path(wrapper.stdout.readline().strip())
@@ -81,23 +88,26 @@ sys.exit(process.wait())
                     marker = run / "downloader.pid"
                     wait_for_path(marker)
                     pid = int(marker.read_text())
-                    pidfd = os.pidfd_open(pid)
+                    processes["downloader"] = os.pidfd_open(pid)
+                    processes["fetch helper"] = os.pidfd_open(int((run / "fetch.pid").read_text()))
                     files = Path(f"/proc/{pid}/fd")
                     self.assertTrue(any(os.readlink(fd).endswith("/layers/0.partial")
                                         for fd in files.iterdir()))
-                    wrapper.send_signal(signal.SIGTERM)
-                    self.assertEqual(wrapper.wait(timeout=10), 143)
-                    self.assertTrue(select.select([pidfd], [], [], 0)[0], "downloader is still live")
+                    os.killpg(wrapper.pid, stop_signal)
+                    exit_code = wrapper.wait(timeout=10)
+                    for name, pidfd in processes.items():
+                        self.assertTrue(select.select([pidfd], [], [], 0)[0], f"{name} is still live")
+                    self.assertEqual(exit_code, 128 + stop_signal)
                     with (run / "download.lock").open("rb") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.assertFalse(list(run.glob(".prepare-*")))
                     self.assertEqual(json.loads((run / "preparation.json").read_text()), {
-                        "manifest": digest, "phase": "fetch", "exit_code": 143,
+                        "manifest": digest, "phase": "fetch", "exit_code": 128 + stop_signal,
                     })
                     self.assertEqual((run / "oci-manifest.json").read_bytes(), manifest.read_bytes())
                     self.assertFalse((run / "assemble.log").exists())
                 finally:
-                    if pidfd is not None:
+                    for pidfd in processes.values():
                         try:
                             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                         except ProcessLookupError:

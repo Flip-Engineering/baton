@@ -14,7 +14,7 @@ import tempfile
 import time
 
 
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
 
 def adopt_helper_descendants():
