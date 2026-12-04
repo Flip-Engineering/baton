@@ -71,9 +71,9 @@ def current_policies_sql(+ensemble: String) -> String:
 # its first phase. Stating the schedule that holds the current phase again
 # changes nothing.
 def statement_sql(+ensemble: String, +session: String, +policies: String) -> String:
-  C.knowledge_table_schema() ++ "DROP TABLE IF EXISTS temp.baton_phase_statement;CREATE TEMP TABLE baton_phase_statement(ensemble TEXT NOT NULL,schedule INTEGER NOT NULL);"
+  C.phase_knowledge_schema() ++ "DROP TABLE IF EXISTS temp.baton_phase_statement;CREATE TEMP TABLE baton_phase_statement(ensemble TEXT NOT NULL,schedule INTEGER NOT NULL);"
   ++ "INSERT INTO temp.baton_phase_statement(ensemble,schedule) SELECT e.id,coalesce((SELECT max(sp.schedule) FROM ensemble_phases sp WHERE sp.ensemble=e.id),0)+1 FROM ensembles e WHERE " ++ owned_sql(ensemble,session) ++ " AND " ++ current_policies_sql("e.id") ++ "<>json(" ++ C.q(policies) ++ ");"
-  ++ "INSERT INTO ensemble_phases(ensemble,schedule,position,policy,began_at,message_mark,finding_mark) SELECT st.ensemble,st.schedule,j.key+1,j.value,CASE WHEN j.key=0 THEN " ++ C.phase_time_sql() ++ " END,CASE WHEN j.key=0 THEN coalesce((SELECT max(seq) FROM messages),0) END,CASE WHEN j.key=0 THEN coalesce((SELECT max(rowid) FROM knowledge),0) END FROM temp.baton_phase_statement st,json_each(" ++ C.q(policies) ++ ") j WHERE 1 ORDER BY j.key;"
+  ++ "INSERT INTO ensemble_phases(ensemble,schedule,position,policy,began_at,message_mark,finding_mark,relation_mark) SELECT st.ensemble,st.schedule,j.key+1,j.value,CASE WHEN j.key=0 THEN " ++ C.phase_time_sql() ++ " END,CASE WHEN j.key=0 THEN coalesce((SELECT max(seq) FROM messages),0) END,CASE WHEN j.key=0 THEN coalesce((SELECT max(rowid) FROM knowledge),0) END,CASE WHEN j.key=0 THEN coalesce((SELECT max(rowid) FROM knowledge_relations),0) END FROM temp.baton_phase_statement st,json_each(" ++ C.q(policies) ++ ") j WHERE 1 ORDER BY j.key;"
   ++ "UPDATE ensembles SET coupling=" ++ C.phase_current_sql("ensembles.id","policy") ++ " WHERE id IN (SELECT ensemble FROM temp.baton_phase_statement);"
   ++ "DROP TABLE temp.baton_phase_statement;"
 
@@ -81,7 +81,7 @@ def statement_sql(+ensemble: String, +session: String, +policies: String) -> Str
 # a begun phase begins a new schedule with a tight phase.
 def next_sql(+ensemble: String, +session: String) -> String:
   C.phase_advance_table_sql()
-  ++ "INSERT INTO temp.baton_phase_advance(ensemble,schedule,position,message_mark,finding_mark) SELECT e.id,coalesce(" ++ C.phase_current_sql("e.id","schedule") ++ ",coalesce((SELECT max(sp.schedule) FROM ensemble_phases sp WHERE sp.ensemble=e.id),0)+1),coalesce(" ++ C.phase_current_sql("e.id","position") ++ ",0),0,0 FROM ensembles e WHERE " ++ owned_sql(ensemble,session) ++ ";"
+  ++ "INSERT INTO temp.baton_phase_advance(ensemble,schedule,position,message_mark,finding_mark,relation_mark) SELECT e.id,coalesce(" ++ C.phase_current_sql("e.id","schedule") ++ ",coalesce((SELECT max(sp.schedule) FROM ensemble_phases sp WHERE sp.ensemble=e.id),0)+1),coalesce(" ++ C.phase_current_sql("e.id","position") ++ ",0),0,0,0 FROM ensembles e WHERE " ++ owned_sql(ensemble,session) ++ ";"
   ++ C.phase_advance_sql()
   ++ "DROP TABLE temp.baton_phase_advance;"
 

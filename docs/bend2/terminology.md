@@ -54,7 +54,7 @@ Loose coupling uses parent-child and Conductor-descendant routes. Tight coupling
 also permits messages between non-operator peers sharing that Ensemble, including
 peers with different parents. Peers have no ancestor relationship. Operators use
 the top-level Conductor route. Sealed coupling refuses the peer routes between
-the sessions the Ensemble holds and hides other members' new findings until every
+the sessions the Ensemble holds and hides other members' new findings and relations until every
 member has sent its completion request; Baton then sends each member the other
 members' requests and findings. A phase is one coupling of an Ensemble; `phase`
 states the schedule of phases and records when each phase began.
