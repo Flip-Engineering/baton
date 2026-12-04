@@ -36,6 +36,7 @@ BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/handoff.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/claims.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/review.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/sealed.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/conductor-rest.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/structure.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/experiment.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/propose.py
