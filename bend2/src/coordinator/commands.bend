@@ -433,11 +433,13 @@ def turn_continuation_sql(+session: String, +id: String) -> String:
 # A stop ends a worker's live work, and the stopped worker sends its coordinator
 # no message of its own. A coordinator that ended its turn while that worker
 # held live work has no queued continuation. The recorded stop of a worker with
-# an open assignment, no completion request and no blocked report of its holds
-# queues its coordinator's continuation when no worker of that coordinator
-# holds live work any longer. A coordinator in a turn reads it as input.
+# an unconfirmed assignment, no completion request and no blocked report of its
+# holds queues its coordinator's continuation when no worker of that coordinator
+# holds live work any longer. The stop row itself closes the worker's task, so
+# the condition reads the assignment and its confirmation, which the stop
+# leaves as they were. A coordinator in a turn reads the continuation as input.
 def rest_end_sql(+worker: String, +id: String) -> String:
-  continuation_row_sql(current_coordinator_sql(q(worker)),"stop:" ++ id,"' || " ++ q(worker) ++ " || ' was stopped, and no worker of this session holds live work. "," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id") ++ " AND EXISTS(SELECT 1 FROM session_stops recorded_stop WHERE recorded_stop.session=" ++ q(worker) ++ " AND recorded_stop.id=" ++ q(id) ++ ") AND " ++ task_open_sql(q(worker)) ++ " AND " ++ task_request_sql(q(worker)) ++ " IS NULL AND " ++ task_blocked_sql(q(worker),"blocked_report.seq") ++ " IS NULL")
+  continuation_row_sql(current_coordinator_sql(q(worker)),"stop:" ++ id,"' || " ++ q(worker) ++ " || ' was stopped, and no worker of this session holds live work. "," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id") ++ " AND EXISTS(SELECT 1 FROM session_stops recorded_stop WHERE recorded_stop.session=" ++ q(worker) ++ " AND recorded_stop.id=" ++ q(id) ++ ") AND " ++ task_assignment_sql(q(worker)) ++ " IS NOT NULL AND NOT " ++ task_confirmed_sql(q(worker)) ++ " AND " ++ task_request_sql(q(worker)) ++ " IS NULL AND " ++ task_blocked_sql(q(worker),"blocked_report.seq") ++ " IS NULL")
 
 # A provider refusal is the seat's latest turn when that turn ended with a provider
 # error: its attempt and the provider's own text. A later turn replaces it.
