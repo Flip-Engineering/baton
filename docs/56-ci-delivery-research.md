@@ -354,20 +354,28 @@ not merge time in MSR 2022.
    Contracts, and the renderer uses the host Chromium, so a host Chromium update can break it with
    no file change in the pull request. Scoping the step to pull requests that set `brushwork` is
    not pursued: it would let a host Chromium change reach `main` before the suite sees it.
-   In job 144736625257 the step held one lease (2 cores) and its 105 top-level tests took
+   In job 144736625257 the step held one lease (2 cores) and its 105 top-level TAP entries took
    453.8 s: `service.test.mjs` 299.8 s (55 tests), the two skills files 98.7 s (24),
    `studio.test.mjs` 36.1 s (10), the rest under 11 s each. The package runs
    `node --test --test-concurrency=1`. Node's concurrency runs whole files in parallel, so two
    workers cannot finish under about 300 s, a cut of at most 34%. The tests bind port 0 and use
    `mkdtemp` paths. `service.test.mjs` holds the cases that assert queue, render and recycle
    deadlines, which a second Chromium on the same 2 cores could push past their limits.
-   delivery-sol ran a serial against two-worker pilot on two pinned CPUs with the CI Node and
-   Chromium versions, keeping every test. Serial passed 104 of 104 in 516.35 s. In the two-worker
-   arm, the warm-up request in the render-timeout case at `service.test.mjs:494` returned 504
-   ("render exceeded 5000ms") where it normally returns 200. That case's TAP duration was 6.479 s
-   against 9.114 s serial, so test durations alone would have shown the failing arm as faster.
-   Host load varied and was higher during parts of the two-worker arm. Two-worker concurrency is
-   not adopted; CI keeps `--test-concurrency=1`.
+   delivery-sol ran a serial against two-worker pilot on CPUs 48–49 with the CI Node and
+   Chromium versions, keeping every test (evidence `brushwork-ci-parallel/short-tmp/comparison.json`):
+
+   | Arm | Result | Wall s | CPU-s | Peak tree PSS KiB | Median load1 |
+   | --- | --- | --- | --- | --- | --- |
+   | 1 worker | 104/104 | 516.35 | 96.56 | 873,107 | 82.6 |
+   | 2 workers | 103/104 | 448.64 | 97.02 | 1,386,221 | 96.4 |
+
+   The two-worker failure is the warm-up request in the render-timeout case at
+   `service.test.mjs:494`, which returned 504 ("render exceeded 5000ms") where it normally returns
+   200; its TAP duration was 6.479 s against 9.114 s serial. The saturation case went from 18.89 s
+   to 38.67 s and the queue-wait case from 6.82 s to 13.17 s; the recycle, settle-window,
+   per-render timeout and long-queue cases kept their serial durations within 0.2 s. Two-worker
+   concurrency is not adopted: the faster arm failed a test, ran under higher host load and used
+   59% more memory, and CI keeps `--test-concurrency=1`.
 
 ### Rejected
 
