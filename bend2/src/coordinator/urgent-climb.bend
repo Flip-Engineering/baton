@@ -94,62 +94,55 @@ def climb_sql() -> String:
   ++ "SELECT id FROM temp.baton_urgent_step ORDER BY id;"
   ++ "DROP TABLE temp.baton_urgent_step;COMMIT;"
 
-def kept(+row: String, +later: List<String>) -> List<String>:
-  Bool.pick(List<String>,String.is_empty(row),later,Con{row,later})
+def kept(empty: Bool, row: String, later: List<String>) -> List<String>:
+  match empty:
+    case True{}: later
+    case False{}: Con{row,later}
 
 def lines(rows: List<String>) -> List<String>:
   match rows:
     case Nil{}: Nil{}
-    case row <> rest: kept(row,lines(rest))
+    case +row <> rest: kept(String.is_empty(row),row,lines(rest))
 
 def result_lines(result: Result<&1,&1,U32 & String,String>) -> List<String>:
   match result:
     case Fail{error}: Nil{}
     case Done{text}: lines(Tx.split_lines(text))
 
-def joined(first: List<String>, second: List<String>) -> List<String>:
-  match first:
-    case Nil{}: second
-    case id <> rest: Con{id,joined(rest,second)}
-
-def deliver_all(+db: String, ids: List<String>) -> IO(Unit):
+# Each stored delivery is delivered and wakes its recipient like a report. The
+# result says whether the transaction stored any delivery.
+def deliver_all(+db: String, ids: List<String>, any: Bool) -> IO(Bool):
   match ids:
-    case Nil{}: IO.pure(Unit,Unit{})
-    case +id <> rest: do IO<Unit>:
+    case Nil{}: IO.pure(Bool,any)
+    case +id <> rest: do IO<Bool>:
       delivered : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id,"1","")
-      deliver_all(db,rest)
-
-def stored_any(ids: List<String>) -> Bool:
-  match ids:
-    case Nil{}: False{}
-    case id <> rest: True{}
+      deliver_all(db,rest,True{})
 
 def due(counted: Result<&1,&1,U32 & String,String>) -> Bool:
   match counted:
     case Fail{error}: False{}
     case Done{+text}: Bool.not(Bool.or(String.is_empty(Tx.trim_nl(text)),String.eq(Tx.trim_nl(text),"0")))
 
-# Each stored delivery is delivered and wakes its recipient like a report. A
-# new holder that cannot run passes the message on, so the climb repeats until
-# no delivery is due or a transaction stores none. A failed read or
-# transaction delivers nothing; the next evaluation derives the same
-# deliveries from the records.
-def climb_found(+db: String, found: Bool) -> IO(List<String>):
+# A new holder that cannot run passes the message on, so the climb repeats
+# while a pass stores a delivery and another delivery is due. Every pass stores
+# a delivery to a session that has not held that message, so the repetition
+# ends. A failed read or transaction delivers nothing; the next evaluation
+# derives the same deliveries from the records.
+@unsafe
+def climb_found(+db: String, found: Bool) -> IO(Unit):
   match found:
-    case False{}: IO.pure(List<String>,Nil{})
-    case True{}: do IO<List<String>>:
+    case False{}: IO.pure(Unit,Unit{})
+    case True{}: do IO<Unit>:
       stored : Result<&1,&1,U32 & String,String> <- Store.transact_sql(db,climb_sql())
-      +ids : List<String> = result_lines(stored)
-      sent : Unit <- deliver_all(db,ids)
+      any : Bool <- deliver_all(db,result_lines(stored),False{})
       counted : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,due_count_sql())
-      later : List<String> <- climb_found(db,Bool.and(stored_any(ids),due(counted)))
-      IO.pure(List<String>,joined(ids,later))
+      climb_found(db,Bool.and(any,due(counted)))
 
 # Baton evaluates the climb when an urgent message is sent, when an attempt
 # exits and when a session is stopped. Each evaluation covers every urgent
 # message of the database, so a cause that arose between these events is
 # acted on at the next one.
-def climb(+db: String) -> IO(List<String>):
-  do IO<List<String>>:
+def climb(+db: String) -> IO(Unit):
+  do IO<Unit>:
     counted : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,due_count_sql())
     climb_found(db,due(counted))
