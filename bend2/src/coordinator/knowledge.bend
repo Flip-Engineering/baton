@@ -339,16 +339,16 @@ def finding_statement(id: String, author: String, claim: String, evidence: Strin
 def record_statements(+id: String, +author: String, +claim: String, +evidence: String, +limits: String) -> String:
   finding_statement(id,author,claim,evidence,limits) ++ notice_statement(id,author,claim,evidence,limits) ++ knowledge_answer(id,author,claim,evidence,limits)
 
-def record_statements_with(+id: String, +author: String, +claim: String, +evidence: String, +limits: String, extra: String, patch: String) -> String:
-  finding_statement(id,author,claim,evidence,limits) ++ extra ++ notice_statement(id,author,claim,evidence,limits)
-  ++ "SELECT " ++ answer_object("'id',id,'author',author,'claim',claim,'evidence',evidence,'limits',limits",patch) ++ " FROM knowledge WHERE id=" ++ C.q(id) ++ " AND author=" ++ C.q(author) ++ " AND claim=" ++ C.q(claim) ++ " AND evidence=" ++ C.q(evidence) ++ " AND limits=" ++ C.q(limits) ++ ";"
-
 # A caller may add statements that run after the finding is written and before
 # its notice, and an SQL expression of a JSON object that is merged into the
 # answer (claims.bend records a stated probability and a sampling draw this
 # way). An empty patch keeps the answer object as it is.
 def answer_object(+fields: String, +patch: String) -> String:
   Bool.pick(String,String.is_empty(patch),"json_object(" ++ fields ++ ")","json_patch(json_object(" ++ fields ++ ")," ++ patch ++ ")")
+
+def record_statements_with(+id: String, +author: String, +claim: String, +evidence: String, +limits: String, extra: String, patch: String) -> String:
+  finding_statement(id,author,claim,evidence,limits) ++ extra ++ notice_statement(id,author,claim,evidence,limits)
+  ++ "SELECT " ++ answer_object("'id',id,'author',author,'claim',claim,'evidence',evidence,'limits',limits",patch) ++ " FROM knowledge WHERE id=" ++ C.q(id) ++ " AND author=" ++ C.q(author) ++ " AND claim=" ++ C.q(claim) ++ " AND evidence=" ++ C.q(evidence) ++ " AND limits=" ++ C.q(limits) ++ ";"
 
 def typed_record_statements_with(+id: String, +author: String, kind: String, +claim: String, +evidence: String, +limits: String, +allowed: String, extra: String, patch: String) -> String:
   finding_statement_when(id,author,claim,evidence,limits,allowed)
