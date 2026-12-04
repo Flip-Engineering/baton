@@ -150,8 +150,23 @@ source needs a recorded Git workspace and settled native custody. `evaluate`
 records evidence; `select` without `--player` chooses the unique accepted best
 score after every branch settles successfully. Direction defaults to `max`.
 
+A review round asks fresh reviewer sessions to judge a Player's settled work.
+`review start PLAYER ROUTE... [--command EXECUTABLE]` is called by the Player's
+current coordinator. Each route is `HARNESS:MODEL` or `HARNESS:MODEL:EFFORT`
+and gives one reviewer. Baton snapshots the Player's workspace, creates the
+reviewers at the snapshot in a new loose Ensemble that also holds the Player,
+and dispatches to each reviewer the Player's assignment text and the change from
+the assignment's base to the snapshot. A reviewer records
+`review verdict accept|reject PROBABILITY EVIDENCE` once; the last verdict of
+the round sends the Conductor one report with every verdict, which wakes it.
+`review read [ROUND] [--costs FALSE_ACCEPT FALSE_REJECT]` prints the round with
+route error rates, error correlation, the effective number of reviewers, the
+escape estimate and, with `--costs`, the expected costs of the two acceptance
+rules. The [branching guide](branching-ensembles.md#review-rounds) describes the
+measures.
+
 Use `baton help role`, `baton help ensemble`, `baton help section` and
-`baton help branch` for usage. `baton branch --help` also shows branch usage.
+`baton help branch` for usage; `baton review --help` shows review usage. `baton branch --help` also shows branch usage.
 The [branching guide](branching-ensembles.md) describes selection and recovery.
 
 ## Named action batches
