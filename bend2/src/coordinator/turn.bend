@@ -6,6 +6,7 @@ import ./stop.bend as Stop
 import ./subscription-fallback.bend as Subs
 import ./accounts.bend as Accounts
 import ./delivery.bend as Delivery
+import ./range.bend as Range
 import ./silence.bend as Silence
 import ./control.bend as Control
 import ../host/session-lock.bend as Lock
@@ -271,18 +272,22 @@ def settle_account_attempt(+db: String, +attempt: String, +outcome: Outcome) -> 
   match outcome:
     case Ended{status,event,error,incomplete}: Accounts.attempt_completed_event(db,attempt,status,error,event)
 
+# The transaction that delivers the turn's report also evaluates the stated
+# ranges of the player's Orchestras; the range notices it stores are delivered
+# with the turn's other messages.
 def player_finished(+db: String, +player: String, +id: String, quiet: Bool, failed: Bool, event: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    +saved : String <- IO.try(String,Store.commit(db,C.Delivery{id}))
+    +saved : String <- IO.try(String,Store.transact_sql(db,Range.settlement_sql(player,id)))
     exit_id : String <- Bool.pick(IO(String),failed,Subs.exit_report_id(db,player,id,event),IO.pure(String,id ++ ":exit"))
     diagnostic_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id ++ ":observation","1","")
     delivered : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id,"1",saved)
     assignment_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id ++ ":assignment","1","")
     exit_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,exit_id,"1","")
+    range_delivery : Result<&1,&1,U32 & String,String> <- Range.deliver(db,id)
     stopped : Result<&1,&1,U32 & String,Unit> <- Stop.deliver(db,player,id)
     written : Result<&1,&1,U32 & String,Unit> <- Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),quiet,
       IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),T.Text.control_output(saved))
-    IO.pure(Result<&1,&1,U32 & String,Unit>,combine(delivery_result(remember(remember(remember(remember("",diagnostic_delivery),delivered),assignment_delivery),exit_delivery)),combine(stopped,written)))
+    IO.pure(Result<&1,&1,U32 & String,Unit>,combine(delivery_result(remember(remember(remember(remember(remember("",diagnostic_delivery),delivered),assignment_delivery),exit_delivery),range_delivery)),combine(stopped,written)))
 
 def finish_parent(db: String, player: String, id: String, log: String, outcome: Outcome, parent: Bool, quiet: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match outcome:
