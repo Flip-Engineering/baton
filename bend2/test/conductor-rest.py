@@ -170,6 +170,13 @@ class ConductorRest(unittest.TestCase):
         self.call('stop', 'worker-b', 'operator-stop-b', 'Operator ended this worker.')
         self.assertEqual([kind for _, _, kind in self.unread()], ['task-continuation'])
 
+    def test_a_stop_of_a_worker_that_asked_for_completion_queues_nothing(self):
+        self.worker('worker-a')
+        self.call('as', 'worker-a', 'completion-request', '--text', 'Part A is merged.')
+        self.read_all()
+        self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
+        self.assertEqual(self.unread(), [])
+
     def test_a_stop_queues_nothing_for_a_seat_that_asked_for_completion(self):
         self.worker('worker-a')
         self.call('as', 'seat', 'completion-request', '--text', 'The tool is merged.')
