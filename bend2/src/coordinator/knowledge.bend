@@ -105,6 +105,37 @@ def knowledge_item_read(reader: String, typed: Bool, groups: Bool, sealed: Bool)
 def knowledge_item() -> String:
   knowledge_item_with_types(True{},True{})
 
+# The practice record of finding k, derived from the claims tables at read time:
+# the author's stated probability or the unknown that would settle the claim,
+# the counted verification and the number of verification runs by other sessions
+# and by the author, by result. The counted verification is the first
+# verification by a session other than the author (Claims.counts;
+# claims-laws.bend states that the two definitions are one).
+def verification_counts(+v: String) -> String:
+  "(" ++ v ++ ".own=0 AND NOT EXISTS(SELECT 1 FROM finding_verifications w WHERE w.finding=" ++ v ++ ".finding AND w.own=0 AND w.seq<" ++ v ++ ".seq))"
+
+def practice_runs(own: String, result: String) -> String:
+  "(SELECT count(*) FROM finding_verifications v WHERE v.finding=k.id AND v.own=" ++ own ++ " AND v.result='" ++ result ++ "')"
+
+def practice_recorded() -> String:
+  "json_object('probability',(SELECT p.probability FROM finding_probabilities p WHERE p.finding=k.id),'unknown',(SELECT p.settles FROM finding_probabilities p WHERE p.finding=k.id),'counted',json((SELECT json_object('sequence',v.seq,'result',v.result,'verifier',v.verifier,'evidence',v.evidence,'recordedAt',v.recorded_at) FROM finding_verifications v WHERE v.finding=k.id AND " ++ verification_counts("v") ++ ")),'runs',json_object('others',json_object('holds'," ++ practice_runs("0","holds") ++ ",'fails'," ++ practice_runs("0","fails") ++ "),'author',json_object('holds'," ++ practice_runs("1","holds") ++ ",'fails'," ++ practice_runs("1","fails") ++ ")))"
+
+# A database without the claims tables holds no practice record of any finding.
+def practice_none() -> String:
+  "json_object('probability',NULL,'unknown',NULL,'counted',NULL,'runs',json_object('others',json_object('holds',0,'fails',0),'author',json_object('holds',0,'fails',0)))"
+
+def practice_record(claims: Bool) -> String:
+  Bool.pick(String,claims,practice_recorded(),practice_none())
+
+# A finding as a read prints it: its fields in their order, then its practice record.
+def with_practice(item: String, claims: Bool) -> String:
+  "json_set(" ++ item ++ ",'$.practice',json(" ++ practice_record(claims) ++ "))"
+
+def claims_present(+db: String) -> IO(Bool):
+  do IO<Bool>:
+    present : String <- IO.try(String,DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN('finding_probabilities','finding_verifications');"))
+    IO.pure(Bool,String.eq(present,"2\n"))
+
 def subject_error(subject: String) -> String:
   Bool.pick(String,String.is_empty(subject),
     "{\"error\":\"knowledge-subject-required\",\"condition\":\"worker and group scopes require a nonempty subject\"}","")
@@ -188,11 +219,11 @@ def relations_value(+db: String, reader: String, +scope: String, +subject: Strin
     present : String <- IO.try(String,DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='knowledge_relations';"))
     relations_when_present(db,reader,scope,subject,String.eq(present,"1\n"))
 
-def scoped_read_sql(+reader: String, scope: String, subject: String, typed: Bool, +groups: Bool, +sealed: Bool) -> String:
-  "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ knowledge_item_read(reader,typed,groups,sealed) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed) ++ " ORDER BY k.rowid);"
+def scoped_read_sql(+reader: String, scope: String, subject: String, typed: Bool, +groups: Bool, +sealed: Bool, claims: Bool) -> String:
+  "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ with_practice(knowledge_item_read(reader,typed,groups,sealed),claims) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed) ++ " ORDER BY k.rowid);"
 
 def read_sql_with_types(reader: String, typed: Bool) -> String:
-  scoped_read_sql(reader,"all","",typed,True{},True{})
+  scoped_read_sql(reader,"all","",typed,True{},True{},True{})
 
 def read_sql(+reader: String) -> String:
   read_sql_with_types(reader,True{})
@@ -211,11 +242,11 @@ def detail_read(+reader: String, +scope: String, +subject: String, +scoped: Bool
 def knowledge_index_item_with_types(+reader: String, +scope: String, +subject: String, +scoped: Bool, +typed: Bool, relations: String) -> String:
   "json_object('id',k.id,'author',k.author,'kind'," ++ Bool.pick(String,typed,"k.kind","'finding'") ++ ",'evidence',k.evidence,'evidenceReference'," ++ evidence_reference("k.evidence",typed) ++ ",'claimBytes',length(CAST(k.claim AS BLOB)),'limitsBytes',length(CAST(k.limits AS BLOB)),'evidenceMessage'," ++ evidence_index() ++ ",'destinations'," ++ knowledge_destinations() ++ ",'promotionCount',(SELECT count(*) FROM knowledge_promotions p WHERE p.finding=k.id),'relationCount'," ++ Bool.pick(String,typed,"(SELECT count(*) FROM knowledge_relations r WHERE (r.source IN(k.id,'finding:'||k.id) OR r.target IN(k.id,'finding:'||k.id))" ++ relations ++ ")","0") ++ ",'detailRead'," ++ detail_read(reader,scope,subject,scoped) ++ ")"
 
-def scoped_index_sql(+reader: String, +scope: String, +subject: String, +scoped: Bool, +typed: Bool, groups: Bool, +sealed: Bool) -> String:
-  "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ knowledge_index_item_with_types(reader,scope,subject,scoped,typed,sealed_relation_filter(reader,sealed)) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed) ++ " ORDER BY k.rowid);"
+def scoped_index_sql(+reader: String, +scope: String, +subject: String, +scoped: Bool, +typed: Bool, groups: Bool, +sealed: Bool, claims: Bool) -> String:
+  "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ with_practice(knowledge_index_item_with_types(reader,scope,subject,scoped,typed,sealed_relation_filter(reader,sealed)),claims) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed) ++ " ORDER BY k.rowid);"
 
-def scoped_detail_sql(+reader: String, +scope: String, +subject: String, +id: String, +typed: Bool, +groups: Bool, +sealed: Bool) -> String:
-  "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ knowledge_item_read(reader,typed,groups,sealed) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ " AND k.id=" ++ C.q(id) ++ sealed_filter(reader,sealed) ++ " ORDER BY k.rowid);"
+def scoped_detail_sql(+reader: String, +scope: String, +subject: String, +id: String, +typed: Bool, +groups: Bool, +sealed: Bool, claims: Bool) -> String:
+  "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ with_practice(knowledge_item_read(reader,typed,groups,sealed),claims) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ " AND k.id=" ++ C.q(id) ++ sealed_filter(reader,sealed) ++ " ORDER BY k.rowid);"
 
 def index_value(+db: String, +reader: String, +scope: String, +subject: String, +scoped: Bool) -> IO(String):
   do IO<String>:
@@ -223,7 +254,8 @@ def index_value(+db: String, +reader: String, +scope: String, +subject: String, 
     typed : String <- IO.try(String,DB.Sql.read(db,"SELECT count(*) FROM pragma_table_info('knowledge') WHERE name='kind';"))
     groups : Bool <- promotion_groups_value(db)
     sealed : Bool <- sealed_present(db)
-    IO.try(String,DB.Sql.read(db,scoped_index_sql(reader,scope,subject,scoped,String.eq(typed,"1\n"),groups,sealed)))
+    claims : Bool <- claims_present(db)
+    IO.try(String,DB.Sql.read(db,scoped_index_sql(reader,scope,subject,scoped,String.eq(typed,"1\n"),groups,sealed,claims)))
 
 def detail_value(+db: String, +reader: String, +scope: String, +subject: String, +id: String) -> IO(String):
   do IO<String>:
@@ -231,7 +263,8 @@ def detail_value(+db: String, +reader: String, +scope: String, +subject: String,
     typed : String <- IO.try(String,DB.Sql.read(db,"SELECT count(*) FROM pragma_table_info('knowledge') WHERE name='kind';"))
     groups : Bool <- promotion_groups_value(db)
     sealed : Bool <- sealed_present(db)
-    IO.try(String,DB.Sql.read(db,scoped_detail_sql(reader,scope,subject,id,String.eq(typed,"1\n"),groups,sealed)))
+    claims : Bool <- claims_present(db)
+    IO.try(String,DB.Sql.read(db,scoped_detail_sql(reader,scope,subject,id,String.eq(typed,"1\n"),groups,sealed,claims)))
 
 # A read of an older database retains its existing findings before any writer
 # installs the new columns and relationship table.
@@ -241,7 +274,8 @@ def read_scope_value(+db: String, reader: String, +scope: String, +subject: Stri
     typed : String <- IO.try(String,DB.Sql.read(db,"SELECT count(*) FROM pragma_table_info('knowledge') WHERE name='kind';"))
     groups : Bool <- promotion_groups_value(db)
     sealed : Bool <- sealed_present(db)
-    IO.try(String,DB.Sql.read(db,scoped_read_sql(reader,scope,subject,String.eq(typed,"1\n"),groups,sealed)))
+    claims : Bool <- claims_present(db)
+    IO.try(String,DB.Sql.read(db,scoped_read_sql(reader,scope,subject,String.eq(typed,"1\n"),groups,sealed,claims)))
 
 def read_value(db: String, reader: String) -> IO(String):
   read_scope_value(db,reader,"all","")
@@ -249,8 +283,8 @@ def read_value(db: String, reader: String) -> IO(String):
 # Search and traversal share the same holdings as complete knowledge reads.
 # Knowledge references normalize bare stored IDs to finding:ID. Returned nodes
 # retain their authored kind, complete content and literal detailRead argv.
-def graph_nodes_sql(+reader: String, +scope: String, +subject: String, +typed: Bool, +groups: Bool, +sealed: Bool) -> String:
-  "SELECT k.id,'finding:'||k.id AS reference," ++ Bool.pick(String,typed,"k.kind","'finding'") ++ " AS kind,k.claim,k.evidence,k.limits,json_set(json_patch(" ++ knowledge_index_item_with_types(reader,scope,subject,True{},typed,sealed_relation_filter(reader,sealed)) ++ ",json_patch(" ++ knowledge_item_read(reader,typed,groups,sealed) ++ ",json_object('reference','finding:'||k.id))),'$.evidenceReference'," ++ evidence_reference("k.evidence",typed) ++ ") AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed)
+def graph_nodes_sql(+reader: String, +scope: String, +subject: String, +typed: Bool, +groups: Bool, +sealed: Bool, claims: Bool) -> String:
+  "SELECT k.id,'finding:'||k.id AS reference," ++ Bool.pick(String,typed,"k.kind","'finding'") ++ " AS kind,k.claim,k.evidence,k.limits,json_set(json_patch(" ++ knowledge_index_item_with_types(reader,scope,subject,True{},typed,sealed_relation_filter(reader,sealed)) ++ ",json_patch(" ++ with_practice(knowledge_item_read(reader,typed,groups,sealed),claims) ++ ",json_object('reference','finding:'||k.id))),'$.evidenceReference'," ++ evidence_reference("k.evidence",typed) ++ ") AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed)
 
 def graph_edges_sql(+reader: String, scope: String, subject: String, groups: Bool, +typed: Bool, present: Bool, sealed: Bool) -> String:
   Bool.pick(String,present,
@@ -258,8 +292,8 @@ def graph_edges_sql(+reader: String, scope: String, subject: String, groups: Boo
     "SELECT '' AS id,'' AS source,'' AS target,'' AS relation,'' AS source_ref,'' AS target_ref,json('{}') AS item WHERE 0")
   ++ " UNION ALL SELECT 'citation:'||id,reference,evidence,'Cited',reference,evidence,json_object('id','citation:'||id,'author',json_extract(item,'$.author'),'source',reference,'sourceReference',reference,'sourceKind',kind,'relation','Cited','target',evidence,'targetReference',evidence,'targetKind'," ++ evidence_kind("nodes.evidence",typed) ++ ",'targetResolution'," ++ reference_resolution("nodes.evidence") ++ ",'provenance','recorded-evidence') FROM nodes WHERE " ++ evidence_citation("nodes.evidence")
 
-def graph_ctes(+reader: String, +scope: String, +subject: String, +typed: Bool, +groups: Bool, present: Bool, +sealed: Bool) -> String:
-  "WITH RECURSIVE nodes AS (" ++ graph_nodes_sql(reader,scope,subject,typed,groups,sealed) ++ "), edges AS (" ++ graph_edges_sql(reader,scope,subject,groups,typed,present,sealed) ++ ")"
+def graph_ctes(+reader: String, +scope: String, +subject: String, +typed: Bool, +groups: Bool, present: Bool, +sealed: Bool, claims: Bool) -> String:
+  "WITH RECURSIVE nodes AS (" ++ graph_nodes_sql(reader,scope,subject,typed,groups,sealed,claims) ++ "), edges AS (" ++ graph_edges_sql(reader,scope,subject,groups,typed,present,sealed) ++ ")"
 
 def search_text() -> String:
   "lower(id||' '||kind||' '||claim||' '||evidence||' '||limits||' '||coalesce(json_extract(item,'$.evidenceMessage.body'),''))"
@@ -277,8 +311,8 @@ def search_score(+query: String) -> String:
 def graph_answer(reader: String, +scope: String, +subject: String, +selected: String, +edge_filter: String) -> String:
   ", selected_edges AS (SELECT * FROM edges e WHERE " ++ edge_filter ++ "), references_in_view AS (SELECT reference FROM selected UNION SELECT source_ref FROM selected_edges UNION SELECT target_ref FROM selected_edges) SELECT json_object('scope',json_object('kind'," ++ C.q(scope) ++ ",'id'," ++ C.q(subject) ++ "),'roots',(SELECT coalesce(json_group_array(reference),json('[]')) FROM selected),'nodes',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM nodes WHERE reference IN(SELECT reference FROM references_in_view)),'edges',(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM selected_edges),'references',(SELECT coalesce(json_group_array(json_object('reference',reference,'resolution'," ++ reference_resolution("reference") ++ ",'kind',coalesce((SELECT json_extract(e.item,'$.sourceKind') FROM selected_edges e WHERE e.source_ref=reference LIMIT 1),(SELECT json_extract(e.item,'$.targetKind') FROM selected_edges e WHERE e.target_ref=reference LIMIT 1),CASE WHEN substr(reference,1,8)='message:' THEN 'message' WHEN substr(reference,1,8)='finding:' THEN 'finding' ELSE 'external' END),'detailRead',CASE WHEN substr(reference,1,8)='finding:' THEN json_array('knowledge-scope'," ++ C.q(reader) ++ ",'all','','--id',substr(reference,9)) ELSE NULL END,'deliveryRead',CASE WHEN substr(reference,1,8)='message:' THEN json_array('delivery',substr(reference,9)) ELSE NULL END)),json('[]')) FROM references_in_view WHERE reference NOT IN(SELECT reference FROM nodes))" ++ selected ++ ");"
 
-def search_sql(+reader: String, +scope: String, +subject: String, +query: String, +typed: Bool, groups: Bool, present: Bool, sealed: Bool) -> String:
-  graph_ctes(reader,scope,subject,typed,groups,present,sealed)
+def search_sql(+reader: String, +scope: String, +subject: String, +query: String, +typed: Bool, groups: Bool, present: Bool, sealed: Bool, claims: Bool) -> String:
+  graph_ctes(reader,scope,subject,typed,groups,present,sealed,claims)
   ++ ", matches AS (SELECT *," ++ search_score(query) ++ " AS score FROM nodes WHERE " ++ search_terms(String.split(query,Char.from_u32(32))) ++ "), selected AS (SELECT reference FROM matches)"
   ++ graph_answer(reader,scope,subject,",'query'," ++ C.q(query) ++ ",'matches',(SELECT coalesce(json_group_array(json_patch(json(item),json_object('matchScore',score))),json('[]')) FROM (SELECT item,score FROM matches ORDER BY score DESC,id))","source_ref IN(SELECT reference FROM selected) OR target_ref IN(SELECT reference FROM selected)")
 
@@ -296,16 +330,16 @@ def traversal_filter(+direction: String, +relation: String) -> String:
   +joined = traversal_join(direction)
   "EXISTS(SELECT 1 FROM walk w WHERE " ++ joined ++ ") AND " ++ traversal_relation(relation)
 
-def traverse_sql(+reader: String, +scope: String, +subject: String, +reference: String, +direction: String, +relation: String, +recursive: Bool, typed: Bool, groups: Bool, present: Bool, sealed: Bool) -> String:
+def traverse_sql(+reader: String, +scope: String, +subject: String, +reference: String, +direction: String, +relation: String, +recursive: Bool, typed: Bool, groups: Bool, present: Bool, sealed: Bool, claims: Bool) -> String:
   +seed = reference_sql(C.q(reference))
-  graph_ctes(reader,scope,subject,typed,groups,present,sealed)
+  graph_ctes(reader,scope,subject,typed,groups,present,sealed,claims)
   ++ ", walk(reference) AS (SELECT " ++ seed ++ Bool.pick(String,recursive," UNION SELECT CASE WHEN e.source_ref=w.reference THEN e.target_ref ELSE e.source_ref END FROM edges e JOIN walk w ON " ++ traversal_join(direction) ++ " WHERE " ++ traversal_relation(relation),"") ++ "), selected AS (SELECT reference FROM walk)"
   ++ graph_answer(reader,scope,subject,",'reference'," ++ seed ++ ",'direction'," ++ C.q(direction) ++ ",'relation'," ++ C.q(relation) ++ ",'recursive'," ++ Bool.pick(String,recursive,"json('true')","json('false')"),traversal_filter(direction,relation))
 
-def graph_read_sql(+reader: String, +scope: String, +subject: String, +query: String, search: Bool, direction: String, relation: String, recursive: Bool, typed: String, +groups: Bool, present: String, +sealed: Bool) -> String:
+def graph_read_sql(+reader: String, +scope: String, +subject: String, +query: String, search: Bool, direction: String, relation: String, recursive: Bool, typed: String, +groups: Bool, present: String, +sealed: Bool, +claims: Bool) -> String:
   +types = String.eq(typed,"1\n")
   +edges = String.eq(present,"1\n")
-  Bool.pick(String,search,search_sql(reader,scope,subject,query,types,groups,edges,sealed),traverse_sql(reader,scope,subject,query,direction,relation,recursive,types,groups,edges,sealed))
+  Bool.pick(String,search,search_sql(reader,scope,subject,query,types,groups,edges,sealed,claims),traverse_sql(reader,scope,subject,query,direction,relation,recursive,types,groups,edges,sealed,claims))
 
 def graph_value(+db: String, +reader: String, +scope: String, +subject: String, +query: String, +search: Bool, +direction: String, relation: String, recursive: Bool) -> IO(String):
   do IO<String>:
@@ -315,7 +349,8 @@ def graph_value(+db: String, +reader: String, +scope: String, +subject: String, 
     +groups : Bool <- promotion_groups_value(db)
     present : String <- IO.try(String,DB.Sql.read(db,"SELECT count(*) FROM sqlite_master WHERE type='table' AND name='knowledge_relations';"))
     +sealed : Bool <- sealed_present(db)
-    IO.try(String,DB.Sql.read(db,graph_read_sql(reader,scope,subject,query,search,direction,relation,recursive,typed,groups,present,sealed)))
+    +claims : Bool <- claims_present(db)
+    IO.try(String,DB.Sql.read(db,graph_read_sql(reader,scope,subject,query,search,direction,relation,recursive,typed,groups,present,sealed,claims)))
 
 def graph_read(db: String, reader: String, scope: String, subject: String, query: String, search: Bool, direction: String, relation: String, recursive: Bool) -> IO(Unit):
   do IO<Unit>:
