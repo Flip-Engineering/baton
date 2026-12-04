@@ -9,6 +9,7 @@
 # compares it with an independent fold.
 import Base
 import ./claims.bend as Claims
+import ./knowledge.bend as Knowledge
 
 law a_plan_starts_in_the_every_claim_state_with_count_zero:
   for +i: Nat
@@ -88,4 +89,14 @@ law a_failure_after_any_history_returns_to_count_zero:
   {Claims.fold(i,[Claims.Fails{}],phase) == Claims.Every{0n,i} : Claims.Phase}
 
 def a_failure_after_any_history_returns_to_count_zero(i,phase):
+  {==}
+
+# The practice record of a knowledge read counts the same verification as the
+# claims package: knowledge.bend cannot import claims.bend, so it states the
+# definition again, and this law keeps the two definitions one.
+law the_knowledge_read_counts_the_verification_that_claims_counts:
+  for +v: String
+  {Claims.counts(v) == Knowledge.verification_counts(v) : String}
+
+def the_knowledge_read_counts_the_verification_that_claims_counts(v):
   {==}

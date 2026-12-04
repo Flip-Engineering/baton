@@ -18,7 +18,7 @@ baton2 DATABASE promote-scoped PROMOTION_ID PROMOTER SOURCE_KIND SOURCE DESTINAT
 
 `AUTHOR`, `READER` and `PROMOTER` are session IDs. `promote` uses session IDs for `SOURCE` and `DESTINATION`. `promote-scoped` identifies each endpoint as `session` or `group`; a group ID names a recorded Ensemble. `FINDING` names a stored finding. The finding ID identifies its author, claim, evidence reference, and limits. Repeating the same ID with those same values returns the stored finding; reusing it with different values fails.
 
-`EVIDENCE` is stored as supplied text. A registered author can record a reference before its target is retained. If the text has the form `message:ID` and that message exists, a read includes the message ID, sender, recipient, and body in `evidenceMessage`. Otherwise `evidenceMessage` is null. The finding row also contains `id`, `author`, `kind`, `claim`, `evidence`, `evidenceReference`, `limits`, `destinations`, `promotions`, and `relations`. Existing records have kind `finding`.
+`EVIDENCE` is stored as supplied text. A registered author can record a reference before its target is retained. If the text has the form `message:ID` and that message exists, a read includes the message ID, sender, recipient, and body in `evidenceMessage`. Otherwise `evidenceMessage` is null. The finding row also contains `id`, `author`, `kind`, `claim`, `evidence`, `evidenceReference`, `limits`, `destinations`, `promotions`, `relations` and `practice` (see Probabilities and verification). Existing records have kind `finding`.
 
 The prefixes `message:`, `finding:`, `file:`, `http://`, `https://`, and `external:` identify evidence citations. Prefix matching is case-sensitive. Complete reads, metadata indexes, search results, and traversal nodes expose each citation as `evidenceReference`, with its exact `reference`, node `kind`, and current `resolution`:
 
@@ -50,6 +50,15 @@ A promotion that cannot write a row returns `knowledge-promotion-refused` with t
 `record-claim` records a typed finding, or a linked finding when `LINKS` is a JSON link array, with the probability that its claim holds. Exactly one of `PROBABILITY` and `UNKNOWN` is non-empty. `PROBABILITY` is a decimal number from 0 to 1. `UNKNOWN` records the claim as unknown and names the fact that would settle it. Baton stores the value in `finding_probabilities` with the author's harness and model at record time; the model is the session's configured model, or its observed model when none is configured. The answer adds `probability` or `unknown` to the stored finding. The contextual form is `knowledge record --probability P` or `--unknown FACT`, and MCP `baton2_knowledge_record` accepts `probability` and `unknown`. Findings recorded without a probability keep their existing rows and answers.
 
 `verify FINDING holds|fails [EVIDENCE]` records in `finding_verifications` that a session executed the finding's evidence again and what it found. A verification by the finding's author is marked `own`. The first verification by another session is the finding's outcome. `verify` without arguments reads the Brier score and the stated-probability groups of each author route; an unknown is scored as 0.5 and counted separately. Under a CSP-1 plan stated with `inspection PLAYER I F`, each finding the Player records is drawn for verification and the draw is stored in `inspection_draws`. `docs/bend2/agent-commands.md` describes the reads and the plan's limits.
+
+Every knowledge read that prints a finding (`knowledge`, `knowledge-scope`, `--id`, `--index`, and the nodes of `knowledge-search` and `knowledge-traverse`) adds `practice` after the finding's other fields. Baton derives it from `finding_probabilities` and `finding_verifications` at read time:
+
+- `probability`: the author's stated probability, or null.
+- `unknown`: the fact the author named as settling the claim, or null.
+- `counted`: the first verification by a session other than the author, with its `sequence`, `result`, `verifier`, `evidence` and `recordedAt`, or null when no such verification is recorded. It is the verification that `verify` marks `counts` true.
+- `runs`: the number of verifications by `others` and by the `author`, each split into `holds` and `fails`.
+
+A finding nobody has verified reads `counted: null` and zero runs. A database made before the claims tables exist reads every finding as `{"probability":null,"unknown":null,"counted":null,"runs":{"others":{"holds":0,"fails":0},"author":{"holds":0,"fails":0}}}`.
 
 ## Scoped graphs
 

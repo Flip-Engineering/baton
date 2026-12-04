@@ -94,6 +94,7 @@ def schema() -> String:
   "CREATE TABLE IF NOT EXISTS finding_probabilities (finding TEXT PRIMARY KEY NOT NULL, author TEXT NOT NULL, harness TEXT NOT NULL, model TEXT NOT NULL, probability REAL, settles TEXT, recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
   ++ "CREATE TABLE IF NOT EXISTS finding_verifications (seq INTEGER PRIMARY KEY, finding TEXT NOT NULL, author TEXT NOT NULL, verifier TEXT NOT NULL, result TEXT NOT NULL, evidence TEXT NOT NULL, own INTEGER NOT NULL, recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
   ++ "CREATE INDEX IF NOT EXISTS finding_verifications_author ON finding_verifications(author, seq);"
+  ++ "CREATE INDEX IF NOT EXISTS finding_verifications_finding ON finding_verifications(finding, own, seq);"
   ++ "CREATE TABLE IF NOT EXISTS inspection_plans (seq INTEGER PRIMARY KEY, player TEXT NOT NULL, clearance INTEGER NOT NULL, fraction REAL NOT NULL, stated_by TEXT NOT NULL, after_verification INTEGER NOT NULL, recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
   ++ "CREATE TABLE IF NOT EXISTS inspection_draws (finding TEXT PRIMARY KEY NOT NULL, player TEXT NOT NULL, plan INTEGER NOT NULL, after_verification INTEGER NOT NULL, phase TEXT NOT NULL, held INTEGER, probability REAL NOT NULL, draw REAL NOT NULL, selected INTEGER NOT NULL, recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
 

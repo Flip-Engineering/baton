@@ -468,7 +468,7 @@ def reads_of_a_database_without_phases_add_no_sealed_condition(reader):
 
 law the_whole_finding_read_excludes_other_sealed_members_findings_since_the_seal:
   for +reader: String
-  {K.read_sql(reader) == "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ K.knowledge_item_read(reader,True{},True{},True{}) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ K.scope_findings_sql("all","",True{}) ++ K.sealed_filter(reader,True{}) ++ " ORDER BY k.rowid);" : String}
+  {K.read_sql(reader) == "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ K.with_practice(K.knowledge_item_read(reader,True{},True{},True{}),True{}) ++ " AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ K.scope_findings_sql("all","",True{}) ++ K.sealed_filter(reader,True{}) ++ " ORDER BY k.rowid);" : String}
 
 def the_whole_finding_read_excludes_other_sealed_members_findings_since_the_seal(reader):
   {==}
@@ -516,4 +516,31 @@ law the_relations_inside_a_read_finding_exclude_hidden_relations:
   {K.knowledge_item_read(reader,typed,groups,True{}) == K.knowledge_item_filtered(typed,groups,K.knowledge_relations_where(K.sealed_relation_filter(reader,True{}))) : String}
 
 def the_relations_inside_a_read_finding_exclude_hidden_relations(reader,typed,groups):
+  {==}
+
+# Practice record: every finding a knowledge read prints carries, after its
+# existing fields, the record of what happened when sessions ran its claim.
+law a_read_finding_carries_its_practice_record_after_its_fields:
+  for +item: String
+  for +claims: Bool
+  {K.with_practice(item,claims) == "json_set(" ++ item ++ ",'$.practice',json(" ++ K.practice_record(claims) ++ "))" : String}
+
+def a_read_finding_carries_its_practice_record_after_its_fields(item,claims):
+  {==}
+
+# A database without the claims tables reads as no record for every finding:
+# no stated probability, no unknown, no counted verification and no runs.
+law a_database_without_claims_tables_reads_no_practice_record:
+  {K.practice_record(False{}) == "json_object('probability',NULL,'unknown',NULL,'counted',NULL,'runs',json_object('others',json_object('holds',0,'fails',0),'author',json_object('holds',0,'fails',0)))" : String}
+
+def a_database_without_claims_tables_reads_no_practice_record():
+  {==}
+
+# The counted verification is the first verification of the finding by a
+# session other than its author.
+law the_counted_verification_is_the_first_by_another_session:
+  for +v: String
+  {K.verification_counts(v) == "(" ++ v ++ ".own=0 AND NOT EXISTS(SELECT 1 FROM finding_verifications w WHERE w.finding=" ++ v ++ ".finding AND w.own=0 AND w.seq<" ++ v ++ ".seq))" : String}
+
+def the_counted_verification_is_the_first_by_another_session(v):
   {==}
