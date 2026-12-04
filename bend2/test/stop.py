@@ -203,8 +203,10 @@ class Stop(unittest.TestCase):
         self.finish(observer, ok=False)
         completed = self.completed()
         self.assertEqual(completed['nativeStatus'], 'signal 15')
+        # Turn reports to root carry plain text; only JSON bodies name a stop.
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.stopId')=?", [completed['id']])
+                            "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.stopId') END=?",
+                            [completed['id']])
         self.assertEqual(len(reports), 1)
         by_type = {json.loads(row['body'])['type']: row for row in reports}
         self.assertEqual(set(by_type), {'session-stopped'})
@@ -302,8 +304,10 @@ class Stop(unittest.TestCase):
         self.finish(recovery, ok=False)
         completed = self.completed()
         self.assertEqual(completed['status'], 'stopped')
+        # Turn reports to root carry plain text; only JSON bodies name a stop.
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.stopId')=?", [completed['id']])
+                            "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.stopId') END=?",
+                            [completed['id']])
         self.assertEqual(len(reports), 2)
         by_type = {json.loads(row['body'])['type']: row for row in reports}
         self.assertEqual(set(by_type), {'session-stop-custody-missing', 'session-stopped'})
