@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -83,6 +84,16 @@ class Sealed(unittest.TestCase):
     def deliveries(self, session):
         path = self.deliveries_path(session)
         return path.read_text().splitlines() if path.exists() else []
+
+    def delivered(self, session, ident, seconds=60):
+        """Whether the endpoint of the session received the message. A wake runs the
+        delivery as a detached process, which can finish after the command returns."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if ident in self.deliveries(session):
+                return True
+            time.sleep(0.2)
+        return ident in self.deliveries(session)
 
     def team(self, coupling):
         self.call('ensemble', 'team', 'root', coupling)
@@ -169,7 +180,8 @@ class Sealed(unittest.TestCase):
                 self.assertEqual((row['request'], row['summary']), (request, summary))
                 self.assertEqual([finding['id'] for finding in row['findings']], findings)
         for member in MEMBERS:
-            self.assertIn('sealed:team:1:1:' + member, self.deliveries(member))
+            ident = 'sealed:team:1:1:' + member
+            self.assertTrue(self.delivered(member, ident), (ident, self.deliveries(member)))
 
         view = self.phase()
         self.assertEqual((view['coupling'], view['schedule'], view['phase']), ('tight', 1, 2))
