@@ -129,6 +129,49 @@ class ConductorRest(unittest.TestCase):
         self.call('message', 'seat-answer', 'seat', 'worker-a', 'guidance', 'The notes are in README.md.')
         self.assertEqual(self.stop_hook(), '')
 
+    def reports_to_seat(self, sender):
+        with sqlite3.connect(self.db) as db:
+            return [ident for ident, in db.execute("SELECT id FROM messages WHERE sender=? AND recipient='seat' "
+                                                   "AND kind='report' ORDER BY seq", (sender,))]
+
+    def read_all(self, sender):
+        for ident in self.reports_to_seat(sender):
+            self.call('as', 'seat', 'read', ident)
+
+    def test_a_stop_of_the_worker_reaches_the_seat_and_ends_its_rest(self):
+        self.worker('worker-a')
+        self.assertEqual(self.stop_hook(), '')
+        self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
+        # The stop sends the worker's coordinator a report, which is the seat's unread input.
+        self.assertNotEqual(self.reports_to_seat('worker-a'), [])
+        self.assertIn('unread inputs', json.loads(self.stop_hook())['reason'])
+        self.read_all('worker-a')
+        self.assertIn('is still open and you have sent no completion request', json.loads(self.stop_hook())['reason'])
+
+    def test_a_failed_turn_of_the_worker_reaches_the_seat_and_ends_its_rest(self):
+        self.worker('worker-a')
+        failing = self.directory / 'failing-native'
+        failing.write_text('#!' + sys.executable + '\n' + textwrap.dedent('''
+            import sys
+            if sys.argv[1:] == ['--version']:
+                print('2.0.0 (Claude Code)')
+                sys.exit(0)
+            sys.exit(1)
+            '''))
+        failing.chmod(0o700)
+        task = self.directory / 'worker-task.txt'
+        task.write_text('Build part A.')
+        subprocess.run([str(EXE), str(self.db), 'turn', 'worker-a', 'worker-turn-1', str(failing), 'fixture-model',
+                        'high', str(self.directory), str(task), str(self.directory / 'worker-turn.jsonl'), ''],
+                       capture_output=True, text=True, env=self.environment, timeout=300)
+        worker = next(row for row in self.call('status') if row['id'] == 'worker-a')
+        self.assertEqual(worker['blockedCause'], 'provider-failure', worker)
+        # The failed turn's report is the seat's unread input; the worker no longer holds live work.
+        self.assertNotEqual(self.reports_to_seat('worker-a'), [])
+        self.assertIn('unread inputs', json.loads(self.stop_hook())['reason'])
+        self.read_all('worker-a')
+        self.assertIn('is still open and you have sent no completion request', json.loads(self.stop_hook())['reason'])
+
     def native(self):
         """A Claude Code fixture native that ends its turn with a plain result and no request."""
         native = self.directory / 'resting-native'
