@@ -174,7 +174,7 @@ def agy_converted(+db: String, outcome: String & String) -> IO(String & String):
       IO.pure(String & String,Bool.pick(String & String,String.is_empty(json),("invalidCatalog",""),("",json))),
     IO.pure(String & String,(cause,out)))
 
-def catalog_converted(+db: String, +harness: String, outcome: String & String) -> IO(String & String):
+def catalog_converted(+db: String, +harness: String, +outcome: String & String) -> IO(String & String):
   Bool.pick(IO(String & String),String.eq(harness,"antigravity"),agy_converted(db,outcome),IO.pure(String & String,outcome))
 
 # Every catalog shape becomes [{model,efforts,aliases?,default?}]. The exact model
