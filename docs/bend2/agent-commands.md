@@ -225,8 +225,11 @@ again. The read marks seeded picks.
 choice, or the read of one experiment:
 
 - A replay has `recorded` and `replay` sides. Each side names its round, Ensemble,
-  coupling, harness, model, effort, snapshot, Conductor and Players, and gives
-  messages and characters from Players to the Conductor (completion requests and
+  coupling, harness, model, effort, snapshot, Conductor and Players. The coupling
+  of a side in a `--coupling` replay is the policy that side ran under: the
+  recorded value and the replayed value. A sealed Ensemble moves to its next
+  phase when its last member sends its completion request, and the read keeps
+  `sealed` for that side. Each side gives messages and characters from Players to the Conductor (completion requests and
   turn reports excluded), from the Conductor to Players (tasks and completion
   confirmations excluded) and between Players; the number of completion requests
   and turn reports; seconds from the round's first message to a Player until every

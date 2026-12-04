@@ -80,8 +80,14 @@ def abnormal(+round: String) -> String:
 def usage(+round: String) -> String:
   "json((SELECT json_group_array(json_object('player',o.session,'observed',json(o.result))) FROM branch_operations o WHERE o.round=" ++ round ++ " AND o.operation='observed-usage' AND o.id=(SELECT max(q.id) FROM branch_operations q WHERE q.round=o.round AND q.session=o.session AND q.operation='observed-usage')))"
 
-def side(+round: String) -> String:
-  "json_object('round'," ++ round ++ ",'ensemble'," ++ round_field(round,"ensemble") ++ ",'coupling',(SELECT e.coupling FROM ensembles e WHERE e.id=" ++ round_field(round,"ensemble") ++ "),'harness'," ++ round_field(round,"harness") ++ ",'model'," ++ round_field(round,"model") ++ ",'effort'," ++ round_field(round,"effort") ++ ",'snapshot',nullif(" ++ round_field(round,"snapshot") ++ ",''),'conductor'," ++ conductor(round) ++ ",'players',json((SELECT json_group_array(p.session) FROM (SELECT b.session FROM branch_candidates b WHERE b.round=" ++ round ++ " ORDER BY b.ordinal) p)),"
+# The coupling of a side is the one it ran under: the recorded or the replayed
+# value of a coupling experiment, otherwise the Ensemble's coupling. A sealed
+# phase that ends moves its Ensemble to the next phase's coupling.
+def side_coupling(+round: String, +value: String) -> String:
+  "(CASE WHEN x.rule='coupling' THEN " ++ value ++ " ELSE (SELECT e.coupling FROM ensembles e WHERE e.id=" ++ round_field(round,"ensemble") ++ ") END)"
+
+def side(+round: String, +value: String) -> String:
+  "json_object('round'," ++ round ++ ",'ensemble'," ++ round_field(round,"ensemble") ++ ",'coupling'," ++ side_coupling(round,value) ++ ",'harness'," ++ round_field(round,"harness") ++ ",'model'," ++ round_field(round,"model") ++ ",'effort'," ++ round_field(round,"effort") ++ ",'snapshot',nullif(" ++ round_field(round,"snapshot") ++ ",''),'conductor'," ++ conductor(round) ++ ",'players',json((SELECT json_group_array(p.session) FROM (SELECT b.session FROM branch_candidates b WHERE b.round=" ++ round ++ " ORDER BY b.ordinal) p)),"
   ++ "'toConductor'," ++ counted("m.sender IN " ++ players(round) ++ " AND m.recipient=" ++ conductor(round) ++ " AND m.kind<>'completion-request' AND NOT " ++ turn_report() ++ " AND m.id NOT LIKE 'experiment-result:%'") ++ ","
   ++ "'fromConductor'," ++ counted("m.sender=" ++ conductor(round) ++ " AND m.recipient IN " ++ players(round) ++ " AND m.kind NOT IN('task','completion-confirmed')") ++ ","
   ++ "'betweenPlayers'," ++ counted("m.sender IN " ++ players(round) ++ " AND m.recipient IN " ++ players(round)) ++ ","
@@ -118,7 +124,7 @@ def audit(+round: String) -> String:
 
 # The read of experiment row x.
 def experiment_json() -> String:
-  "json_object('id',x.id,'kind',x.kind,'owner',x.owner,'ensemble',x.ensemble,'round',x.round,'boundary',x.boundary,'rule',x.rule,'value',x.value,'recordedValue',nullif(x.recorded_value,''),'created',x.created,'recorded',json(CASE WHEN x.kind='replay' THEN " ++ side("x.boundary") ++ " END),'replay',json(CASE WHEN x.kind='replay' THEN " ++ side("x.round") ++ " END),'audit',json(CASE WHEN x.kind='noise' THEN " ++ audit("x.round") ++ " END))"
+  "json_object('id',x.id,'kind',x.kind,'owner',x.owner,'ensemble',x.ensemble,'round',x.round,'boundary',x.boundary,'rule',x.rule,'value',x.value,'recordedValue',nullif(x.recorded_value,''),'created',x.created,'recorded',json(CASE WHEN x.kind='replay' THEN " ++ side("x.boundary","x.recorded_value") ++ " END),'replay',json(CASE WHEN x.kind='replay' THEN " ++ side("x.round","x.value") ++ " END),'audit',json(CASE WHEN x.kind='noise' THEN " ++ audit("x.round") ++ " END))"
 
 def choice_json() -> String:
   "json_object('id',k.id,'owner',k.owner,'name',k.name,'options',json(k.options),'probability',k.probability,'pick',k.pick,'seeded',json(CASE WHEN k.seed IS NULL THEN 'false' ELSE 'true' END),'created',k.created)"
