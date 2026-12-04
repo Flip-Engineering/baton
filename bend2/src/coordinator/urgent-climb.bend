@@ -23,20 +23,20 @@ import ../git/text.bend as Tx
 # from the current holder up to the operator, the holder first. An answered
 # message stays with its holder. An unanswered message that the holder passes
 # goes to the next level; the operator, the last level, keeps it.
-def next_holder(levels: List<String>, answered: Bool) -> List<String>:
-  match answered:
-    case True{}: levels
-    case False{}: passed(levels)
+def above(holder: String, rest: List<String>) -> List<String>:
+  match rest:
+    case Nil{}: Con{holder,Nil{}}
+    case next <> higher: Con{next,higher}
 
 def passed(levels: List<String>) -> List<String>:
   match levels:
     case Nil{}: Nil{}
     case holder <> rest: above(holder,rest)
 
-def above(holder: String, rest: List<String>) -> List<String>:
-  match rest:
-    case Nil{}: Con{holder,Nil{}}
-    case next <> higher: Con{next,higher}
+def next_holder(levels: List<String>, answered: Bool) -> List<String>:
+  match answered:
+    case True{}: levels
+    case False{}: passed(levels)
 
 # The chain above a sender: its levels below the operator, then the operator.
 def chain(levels: List<String>, operator: String) -> List<String>:
@@ -116,35 +116,37 @@ def deliver_all(+db: String, ids: List<String>) -> IO(Unit):
       delivered : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id,"1","")
       deliver_all(db,rest)
 
-# Each stored delivery is delivered and wakes its recipient like a report. A
-# new holder that cannot run passes the message on, so the climb repeats until
-# no delivery is due.
-def delivered(+db: String, ids: List<String>) -> IO(List<String>):
+def stored_any(ids: List<String>) -> Bool:
   match ids:
-    case Nil{}: IO.pure(List<String>,Nil{})
-    case +first <> +rest: do IO<List<String>>:
-      sent : Unit <- deliver_all(db,Con{first,rest})
-      later : List<String> <- climb(db)
-      IO.pure(List<String>,Con{first,joined(rest,later)})
+    case Nil{}: False{}
+    case id <> rest: True{}
 
 def due(counted: Result<&1,&1,U32 & String,String>) -> Bool:
   match counted:
     case Fail{error}: False{}
     case Done{+text}: Bool.not(Bool.or(String.is_empty(Tx.trim_nl(text)),String.eq(Tx.trim_nl(text),"0")))
 
-def climb_due(+db: String, found: Bool) -> IO(List<String>):
+# Each stored delivery is delivered and wakes its recipient like a report. A
+# new holder that cannot run passes the message on, so the climb repeats until
+# no delivery is due or a transaction stores none. A failed read or
+# transaction delivers nothing; the next evaluation derives the same
+# deliveries from the records.
+def climb_found(+db: String, found: Bool) -> IO(List<String>):
   match found:
     case False{}: IO.pure(List<String>,Nil{})
     case True{}: do IO<List<String>>:
       stored : Result<&1,&1,U32 & String,String> <- Store.transact_sql(db,climb_sql())
-      delivered(db,result_lines(stored))
+      +ids : List<String> = result_lines(stored)
+      sent : Unit <- deliver_all(db,ids)
+      counted : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,due_count_sql())
+      later : List<String> <- climb_found(db,Bool.and(stored_any(ids),due(counted)))
+      IO.pure(List<String>,joined(ids,later))
 
 # Baton evaluates the climb when an urgent message is sent, when an attempt
 # exits and when a session is stopped. Each evaluation covers every urgent
 # message of the database, so a cause that arose between these events is
-# acted on at the next one. A failed read or transaction delivers nothing;
-# the next evaluation derives the same deliveries from the records.
+# acted on at the next one.
 def climb(+db: String) -> IO(List<String>):
   do IO<List<String>>:
     counted : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,due_count_sql())
-    climb_due(db,due(counted))
+    climb_found(db,due(counted))

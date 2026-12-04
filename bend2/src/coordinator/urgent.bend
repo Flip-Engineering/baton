@@ -114,11 +114,14 @@ def text_sent(+db: String, +session: String, result: Result<&1,&1,U32 & String,S
     case Fail{(code,cause)}: IO.die(Unit,2,cause)
     case Done{text}: addressed(db,session,text)
 
-def execute(+db: String, +session: String, +verb: String, args: List<String>) -> IO(Unit):
-  match body(args):
+def selected(+db: String, +session: String, body: A.Body) -> IO(Unit):
+  match body:
     case A.Missing{}: read(db,session)
     case A.Bad{cause}: IO.die(Unit,2,cause)
     case A.Text{text}: addressed(db,session,text)
     case A.File{path}: do IO<Unit>:
       result : Result<&1,&1,U32 & String,String> <- file_body(db,path)
       text_sent(db,session,result)
+
+def execute(+db: String, +session: String, +verb: String, args: List<String>) -> IO(Unit):
+  selected(db,session,body(args))
