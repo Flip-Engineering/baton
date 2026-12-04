@@ -81,16 +81,20 @@ class Seats(unittest.TestCase):
         result = self.run_baton('seats', '--root', self.home)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rows = json.loads(result.stdout)
-        self.assertEqual([(row['database'], row['id']) for row in rows],
-                         [(str(first), 'seat-a'), (str(second), 'seat-b')])
-        for row in rows:
+        self.assertEqual([row['id'] for row in rows], ['seat-a', 'seat-b'])
+        for row, expected in zip(rows, (first, second)):
+            database = pathlib.Path(row['database'])
+            self.assertTrue(database.is_absolute(), database)
+            self.assertTrue(database.samefile(expected), f'{database} is not {expected}')
             self.assertEqual((row['state'], row['blockedCause']), ('blocked', 'harness-unsupported'))
             self.assertIsNotNone(row['operatorWaitingSince'])
         table = self.run_baton('seats', '--root', self.home, '--table')
         self.assertEqual(table.returncode, 0, table.stderr)
         lines = table.stdout.splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[0].startswith(f'{first}  seat-a  blocked  harness-unsupported  '), lines[0])
+        for line, row in zip(lines, rows):
+            prefix = f"{row['database']}  {row['id']}  blocked  harness-unsupported  "
+            self.assertTrue(line.startswith(prefix), line)
         self.assertTrue(lines[0].endswith(rows[0]['operatorWaitingSince']), lines[0])
 
     def test_retained_exit_takes_precedence_over_stale_working_state(self):
