@@ -378,10 +378,10 @@ def task_state_sql(+session: String) -> String:
 # The continuation of the session that the selector expression names. The cause
 # is text placed before the instruction; it is empty for a turn end.
 def continuation_row_sql(+selector: String, +id: String, +cause: String, +condition: String) -> String:
-  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id ++ ":task-continuation") ++ ",worker.id,worker.id,'task-continuation','Continue assignment ' || (SELECT id FROM messages WHERE seq=" ++ task_assignment_sql("worker.id") ++ ") || '. " ++ cause ++ "Review the complete stored assignment and current inbox, and carry out the coordinator-authorized work. Before ending this turn, use completion-request --text SUMMARY to request the conductor completion decision. Explicit operator stops remain effective.' FROM sessions worker WHERE worker.id=" ++ selector ++ " AND " ++ task_open_sql("worker.id") ++ " AND " ++ task_request_sql("worker.id") ++ " IS NULL AND NOT EXISTS(SELECT 1 FROM refusal_recoveries active_recovery WHERE active_recovery.source=worker.id AND active_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM refusal_attempts owned_attempt JOIN refusal_recoveries owned_recovery ON owned_recovery.id=owned_attempt.recovery WHERE owned_attempt.session=worker.id AND owned_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM messages owed WHERE owed.recipient=worker.id AND " ++ owed_sql("owed") ++ ")" ++ condition ++ ";"
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ ",worker.id,worker.id,'task-continuation','Continue assignment ' || (SELECT id FROM messages WHERE seq=" ++ task_assignment_sql("worker.id") ++ ") || '. " ++ cause ++ "Review the complete stored assignment and current inbox, and carry out the coordinator-authorized work. Before ending this turn, use completion-request --text SUMMARY to request the conductor completion decision. Explicit operator stops remain effective.' FROM sessions worker WHERE worker.id=" ++ selector ++ " AND " ++ task_open_sql("worker.id") ++ " AND " ++ task_request_sql("worker.id") ++ " IS NULL AND NOT EXISTS(SELECT 1 FROM refusal_recoveries active_recovery WHERE active_recovery.source=worker.id AND active_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM refusal_attempts owned_attempt JOIN refusal_recoveries owned_recovery ON owned_recovery.id=owned_attempt.recovery WHERE owned_attempt.session=worker.id AND owned_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM messages owed WHERE owed.recipient=worker.id AND " ++ owed_sql("owed") ++ ")" ++ condition ++ ";"
 
 def continuation_insert_sql(+session: String, +id: String, +condition: String) -> String:
-  continuation_row_sql(q(session),id,"",condition)
+  continuation_row_sql(q(session),id ++ ":task-continuation","",condition)
 
 # A current completion request delivers the finished work to its coordinator.
 # Further input wakes the worker; a newer assignment can generate continuation.
@@ -413,8 +413,11 @@ def turn_continuation_sql(+session: String, +id: String) -> String:
 # an open assignment, no completion request and no blocked report of its holds
 # queues its coordinator's continuation when no worker of that coordinator
 # holds live work any longer. A coordinator in a turn reads it as input.
+def stop_continuation_id(+id: String) -> String:
+  "stop:" ++ id ++ ":task-continuation"
+
 def rest_end_sql(+worker: String, +id: String) -> String:
-  continuation_row_sql(current_coordinator_sql(q(worker)),"stop:" ++ id,"' || " ++ q(worker) ++ " || ' was stopped, and no worker of this session holds live work. "," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id") ++ " AND EXISTS(SELECT 1 FROM session_stops recorded_stop WHERE recorded_stop.session=" ++ q(worker) ++ " AND recorded_stop.id=" ++ q(id) ++ ") AND " ++ task_open_sql(q(worker)) ++ " AND " ++ task_request_sql(q(worker)) ++ " IS NULL AND " ++ task_blocked_sql(q(worker),"blocked_report.seq") ++ " IS NULL")
+  continuation_row_sql(current_coordinator_sql(q(worker)),stop_continuation_id(id),"' || " ++ q(worker) ++ " || ' was stopped, and no worker of this session holds live work. "," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id") ++ " AND EXISTS(SELECT 1 FROM session_stops recorded_stop WHERE recorded_stop.session=" ++ q(worker) ++ " AND recorded_stop.id=" ++ q(id) ++ ") AND " ++ task_open_sql(q(worker)) ++ " AND " ++ task_request_sql(q(worker)) ++ " IS NULL AND " ++ task_blocked_sql(q(worker),"blocked_report.seq") ++ " IS NULL")
 
 # A provider refusal is the seat's latest turn when that turn ended with a provider
 # error: its attempt and the provider's own text. A later turn replaces it.
