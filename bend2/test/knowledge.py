@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 
+import fixture_teardown
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
@@ -42,6 +44,7 @@ class Knowledge(unittest.TestCase):
         self.player('sibling')
 
     def tearDown(self):
+        fixture_teardown.shut_down(EXE, self.db, self.temp.name)
         self.temp.cleanup()
 
     def call(self, *args, success=True):
