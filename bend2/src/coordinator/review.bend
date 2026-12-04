@@ -81,11 +81,14 @@ def routes_valid(+routes: String) -> String:
 
 # The positional routes become one JSON array of strings; --command selects the
 # executable of every reviewer.
+def route_list(+routes: String, +route: String) -> String:
+  Bool.pick(String,String.is_empty(routes),route,routes ++ "," ++ route)
+
 def start_parts(args: List<String>, +routes: String, +command: String) -> String & String:
   match args:
     case Nil{}: (routes,command)
     case "--command" <> value <> rest: start_parts(rest,routes,value)
-    case +head <> rest: start_parts(rest,Bool.pick(String,String.is_empty(routes),J.string_literal(head),routes ++ "," ++ J.string_literal(head)),command)
+    case head <> rest: start_parts(rest,route_list(routes,J.string_literal(head)),command)
 
 def snapshot_locked(+db: String, +workspace: String, +id: String, lock: Maybe<U32>) -> IO(String):
   match lock:
