@@ -349,6 +349,8 @@ class BranchBound(unittest.TestCase):
     call = control.Control.call
     root = control.Control.root
     rows = control.Control.rows
+    eventually = control.Control.eventually
+    process_rows = control.Control.process_rows
     close_fixtures = control.Control.close_fixtures
     git = control.Control.git
 
