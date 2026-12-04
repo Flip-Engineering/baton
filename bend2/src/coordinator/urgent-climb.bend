@@ -94,10 +94,15 @@ def climb_sql() -> String:
   ++ "SELECT id FROM temp.baton_urgent_step ORDER BY id;"
   ++ "DROP TABLE temp.baton_urgent_step;COMMIT;"
 
+def kept(empty: Bool, +row: String, tail: List<String>) -> List<String>:
+  match empty:
+    case True{}: tail
+    case False{}: Con{row,tail}
+
 def lines(rows: List<String>) -> List<String>:
   match rows:
     case Nil{}: Nil{}
-    case +row <> rest: Bool.pick(List<String>,String.is_empty(row),lines(rest),Con{row,lines(rest)})
+    case +row <> rest: kept(String.is_empty(row),row,lines(rest))
 
 def result_lines(result: Result<&1,&1,U32 & String,String>) -> List<String>:
   match result:
