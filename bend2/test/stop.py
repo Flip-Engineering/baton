@@ -183,7 +183,7 @@ class Stop(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertEqual(self.stop(), stopped)
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.type')='session-stop-custody-missing'")
+                            "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'")
         self.assertEqual(len(reports), 1)
         self.assertEqual(json.loads(reports[0]['body'])['stopId'], stopped['stopId'])
 
@@ -263,21 +263,21 @@ class Stop(unittest.TestCase):
         self.assertEqual(pending['status'], 'requested')
         self.assertIsNone(pending['submittedSignal'])
         self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                   "AND json_extract(body,'$.type')='session-stop-custody-missing'"), [])
+                                   "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
 
         shutil.move(str(hidden), str(attempt_dir))
         restored = self.stop()
         self.assertEqual(restored['status'], 'requested')
         self.assertEqual(restored['submittedSignal'], 15)
         self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                   "AND json_extract(body,'$.type')='session-stop-custody-missing'"), [])
+                                   "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
         selected_native = self.selected_process(started['pid'])
         self.signal_selected(selected_native, signal.SIGKILL)
         self.finish(observer, ok=False)
         completed = self.completed()
         self.assertEqual(completed['status'], 'stopped')
         self.assertEqual(len(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                       "AND json_extract(body,'$.stopId')=?", [completed['id']])), 1)
+                                       "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.stopId') END=?", [completed['id']])), 1)
         self.shutdown_idle_database_owner('launch-window stop left processes running')
 
     def test_recover_observer_restores_missing_stop_and_delivers_signal_before_exit(self):
