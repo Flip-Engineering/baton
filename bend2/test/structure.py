@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -129,12 +130,22 @@ class Structure(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def owners(self):
+        suffix = ' --instance-owner ' + str(self.db)
+        listed = subprocess.run(['ps', '-axo', 'pid=,stat=,args='], capture_output=True, text=True).stdout
+        return {fields[0] for fields in (line.split(None, 2) for line in listed.splitlines())
+                if len(fields) == 3 and not fields[1].startswith('Z') and fields[2].endswith(suffix)}
+
     def shutdown(self):
-        # The instance owner writes the database until it exits; the directory
-        # is removed after --instance-wait returns.
+        # The owner writes the database while it exits, and --instance-shutdown
+        # can answer before that exit, so the directory is removed only after
+        # the owner processes seen before the shutdown are gone.
         if self.db.exists():
+            owners = self.owners()
             for flag in ('--instance-shutdown', '--instance-wait'):
                 self.run_coord(flag, self.db)
+            while owners & self.owners():
+                time.sleep(0.05)
 
     def sql(self, statement, params=()):
         with sqlite3.connect(self.db) as db:
