@@ -9,7 +9,7 @@ import ./urgent-climb.bend as Climb
 # A holder with the given levels above it, below the operator, passes the
 # message to the operator in one step more than the number of those levels.
 law a_holder_reaches_the_operator_after_the_levels_above_it:
-  for +above: List<String>
+  for above: List<String>
   for +holder: String
   for +operator: String
   {Climb.climb_steps(1n+Climb.count(above),Con{holder,Climb.chain(above,operator)}) == Con{operator,Nil{}} : List<String>}
@@ -20,7 +20,7 @@ def a_holder_reaches_the_operator_after_the_levels_above_it(above,holder,operato
     case next <> higher: a_holder_reaches_the_operator_after_the_levels_above_it(higher,next,operator)
 
 law the_climb_reaches_the_operator_within_the_remaining_chain:
-  for +levels: List<String>
+  for levels: List<String>
   for +operator: String
   {Climb.climb_steps(Climb.count(levels),Climb.chain(levels,operator)) == Con{operator,Nil{}} : List<String>}
 
@@ -40,7 +40,7 @@ def the_operator_keeps_the_message(steps,operator):
     case 1n+rest: the_operator_keeps_the_message(rest,operator)
 
 law an_answer_keeps_the_message_at_its_level:
-  for +levels: List<String>
+  for levels: List<String>
   {Climb.next_holder(levels,True{}) == levels : List<String>}
 
 def an_answer_keeps_the_message_at_its_level(levels):
@@ -49,7 +49,7 @@ def an_answer_keeps_the_message_at_its_level(levels):
 law an_unanswered_message_passes_one_level:
   for +level: String
   for +next: String
-  for +higher: List<String>
+  for higher: List<String>
   {Climb.next_holder(Con{level,Con{next,higher}},False{}) == Con{next,higher} : List<String>}
 
 def an_unanswered_message_passes_one_level(level,next,higher):

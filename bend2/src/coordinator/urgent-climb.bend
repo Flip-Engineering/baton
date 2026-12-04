@@ -94,34 +94,34 @@ def climb_sql() -> String:
   ++ "SELECT id FROM temp.baton_urgent_step ORDER BY id;"
   ++ "DROP TABLE temp.baton_urgent_step;COMMIT;"
 
-def kept(empty: Bool, +row: String, tail: List<String>) -> List<String>:
+def kept(empty: Bool, +row: String, tail: List<&2,String>) -> List<&2,String>:
   match empty:
     case True{}: tail
     case False{}: Con{row,tail}
 
-def lines(rows: List<String>) -> List<String>:
+def lines(rows: List<String>) -> List<&2,String>:
   match rows:
     case Nil{}: Nil{}
     case +row <> rest: kept(String.is_empty(row),row,lines(rest))
 
-def result_lines(result: Result<&1,&1,U32 & String,String>) -> List<String>:
+def result_lines(result: Result<&1,&1,U32 & String,String>) -> List<&2,String>:
   match result:
     case Fail{error}: Nil{}
     case Done{text}: lines(Tx.split_lines(text))
 
-def joined(first: List<String>, second: List<String>) -> List<String>:
+def joined(first: List<&2,String>, second: List<String>) -> List<String>:
   match first:
     case Nil{}: second
     case id <> rest: Con{id,joined(rest,second)}
 
-def deliver_all(+db: String, ids: List<String>) -> IO(Unit):
+def deliver_all(+db: String, ids: List<&2,String>) -> IO(Unit):
   match ids:
     case Nil{}: IO.pure(Unit,Unit{})
     case +id <> rest: do IO<Unit>:
       delivered : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id,"1","")
       deliver_all(db,rest)
 
-def stored_any(ids: List<String>) -> Bool:
+def stored_any(ids: List<&2,String>) -> Bool:
   match ids:
     case Nil{}: False{}
     case id <> rest: True{}
@@ -142,7 +142,7 @@ def climb_found(+db: String, found: Bool) -> IO(List<String>):
     case False{}: IO.pure(List<String>,Nil{})
     case True{}: do IO<List<String>>:
       stored : Result<&1,&1,U32 & String,String> <- Store.transact_sql(db,climb_sql())
-      +ids : List<String> = result_lines(stored)
+      +ids : List<&2,String> = result_lines(stored)
       sent : Unit <- deliver_all(db,ids)
       counted : Result<&1,&1,U32 & String,String> <- DB.Sql.read(db,due_count_sql())
       later : List<String> <- climb_found(db,Bool.and(stored_any(ids),due(counted)))

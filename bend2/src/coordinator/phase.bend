@@ -20,18 +20,24 @@ def policy_ok(policy: String) -> Bool:
     case "sealed": True{}
     case _: False{}
 
-def policies_ok(policies: List<String>) -> Bool:
+# The stated policies are read twice: once for the check and once for the JSON.
+def shared(policies: List<String>) -> List<&2,String>:
+  match policies:
+    case Nil{}: Nil{}
+    case policy <> rest: Con{policy,shared(rest)}
+
+def policies_ok(policies: List<&2,String>) -> Bool:
   match policies:
     case Nil{}: True{}
     case policy <> rest: Bool.and(policy_ok(policy),policies_ok(rest))
 
-def quoted(policies: List<String>) -> List<String>:
+def quoted(policies: List<&2,String>) -> List<String>:
   match policies:
     case Nil{}: Nil{}
     case policy <> rest: Con{"\"" ++ policy ++ "\"",quoted(rest)}
 
 # The stated policies as a JSON array. Each policy is one of three words.
-def policies_json(policies: List<String>) -> String:
+def policies_json(policies: List<&2,String>) -> String:
   "[" ++ Tx.join(",",quoted(policies)) ++ "]"
 
 # Databases written before the sealed policy constrain coupling to loose and
@@ -122,7 +128,7 @@ def change(+db: String, +ensemble: String, +session: String, sql: String) -> IO(
     saved : String <- IO.try(String,Store.transact_sql(db,"BEGIN IMMEDIATE;" ++ C.schema() ++ owner_refusal_sql(ensemble,session) ++ sql ++ read_where_sql(ensemble," AND e.owner=" ++ C.q(session)) ++ "COMMIT;"))
     answer(saved)
 
-def state(+db: String, +session: String, +ensemble: String, +policies: List<String>) -> IO(Unit):
+def state(+db: String, +session: String, +ensemble: String, +policies: List<&2,String>) -> IO(Unit):
   Bool.pick(IO(Unit),policies_ok(policies),
     change(db,ensemble,session,statement_sql(ensemble,session,policies_json(policies))),
     IO.die(Unit,2,"Each phase policy is loose, tight or sealed.\n" ++ help()))
@@ -131,7 +137,7 @@ def dispatch(+db: String, +session: String, +ensemble: String, rest: List<String
   match rest:
     case Nil{}: read(db,ensemble)
     case "next" <> Nil{}: change(db,ensemble,session,next_sql(ensemble,session))
-    case policies: state(db,session,ensemble,policies)
+    case policies: state(db,session,ensemble,shared(policies))
 
 def execute(+db: String, +session: String, +verb: String, args: List<String>) -> IO(Unit):
   match args:
