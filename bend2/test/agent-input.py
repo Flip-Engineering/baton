@@ -722,7 +722,7 @@ class AgentInput(unittest.TestCase):
         self.assertEqual([row['id'] for row in listed], ['owned-input'])
         status = self.fx.coord('delivery', 'legacy-receipted')['nativeInputStatus']
         self.assertEqual(status['read'], 'recorded')
-        self.assertTrue(any(row['attempt'] == 'legacy' and row['identity'] == 'receipt'
+        self.assertTrue(any(row['id'] == 'legacy' and row['identity'] == 'receipt'
                             for row in status['attempts']))
         # The legacy receipt does not gate a genuine later read.
         child, stream, _ = self.start()
