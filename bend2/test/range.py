@@ -19,6 +19,8 @@ import tempfile
 import textwrap
 import unittest
 
+import fixture_teardown
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
@@ -63,9 +65,7 @@ class Ranges(unittest.TestCase):
         self.task.write_text('Build part A.')
 
     def shutdown(self):
-        if self.db.exists():
-            subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                           capture_output=True, text=True, env=self.environment)
+        fixture_teardown.shut_down(EXE, self.db, self.directory, self.environment)
 
     def run_exe(self, *args):
         return subprocess.run([str(EXE), str(self.db), *map(str, args)],
