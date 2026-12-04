@@ -116,10 +116,20 @@ law sealed_ensembles_hold_their_owner_and_members_apart_until_every_member_recor
 def sealed_ensembles_hold_their_owner_and_members_apart_until_every_member_records(left,right):
   {==}
 
+# The current phase is the begun phase of the Ensemble's latest schedule with the
+# highest position.
+law the_current_phase_is_the_latest_begun_phase:
+  for +ensemble: String
+  for +column: String
+  {C.phase_current_sql(ensemble,column) == "(SELECT cp." ++ column ++ " FROM ensemble_phases cp WHERE cp.ensemble=" ++ ensemble ++ " AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1)" : String}
+
+def the_current_phase_is_the_latest_begun_phase(ensemble,column):
+  {==}
+
 law a_sealed_member_records_by_its_completion_request_in_the_current_phase:
   for +ensemble: String
   for +member: String
-  {C.sealed_recorded_sql(ensemble,member) == "EXISTS(SELECT 1 FROM messages sealed_record WHERE sealed_record.sender=" ++ member ++ " AND sealed_record.kind='completion-request' AND sealed_record.seq>coalesce((SELECT cp.message_mark FROM ensemble_phases cp WHERE cp.ensemble=" ++ ensemble ++ " AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1),0))" : String}
+  {C.sealed_recorded_sql(ensemble,member) == "EXISTS(SELECT 1 FROM messages sealed_record WHERE sealed_record.sender=" ++ member ++ " AND sealed_record.kind='completion-request' AND sealed_record.seq>coalesce(" ++ C.phase_current_sql(ensemble,"message_mark") ++ ",0))" : String}
 
 def a_sealed_member_records_by_its_completion_request_in_the_current_phase(ensemble,member):
   {==}
@@ -137,7 +147,7 @@ def a_sealed_ensemble_is_unrecorded_while_one_member_has_not_recorded(ensemble):
 law sealed_members_read_no_other_member_finding_recorded_since_the_seal:
   for +reader: String
   for +row: String
-  {C.sealed_hidden_sql(reader,row) == "EXISTS(SELECT 1 FROM ensembles e JOIN ensemble_members hidden_reader ON hidden_reader.ensemble=e.id AND hidden_reader.session=" ++ reader ++ " JOIN ensemble_members hidden_author ON hidden_author.ensemble=e.id AND hidden_author.session=" ++ row ++ ".author WHERE e.coupling='sealed' AND " ++ row ++ ".author<>" ++ reader ++ " AND " ++ row ++ ".rowid>coalesce((SELECT cp.finding_mark FROM ensemble_phases cp WHERE cp.ensemble=e.id AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1),0) AND " ++ C.sealed_unrecorded_sql("e.id") ++ ")" : String}
+  {C.sealed_hidden_sql(reader,row) == "EXISTS(SELECT 1 FROM ensembles e JOIN ensemble_members hidden_reader ON hidden_reader.ensemble=e.id AND hidden_reader.session=" ++ reader ++ " JOIN ensemble_members hidden_author ON hidden_author.ensemble=e.id AND hidden_author.session=" ++ row ++ ".author WHERE e.coupling='sealed' AND " ++ row ++ ".author<>" ++ reader ++ " AND " ++ row ++ ".rowid>coalesce(" ++ C.phase_current_sql("e.id","finding_mark") ++ ",0) AND " ++ C.sealed_unrecorded_sql("e.id") ++ ")" : String}
 
 def sealed_members_read_no_other_member_finding_recorded_since_the_seal(reader,row):
   {==}
