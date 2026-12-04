@@ -239,7 +239,7 @@ def read_one(+db: String, +session: String, +variable: String) -> IO(Unit):
 
 def record(+db: String, +session: String, +variable: String, +low: String, +high: String) -> IO(Unit):
   do IO<Unit>:
-    problem : String <- IO.try(String,DB.Sql.read(db,bounds_sql(low,high)))
+    +problem : String <- IO.try(String,DB.Sql.read(db,bounds_sql(low,high)))
     Bool.pick(IO(Unit),String.is_empty(Tx.trim_nl(problem)),
       (do IO<Unit>:
         saved : String <- IO.try(String,Store.transact_sql(db,statement_sql(session,variable,low,high)))
