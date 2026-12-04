@@ -33,6 +33,20 @@ FIXTURE = FIXTURE.replace("    if action.get('progress'):", """    if action.get
         reply({'resists_term': True})
         continue
     if action.get('read_only'):
+        # The coordinator accepts a read once it has recorded the running
+        # execution and this native conversation, which can follow the start
+        # of this process (#1412). A read before that record exits 2. The
+        # shared fixture waits for the same record for an OMP native.
+        while True:
+            with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
+                binding=database.execute(
+                    "SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                    "WHERE s.id=? AND s.native=? AND (? IS NULL OR e.directory=?) AND e.phase='running' "
+                    "AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=s.id)",
+                    (session,native,os.environ.get('BATON_ATTEMPT_DIRECTORY'),
+                     os.environ.get('BATON_ATTEMPT_DIRECTORY'))).fetchone()
+            if binding: break
+            time.sleep(.01)
         for ident in re.findall(r'^Message \\([^\\n]*\\) from [^\\n]* \\[id: (.*?)\\]:$',prompt,re.M):
             subprocess.run([config['exe'],config['db'],'as',model,'read',ident],check=True,stdout=subprocess.DEVNULL)
         reply({'read': True})
