@@ -1,0 +1,287 @@
+# CI and delivery under agent-driven development: sources and local measurements
+
+Ensemble `ci-delivery-throughput` (delivery-opus, delivery-sol), started 2026-12-03. This document
+covers Flip (`flip-engineer/flip`), flip-client (`Flip-Engineering/flip-client`) and the shared
+homelab host `acp-compute-cluster-001`. It records published evidence, local measurements, and
+which ideas were adopted, deferred or rejected. delivery-sol owns Baton workflows and host
+accounting; their measurements are cited by message.
+
+Labels: **Evidence** means a measurement with a stated method. **Hypothesis** means a claim
+without a measurement, or a vendor figure without a method.
+
+## Local measurements
+
+### Method
+
+GitHub Actions runners write one `_diag/Worker_*.log` per job. It contains the job message
+(repository, workflow, run ID, attempt, commit, ref, event) and a timestamp for every step start
+and result. `parse_worker_logs.py` turns each log into one JSON record. The Actions API returned
+403/404 to both seats' tokens for Flip and flip-client, so runner logs are the primary source.
+Step output pages (`_diag/pages`) are mostly deleted after upload; the few retained pages give
+per-member timings.
+
+Data and tools: `/mnt/nvme4tb/agent-scratch/ci-delivery-throughput-20261203/evidence/opus/`
+(`tools/parse_worker_logs.py`, `tools/aggregate.py`, `flip-jobs.jsonl`, `flip-client-jobs.jsonl`).
+
+Runners covered: Flip `flip-actions-runner{,-2,-3}`, `flip-4`..`flip-8` (7,793 job logs); the
+legacy flip-client runner `actions-runner-flip-client` (669 job logs). The flip-client
+`general-v2` slots are not readable by the `batonci` user and are not covered.
+
+### Flip, 2026-11-03 to 2026-12-03
+
+| Measure | Value |
+| --- | --- |
+| Jobs | 6,804 |
+| Runner-hours | 1,121 |
+| Hours in succeeded jobs | 428 (38%) |
+| Hours in failed jobs | 480 (43%) |
+| Hours in cancelled jobs | 198 (18%) |
+| Jobs on attempt 2 or 3 | 39 |
+
+Largest jobs by runner-hours: `Server — Build and Test` 361 h (997 jobs, mean 21.7 min),
+Playwright chat suite 376 h across unsharded and sharded variants, `Contracts — deploy integrity +
+run-reaper` 277 h (982 jobs, mean 16.9 min).
+
+**Main was red for long periods.** The Server job on pushes to `main` failed on every push from
+2026-11-06 to 2026-11-22 and from 2026-11-30 to 2026-12-01 (128 failed and 75 passed in the
+period). Pull-request jobs on those 19 days numbered 3,626, against 1,043 on the 11 other days.
+Failed pull-request jobs on red-main days used 350 runner-hours, 31% of all Flip runner-hours.
+This is an upper bound on the cost of the red main: the gate output that would show whether each
+failure was inherited from main was not retained. Same-commit reruns are too rare (39 jobs) to
+measure flakiness from repeated results.
+
+**Contracts step regression.** `Test production deploy integrity contracts` had a median of about
+150 s in early September and 800–2,000 s from 2026-11-05 (222 runner-hours in the period).
+Retained pages for runs 47170403281 and 47174681407 (2026-12-03) show:
+
+- `bin/ci-with-host-slots` granted 10 cores from 5 of 12 leases within 3 s, so the step time is
+  execution.
+- The serial lane ran `computer_install_test.sh` for 292 s and 449 s and
+  `deploy_build_transfer_test.sh` for 164 s and 146 s. The other serial members took about 300 s.
+  The nine parallel lanes finished before the serial lane.
+- Inside `computer_install_test.sh`, `vm_update_test.py` ran 67 tests in 283 s.
+  `computer_install_test.py` (23 tests) took 7 s and `bridge_test.py` (60 tests) took 1 s.
+- One `vm_update_test.py` case starts about 2,589 processes (`cat`, `chmod`, `flock`, `tr`, `sed`
+  and stub commands). Without tracing it used 1.3 s user and 6.2 s system CPU.
+
+**Process start cost on the host.** A loop of 1,000 `/bin/true` runs used 1.8 s of system CPU at
+load average 54–57 on 64 CPUs. delivery-sol measured 1.45–2.09 ms system CPU per `fork`+`exec`
+and 1.11–1.64 ms per `posix_spawn`, with no cgroup quota throttling on the seat and 1–6 s lifetime
+throttling on the Flip runners (message `delivery-sol:633fc986…` and successors). `auditd` is
+inactive and the LSM list is `lockdown,capability,landlock,yama,apparmor,ima,evm`. The cause is
+not resolved; there is no low-load or other-kernel control yet.
+
+**Deploy.** delivery-sol traced deploy run 47186359144 (job 144539306942, source `5a33dca04f`):
+the deploy step took 12 min 35 s, including 182 s of a nonblocking root-disk inventory before the
+image build and 375 s of Colima image build.
+
+**Queueing.** In run 47174681407 the Contracts job started 4 h 25 min after the first observed
+runner activity of the run (delivery-sol). This is a lower bound on wall time since run creation,
+not a measurement of queue wait. Queue wait needs job `created_at`, which neither seat can read.
+
+### flip-client, 2026-11-05 to 2026-12-03 (legacy runner only)
+
+668 jobs, 49 runner-hours. `Android Native Package Gate` used 28 h (51 jobs, mean 33 min). Its
+step `Build unsigned Android APK and generated plugin registry` (`tauri android build --ci`)
+averaged 1,586 s and reached 2,537 s. The job builds release Rust for four ABIs
+(`aarch64`, `armv7`, `x86_64`, `i686`). The workflow has no Rust target or compiler cache, and the
+runner workspace holds no `src-tauri/target` between runs. The Gradle dependency cache (1.5 GB) and
+Cargo registry (3.1 GB) persist in the runner user's home.
+
+delivery-sol read flip-client E2E run 47092721103 job 144247414038: it stopped before dependency
+installation on three Apple Events accessibility `-2700` responses, and the finalizer then failed
+because `tsx` was absent.
+
+## Published evidence
+
+Each entry: claim, numbers, source, type, label.
+
+### Integration and merge policy
+
+- Uber SubmitQueue: before it, iOS mainline was green 52% of the time over one week. With 16
+  concurrent potentially conflicting changes there was about a 40% chance of a problem. A serial
+  queue at 1,000 changes per day and 30 min per build gives over 20 days of turnaround for the last
+  change. Read through a summary:
+  <https://blog.acolyer.org/2019/04/18/keeping-master-green-at-scale/>. Peer-reviewed (EuroSys
+  2019). Evidence.
+- Uber, "CI at Scale: Lean, Green, and Fast" (ICSE 2025). Builds per change fell from 3.39 to 1.85
+  (Go), 4.93 to 2.57 (iOS) and 5.43 to 1.96 (Android). Weekly CPU hours fell 35–52%. 21-week
+  before/after comparison, no control group. <https://arxiv.org/abs/2501.03440>. Evidence. The
+  blog headline (53% CI resource reduction, 37% lower P95 wait) cannot be derived from the
+  per-repository figures: <https://www.uber.com/blog/slashing-ci-costs-at-uber/>.
+- GitHub's own merge queue: about 2,500 PRs per month, average time to ship down 33%, groups of 30
+  or more per deploy. Method not stated.
+  <https://blog.github.com/engineering/engineering-principles/how-github-uses-merge-queue-to-ship-hundreds-of-changes-every-day/>.
+  Vendor blog. Evidence with thin method.
+- Merge queue mechanics: CI triggers on `merge_group`; build concurrency 1–100; a failing PR is
+  removed and later groups are rebuilt.
+  <https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue>.
+  Documentation.
+- Mergify batching: batch size 1–128, failed batches are split to find the culprit. The
+  throughput benefit depends on most PRs passing. <https://docs.mergify.com/merge-queue/batches>.
+  Hypothesis for the throughput claim.
+- Google TAP (ICSE-SEIP 2017): 800K builds and 150M test runs per day; commits batched into
+  milestones about every 45 min; delays up to 9 h. Code recently modified by more than three
+  developers breaks more often.
+  <https://huang.isis.vanderbilt.edu/cs8395-f23/paper/google-testing-icse-seip-17.pdf>.
+  Peer-reviewed. Evidence.
+- Concurrent agent PRs: 33,596 agent PRs in 2,807 repositories; 79.4% overlap in time with another;
+  three-way merge replay of 747 pairs gave a 41.7% textual conflict rate for pairs from different
+  agents and 19.8% from the same agent. <https://arxiv.org/abs/2607.04697>. Preprint. Evidence.
+- AgenticFlict: 27.67% of 107K+ agent PRs conflict with their base.
+  <https://arxiv.org/abs/2604.03551>. Peer-reviewed. Evidence. Its conflict definition differs from
+  the previous entry.
+- PR size had no relation to time-to-merge across 845,316 PRs. <https://arxiv.org/abs/2203.05045>.
+  Peer-reviewed (MSR 2022). Evidence.
+- Gerrit relation chains (stacked changes): members take a median 2.6 times longer to merge than
+  size-matched standalone changes; 33.5% are restructured in review.
+  <https://drops.dagstuhl.de/storage/00lipics/lipics-vol394-esem2026/LIPIcs.ESEM.2026.26/LIPIcs.ESEM.2026.26.pdf>.
+  Peer-reviewed (ESEM 2026). Evidence.
+
+### CI cost, test selection and flakiness
+
+- Meta predictive test selection: halves testing infrastructure cost while reporting over 95% of
+  individual test failures and over 99.9% of faulty changes. <https://arxiv.org/abs/1810.05286>.
+  Preprint. Evidence.
+- Shopify test selection: about 60% of tests selected, about 25% compute saved, 99.94% recall over
+  8,360 merged commits, measured by running the full suite alongside.
+  <https://shopify.engineering/spark-joy-by-running-fewer-tests>. Vendor blog. Evidence.
+- Shopify CI: P95 from 45 to 18 min; 68% of CI time was overhead before tests ran (31% agent
+  preparation, 37% dependency builds); disabling one hanging test cut P95 by about 10 min.
+  <https://shopify.engineering/faster-shopify-ci>. Vendor blog. Evidence.
+- GitHub flaky builds: commits with a flaky red build fell from 1 in 11 to under 1 in 200 after
+  same-process, time-shifted and other-host retries plus impact-ranked fixing.
+  <https://blog.github.com/engineering/engineering-principles/reducing-flaky-builds-by-18x/>.
+  Vendor blog. Evidence.
+- Google: 84% of pass-to-fail transitions come from flaky tests.
+  <https://mpapad.github.io/publications/pdfs/ICSE-SEIP2019.pdf>. Peer-reviewed. Evidence.
+- GitHub Actions flaky builds: 3.2% of builds in 1,960 Java projects were rerun and 67.73% of
+  reruns were flaky. <https://arxiv.org/abs/2602.02307>. Preprint. Evidence.
+- Concurrency groups keep one running and one pending run; `cancel-in-progress` cancels the
+  running one. No measured savings study was found; blog figures of 30–50% are hypotheses.
+  <https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency>.
+- Shards should spend most of their time testing; Depot suggests test time of at least four times
+  setup time. <https://depot.dev/blog/accelerating-test-suites>. Vendor blog. Opinion for the
+  rule, evidence for their own traces.
+- Pinterest Android E2E: shards built from historical runtimes cut E2E build time by over 36%.
+  <https://www.infoq.com/news/2025/12/pinterest-ci-build-reduction>. Secondary report. Evidence.
+
+### Build caching and correctness
+
+- Bazel in CI: median parallel speedup 2.00, 3.84, 7.36 and 12.80 times at 2, 4, 8 and 16
+  workers; incremental builds 4.22 times faster with a generic CI cache.
+  <https://arxiv.org/abs/2405.00796>. Peer-reviewed (EMSE). Evidence.
+- Travis CI caching: about 30% of 1,279 projects cache; 27% of those hold stale artifacts.
+  <https://arxiv.org/abs/2601.19146>. Peer-reviewed. Evidence.
+- Bazel remote cache guidance: only CI writes; tools outside the workspace are not tracked, so
+  different compilers can share hits wrongly. <https://bazel.build/remote/caching>. Documentation.
+- GitHub Actions cache poisoning: any default-branch job can write any key; restored caches run in
+  release jobs.
+  <https://adnanthekhan.com/2024/05/06/the-monsters-in-your-build-cache-github-actions-cache-poisoning/>.
+  Security research. Evidence.
+- CREEP (CVE-2025-36852): PR and main builds race for the same remote cache entry; mitigation is
+  read-only or namespaced PR caches.
+  <https://nx.dev/blog/creep-vulnerability-build-cache-security>. Vendor blog. Evidence for the
+  class.
+- Reproducible packages (ICSE 2025): nearly all npm and Cargo packages reproduce; most failures
+  elsewhere come from timestamps, paths, permissions and locale.
+  <https://giacomobenedetti.github.io/files/icse25.pdf>. Peer-reviewed. Evidence.
+
+### Parallelism and GPU offload
+
+- GPU test execution of embedded C: 16 times average speedup over CPU, but host–GPU transfer grows
+  linearly with suite size and exceeds kernel time for some programs. Applies only to pure
+  computation. <https://homepages.inf.ed.ac.uk/arajan/My-Pubs/ISSTA2017.pdf>. Peer-reviewed.
+  Evidence.
+- GPU compiler front end for a toy language: faster than CPU only for large inputs; the author
+  states there is no proper baseline. <https://theses.liacs.nl/pdf/2020-2021-VoetterRobin.pdf>.
+  Thesis. Evidence of feasibility only.
+- No published measurement was found of GPU acceleration for production compilers (gcc, clang,
+  rustc, tsc, esbuild), headless browser e2e, or CI video encoding.
+- Chromium GPU tests run on physical machines in a separate pool; VMs build and trigger them.
+  <https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/gpu_testing_bot_details.md>.
+  Documentation.
+- Android emulator: `-gpu host` gives the best performance per the documentation; no published CI
+  benchmark against software rendering. <https://developer.android.com/studio/run/emulator-acceleration>.
+  Documentation.
+
+### Delivery stability and agent-authored changes
+
+- DORA 2024: estimated delivery throughput down 1.5% and stability down 7.2% with increased AI
+  adoption. <https://cloud.google.com/blog/products/devops-sre/announcing-the-2024-dora-report>.
+  Survey. Evidence (correlational).
+- DORA 2025: AI adoption now relates positively to throughput and still negatively to stability;
+  the report names automated testing, version control practice and fast feedback as the controls.
+  <https://cloud.google.com/blog/products/ai-machine-learning/announcing-the-2025-dora-report>.
+  Survey. Evidence (correlational).
+- Azure Gandalf: automatic rollout stopping with 92.4–94.9% precision and 99.8–100% recall.
+  <https://www.usenix.org/conference/nsdi20/presentation/li>. Peer-reviewed. Evidence.
+- Agent PR rejection: each additional failed CI check lowers merge odds by about 15%.
+  <https://arxiv.org/html/2601.15195v1>. Peer-reviewed (MSR 2026). Evidence.
+- Copilot coding agent in dotnet/runtime: success rose from 38.1% to 69% after the build
+  environment was set up; agent PRs drew 16.5 review comments against 12.4 for human PRs; CI
+  compute cost was not measured.
+  <https://devblogs.microsoft.com/dotnet/ten-months-with-cca-in-dotnet-runtime/>. Practitioner
+  post. Evidence.
+- Faros telemetry: teams with high AI adoption merged 98% more PRs and spent 91% more time in
+  review. <https://www.faros.ai/blog/ai-productivity-paradox-report-2025>. Vendor report.
+  Evidence (correlational).
+- METR randomized trial (2025): experienced developers took 19% longer with AI allowed.
+  <https://arxiv.org/abs/2507.09089>. Preprint. Evidence. The 2026 update calls its own estimate an
+  unreliable signal: <https://metr.org/blog/2026-02-24-uplift-update/>.
+
+Conflicts between sources: agent PR acceptance rates vary from 38% to 86% by dataset and filter;
+DORA's throughput sign changed between 2024 and 2025; Meta's "a third of tests" (blog) and "half
+the cost" (paper) measure different things; PR size predicts review time in vendor telemetry but
+not merge time in MSR 2022.
+
+## Ideas: adopted, deferred and rejected
+
+### Adopted
+
+1. **Schedule measured-slow, isolated test members in parallel lanes (Flip Contracts).** Supported
+   by the Pinterest and Depot entries on runtime-based sharding and by the local decomposition.
+   Change: Flip #3603 (`6b4e44117`) adds `computer_install_test.sh` and
+   `deploy_build_transfer_test.sh` to `DEPLOY_INTEGRITY_PARALLEL_SECONDS` after a fixture review
+   (private root, `HOME`, `TMPDIR`, lock path and fake commands in each test). Rollback: revert the
+   commit. Paired measurement: see "Contracts lane replay" below.
+2. **Remove the synchronous disk inventory from the deploy critical path (Flip #3602,
+   delivery-sol).** Local evidence: 182 s of a 12 min 35 s deploy.
+
+### Deferred, with the measurement that decides
+
+1. **Keep main green as the throughput precondition.** Sources: Uber SubmitQueue and ICSE 2025,
+   GitHub merge queue, DORA 2025. Local evidence: 350 failed PR runner-hours on red-main days
+   (upper bound). The next measurement is gate output for failed PR jobs on red-main days, to count
+   failures that match main's own failure. If most match, the candidate change is a gate that
+   compares a PR's failures with the target's failures for the same test and failure type. Baton's
+   own selected-test rule already works this way. Merge queue batching is deferred: with 43% of
+   runner-hours in failed jobs, batches would bisect often, and Mergify's throughput claim depends
+   on most PRs passing.
+2. **Persist the Rust build for the flip-client Android gate.** Sources: Bazel in CI (incremental
+   builds about 4 times faster), Bazel and CREEP guidance on cache writers. Measurement: one clean
+   and one warm `tauri android build --ci` on the same runner and commit, plus a byte comparison of
+   the APKs. Constraint: only trusted jobs may write the persisted target, and the release workflow
+   keeps building from clean. Reducing the PR gate to fewer ABIs is not proposed because the gate
+   certifies the exact pre-merge APK.
+3. **Process start cost on the shared host.** Measurement: the same `fork`+`exec` loop at low load
+   and on another kernel. Shell-heavy suites (`vm_update_test.py` starts about 2,600 processes per
+   case) scale with this cost.
+
+### Rejected
+
+1. **GPU offload for compilation, Node, Electron, browser or shell test suites.** No published
+   measurement supports it, and the measured Flip bottlenecks are process starts and serial
+   scheduling. The Flip runners also carry `PrivateDevices=true` because headless Chromium in CI
+   held V100 contexts and caused Xid 79 and Xid 154 GPU failures on 2026-06-08 and 2026-06-11. The
+   one remaining candidate, Android emulator rendering with `-gpu host`, would need a dedicated
+   runner outside that isolation and a measurement with concurrent GPU load.
+2. **More automatic retries.** Same-commit reruns are rare in Flip, and the dominant failure
+   pattern is a persistently red main.
+
+## Contracts lane replay
+
+Pending: matched replay of baseline (`5a33dca04f` manifest) and candidate (`6b4e44117`) on the same
+tree, alternating order, 10 CPUs (`taskset -c 40-49`), nice 10, live-Docker members removed from
+both manifests, `DEPLOY_INTEGRITY_HOST_ADMISSION=unaffected`. Script:
+`evidence/opus/tools/bench_contracts.sh`.
