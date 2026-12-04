@@ -197,6 +197,14 @@ class McpRoot(unittest.TestCase):
             return result['result']
         return json.loads(result['result']['content'][0]['text'])
 
+    def without_usage_announcements(self, rows):
+        """Rows without the usage-read announcements (#1025). Admission of the
+        root reads its provider account's usage, and on a host whose account
+        cannot be read the root reports that, as receive.py also allows."""
+        kept = [row for row in rows if not row['id'].startswith('usage-read:')]
+        self.assertTrue(all(row['body'].startswith('usage read ') for row in rows if row not in kept), rows)
+        return kept
+
     def native_reads(self):
         with sqlite3.connect(self.db) as connection:
             connection.row_factory = sqlite3.Row
@@ -280,7 +288,9 @@ class McpRoot(unittest.TestCase):
         proc = self.connected_claude()
         self.assertEqual(self.native_reads(), [])
         self.tool(proc, 'baton2_inbox', {'index': True})
-        self.tool(proc, 'baton2_delivery', {'id': 'connected-foreign'})
+        refused = self.tool(proc, 'baton2_delivery', {'id': 'connected-foreign'}, ok=False)
+        self.assertTrue(refused.get('isError'), refused)
+        self.assertIn('was not returned by this active root channel', refused['content'][0]['text'])
         self.assertEqual(self.native_reads(), [])
         inbox = self.tool(proc, 'baton2_inbox')
         self.assertEqual([(row['id'], row['body']) for row in inbox],
@@ -343,8 +353,10 @@ class McpRoot(unittest.TestCase):
         self.activate(second)
         self.assertNotEqual(json.loads(self.coord('session', 'root'))['endpoint'], original_endpoint)
         self.assertIsNone(json.loads(self.coord('delivery', 'connected-owned'))['receipt'])
-        pending = self.tool(second, 'baton2_pending', {'pretty': True})
-        self.assertEqual({row['id'] for row in pending}, {'connected-foreign'})
+        pending = self.without_usage_announcements(self.tool(second, 'baton2_pending', {'pretty': True}))
+        # connected-owned was committed while root had no endpoint, so root's
+        # report of that to the operator is pending too.
+        self.assertEqual({row['id'] for row in pending}, {'connected-foreign', 'endpointless:root:1'})
         # Activation re-reads the owed input under the new attempt; the earlier
         # attempt's read row is preserved unchanged.
         reads = self.native_reads()
@@ -456,10 +468,9 @@ class McpRoot(unittest.TestCase):
         notification = read_mcp(proc)
         self.assertEqual(notification['params']['meta']['recipient'], associate)
         self.assertEqual(json.loads(notification['params']['meta']['messageIds']), ['associate-report'])
-        read = self.coord('as', associate, 'read', 'associate-report')
-        self.assertEqual(read.returncode, 0, read.stderr)
+        self.coord('as', associate, 'read', 'associate-report')
         self.assertEqual(json.loads(self.coord('inbox', associate)), [])
-        self.assertEqual(json.loads(self.coord('inbox', '')), [])
+        self.assertEqual(self.without_usage_announcements(json.loads(self.coord('inbox', ''))), [])
         self.tool(proc, 'baton2_guide',
                   {'id': 'selected-guide', 'player': 'child', 'body': 'Selected guidance.'})
         guidance = json.loads(self.coord('inbox', 'child'))
@@ -481,7 +492,7 @@ class McpRoot(unittest.TestCase):
         notification = read_mcp(proc)
         self.assertEqual(notification['method'], 'notifications/claude/channel')
         self.assertIn('baton2_delivery', notification['params']['content'])
-        self.assertNotIn('Worker completed the task.', notification['params']['content'])
+        self.assertIn('Worker completed the task.', notification['params']['content'])
         self.assertEqual(json.loads(notification['params']['meta']['messageIds']), ['turn-1'])
         self.assertTrue(all(isinstance(value, str) for value in notification['params']['meta'].values()))
 
@@ -494,14 +505,14 @@ class McpRoot(unittest.TestCase):
         self.activate(proc)
         self.assertIn('before', read_mcp(proc)['params']['meta']['messageIds'])
         self.coord('report', 'after', 'w1', 'After attachment.')
-        pending = json.loads(self.coord('inbox', 'root'))
+        pending = self.without_usage_announcements(json.loads(self.coord('inbox', 'root')))
         self.assertEqual([row['id'] for row in pending], ['before', 'after'])
         for row in pending:
             self.assertIsNone(json.loads(self.coord('delivery', row['id']))['receipt'])
         note = read_mcp(proc)
         self.assertEqual(json.loads(note['params']['meta']['messageIds']), ['after'])
         self.assertIn('baton2_delivery', note['params']['content'])
-        self.assertNotIn('After attachment.', note['params']['content'])
+        self.assertIn('After attachment.', note['params']['content'])
 
     def test_tool_status_returns_sessions(self):
         self.coord('attach', 'root', 'claude-code', 'root-session', 'root-endpoint')
@@ -534,10 +545,9 @@ class McpRoot(unittest.TestCase):
 
         # The recipient reads the complete body through the public CLI; the
         # read event records itself.
-        read = self.coord('as', 'root', 'read', 'turn-1')
-        self.assertEqual(read.returncode, 0, read.stderr)
+        self.coord('as', 'root', 'read', 'turn-1')
 
-        # Inbox should be empty.
+        # Inbox should hold no input other than usage-read announcements.
         send_mcp(proc, {
             'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
             'params': {'name': 'baton2_inbox', 'arguments': {}},
@@ -545,7 +555,7 @@ class McpRoot(unittest.TestCase):
         resp = read_mcp(proc)
         while 'method' in resp:
             resp = read_mcp(proc)
-        self.assertEqual(json.loads(resp['result']['content'][0]['text']), [])
+        self.assertEqual(self.without_usage_announcements(json.loads(resp['result']['content'][0]['text'])), [])
 
     def test_guide_sends_message_to_player_inbox(self):
         # Set up root and worker sessions
