@@ -254,6 +254,7 @@ class Messaging(unittest.TestCase):
                   str(self.repo), 'operator-child-branch',
                   str(self.directory / 'operator-child'), 'HEAD')
         self.call('role', 'operator-child', 'associate-conductor')
+        self.call('connect', 'operator-child', '', self.endpoint)
         self.send('operator-recorded-child', 'operator', 'operator-child')
         self.refused('operator-non-child-conductor', 'operator', 'lead-a')
         self.refused('ancestry-grandparent', 'deep-leaf', 'root')
