@@ -84,10 +84,12 @@ def configure_child(+db: String, +round: String, +player: String, +path: String,
   match ready:
     case False{}: IO.pure(Bool,False{})
     case True{}: do IO<Bool>:
-      +endpoint : String <- M.scalar(db,"SELECT endpoint FROM sessions WHERE id=" ++ C.q(player))
+      # Recruit records a default receiver for the harness executable. The
+      # round's native command replaces it until the receiver runs that command.
+      configured_before : String <- M.scalar(db,"SELECT coalesce(json_valid(endpoint) AND json_extract(endpoint,'$[4]') IS (SELECT command FROM branch_rounds WHERE id=" ++ C.q(round) ++ "),0) FROM sessions WHERE id=" ++ C.q(player))
       stopped : String <- M.scalar(db,"EXISTS(SELECT 1 FROM session_stops WHERE session=" ++ C.q(player) ++ ")")
       Bool.pick(IO(Bool),String.eq(stopped,"1"),IO.pure(Bool,False{}),
-        Bool.pick(IO(Bool),Bool.not(String.is_empty(endpoint)),IO.pure(Bool,True{}),
+        Bool.pick(IO(Bool),String.eq(configured_before,"1"),IO.pure(Bool,True{}),
         (do IO<Bool>:
           command : String <- M.field(db,"branch_rounds",round,"command")
           configured : String <- native_command(db,round,player,"receiver",["receiver",player,command,db ++ "." ++ player ++ ".native.log",path])
