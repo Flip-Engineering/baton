@@ -93,9 +93,36 @@ not resolved; there is no low-load or other-kernel control yet.
 the deploy step took 12 min 35 s, including 182 s of a nonblocking root-disk inventory before the
 image build and 375 s of Colima image build.
 
-**Queueing.** In run 47174681407 the Contracts job started 4 h 25 min after the first observed
-runner activity of the run (delivery-sol). This is a lower bound on wall time since run creation,
-not a measurement of queue wait. Queue wait needs job `created_at`, which neither seat can read.
+**Queueing, 2026-12-03 00:00Z to 2026-12-04 05:42Z.** Source: the Actions jobs API (`created_at`,
+`started_at`, `completed_at`, `runner_name`) for all 724 Flip runs created in the window, 1,297
+jobs; scripts `evidence/opus/tools/queue_jobs.sh` and `queue_summary.py`, data in
+`evidence/opus/queue/`. Wait is `started_at − created_at`; skipped jobs are excluded.
+
+- The general pool is four runners, `atari-homelab-runner-1` to `-4`. Each was busy 21.5–23.0 h
+  of the 29.1 h window, 88.8 runner-hours in total. Their idle time fell overnight
+  (02:00–08:15Z) when the queue was empty. A runner took its next job a median 2 s after its
+  previous one finished.
+- From 10:00Z on 2026-12-03 all four runners ran continuously and the queue grew: 10 jobs at
+  10:00Z, 84 at 14:00Z, 106 at 02:00Z and 179 at 04:00Z on 2026-12-04. At 05:42Z, 189 general-pool
+  jobs were queued, with a median age of 132 min and a maximum of 21.5 h.
+- The 259 successful general-pool jobs waited 600 h in total and ran 59.4 h: a mean wait of
+  2.3 h for a mean run of 14 min. Mean waits by job: `Server — Build and Test` 184 min (run
+  26.8 min), Contracts 147 min (16.7), `Secrets` 152 min (0.4), E2E shards 100 and 109 min (29.9
+  and 36.7), `Cancel exact closed-PR runs` 135 min (0.3).
+- 416 jobs were cancelled before a runner took them. The concurrency groups of CI, E2E and Test
+  Assets cancel pull-request runs in progress. Pull-request jobs ran 0.3 runner-hours after a
+  newer head of the same branch existed. Duplicate execution is therefore not the cause of the
+  queue: the window had 125 distinct pull-request heads on 50 branches.
+- Runner-hours by event: pull requests 80.1 h (90%), pushes to `main` 8.1 h (9%).
+- The deploy, Windows and macOS runners had no queue wait.
+- The host has 64 CPUs. Its `sar` daily mean load average for 2026-12-03 (local time) was about 62, and 175 of 220 GB of
+  memory was in use at 05:43Z. A fifth or sixth general runner would add load to a host already
+  near its CPU count.
+
+Each runner-hour removed from a pull-request job shortens this queue. The Contracts change
+(#3603) shortened the deploy-integrity step by a mean 7.6 min in the 10-core replay; at the 4-core
+grant of its protected run the estimate is about 4.5 min, unmeasured. The E2E verifier change
+(#3604) removes one verifier run per two shards.
 
 ### flip-client, 2026-11-05 to 2026-12-03 (legacy runner only)
 
