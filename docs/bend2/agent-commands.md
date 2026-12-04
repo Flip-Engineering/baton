@@ -201,7 +201,18 @@ baton continue-task --session worker
 reads complete turn history, and `outbox` reads authored messages and their
 recipient read state. These reads retain the existing task and read state.
 
-`status` and `orchestra` read their existing database projections. `pending`
+`status` and `orchestra` read their existing database projections. The
+`orchestra` object also has `state`: one row per Player (every session that is
+not an operator) with `id`, its current `coordinator`, `assignment` (the message
+that holds its current assignment: `id`, `sender` and `firstLine`, the first
+non-blank line of its text), `running` (a native attempt of the Player is in the
+`running` phase), `completionRequest` (its current completion request with
+`ageSeconds`), `confirmedResult` (the last completion request of the Player that a
+coordinator confirmed: `id`, `body` and the `confirmation` message) and
+`openRequests` (its questions and blocked notices that no message from their
+recipient to the Player has followed, with `body` and `ageSeconds`). One read
+returns this state for every Player.
+`pending`
 reads complete pending input. `pending --index` enables native metadata filters:
 `--sender`, `--recipient`, `--kind`, `--state`, `--after-seq` and `--through-seq`.
 Native sequence bounds and stopped-input disposition apply to these reads.
@@ -230,6 +241,33 @@ and it changes no record. Its JSON object contains:
   recorded `running` execution change and the `exited` change that follows it.
 
 A value is `null` when no recorded time supports it.
+
+`handoff PLAYER` reads the hand-off of the Player's current assignment. The task
+text is the message that holds the assignment. Its source is the text the
+sender held at the dispatch: the sender's own assignment at that time and each
+message to the sender, after that assignment, whose recorded read precedes the
+dispatch in `native_changes`. Messages a session sent itself and usage notices
+are Baton's own text and are left out. The JSON object contains:
+
+- `player`, `dispatcher` and `assignment` (`id`, `kind` and the complete `body`).
+- `source`: each source message with `id`, `part` (`assignment` or `read`),
+  `kind`, `sender` and `body`, in sequence order.
+- `sourceLines`: the distinct non-empty source lines, each trimmed of spaces,
+  tabs and carriage returns; `carriedLines`: those the task text contains
+  verbatim; `verbatimShare`: their ratio to four decimals, `null` when the source
+  has no line.
+- `missingLines`: the source lines the task text does not contain, in source order.
+- `firstReport`: the first message the Player sent the dispatcher after the
+  dispatch (`id`, `kind`, `body`), or `null`.
+
+`handoff` without PLAYER returns one row per session with an assignment:
+`player`, `assignmentId`, `dispatcher`, `sourceLines`, `carriedLines` and
+`verbatimShare`. A Player without an assignment exits with status 1.
+
+```sh
+baton handoff worker
+baton handoff
+```
 
 `receiver` records an executable and output log for ordinary receive. Its
 optional `--cwd PATH` sets the workspace; omission preserves the recorded
@@ -363,8 +401,15 @@ empty endpoint disconnects it.
 `baton dispatch --file PATH` own complete task input and routine native setup.
 Use `--to SESSION` for an existing assignment; Baton selects continuation
 automatically. Use `--route NAME` for a
-named saved route, and explicit provider fields to override it. The result names
-the complete input request and setup outcome retained in the database.
+named saved route, and explicit provider fields to override it. The printed JSON
+result starts with `session`, `route` (`harness`, `model`, `effort` and the route
+`name`) and `verbatim` (`share`, `sourceLines` and `carriedLines` of the hand-off,
+present when the dispatched text holds the session's current assignment), then
+`status`, `task`, `kind`, `requestId`, `next` and, where they apply, `taken`,
+`wait`, `notify` and `error`. `read.record` is the command that prints the
+complete input request and setup outcome retained in the database, and
+`read.handoff` the command that prints the hand-off. A result that the database
+could not store is printed whole.
 `task-input-read --current` selects the actor's latest request without copying
 its identity. Native
 transcripts are runtime files; scratchpads are deliberately authored working
