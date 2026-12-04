@@ -185,7 +185,7 @@ def direct_wake_gate(+db: String, +player: String, +message: String, gate: UW.Ga
         do IO<Result<&1,&1,U32 & String,Unit>>:
           held : Unit <- UW.held(db,player,message,"direct wake",UW.GateHeld{window,resets_at,source,receipt})
           IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}))
-    case other: Delivery.wake_pending(db,player,message)
+    case other: Delivery.wake_message(db,message)
 
 def direct_wake_gated(+db: String, +player: String, cursor: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
