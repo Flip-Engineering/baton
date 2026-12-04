@@ -196,12 +196,15 @@ def answer(result: Result<&1,&1,U32 & String,String>) -> IO(Unit):
     case Fail{(code,text)}: IO.die(Unit,1,"The structure read failed: " ++ text)
 
 # Runs the log into a spool beside the database, reads it with the tree as
-# parameters 1 and 2 of `sql`, removes the spool and returns the result.
+# parameters 1 and 2 of `sql`, removes the spool and returns the result. The
+# log reads commits with exactly one parent: a merge, a root commit and a
+# shallow clone's boundary commit (whose parents Git hides) are not read, since
+# a commit without a parent lists its whole tree rather than a change.
 def matrix_result(+db: String, +repo: String, +since: String, +sql: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     nonce : String <- IO.try(String,DB.Sql.read(db,"SELECT lower(hex(randomblob(8)));"))
     +spool : String = db ++ ".structure-" ++ Tx.trim_nl(nonce) ++ ".log"
-    logged : T.GitOut <- Git.runGit(repo,["-c","core.quotePath=false","log","--no-merges","--no-renames","--no-color","--no-show-signature","--format=%x01%H","--name-only","--output=" ++ spool,"--end-of-options",range(since)])
+    logged : T.GitOut <- Git.runGit(repo,["-c","core.quotePath=false","log","--no-merges","--min-parents=1","--no-renames","--no-color","--no-show-signature","--format=%x01%H","--name-only","--output=" ++ spool,"--end-of-options",range(since)])
     discarded : String <- git_text("git log " ++ range(since),repo,logged)
     size : U32 <- IO.try(U32,F.Files.size(spool))
     listed : T.GitOut <- Git.runGit(repo,["-c","core.quotePath=false","ls-tree","-r","--name-only","HEAD"])
