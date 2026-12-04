@@ -106,6 +106,10 @@ class Stop(unittest.TestCase):
     def begin(self, harness='omp', resist=False):
         self.configure()
         self.player(harness=harness)
+        # Recruitment registers a receiver endpoint, so committed input would also
+        # start a dispatcher that competes with this test's observer for the
+        # session. An empty endpoint disconnects it.
+        self.coord('connect', 'parent', '', '')
         self.prepare_input('initial', 'parent', 'Make useful progress.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
@@ -183,7 +187,7 @@ class Stop(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertEqual(self.stop(), stopped)
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.type')='session-stop-custody-missing'")
+                            "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'")
         self.assertEqual(len(reports), 1)
         self.assertEqual(json.loads(reports[0]['body'])['stopId'], stopped['stopId'])
 
@@ -263,21 +267,21 @@ class Stop(unittest.TestCase):
         self.assertEqual(pending['status'], 'requested')
         self.assertIsNone(pending['submittedSignal'])
         self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                   "AND json_extract(body,'$.type')='session-stop-custody-missing'"), [])
+                                   "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
 
         shutil.move(str(hidden), str(attempt_dir))
         restored = self.stop()
         self.assertEqual(restored['status'], 'requested')
         self.assertEqual(restored['submittedSignal'], 15)
         self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                   "AND json_extract(body,'$.type')='session-stop-custody-missing'"), [])
+                                   "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
         selected_native = self.selected_process(started['pid'])
         self.signal_selected(selected_native, signal.SIGKILL)
         self.finish(observer, ok=False)
         completed = self.completed()
         self.assertEqual(completed['status'], 'stopped')
         self.assertEqual(len(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                       "AND json_extract(body,'$.stopId')=?", [completed['id']])), 1)
+                                       "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.stopId') END=?", [completed['id']])), 1)
         self.shutdown_idle_database_owner('launch-window stop left processes running')
 
     def test_recover_observer_restores_missing_stop_and_delivers_signal_before_exit(self):
@@ -558,14 +562,15 @@ class Stop(unittest.TestCase):
         self.stop()
         self.finish(observer, ok=False)
         self.assertEqual(self.completed()['nativeStatus'], 'signal 15')
-        # Input sent to a running native is delivered into its turn. Input sent
-        # after the stop is committed and retained for the stopped session.
-        queued = self.coord('message', 'queued', 'root', 'parent', 'guidance',
-                            'This retained input must not execute.', ok=False)
-        self.assertEqual(queued.returncode, 2)
-        self.assertIn('Session is terminally stopped; the retained input will not execute.', queued.stderr)
-        self.assertEqual(self.rows("SELECT recipient,receipt FROM messages WHERE id='queued'"),
-                         [{'recipient': 'parent', 'receipt': None}])
+        # Input sent to a running native is delivered into its turn, and guidance
+        # to a stopped session is not committed. A child's report to the stopped
+        # parent is committed and retained unread; root reads the notice of it.
+        self.coord('recruit', 'child', 'parent', 'omp', 'child', 'low', str(self.repo),
+                   'child-branch', str(self.checkouts / 'child'), self.base)
+        queued = self.coord('report', 'queued', 'child', 'This retained input must not execute.')
+        self.assertEqual(queued['executionDisposition'], 'retained-for-stopped-session')
+        self.eventually(lambda: receive.read_recorded(self.db, 'stopped-input:' + 'queued'.encode().hex(), 'root'),
+                        'root did not read the stopped-recipient notice')
         self.assertFalse(receive.read_recorded(self.db, 'queued', 'parent'))
         held_document = json.dumps({
             'schema': 'baton2-usage-read-v1', 'provider': 'kimi-code', 'source': 'fixture',
