@@ -122,7 +122,7 @@ class Urgent(unittest.TestCase):
 
     def send_urgent(self, sender, text):
         sent = self.call('as', sender, 'urgent', text)
-        self.assertEqual(sent['sent']['status'], 'admitted', sent)
+        self.assertEqual(sent['sent']['admission']['status'], 'admitted', sent)
         return sent
 
     def test_an_urgent_message_wakes_a_resting_conductor_and_leads_its_inbox(self):
