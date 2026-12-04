@@ -7,6 +7,7 @@ import ./agent-native.bend as Native
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
 import ./knowledge.bend as Knowledge
+import ./phase.bend as Phase
 import ./recruit.bend as Recruit
 import ../host/sqlite.bend as DB
 import ../host/files.bend as F
@@ -263,9 +264,12 @@ def conductor_check(+db: String, +actor: String) -> IO(Unit):
   M.check(db,"SELECT EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(actor) ++ " AND " ++ C.assigned_role("id") ++ "='conductor' AND NOT " ++ C.stopped_session_sql("id") ++ ")","Experiments require an unstopped recorded Conductor.")
 
 # The Ensemble code validates the policy name: an unaccepted policy creates no
-# Ensemble and the experiment is refused.
+# Ensemble and the experiment is refused. A database made before the sealed
+# policy existed accepts it after the same migration that the ensemble action
+# runs.
 def ensemble(+db: String, +id: String, +owner: String, +coupling: String) -> IO(Unit):
   do IO<Unit>:
+    migrated : Unit <- Phase.ensure_sealed_coupling(db)
     saved : String <- IO.try(String,Store.apply(db,C.Ensemble{id,owner,coupling}))
     M.check(db,"EXISTS(SELECT 1 FROM ensembles WHERE id=" ++ C.q(id) ++ " AND owner=" ++ C.q(owner) ++ " AND coupling=" ++ C.q(coupling) ++ ")","The Ensemble policy " ++ coupling ++ " is not accepted. Use help ensemble for the accepted policies.")
 
