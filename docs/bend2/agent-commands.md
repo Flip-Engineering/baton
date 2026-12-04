@@ -491,6 +491,18 @@ notice; a new statement clears it, so the first evaluation of a new range
 outside its bounds sends a notice. A value that no record supports keeps the
 previous result. Baton refuses, delays and throttles nothing because of a range;
 evaluation happens only at turn settlement.
+`urgent TEXT`, `urgent --text TEXT` and `urgent --file PATH` send an urgent
+message to the current session's coordinator; `PATH` `-` reads stdin. The
+message is delivered and wakes the coordinator like any message, and `inbox`
+lists it first. When the session that holds it cannot run, or an attempt of
+that session exits after it read the message and no level has sent the
+original sender a message since its delivery, Baton delivers it to that
+session's own coordinator, and from the root Conductor to the operator. The
+result is a JSON object with `sent`, the admission result of the first
+delivery, and `urgent`, the message as the read shows it. `urgent` with no
+argument reads the current session's urgent messages, sent and held, with the
+session, delivery time, first read time and answer time of each level and the
+current holder. [Messaging](messaging.md#urgent-messages) states the rule.
 
 `receiver` records an executable and output log for ordinary receive. Its
 optional `--cwd PATH` sets the workspace; omission preserves the recorded

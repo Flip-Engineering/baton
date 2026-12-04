@@ -2,6 +2,7 @@ import Base
 import ../coordinator/commands.bend as C
 import ./delivery.bend as Delivery
 import ./store.bend as Store
+import ./urgent-climb.bend as UrgentClimb
 import ../host/files.bend as F
 import ../host/session-lock.bend as Lock
 import ../host/sqlite.bend as DB
@@ -263,9 +264,12 @@ def exited_sql(+session: String, +attempt: String, +status: String, +event: Stri
   ++ "UPDATE session_stops SET outcome='stopped',native_status=" ++ C.q(status) ++ " WHERE session=" ++ C.q(session) ++ " AND attempt=" ++ C.q(attempt) ++ ";"
   ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT st.report_id,s.id," ++ C.report_recipient("s.id") ++ ",'report',json_object('type','session-stopped','session',s.id,'stopId',st.id,'reason',st.reason,'attempt',st.attempt,'requestedSignal',st.signal,'nativeStatus',st.native_status,'nativeEvent',CASE WHEN " ++ C.q(event) ++ "='' THEN NULL WHEN json_valid(" ++ C.q(event) ++ ") THEN json(" ++ C.q(event) ++ ") ELSE " ++ C.q(event) ++ " END,'observationError',nullif(" ++ C.q(error) ++ ",''),'output'," ++ C.q(log) ++ ",'workspace',s.workspace,'branch',s.branch,'native',s.native) FROM session_stops st JOIN sessions s ON s.id=st.session WHERE st.session=" ++ C.q(session) ++ " AND st.attempt=" ++ C.q(attempt) ++ " AND st.report_id<>'' AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL" ++ C.message_upsert() ++ "COMMIT;"
 
+# An exit is a turn end of its session. It can pass an urgent message that the
+# session holds to the next level (urgent-climb.bend).
 def exited(+db: String, +session: String, +attempt: String, +status: String, +event: String, +error: String, +log: String) -> IO(Unit):
   do IO<Unit>:
     saved : String <- IO.try(String,DB.Sql.query(db,exited_sql(session,attempt,status,event,error,log)))
+    climbed : List<String> <- UrgentClimb.climb(db)
     IO.pure(Unit,Unit{})
 
 def deliver(+db: String, +session: String, +attempt: String) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -461,6 +465,7 @@ def run(+db: String, +session: String, +id: String, +reason: String, +force: Boo
     released : Unit <- release_starting(db,session)
     reconciled : Unit <- reconcile_request(db,session)
     announced : Unit <- announce_ended(db,id,force)
+    climbed : List<String> <- UrgentClimb.climb(db)
     runtime_stopped : Unit <- ContextRuntime.runtime_stop_owner(db,session)
     result : String <- IO.try(String,DB.Sql.query(db,result_sql(session)))
     IO.write(result)

@@ -202,6 +202,62 @@ address individual sessions. The Conductor sends separate messages to members
 when a finding or instruction needs several recipients. Knowledge visibility
 continues to follow its recorded session scopes and explicit promotions.
 
+## Urgent messages
+
+`urgent TEXT` (or `--text TEXT`, `--file PATH`, with `-` for stdin) sends an
+urgent message from the caller to its current coordinator: the recorded parent
+while it is not over, else its successor or the nearest ancestor that is not
+over, and for a parentless Conductor the registered `operator` session. A
+session with no current coordinator is refused with `urgent-recipient-missing`
+and nothing is stored. The message has kind `urgent` and the identity
+`urgent:1:KEY`. It passes ordinary admission, is delivered and wakes its
+recipient like any message, and `inbox` lists unread urgent messages before
+other unread input.
+
+The session that holds an urgent message is the recipient of its latest
+delivery. Baton delivers the message again, as a new message
+`urgent:N:KEY` of kind `urgent` with the original sender and body, to the
+holder's own current coordinator when all of these hold:
+
+- no session that held the message has sent the original sender a message
+  after its own delivery; such a message is the answer and ends the climb at
+  that level;
+- the holder's current coordinator exists and has not held the message;
+- the holder cannot run (its `blockedCause` is not empty: a stop, an
+  unsupported harness, an absent endpoint or a provider failure), or an
+  attempt of the holder exited after the holder's first recorded read of the
+  delivery.
+
+The current coordinator of a root Conductor is the operator, and the operator
+has none, so the climb ends at the operator. Delivery to the operator uses the
+root notice route. Each new delivery is delivered like a report and wakes its
+recipient; when the new holder cannot run either, the message passes on in
+the same evaluation.
+
+Baton evaluates the climb when an urgent message is sent, when an attempt of
+any session exits and when a session is stopped. Each evaluation derives the
+deliveries due from the retained messages, reads, execution changes and
+session state of the whole database, so a cause that arose between these
+events is acted on at the next one. The identity of a delivery is fixed by its
+message and level, so a repeated evaluation or a crash during one stores no
+delivery twice. There is no timer, deadline or retry count, and no action is
+refused because an urgent message is open. A root Conductor that Baton does
+not run records no attempt exit; it passes an urgent message on only when it
+cannot run.
+
+`urgent` with no argument reads the caller's urgent messages, sent and held.
+For each message it returns `id`, `role` (`sent` or `held`), `sender`, `body`,
+`sentAt`, the current `holder`, `answered`, and `levels`: for each level the
+`session`, the delivery `id`, `deliveredAt`, `firstReadAt`, and the
+`answerId` and `answeredAt` of that session's first message to the original
+sender after the delivery. Times come from `native_changes` and are `null`
+when no record supports them.
+
+The laws in `urgent-laws.bend` state the climb on its pure model
+(`urgent-climb.bend`): from any level the message reaches the operator in at
+most the number of levels below the operator, the operator keeps it at every
+later step, and an answer keeps it at the level that answered.
+
 ## Session identities
 
 The local CLI addresses sessions by their recorded IDs. Parent relationships,
