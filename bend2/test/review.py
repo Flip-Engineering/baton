@@ -423,6 +423,40 @@ class ReviewRead(unittest.TestCase):
         self.assertGreater(checked_neff, 0)
         self.assertGreater(checked_escape, 0)
 
+    def test_a_verification_of_the_players_finding_after_the_round_is_a_later_result(self):
+        history, routes, ident = self.construct(5, [ROUTE_A, ROUTE_B])
+        player = 'player-' + str(len(history) - 1)
+
+        def verification(db, finding, verifier, result, recorded):
+            db.execute('INSERT INTO finding_verifications(finding,author,verifier,result,evidence,own,recorded_at) '
+                       'VALUES(?,?,?,?,?,?,?)', (finding, player, verifier, result, 'Ran it again.',
+                                                 int(verifier == player), recorded))
+
+        def result():
+            return self.call('as', 'lead', 'review', 'read', ident)['laterResult']
+
+        self.assertEqual(result(), {'sources': ['branch_evaluations', 'finding_verifications'], 'result': None})
+        with sqlite3.connect(self.db) as db:
+            # The author's own check and a check recorded before the round are not later results.
+            verification(db, 'finding-a', player, 'fails', '2026-12-01T10:01:00.000Z')
+            verification(db, 'finding-b', 'lead', 'fails', '2026-12-01T09:59:00.000Z')
+        self.assertIsNone(result()['result'])
+        with sqlite3.connect(self.db) as db:
+            verification(db, 'finding-a', 'lead', 'holds', '2026-12-01T10:02:00.000Z')
+        self.assertEqual(result()['result'], 'correct')
+        with sqlite3.connect(self.db) as db:
+            # A later check of the same finding does not change its outcome.
+            verification(db, 'finding-a', 'lead', 'fails', '2026-12-01T10:03:00.000Z')
+        self.assertEqual(result()['result'], 'correct')
+        with sqlite3.connect(self.db) as db:
+            verification(db, 'finding-c', 'lead', 'fails', '2026-12-01T10:04:00.000Z')
+        self.assertEqual(result()['result'], 'defective')
+        with sqlite3.connect(self.db) as db:
+            # A rejected evaluation marks the work defective when every verification held.
+            db.execute('DELETE FROM finding_verifications WHERE finding=?', ('finding-c',))
+            self.evaluation(db, 'evaluation-later', player, f'attempt-{len(history) - 1}', 0, '2026-12-01 10:06:00')
+        self.assertEqual(result()['result'], 'defective')
+
     def test_values_without_a_later_result_are_null_with_the_count_of_rounds(self):
         history, routes, ident = self.construct(3, [ROUTE_A, ROUTE_B])
         with sqlite3.connect(self.db) as db:

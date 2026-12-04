@@ -1,6 +1,7 @@
 import Base
 import ./branching-model.bend as M
 import ./branching-workspace.bend as W
+import ./claims.bend as Claims
 import ./agent-native.bend as Native
 import ../coordinator/commands.bend as C
 import ./recruit.bend as Recruit
@@ -32,12 +33,12 @@ def schema() -> String:
   ++ "CREATE TABLE IF NOT EXISTS review_verdicts(session TEXT PRIMARY KEY NOT NULL REFERENCES review_reviewers(session),round TEXT NOT NULL REFERENCES review_rounds(id),verdict TEXT NOT NULL CHECK(verdict IN('accept','reject')),probability REAL NOT NULL CHECK(probability>=0 AND probability<=1),evidence TEXT NOT NULL,recorded TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
   ++ "CREATE TABLE IF NOT EXISTS review_operations(id INTEGER PRIMARY KEY AUTOINCREMENT,round TEXT NOT NULL REFERENCES review_rounds(id),session TEXT NOT NULL,operation TEXT NOT NULL,result TEXT NOT NULL CHECK(json_valid(result)),recorded TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));"
 
-# The branching tables hold the later result of reviewed work, so they are
-# created with the review tables.
+# The branching tables and the claims tables hold the later results of
+# reviewed work, so they are created with the review tables.
 def ensure(+db: String) -> IO(Unit):
   do IO<Unit>:
     ready : Unit <- M.ensure(db)
-    made : String <- IO.try(String,DB.Sql.query(db,schema()))
+    made : String <- IO.try(String,DB.Sql.query(db,schema() ++ Claims.schema()))
     IO.pure(Unit,Unit{})
 
 def operation(db: String, round: String, session: String, kind: String, result: String) -> IO(Unit):
@@ -148,13 +149,14 @@ def dispatch_reviewers(+db: String, +round: String, +owner: String, +command: St
       dispatched : Unit <- dispatch_reviewer(db,round,owner,command,body,ordinal)
       dispatch_reviewers(db,round,owner,command,body,rest)
 
-# The later result of reviewed work, for a review_rounds row aliased R: 1 when
-# a branch evaluation of the Player's reviewed attempt, recorded after the
-# round started, accepted the work; 0 when it rejected the work; NULL when no
-# such evaluation exists. Landing checks print their outcome and record
-# nothing in the database, so branch evaluations are the recorded check
-# results about the same work.
-def later_result(+r: String) -> String:
+# The later results of reviewed work, for a review_rounds row aliased R. Each
+# is 1 for correct work, 0 for defective work and NULL when no record exists.
+#
+# A branch evaluation of the Player's reviewed attempt, recorded after the
+# round started: the latest one that accepted or rejected the work. Landing
+# checks print their outcome and record nothing in the database, so branch
+# evaluations are the recorded check results about the same work.
+def later_evaluation(+r: String) -> String:
   "(SELECT e.accepted FROM branch_evaluations e WHERE e.session="
   ++ r
   ++ ".player AND e.attempt="
@@ -162,6 +164,23 @@ def later_result(+r: String) -> String:
   ++ ".attempt AND e.accepted IS NOT NULL AND e.recorded>=replace(substr("
   ++ r
   ++ ".created,1,19),'T',' ') ORDER BY e.rowid DESC LIMIT 1)"
+
+# The verifications of the Player's findings by another session, recorded
+# after the round started: 0 when the first such verification of any finding
+# failed, 1 when every one held.
+def later_verification(+r: String) -> String:
+  "(SELECT min(first_check.result='holds') FROM finding_verifications first_check WHERE first_check.author="
+  ++ r
+  ++ ".player AND first_check.own=0 AND first_check.recorded_at>="
+  ++ r
+  ++ ".created AND first_check.seq=(SELECT min(earlier_check.seq) FROM finding_verifications earlier_check WHERE earlier_check.finding=first_check.finding AND earlier_check.own=0))"
+
+# The work is defective when either source says so, and correct when a source
+# says so and neither says defective.
+def later_result(+r: String) -> String:
+  +evaluated = later_evaluation(r)
+  +verified = later_verification(r)
+  "(CASE WHEN " ++ evaluated ++ "=0 OR " ++ verified ++ "=0 THEN 0 ELSE coalesce(" ++ evaluated ++ "," ++ verified ++ ") END)"
 
 # Error rates, same-route joint errors, the blind-spot model per route, the
 # joint acceptance products, error correlation of route pairs and the reads of
@@ -239,7 +258,7 @@ def read_select() -> String:
   ++ "s',json((SELECT coalesce(json_group_array(json_object('kind',x.kind,'sender',x.sender,'messages',jso"
   ++ "n_array(x.id,y.id),'characters',length(x.body))),'[]') FROM rd x JOIN rd y ON x.body=y.body WHERE x."
   ++ "session=p.sa AND y.session=p.sb)))),'[]') FROM (SELECT * FROM rpair ORDER BY oa,ob) p)),'laterResult"
-  ++ "',json_object('source','branch_evaluations','result',(SELECT CASE good WHEN 1 THEN 'correct' WHEN 0 "
+  ++ "',json_object('sources',json_array('branch_evaluations','finding_verifications'),'result',(SELECT CASE good WHEN 1 THEN 'correct' WHEN 0 "
   ++ "THEN 'defective' END FROM rr WHERE rr.id=r.id)),'roundsWithLaterResult',(SELECT count(*) FROM rr WHE"
   ++ "RE good IS NOT NULL),'roundsWithoutLaterResult',(SELECT count(*) FROM rr WHERE good IS NULL),'routes"
   ++ "',json((SELECT coalesce(json_group_array(json_object('route',route,'harness',harness,'model',model,'"

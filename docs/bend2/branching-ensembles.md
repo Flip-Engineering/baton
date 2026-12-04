@@ -243,11 +243,14 @@ and holds nothing because of a verdict; the Conductor decides what follows.
 - the escape estimate: the expected share of defective work that every reviewer
   of the round accepts.
 
-The later result of reviewed work is the latest branch evaluation of the
-Player's reviewed attempt recorded after the round started: an accepted
-evaluation marks the work correct and a rejected one marks it defective. Landing
+The later result of reviewed work has two sources, both recorded after the
+round started. The latest branch evaluation of the Player's reviewed attempt
+marks the work correct when it accepted and defective when it rejected. The
+verifications of the Player's findings by another session (`verify`) mark the
+work defective when the first verification of any finding failed and correct
+when every one held. The work is defective when either source says so. Landing
 checks print their outcome and record nothing in the database. The read reports
-the source, the counts of rounds with and without a later result, and null for
+the sources, the counts of rounds with and without a later result, and null for
 each value that has no data.
 
 The escape estimate treats routes as independent. Within one route of `k`
