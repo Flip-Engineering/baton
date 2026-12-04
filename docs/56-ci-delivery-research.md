@@ -403,6 +403,21 @@ not merge time in MSR 2022.
    per-render timeout and long-queue cases kept their serial durations within 0.2 s. Two-worker
    concurrency is not adopted: the faster arm failed a test, ran under higher host load and used
    59% more memory, and CI keeps `--test-concurrency=1`.
+5. **A fifth general Flip runner.** Measurement: the queue section above (four runners busy
+   continuously from 10:00Z on 2026-12-03, 189 jobs queued at 05:42Z, a 2 s median assignment
+   gap). delivery-sol's cgroup counters from 23:38Z to 05:48Z show the four runner services used
+   5.19 CPU cores combined, about 12% of the 44.2 cores the host executed; Docker and VM work
+   started by jobs can run outside those cgroups. Host CPU was at most 55.8 of 64 cores at the
+   10-minute p95, and available memory was at least 21.8 GiB
+   (`evidence/delivery-host-attribution/`). Each job also takes cores from the 12-lease host slot
+   pool, so a fifth runner adds concurrent jobs and the pool still bounds their total width.
+   The host already has `flip-actions-runner-5.service` (GitHub name `atari-homelab-runner-5`,
+   working directory `/mnt/nvme4tb/ci-runners/flip-5`, `CPUQuota=800%`), disabled. Slots 5, 6 and
+   8 last ran on 2026-09-05 and 2026-09-06; no record found states why they were disabled. A
+   runner workspace holds about 16 GB, against about 44 GiB free on `/mnt/nvme4tb`.
+   The trial needs the operator to confirm the disable reason, the GitHub registration and the
+   disk space. Measures for the trial and a matched four-runner period: successful jobs per hour,
+   queue wait, job duration by job name, CPU PSI, memory and free disk.
 
 ### Rejected
 
