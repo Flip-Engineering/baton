@@ -95,7 +95,7 @@ def names(verb: String) -> List<String>:
     Names{"push","--repo --branch --remote"},
     Names{"remote-tip","--repo --branch --remote"},
     Names{"knowledge-read","--id --index --scope --subject"},
-    Names{"knowledge-record","--id --kind --claim --claim-file --evidence --evidence-file --limits --limits-file --links --links-file"},
+    Names{"knowledge-record","--id --kind --claim --claim-file --evidence --evidence-file --limits --limits-file --links --links-file --probability --unknown"},
     Names{"knowledge-relate","--id --source --relation --target"},
     Names{"knowledge-promote","--id --from --to --finding --source-kind --destination-kind"},
     Names{"knowledge-search","--scope --subject --query --query-file"},
@@ -310,7 +310,7 @@ def help(action: String) -> String:
     case "land": "land --repo PATH --target BRANCH [--session SESSION] [--commit COMMIT] [--check EXECUTABLE --files FILES]\nUse native landing, including its owned workspace and selected-check requirements.\n"
     case "push": "push --repo PATH --branch BRANCH --remote REMOTE\nPublish the named branch through the native Git operation. The command uses BATON_SESSION, or the session recorded with PATH, to select the GitHub App identity. A rejection reports the identity state.\n"
     case "remote-tip": "remote-tip --repo PATH --branch BRANCH --remote REMOTE\nRead the actual remote branch advertisement.\n"
-    case "knowledge-record": "knowledge record [--id ID] --kind KIND (--claim TEXT | --claim-file PATH) [--evidence TEXT | --evidence-file PATH] [--limits TEXT | --limits-file PATH] [--links JSON | --links-file PATH]\nRecord complete authored fields as the current actor using native typed or linked knowledge. --evidence report selects exactly one report authored to the recorded coordinator after the current assignment. Missing assignments, absent reports and ambiguous reports refuse. Explicit evidence references preserve deliberate selections.\n"
+    case "knowledge-record": "knowledge record [--id ID] --kind KIND (--claim TEXT | --claim-file PATH) [--evidence TEXT | --evidence-file PATH] [--limits TEXT | --limits-file PATH] [--links JSON | --links-file PATH] [--probability P | --unknown FACT]\nRecord complete authored fields as the current actor using native typed or linked knowledge. --probability states the probability from 0 to 1 that the claim holds; --unknown records the claim as unknown with the fact that would settle it. --evidence report selects exactly one report authored to the recorded coordinator after the current assignment. Missing assignments, absent reports and ambiguous reports refuse. Explicit evidence references preserve deliberate selections.\n"
     case "knowledge-relate": "knowledge relate [--id ID] --source ID --relation RELATION --target ID\nRecord an authored native knowledge relation.\n"
     case "knowledge-promote": "knowledge promote [--id ID] --to DESTINATION --finding ID [--from SOURCE] [--source-kind session|group] [--destination-kind session|group]\nPromote the existing holding as the current actor; native ownership and notice delivery apply.\n"
     case "knowledge-search": "knowledge search (--query TEXT | --query-file PATH) [--scope universal|worker|group|all] [--subject ID]\nSearch complete scoped knowledge and retained evidence through the native operation.\n"

@@ -97,6 +97,7 @@ type Command is Data:
   KnowledgeRecord{id: String, author: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordTyped{id: String, author: String, kind: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordLinked{id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String}
+  KnowledgeRecordClaim{id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String, probability: String, unknown: String}
   KnowledgeSearch{reader: String, scope: String, subject: String, query: String}
   KnowledgeTraverse{reader: String, scope: String, subject: String, reference: String, direction: String, relation: String, recursive: Bool}
   KnowledgeRelate{id: String, author: String, source: String, relation: String, target: String}
@@ -1045,6 +1046,7 @@ def sql(command: Command) -> String:
     case KnowledgeRecord{id,author,claim,evidence,limits}: ""
     case KnowledgeRecordTyped{id,author,kind,claim,evidence,limits}: ""
     case KnowledgeRecordLinked{id,author,kind,claim,evidence,limits,links}: ""
+    case KnowledgeRecordClaim{id,author,kind,claim,evidence,limits,links,probability,unknown}: ""
     case KnowledgeSearch{reader,scope,subject,query}: ""
     case KnowledgeTraverse{reader,scope,subject,reference,direction,relation,recursive}: ""
     case KnowledgeRelate{id,author,source,relation,target}: ""
@@ -1278,6 +1280,7 @@ def parse_verb_nine_args(+verb: String, +player: String, +id: String, +cmd: Stri
     case "start": Start{player,id,cmd,model,effort,cwd,task,log,session}
     case "turn": RunTurn{player,id,cmd,model,effort,cwd,task,log,session}
     case "recruit": Recruit{player,id,cmd,model,effort,cwd,task,log,session}
+    case "record-claim": KnowledgeRecordClaim{player,id,cmd,model,effort,cwd,task,log,session}
     case _: Invalid{}
 
 def parse_basic_seven(+verb: String, +one: String, +two: String, +three: String, +four: String, +five: String, +six: String) -> Command:

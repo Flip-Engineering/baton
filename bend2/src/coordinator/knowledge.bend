@@ -339,11 +339,26 @@ def finding_statement(id: String, author: String, claim: String, evidence: Strin
 def record_statements(+id: String, +author: String, +claim: String, +evidence: String, +limits: String) -> String:
   finding_statement(id,author,claim,evidence,limits) ++ notice_statement(id,author,claim,evidence,limits) ++ knowledge_answer(id,author,claim,evidence,limits)
 
-def typed_record_statements_when(+id: String, +author: String, kind: String, +claim: String, +evidence: String, +limits: String, +allowed: String) -> String:
+# A caller may add statements that run after the finding is written and before
+# its notice, and an SQL expression of a JSON object that is merged into the
+# answer (claims.bend records a stated probability and a sampling draw this
+# way). An empty patch keeps the answer object as it is.
+def answer_object(+fields: String, +patch: String) -> String:
+  Bool.pick(String,String.is_empty(patch),"json_object(" ++ fields ++ ")","json_patch(json_object(" ++ fields ++ ")," ++ patch ++ ")")
+
+def record_statements_with(+id: String, +author: String, +claim: String, +evidence: String, +limits: String, extra: String, patch: String) -> String:
+  finding_statement(id,author,claim,evidence,limits) ++ extra ++ notice_statement(id,author,claim,evidence,limits)
+  ++ "SELECT " ++ answer_object("'id',id,'author',author,'claim',claim,'evidence',evidence,'limits',limits",patch) ++ " FROM knowledge WHERE id=" ++ C.q(id) ++ " AND author=" ++ C.q(author) ++ " AND claim=" ++ C.q(claim) ++ " AND evidence=" ++ C.q(evidence) ++ " AND limits=" ++ C.q(limits) ++ ";"
+
+def typed_record_statements_with(+id: String, +author: String, kind: String, +claim: String, +evidence: String, +limits: String, +allowed: String, extra: String, patch: String) -> String:
   finding_statement_when(id,author,claim,evidence,limits,allowed)
   ++ "UPDATE knowledge SET kind=" ++ C.q(kind) ++ " WHERE id=" ++ C.q(id) ++ " AND author=" ++ C.q(author) ++ " AND claim=" ++ C.q(claim) ++ " AND evidence=" ++ C.q(evidence) ++ " AND limits=" ++ C.q(limits) ++ " AND (" ++ allowed ++ ");"
+  ++ extra
   ++ notice_statement_when(id,author,claim,evidence,limits,allowed)
-  ++ "SELECT json_object('id',id,'author',author,'kind',kind,'claim',claim,'evidence',evidence,'limits',limits) FROM knowledge WHERE id=" ++ C.q(id) ++ " AND author=" ++ C.q(author) ++ " AND claim=" ++ C.q(claim) ++ " AND evidence=" ++ C.q(evidence) ++ " AND limits=" ++ C.q(limits) ++ " AND (" ++ allowed ++ ");"
+  ++ "SELECT " ++ answer_object("'id',id,'author',author,'kind',kind,'claim',claim,'evidence',evidence,'limits',limits",patch) ++ " FROM knowledge WHERE id=" ++ C.q(id) ++ " AND author=" ++ C.q(author) ++ " AND claim=" ++ C.q(claim) ++ " AND evidence=" ++ C.q(evidence) ++ " AND limits=" ++ C.q(limits) ++ " AND (" ++ allowed ++ ");"
+
+def typed_record_statements_when(id: String, author: String, kind: String, claim: String, evidence: String, limits: String, allowed: String) -> String:
+  typed_record_statements_with(id,author,kind,claim,evidence,limits,allowed,"","")
 
 def typed_record_statements(id: String, author: String, kind: String, claim: String, evidence: String, limits: String) -> String:
   typed_record_statements_when(id,author,kind,claim,evidence,limits,"1")
@@ -375,12 +390,15 @@ def link_conflict_answer(author: String, collisions: String) -> String:
 # A producer can commit a typed record and its authored relationships together.
 # Each JSON link names id, source, relation and target. The notice is delivered
 # after the complete record and links have committed.
-def linked_record_statements(+id: String, +author: String, +kind: String, +claim: String, +evidence: String, +limits: String, +links: String) -> String:
+def linked_record_statements_with(+id: String, +author: String, +kind: String, +claim: String, +evidence: String, +limits: String, +links: String, extra: String, patch: String) -> String:
   +collisions = link_collisions_sql(author,links)
   +allowed = "EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(author) ++ ") AND NOT EXISTS(" ++ collisions ++ ")"
   link_conflict_answer(author,collisions)
-  ++ typed_record_statements_when(id,author,kind,claim,evidence,limits,allowed)
+  ++ typed_record_statements_with(id,author,kind,claim,evidence,limits,allowed,extra,patch)
   ++ "INSERT INTO knowledge_relations(id,author,source,relation,target) SELECT " ++ link_text("j.value","id") ++ "," ++ C.q(author) ++ "," ++ link_text("j.value","source") ++ "," ++ link_text("j.value","relation") ++ "," ++ link_text("j.value","target") ++ " FROM json_each(" ++ C.q(links) ++ ") j WHERE (" ++ allowed ++ ") AND EXISTS(SELECT 1 FROM knowledge WHERE id=" ++ C.q(id) ++ " AND author=" ++ C.q(author) ++ " AND kind=" ++ C.q(kind) ++ " AND claim=" ++ C.q(claim) ++ " AND evidence=" ++ C.q(evidence) ++ " AND limits=" ++ C.q(limits) ++ ") ON CONFLICT(id) DO NOTHING;"
+
+def linked_record_statements(id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String) -> String:
+  linked_record_statements_with(id,author,kind,claim,evidence,limits,links,"","")
 
 # Session destinations notify that session; group destinations notify the
 # recorded Ensemble owner.
@@ -471,22 +489,23 @@ def record(+db: String, +id: String, author: String, claim: String, evidence: St
       delivery : Result<&1,&1,U32 & String,String> <- deliver_record(db,id,saved)
       record_answer(db,saved,delivery))
 
-def record_typed(+db: String, +id: String, author: String, kind: String, claim: String, evidence: String, limits: String) -> IO(Unit):
+# One transaction runs the record statements; the notice of finding ID is then
+# delivered and the answer is the stored finding.
+def record_with(+db: String, +id: String, statements: String) -> IO(Unit):
   do IO<Unit>:
-    +saved : String <- IO.try(String,Store.transact_sql(db,commit_sql(typed_record_statements(id,author,kind,claim,evidence,limits))))
+    +saved : String <- IO.try(String,Store.transact_sql(db,commit_sql(statements)))
     Bool.pick(IO(Unit),Store.refused(saved),IO.die(Unit,2,saved),do IO<Unit>:
       delivery : Result<&1,&1,U32 & String,String> <- deliver_record(db,id,saved)
       record_answer(db,saved,delivery))
+
+def record_typed(+db: String, +id: String, author: String, kind: String, claim: String, evidence: String, limits: String) -> IO(Unit):
+  record_with(db,id,typed_record_statements(id,author,kind,claim,evidence,limits))
 
 def record_linked(+db: String, +id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String) -> IO(Unit):
-  do IO<Unit>:
-    +saved : String <- IO.try(String,Store.transact_sql(db,commit_sql(linked_record_statements(id,author,kind,claim,evidence,limits,links))))
-    Bool.pick(IO(Unit),Store.refused(saved),IO.die(Unit,2,saved),do IO<Unit>:
-      delivery : Result<&1,&1,U32 & String,String> <- deliver_record(db,id,saved)
-      record_answer(db,saved,delivery))
+  record_with(db,id,linked_record_statements(id,author,kind,claim,evidence,limits,links))
 
 def tool_help() -> String:
-  "\nknowledge record --kind KIND --claim TEXT [--evidence TEXT] [--limits TEXT] [--links JSON]\nknowledge search --query TEXT [--scope universal|worker|group|all] [--subject SUBJECT]\nknowledge traverse --reference REFERENCE --direction in|out|both [--relation RELATION] [--recursive] [--scope universal|worker|group|all]\nBaton resolves the author and generates finding and relation identities. Links contain source, relation and target evidence references. Kinds and relations are authored strings. Worker and group scopes require a nonempty subject; contextual commands default the subject to the current session. Search matches all query terms across complete findings and retained evidence messages and returns typed neighbors with detail reads. Traversal follows scoped relations and terminates on cycles. Use help knowledge for the available actions.\n"
+  "\nknowledge record --kind KIND --claim TEXT [--evidence TEXT] [--limits TEXT] [--links JSON] [--probability P | --unknown FACT]\nknowledge search --query TEXT [--scope universal|worker|group|all] [--subject SUBJECT]\nknowledge traverse --reference REFERENCE --direction in|out|both [--relation RELATION] [--recursive] [--scope universal|worker|group|all]\nBaton resolves the author and generates finding and relation identities. Links contain source, relation and target evidence references. Kinds and relations are authored strings. Worker and group scopes require a nonempty subject; contextual commands default the subject to the current session. Search matches all query terms across complete findings and retained evidence messages and returns typed neighbors with detail reads. Traversal follows scoped relations and terminates on cycles. Use help knowledge for the available actions.\n"
 
 def relate(db: String, id: String, author: String, source: String, relation: String, target: String) -> IO(Unit):
   do IO<Unit>:
