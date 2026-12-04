@@ -212,7 +212,8 @@ class FlowMeasure(unittest.TestCase):
     # Runs with a `running` change and no later change: (session, start).
     LIVE = [('w1', 2392)]
     ROUTES = {'operator': 'model-o', 'lead': 'model-a', 'w1': 'model-a', 'w2': 'model-a', 'w3': 'model-b'}
-    PHASES = {'lead': 'exited', 'w1': 'exited', 'w2': 'running', 'w3': 'exited'}
+    # w1's phase is that of its LIVE run.
+    PHASES = {'lead': 'exited', 'w1': 'running', 'w2': 'running', 'w3': 'exited'}
 
     def setUp(self):
         work = ROOT / '.scratch/bend2'
@@ -569,15 +570,25 @@ class FlowMeasure(unittest.TestCase):
             self.close(row['span'], 1 / (h * q) if h and q else None, 2)
         self.assertIsNotNone(view['conductors'][0]['span'])
 
-    def test_order_ranks_open_requests_by_cost_of_delay_over_service_time(self):
+    # The order read against an independent pass that states the product's
+    # rule for an open assignment.
+    def order_matches_the_records(self):
         view = self.call('as', 'lead', 'measure', 'order')
         msgs, read, runs, confs, route, parent, phases = self.records()
-        # In this fixture a session's assignment is open when its latest task
-        # has no later completion confirmation; no session is stopped.
+        # A session's assignment is its latest task, guidance, recovery or
+        # task-assignment from another session. It is open until a confirmation
+        # of the session's latest completion request follows that request, when
+        # no assignment came after the request. No session is stopped here.
         def open_assignment(s):
-            tasks = [m['seq'] for m in msgs if m['recipient'] == s and m['kind'] == 'task']
-            return bool(tasks) and not any(m['recipient'] == s and m['kind'] == 'completion-confirmed'
-                                           and m['seq'] > max(tasks) for m in msgs)
+            given = [m['seq'] for m in msgs if m['recipient'] == s and m['sender'] != s
+                     and m['kind'] in ('task', 'guidance', 'recovery', 'task-assignment')]
+            if not given:
+                return False
+            asked = [m for m in msgs if m['sender'] == s and m['kind'] == 'completion-request']
+            if not asked or asked[-1]['seq'] < max(given):
+                return True
+            return not any(m['recipient'] == s and m['kind'] == 'completion-confirmed'
+                           and m['body'] == asked[-1]['id'] and m['seq'] > asked[-1]['seq'] for m in msgs)
         held = lambda s: open_assignment(s) and phases.get(s) not in ('starting', 'running')
         asks = [m for m in msgs if m['kind'] in ('question', 'blocked', 'completion-request')]
         answered = {a['id']: min((b['t'] for b in msgs if b['sender'] == a['recipient']
@@ -607,10 +618,25 @@ class FlowMeasure(unittest.TestCase):
                 self.close(r['expectedServiceSeconds'], es, 1)
                 self.close(r['index'], index, 6)
                 self.assertGreaterEqual(r['ageSeconds'], 0)
+        return view
+
+    def test_order_ranks_open_requests_by_cost_of_delay_over_service_time(self):
+        # Worked out by hand from MESSAGES and PHASES. r9, lead's request to the
+        # operator, holds lead (lead-task is not confirmed; lead has exited) and
+        # w3 (c2 has no request after it; w3 has exited). w2's r8 is confirmed.
+        # w1's r7 is confirmed, the guidance g4 after it is a new assignment,
+        # and w1 is in the run that began before g4: it holds no work.
+        view = self.order_matches_the_records()
         lead = [r['id'] for r in next(x for x in view['recipients'] if x['recipient'] == 'lead')['requests']]
         self.assertEqual(lead, ['q3', 'k2'])
         operator = next(x for x in view['recipients'] if x['recipient'] == 'operator')['requests']
         self.assertEqual(operator[0]['costOfDelay'], 2)
+        # When that run of w1 has ended, w1 holds the work g4 gave it.
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE executions SET phase='exited' WHERE session='w1'")
+        view = self.order_matches_the_records()
+        operator = next(x for x in view['recipients'] if x['recipient'] == 'operator')['requests']
+        self.assertEqual(operator[0]['costOfDelay'], 3)
 
     def test_limits_give_page_cumulative_sums_per_route(self):
         view = self.call('as', 'lead', 'measure', 'limits')
