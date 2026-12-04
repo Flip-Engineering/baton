@@ -177,10 +177,11 @@ class ReviewRounds(unittest.TestCase):
         verdicts = json.loads(notices[0]['body'].split('\n', 1)[1])['verdicts']
         self.assertEqual([(row['reviewer'], row['verdict'], row['probability']) for row in verdicts],
                          [(first, 'accept', 0.8), (second, 'reject', 0.25)])
-        # The notice wakes the Conductor with every verdict.
+        self.assertIn('python3 -m pytest: 4 passed', notices[0]['body'])
+        self.assertIn('AttributeError', notices[0]['body'])
+        # The notice wakes the Conductor: its next turn starts with the notice as input.
         stream, woken = self.accept('lead')
-        self.assertIn('python3 -m pytest: 4 passed', woken['prompt'])
-        self.assertIn('AttributeError', woken['prompt'])
+        self.assertIn('[id: ' + last['notice'] + ']', woken['prompt'])
         self.assertEqual(self.rows('SELECT count(*) AS n FROM messages WHERE id LIKE ?', ('%:verdicts',)), [{'n': 1}])
         read = self.review('lead', 'read', state['round'])
         self.assertEqual([(row['session'], row['verdict'], row['probability'], row['evidence']) for row in read['reviewers']],
