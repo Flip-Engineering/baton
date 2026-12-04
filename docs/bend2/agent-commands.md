@@ -346,8 +346,8 @@ A value is `null` when no recorded time supports it.
 
 ### Flow measurements
 
-`measure TOPIC` reads one flow measurement instead of the summary. Each topic is
-derived when asked from the same records as `measure`: message commit and
+`measure TOPIC` reads one flow measurement. Each topic is derived when asked
+from the same records as `measure`: message commit and
 first-read times in `native_changes`, native runs (a recorded `running`
 execution change and the `exited` change that follows it), completion
 confirmations (a `completion-confirmed` message whose body names a completion
