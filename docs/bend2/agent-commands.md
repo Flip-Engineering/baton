@@ -231,6 +231,100 @@ and it changes no record. Its JSON object contains:
 
 A value is `null` when no recorded time supports it.
 
+### Flow measurements
+
+`measure TOPIC` reads one flow measurement instead of the summary. Each topic is
+derived when asked from the same records as `measure`: message commit and
+first-read times in `native_changes`, native runs (a recorded `running`
+execution change and the `exited` change that follows it), completion
+confirmations (a `completion-confirmed` message whose body names a completion
+request of its recipient), and the current `executions` rows. The read changes
+no record, stores no metric and gates nothing. Times are seconds; a value is
+`null` when the records do not support it.
+
+Service time at a reader. Messages that a recipient first read at the same
+instant form one read batch. The batch is in service from that instant until the
+earliest of the recipient's next send, its next read batch and the end of the
+run that holds the read. Each message of the batch takes an equal share of that
+span. A batch with no later event has no service time. `stations` and
+`delegation` use this definition.
+
+- `measure stations` (principle 6). Each recipient's reading is a station. For
+  each: `arrivals` (messages addressed to it with a commit time),
+  `arrivalsPerHour` and `interarrivalSecondsMean` `E[A]` from the gaps between
+  successive commits, `interarrivalScv` `c_a² = Var(A)/E[A]²`, `served`,
+  `serviceSecondsMean` `E[S]`, `serviceScv` `c_s²`, `utilization`
+  `ρ = E[S]/E[A]`, `kingmanWaitSeconds`
+  `W = ρ/(1−ρ) · (c_a²+c_s²)/2 · E[S]` (Kingman 1961), the measured wait from
+  commit to first read (`waitSecondsMean`, `waitSecondsMedian`), and
+  `marginalWaitSeconds`, the delay that one more arrival adds to the other
+  arrivals, `λ·dW/dλ = ρ · (c_a²+c_s²)/2 · E[S] / (1−ρ)²`. Both predictions are
+  `null` when `ρ ≥ 1`. Kingman's formula holds for stationary arrivals; a
+  predicted wait far from the measured wait shows that the arrivals or the
+  reader's presence were not stationary. Baton records no landing time in its
+  database (`land.bend` writes no row), so landing is not a station of this
+  read.
+- `measure scalability [SECONDS]` (principle 5). Accepted work is the number of
+  confirmations in each window of `SECONDS` (default 3600) from the first run;
+  `N` is the number of sessions with a run in the window. Gunther's universal
+  scalability law `X(N) = λN / (1 + α(N−1) + βN(N−1))` in its linear form
+  `N/X = a + b(N−1) + cN(N−1)` is fitted by least squares over the windows with
+  a running session and accepted work, with `λ = 1/a`, `α = b/a`, `β = c/a`.
+  The object gives `windowSeconds`, `windows` (with a running session),
+  `fitted`, `sessionCounts` (distinct `N` among the fitted windows),
+  `identified`, `lambdaPerHour`, `alpha`, `beta`, `maxThroughputSessions`
+  `N* = √((1−α)/β)` (when `β > 0` and `α < 1`), `atSessions` (the `N` of the
+  latest window with a running session), `throughputPerHour` `X(N)` there,
+  `gainPerHour` `X(N+1) − X(N)`, `residualRms` of `N/X`, and `points` (each
+  window's `start`, `sessions` and `accepted`). The fit has three unknowns:
+  with fewer than three distinct `N`, `identified` is `false` and `reason`
+  says so. Landings are not recorded, so confirmations are the accepted work.
+- `measure checkpoint` (principle 8). Per route (`harness` and `model` of the
+  session) in `routes`, and in `overall`: `runs`, `runSeconds`,
+  `abnormalEnds` (runs that ended with a status other than `exit 0`),
+  `secondsPerAbnormalEnd` `M`, `confirmations`, `confirmSecondsMean` `δ` (from
+  completion request to confirmation), and `checkpointSeconds`
+  `τ* = √(2δM)` (Young 1974). `assignments` gives the success share of
+  assignments by duration, in powers of two seconds (`fromSeconds`,
+  `toSeconds`, `ended`, `confirmed`, `share`). An assignment is a `task` or
+  `task-assignment` message. It succeeds when its recipient receives a
+  completion confirmation before its next assignment, and it fails when a next
+  assignment or a stop of the recipient comes first; its duration runs to that
+  event. Open assignments are left out.
+- `measure delegation` (principle 17). For each Conductor (a session that is
+  the parent of another): `players`, `playerRunHours`, `escalations` (questions
+  and blocked notices from its Players to it), `escalationsPerPlayerHour` `q`,
+  `servedEscalations`, `hoursPerEscalation` `h` (the mean service time of those
+  escalations at the Conductor), and `span` `n = 1/(h·q)` (Garicano 2000).
+- `measure order` (principle 7). For each recipient with open requests (the
+  `open` list of `measure`), `requests` in descending `index`, the cost of delay
+  divided by the expected service time (Smith 1956; the `cμ` rule of Cox and
+  Smith 1961). `costOfDelay` is the number of sessions the request holds: its
+  sender when the sender's assignment is open and the sender has no starting or
+  running execution, plus each worker of the sender in that state.
+  `expectedServiceSeconds` is the recipient's median answer time for the
+  request kind. Requests without an expected service time follow in sequence
+  order. Each entry also gives `sequence`, `id`, `sender`, `kind` and
+  `ageSeconds`.
+- `measure limits` (principle 3). Page's (1954) cumulative sum chart per route
+  for two sequences: `ends` (each run end, 1 when abnormal and 0 for `exit 0`,
+  in end order) and `confirmations` (seconds from completion request to
+  confirmation, in confirmation order). The reference mean and the standard
+  deviation come from the route's own sequence, and each value is
+  standardized, `z = (x − mean)/sd`. The sums are
+  `upper_i = max(0, upper_{i−1} + z_i − k)` and
+  `lower_i = max(0, lower_{i−1} − z_i − k)` with reference value `k = 0.5` and
+  decision interval `h = 5` standard deviations, the design for detecting a
+  shift of one standard deviation given by Montgomery, *Introduction to
+  Statistical Quality Control*, section 9.1. `latest` states whether the
+  latest value is inside the limits (both sums at most `h`). The object
+  reports `averageRunLengthInControl` and `averageRunLengthOneSigmaShift` from
+  Siegmund's approximation (Siegmund 1985,
+  `ARL = (e^{−2Δb} + 2Δb − 1)/(2Δ²)` per side with `b = h + 1.166`, combined
+  over both sides): about 469 values between false signals and about 10 values
+  to detect a shift of one standard deviation. Baton shows the result and acts
+  on none of it.
+
 `receiver` records an executable and output log for ordinary receive. Its
 optional `--cwd PATH` sets the workspace; omission preserves the recorded
 workspace. `configure` defaults harness, model, effort and expected route to
