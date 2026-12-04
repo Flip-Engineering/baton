@@ -617,7 +617,8 @@ above the high bound is refused with exit status 2; reading a variable with no
 stated range exits with status 1.
 
 Baton derives each variable from its records, over the messages that a member
-of the Orchestra sent or received and the members' native runs:
+of the Orchestra sent or received, the members' native runs and the verifications
+of the members' claims:
 
 | Variable | Value |
 | --- | --- |
@@ -626,6 +627,7 @@ of the Orchestra sent or received and the members' native runs:
 | `largest-recipient-share` | Share of the Orchestra's messages addressed to the recipient that received the most of them. |
 | `accepted-per-hour` | Confirmed completion requests of members per hour, from the commit of the Orchestra's first message to now. |
 | `abnormal-end-share` | Share of members' native runs that ended with a status other than `exit 0`. |
+| `escaped-defect-share` | Share of members' claims that failed among the claims no inspection draw selected for verification; a claim's outcome is its first verification by another session. |
 
 The variables are one table of name and SQL expression in
 `bend2/src/coordinator/range.bend`; a new variable is a new row. Messages of kind
