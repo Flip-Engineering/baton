@@ -347,14 +347,23 @@ not merge time in MSR 2022.
 3. **Process start cost on the shared host.** Measurement: the same `fork`+`exec` loop at low load
    and on another kernel. Shell-heavy suites (`vm_update_test.py` starts about 2,600 processes per
    case) scale with this cost.
-4. **Scope the Contracts brushwork renderer step.** The "Test brushwork renderer" step in Flip's
+4. **Contracts brushwork renderer step time.** The "Test brushwork renderer" step in Flip's
    Contracts job runs on every pull request, about 400 s in recent runs and rising since
    2026-12-01. `.github/scripts/contract-scope.cjs` already computes a `brushwork` output, and no
    step in `ci.yml` reads it. #3469 added the step to run the full paint renderer suite in
    Contracts, and the renderer uses the host Chromium, so a host Chromium update can break it with
-   no file change in the pull request. Design option: run the step on pull requests when the
-   `brushwork` scope is set, and on every push to `main`. Not proposed to the owners yet; it needs
-   their decision on whether a host Chromium change must be caught before merge.
+   no file change in the pull request. Scoping the step to pull requests that set `brushwork` is
+   not pursued: it would let a host Chromium change reach `main` before the suite sees it.
+   In job 144736625257 the step held one lease (2 cores) and its 105 top-level tests took
+   453.8 s: `service.test.mjs` 299.8 s (55 tests), the two skills files 98.7 s (24),
+   `studio.test.mjs` 36.1 s (10), the rest under 11 s each. The package runs
+   `node --test --test-concurrency=1`. Node's concurrency runs whole files in parallel, so two
+   workers cannot finish under about 300 s, a cut of at most 34%. The tests bind port 0 and use
+   `mkdtemp` paths. `service.test.mjs` holds the cases that assert queue, render and recycle
+   deadlines, which a second Chromium on the same 2 cores could push past their limits.
+   delivery-sol is running a serial against two-worker pilot on two pinned CPUs with the CI Node
+   and Chromium versions; it keeps every test. The comparison needs per-test durations for the
+   deadline cases as well as the step's wall time.
 
 ### Rejected
 
