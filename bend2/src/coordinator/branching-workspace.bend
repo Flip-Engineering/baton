@@ -74,5 +74,13 @@ def evaluate(+db: String, +workspace: String, +id: String, +argv: String) -> IO(
 def evaluator_valid(+argv: String) -> String:
   "CASE WHEN json_valid(" ++ C.q(argv) ++ ") THEN json_type(" ++ C.q(argv) ++ ")='array' AND json_array_length(" ++ C.q(argv) ++ ")>0 AND NOT EXISTS(SELECT 1 FROM json_each(" ++ C.q(argv) ++ ") WHERE type<>'text' OR instr(value,char(0))>0) AND coalesce(json_extract(" ++ C.q(argv) ++ ",'$[0]'),'')<>'' ELSE 0 END"
 
+def inputs_valid(+inputs: String) -> String:
+  "CASE WHEN json_valid(" ++ C.q(inputs) ++ ") THEN json_type(" ++ C.q(inputs) ++ ")='array' AND NOT EXISTS(SELECT 1 FROM json_each(" ++ C.q(inputs) ++ ") WHERE type<>'text' OR instr(value,char(0))>0) ELSE 0 END"
+
+# The evaluator argv followed by the evaluation round's inputs, as one JSON
+# array. Both expressions are SQL values holding JSON arrays.
+def round_argv(+evaluator: String, +inputs: String) -> String:
+  "CASE WHEN json_array_length(" ++ inputs ++ ")=0 THEN json(" ++ evaluator ++ ") ELSE substr(json(" ++ evaluator ++ "),1,length(json(" ++ evaluator ++ "))-1)||','||substr(json(" ++ inputs ++ "),2) END"
+
 def paths_valid(+paths: String) -> String:
   "CASE WHEN json_valid(" ++ C.q(paths) ++ ") THEN json_type(" ++ C.q(paths) ++ ")='array' AND NOT EXISTS(SELECT 1 FROM json_each(" ++ C.q(paths) ++ ") WHERE type<>'text' OR value='' OR substr(value,1,1)='/' OR value IN('.','..','.git') OR value LIKE '../%' OR value LIKE '%/../%' OR value LIKE '%/..' OR value LIKE '.git/%' OR value LIKE '%/.git/%' OR value LIKE '%/.git' OR instr(value,char(0))>0) ELSE 0 END"
