@@ -85,6 +85,11 @@ public log keeps the raw line of every frame. Observed usage is the
 - MCP registration of agy seats (`agy mcp`) and the MCP handling witness are
   not part of this adapter. Seats use the `baton` command line.
 - Observed-usage projection (`Agy.usage` extracts the object) is not yet read
-  by `usage.bend`; model discovery (`agy models`) is not wired into `models`.
+  by `usage.bend`. Launch admission does not read the agy quota.
+- `baton models` reads the catalog and quota of the native agy sign-in
+  (`bend2/src/coordinator/agy-usage.bend`). The catalog parser follows the
+  documented `agy models` text lines. The quota parser follows the documented
+  statusline `quota` fields. A signed-in `agy usage --json` capture has not been
+  recorded, so the parser has not yet been checked against real quota output.
 - Unrecognized stderr refusal text is not mapped to the restart-with-note path
   that `dsh` and Codex have.

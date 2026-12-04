@@ -45,6 +45,26 @@ def main() -> IO(Unit):
     api : Unit <- check("Vibe API funding suppresses an old subscription allowance",vibe_stored ++ predicate("mistral","fixture",vibe_failed ++ ",\"funding\":\"api\",\"cause\":\"noSubscriptionAllowance\"}","j->>'$.state'='unavailable' AND j->>'$.funding'='api' AND j->>'$.cause'='noSubscriptionAllowance' AND json_array_length(j,'$.windows')=0"))
     setup : Unit <- check("Vibe credential setup has a distinct cause",schema() ++ predicate("mistral","fixture",vibe_failed ++ ",\"cause\":\"credentialSetupRequired\"}","j->>'$.state'='unavailable' AND j->>'$.cause'='credentialSetupRequired' AND json_type(j,'$.funding') IS NULL"))
     retry_vibe : Unit <- check("A temporary Vibe failure keeps the previous allowance",vibe_stored ++ predicate("mistral","fixture",vibe_failed ++ "}","j->>'$.state'='stale' AND j->>'$.cause'='providerReadUnavailable' AND j->>'$.windows[0].remaining'=73 AND json_type(j,'$.funding') IS NULL"))
+    +agy_wire : String = "{\"plan_tier\":\"Pro\",\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":0.9378,\"reset_time\":\"2100-01-01T00:00:00Z\",\"reset_in_seconds\":560580},\"fixture-amount\":{\"remaining_amount\":42,\"reset_time\":\"2100-01-01T00:00:00Z\"},\"fixture-disabled\":{\"remaining_fraction\":0,\"disabled\":true}}}"
+    +agy_doc : String = "{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"antigravity\",\"state\":\"read\",\"funding\":\"subscription\",\"plan\":\"Pro\",\"observedAt\":1000,\"windows\":[],\"rawResponse\":" ++ J.string_literal(agy_wire) ++ "}"
+    agy : Unit <- check("Antigravity fraction is a percentage and an amount keeps an unknown unit",schema() ++ predicate("antigravity","",agy_doc,
+      "j->>'$.state'='fresh' AND j->>'$.funding'='subscription' AND j->>'$.plan'='Pro' AND json_array_length(j,'$.windows')=3"
+      ++ " AND j->>'$.windows[0].window'='gemini-weekly' AND j->>'$.windows[0].remaining'=93.78 AND j->>'$.windows[0].unit'='percent' AND j->>'$.windows[0].resetsAt'='2100-01-01T00:00:00.000Z'"
+      ++ " AND j->>'$.windows[1].window'='fixture-amount' AND j->>'$.windows[1].remaining'=42 AND json_type(j,'$.windows[1].unit')='null'"
+      ++ " AND j->>'$.windows[2].window'='fixture-disabled' AND j->'$.windows[2].disabled'='true' AND j->'$.windows[2].exhausted'='true'"))
+    +agy_stored : String = schema() ++ "INSERT INTO usage_reads VALUES(1,'antigravity','','read',1000," ++ C.q(agy_doc) ++ ");"
+    agy_login : Unit <- check("A signed-out agy suppresses its earlier allowance and states no funding",agy_stored ++ predicate("antigravity","",
+      "{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"antigravity\",\"state\":\"unreadable\",\"credential\":\"loginRequired\"}",
+      "j->>'$.state'='unavailable' AND j->>'$.cause'='loginRequired' AND json_type(j,'$.funding') IS NULL AND json_type(j,'$.plan') IS NULL AND json_array_length(j,'$.windows')=0"))
+    agy_retry : Unit <- check("An unclassified agy failure keeps the earlier allowance without funding",agy_stored ++ predicate("antigravity","",
+      "{\"schema\":\"baton2-usage-read-v1\",\"provider\":\"antigravity\",\"state\":\"unreadable\"}",
+      "j->>'$.state'='stale' AND j->>'$.cause'='providerReadUnavailable' AND j->>'$.windows[0].remaining'=93.78 AND json_type(j,'$.funding') IS NULL"))
+    +agy_raw : String = "{\"email\":\"fixture-person@example.com\",\"plan_tier\":\"Pro\",\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":0.5,\"reset_time\":\"2100-01-01T00:00:00Z\",\"account\":\"fixture-identity\"}}}"
+    +agy_safe : String <- IO.try(String,DB.Sql.query(":memory:",Response.safe_sql(agy_raw,"agy usage --json","antigravity","")))
+    agy_filter : Unit <- check("agy quota fields survive filtering and identity fields do not",
+      "WITH filtered(j) AS (VALUES(" ++ C.q(Tx.trim_nl(agy_safe)) ++ ")) SELECT j->>'$.quota.\"gemini-weekly\".remaining_fraction'=0.5"
+      ++ " AND j->>'$.quota.\"gemini-weekly\".reset_time'='2100-01-01T00:00:00Z' AND j->>'$.plan_tier'='Pro'"
+      ++ " AND instr(j,'fixture-person')=0 AND instr(j,'fixture-identity')=0 FROM filtered;")
     +codex_wire : String = "{\"result\":{\"rateLimits\":{\"limitId\":\"codex\"},\"rateLimitsByLimitId\":{\"codex\":{\"primary\":{\"usedPercent\":10,\"windowDurationMins\":10080}},\"extra-model\":{\"normalModelSlug\":\"fixture-model\",\"primary\":{\"usedPercent\":100,\"windowDurationMins\":300,\"resetsAt\":4102444800}}},\"accountId\":\"fixture-identity\"}}"
     +codex_safe : String <- IO.try(String,DB.Sql.query(":memory:",Response.safe_sql(codex_wire,"fixture","codex","")))
     +codex : String = document("codex","[{\"window\":\"7-day\",\"usedPercent\":10,\"exhausted\":false}]",Tx.trim_nl(codex_safe))
