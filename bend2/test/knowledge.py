@@ -6,6 +6,7 @@ provenance; only a registered destination owner may promote from the author or
 a destination recorded for that finding. Every call below is its own process.
 """
 import json
+import os
 import pathlib
 import sqlite3
 import subprocess
@@ -14,7 +15,7 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
 
 
 class Knowledge(unittest.TestCase):
@@ -365,7 +366,7 @@ class Knowledge(unittest.TestCase):
                   'Existing claim', evidence, '')
         self.call('relate', 'occupied', 'worker', 'file:original', 'Supports',
                   'finding:original')
-        before = (self.read('root'), self.relation_rows(), self.call('inbox', 'worker'))
+        before = (self.read('root'), self.relation_rows(), self.stored_messages('worker'))
         links = [{'id': 'occupied', 'source': 'finding:existing',
                   'relation': 'Supersedes', 'target': 'finding:original'}]
         refused = self.call('record-linked', 'existing', 'grand', 'decision',
@@ -374,7 +375,7 @@ class Knowledge(unittest.TestCase):
         self.assertEqual(refused.stdout, '')
         self.assertEqual(json.loads(refused.stderr)['error'], 'relation-id-conflict')
         self.assertEqual((self.read('root'), self.relation_rows(),
-                          self.call('inbox', 'worker')), before)
+                          self.stored_messages('worker')), before)
 
     def test_conflicting_duplicate_link_ids_refuse_the_complete_record(self):
         first = {'id': 'duplicate', 'source': 'finding:new',
@@ -399,12 +400,12 @@ class Knowledge(unittest.TestCase):
         args = ('record-linked', 'new', 'grand', 'hypothesis', 'Proposed explanation',
                 'run:observation', '', json.dumps([link, link]))
         stored = self.call(*args)
-        before = (self.read('root'), self.relation_rows(), self.call('inbox', 'worker'))
+        before = (self.read('root'), self.relation_rows(), self.stored_messages('worker'))
         self.assertEqual(self.call(*args), stored)
         self.assertEqual((self.read('root'), self.relation_rows(),
-                          self.call('inbox', 'worker')), before)
+                          self.stored_messages('worker')), before)
         self.assertEqual(len(before[1]), 1)
-        self.assertEqual([row['id'] for row in before[2]], ['new:notice'])
+        self.assertEqual([row[0] for row in before[2]], ['new:notice'])
 
     def test_link_id_text_affinity_detects_conflicting_payload_duplicates(self):
         first = {'id': 1, 'source': 'finding:new',
@@ -430,13 +431,13 @@ class Knowledge(unittest.TestCase):
         args = ('record-linked', 'new', 'grand', 'hypothesis', 'Proposed explanation',
                 'run:observation', '', json.dumps([numeric, text]))
         record = self.call(*args)
-        before = (self.read('root'), self.relation_rows(), self.call('inbox', 'worker'))
+        before = (self.read('root'), self.relation_rows(), self.stored_messages('worker'))
         self.assertEqual(self.call(*args), record)
         self.assertEqual((self.read('root'), self.relation_rows(),
-                          self.call('inbox', 'worker')), before)
+                          self.stored_messages('worker')), before)
         self.assertEqual(before[1], relations)
         self.assertEqual({key: relations[0][key] for key in stored}, stored)
-        self.assertEqual([row['id'] for row in before[2]], ['new:notice'])
+        self.assertEqual([row[0] for row in before[2]], ['new:notice'])
 
     def test_numeric_link_id_conflict_preserves_a_stored_text_identity(self):
         self.call('relate', '1', 'grand', 'file:original', 'Supports', 'file:target')
@@ -872,7 +873,7 @@ class Knowledge(unittest.TestCase):
                               self.evidence('report-10', 'sibling'), 'c', success=False)
         self.assertIn('finding-id-conflict', absent.stderr)
         self.assertIn('finding-id-conflict', unrelated.stderr)
-        after = [m['id'] for m in self.call('inbox', 'root') if m['kind'] == 'question']
+        after = [m[0] for m in self.stored_messages('root') if m[2] == 'question']
         self.assertEqual(after, notices)
         stored = self.read('worker')
         self.assertEqual(self.ids(stored), ['finding-8'])
@@ -928,6 +929,12 @@ class Knowledge(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             return db.execute('SELECT sender,recipient,kind,body,receipt FROM messages WHERE id=?',
                               (ident,)).fetchall()
+
+    def stored_messages(self, recipient):
+        """The stored messages to this recipient. Reading them marks nothing read."""
+        with sqlite3.connect(self.db) as db:
+            return db.execute('SELECT id,sender,kind,body FROM messages WHERE recipient=? '
+                              'ORDER BY rowid', (recipient,)).fetchall()
 
     def reviewing_parent_with_researcher(self):
         self.call('connect', 'root', 'root-session', json.dumps(['/usr/bin/true']))
