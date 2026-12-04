@@ -100,14 +100,17 @@ def stdin_text(stdin: Native.Stdin) -> Result<&1,&1,U32 & String,String>:
     case Native.Unused{}: Fail{(2,"stdin was not read.")}
 
 # PATH - reads standard input, as send does.
-def file_body(+db: String, +path: String) -> IO(Result<&1,&1,U32 & String,String>):
-  Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.eq(path,"-"),
-    (do IO<Result<&1,&1,U32 & String,String>>:
-      stdin : Native.Stdin <- Native.capture_shared(db,True{})
-      IO.pure(Result<&1,&1,U32 & String,String>,stdin_text(stdin))),
-    (do IO<Result<&1,&1,U32 & String,String>>:
+def file_read(+db: String, path: String, stdin: Bool) -> IO(Result<&1,&1,U32 & String,String>):
+  match stdin:
+    case True{}: do IO<Result<&1,&1,U32 & String,String>>:
+      captured : Native.Stdin <- Native.capture_shared(db,True{})
+      IO.pure(Result<&1,&1,U32 & String,String>,stdin_text(captured))
+    case False{}: do IO<Result<&1,&1,U32 & String,String>>:
       read : Result<&1,&1,U32 & String,Raw.RawRead> <- Raw.Raw.read_text_utf8(path)
-      IO.pure(Result<&1,&1,U32 & String,String>,file_text(read))))
+      IO.pure(Result<&1,&1,U32 & String,String>,file_text(read))
+
+def file_body(+db: String, +path: String) -> IO(Result<&1,&1,U32 & String,String>):
+  file_read(db,path,String.eq(path,"-"))
 
 def text_sent(+db: String, +session: String, result: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match result:
