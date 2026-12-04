@@ -19,6 +19,8 @@ import tempfile
 import textwrap
 import unittest
 
+import fixture_teardown
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
@@ -63,9 +65,7 @@ class Ranges(unittest.TestCase):
         self.task.write_text('Build part A.')
 
     def shutdown(self):
-        if self.db.exists():
-            subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                           capture_output=True, text=True, env=self.environment)
+        fixture_teardown.shut_down(EXE, self.db, self.directory, self.environment)
 
     def run_exe(self, *args):
         return subprocess.run([str(EXE), str(self.db), *map(str, args)],
@@ -194,6 +194,37 @@ class Ranges(unittest.TestCase):
         self.turn('worker-a', 'w2', False)
         self.assertEqual(self.notices(), [])
         self.assertEqual(self.call('as', 'seat', 'range', 'abnormal-end-share')['value'], 0.0)
+
+    def test_the_escaped_defect_share_is_the_failed_share_of_claims_no_draw_selected(self):
+        self.worker('worker-a')
+        self.call('as', 'seat', 'range', 'escaped-defect-share', '-', '0.2')
+        self.assertIsNone(self.call('as', 'seat', 'range', 'escaped-defect-share')['value'])
+        self.call('as', 'seat', 'inspection', 'worker-a', '1', '0.5')
+
+        def claim(number):
+            finding = f'worker-a-claim-{number}'
+            self.call('record-typed', finding, 'worker-a', 'finding', f'Claim {number} holds.',
+                      f'run:check-{number}', 'One run.')
+            return finding
+
+        # One hold reaches the clearance number, so the later claims are sampled.
+        self.call('as', 'seat', 'verify', claim(0), 'holds')
+        sampled = [claim(number) for number in range(1, 25)]
+        with sqlite3.connect(self.db) as db:
+            selected = dict(db.execute('SELECT finding, selected FROM inspection_draws'))
+        results = {finding: 'fails' if index % 3 == 0 else 'holds' for index, finding in enumerate(sampled)}
+        for finding in sampled:
+            self.call('as', 'seat', 'verify', finding, results[finding])
+        # A later verification and the author's own do not change a claim's outcome.
+        self.call('as', 'seat', 'verify', sampled[0], 'holds')
+        self.call('as', 'worker-a', 'verify', sampled[1], 'fails')
+        unselected = [finding for finding in sampled if not selected[finding]]
+        failed = sum(results[finding] == 'fails' for finding in unselected)
+        value = self.call('as', 'seat', 'range', 'escaped-defect-share')['value']
+        if unselected:
+            self.assertAlmostEqual(value, failed / len(unselected), places=4)
+        else:
+            self.assertIsNone(value)
 
     def test_a_range_of_an_ancestor_is_evaluated_at_a_descendant_turn(self):
         self.worker('worker-a')

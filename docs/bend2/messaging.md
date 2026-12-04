@@ -13,8 +13,8 @@ admission path as `message`.
 | Conductor to any descendant | Allowed. |
 | Subordinate agent to its immediate parent | Allowed. |
 | Subordinate agent to a more distant ancestor | Refused. |
-| Non-operator sessions with the same current coordinator | Allowed, unless a loose Ensemble holds both. |
-| Non-operator peers sharing a tight Ensemble | Allowed. |
+| Non-operator sessions with the same current coordinator | Allowed, unless a loose Ensemble holds both or a sealed Ensemble holding both has an unrecorded member. |
+| Non-operator peers sharing a tight Ensemble | Allowed, unless a sealed Ensemble holding both has an unrecorded member. |
 | Peers with different coordinators and no shared tight membership | Refused. |
 | Operator and its immediate child, in any Player role | Allowed in both directions. |
 | Operator and a top-level Conductor | Allowed in both directions. |
@@ -102,6 +102,60 @@ uses its Ensemble owner and existing member records. Public peer routes use
 explicit tight Ensemble membership; knowledge visibility uses session scopes.
 See [terminology](terminology.md) for Section and Orchestra controls.
 
+## Sealed Ensembles and phases
+
+A sealed Ensemble lets each member form its judgment before it reads another
+member's judgment. A member records its judgment by sending its completion
+request. While an Ensemble is sealed and one of its members has sent no
+completion request since the current phase began:
+
+- the two peer routes above refuse a message between any two sessions the
+  Ensemble holds, counting its owner and its members; parent-child,
+  Conductor-descendant, coordinator and operator routes remain;
+- `knowledge` reads of a member omit the findings that another member of the
+  Ensemble recorded after the phase began. The member's own findings and
+  findings recorded before the phase began remain visible;
+- relation reads of a member (`knowledge-relations`, the relations and
+  `relationCount` of each finding, and the edges of `knowledge-search` and
+  `knowledge-traverse`) omit each relation that another member recorded after
+  the phase began and each relation whose source or target is an omitted
+  finding.
+
+The completion request of the last unrecorded member ends the sealed phase in
+its own transaction. Baton sends each member one `sealed-records` message from
+the Ensemble owner. Its JSON body lists, for every other member, the ID and
+body of its completion request in this phase and the findings it recorded in
+this phase. The Ensemble then begins its next stated phase, or a tight phase
+when the schedule states no further phase. A `sealed-records` message wakes a
+recipient whose turn has ended, through the same delivery path as any message.
+
+`ensemble ID OWNER sealed` begins a one-phase sealed schedule. `phase` states a
+schedule of several phases:
+
+```sh
+baton2 state.db as lead phase implementation loose sealed tight
+baton2 state.db as lead phase implementation next
+baton2 state.db as lead phase implementation
+```
+
+The first form records the schedule and begins its first phase now. `next`
+begins the phase after the current one, or a tight phase after the last stated
+phase. The owner chooses when to call `next`; the begin time of each phase is
+recorded, so the interval between exchanges is a measured value. A `next` out of
+a sealed phase delivers no `sealed-records` message: the members read each other's
+findings and exchange messages through the new phase's routes. Stating the
+schedule that holds the current phase again changes nothing. Removing a member
+from a sealed Ensemble removes it from the condition above. The read form returns
+the current coupling, schedule number, phase position, the phases of the current
+schedule with their begin times, every begun phase of the Ensemble, and each
+member's completion request in the current phase. Each change takes effect for
+the next message admission and the next knowledge read.
+
+The sealed-records message and the knowledge conditions use the message
+sequence number, the finding row number and the relation row number recorded
+when the phase began. The operator's user interface view shows every finding
+and relation.
+
 ## Reports and retained input
 
 `ask`, `ask-file` and `report` address the sender's recorded immediate parent.
@@ -152,6 +206,62 @@ Ensemble membership selects which peer messages may be sent. Messages still
 address individual sessions. The Conductor sends separate messages to members
 when a finding or instruction needs several recipients. Knowledge visibility
 continues to follow its recorded session scopes and explicit promotions.
+
+## Urgent messages
+
+`urgent TEXT` (or `--text TEXT`, `--file PATH`, with `-` for stdin) sends an
+urgent message from the caller to its current coordinator: the recorded parent
+while it is not over, else its successor or the nearest ancestor that is not
+over, and for a parentless Conductor the registered `operator` session. A
+session with no current coordinator is refused with `urgent-recipient-missing`
+and nothing is stored. The message has kind `urgent` and the identity
+`urgent:1:KEY`. It passes ordinary admission, is delivered and wakes its
+recipient like any message, and `inbox` lists unread urgent messages before
+other unread input.
+
+The session that holds an urgent message is the recipient of its latest
+delivery. Baton delivers the message again, as a new message
+`urgent:N:KEY` of kind `urgent` with the original sender and body, to the
+holder's own current coordinator when all of these hold:
+
+- no session that held the message has sent the original sender a message
+  after its own delivery; such a message is the answer and ends the climb at
+  that level;
+- the holder's current coordinator exists and has not held the message;
+- the holder cannot run (its `blockedCause` is not empty: a stop, an
+  unsupported harness, an absent endpoint or a provider failure), or an
+  attempt of the holder exited after the holder's first recorded read of the
+  delivery.
+
+The current coordinator of a root Conductor is the operator, and the operator
+has none, so the climb ends at the operator. Delivery to the operator uses the
+root notice route. Each new delivery is delivered like a report and wakes its
+recipient; when the new holder cannot run either, the message passes on in
+the same evaluation.
+
+Baton evaluates the climb when an urgent message is sent, when an attempt of
+any session exits and when a session is stopped. Each evaluation derives the
+deliveries due from the retained messages, reads, execution changes and
+session state of the whole database, so a cause that arose between these
+events is acted on at the next one. The identity of a delivery is fixed by its
+message and level, so a repeated evaluation or a crash during one stores each
+delivery once. These three events are the only causes of an evaluation, and an
+open urgent message changes the admission of no other action. A root Conductor
+that Baton does not run records no attempt exit; it passes an urgent message
+on only when it cannot run.
+
+`urgent` with no argument reads the caller's urgent messages, sent and held.
+For each message it returns `id`, `role` (`sent` or `held`), `sender`, `body`,
+`sentAt`, the current `holder`, `answered`, and `levels`: for each level the
+`session`, the delivery `id`, `deliveredAt`, `firstReadAt`, and the
+`answerId` and `answeredAt` of that session's first message to the original
+sender after the delivery. Times come from `native_changes` and are `null`
+when no record supports them.
+
+The laws in `urgent-laws.bend` state the climb on its pure model
+(`urgent-climb.bend`): from any level the message reaches the operator in at
+most the number of levels below the operator, the operator keeps it at every
+later step, and an answer keeps it at the level that answered.
 
 ## Session identities
 

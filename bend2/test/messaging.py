@@ -1,6 +1,7 @@
 """Exercise message admission and retained delivery through the native CLI."""
 import json
 from contextlib import closing
+import os
 import pathlib
 import re
 import sqlite3
@@ -8,11 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import receive as receive_fixture
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 
 
 class Messaging(unittest.TestCase):
@@ -25,6 +27,14 @@ class Messaging(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.directory = pathlib.Path(self.temp.name)
         receive_fixture.install_public_queue_codex(self, self.directory)
+        # Recruitment reads the Git series registry named by BATON2_GIT_REGISTRY or
+        # found under HOME. A private HOME keeps the account's registry out of the fixture.
+        private_home = self.directory / 'home'
+        private_home.mkdir()
+        environment = mock.patch.dict(os.environ, {'HOME': str(private_home)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('BATON2_GIT_REGISTRY', None)
         self.db = self.directory / 'state.db'
         self.addCleanup(self.shutdown_idle_database_owner, 'Messaging fixture endpoints did not settle.')
         self.repo = self.directory / 'repo'
@@ -239,10 +249,12 @@ class Messaging(unittest.TestCase):
         self.call('ensemble-member', 'null-peers', 'root', 'operator', 'add', success=False)
 
     def test_operator_guidance_reaches_its_recorded_associate_conductor_child(self):
-        self.call('recruit', 'operator-child', 'operator', 'fixture', 'model', 'low',
+        # The stop below requires a harness that stop supports.
+        self.call('recruit', 'operator-child', 'operator', 'codex', 'model', 'low',
                   str(self.repo), 'operator-child-branch',
                   str(self.directory / 'operator-child'), 'HEAD')
         self.call('role', 'operator-child', 'associate-conductor')
+        self.call('connect', 'operator-child', '', self.endpoint)
         self.send('operator-recorded-child', 'operator', 'operator-child')
         self.refused('operator-non-child-conductor', 'operator', 'lead-a')
         self.refused('ancestry-grandparent', 'deep-leaf', 'root')
@@ -391,15 +403,24 @@ class Messaging(unittest.TestCase):
         self.assertIsNone(result[2]['delivery']['receipt'])
         self.assertEqual(result[2]['delivery']['body'], "Second recipient's body.")
         self.assertEqual(result[3]['admission']['cause'], 'batchItem:itemNotObject')
-        self.assertEqual(self.endpoint_output().splitlines(), [b'batch-first'])
+        # A failed delivery reports the undelivered input to the recipient's coordinator.
+        # The failed delivery runs detached, so the report arrives after the batch returns.
+        self.eventually(lambda: self.endpoint_output().splitlines() ==
+                        [b'batch-first', b'batch-second:undelivered'],
+                        'The undelivered-input report did not reach the coordinator endpoint.')
+        undelivered = self.call('delivery', 'batch-second:undelivered')
+        self.assertEqual((undelivered['sender'], undelivered['recipient'], undelivered['kind']),
+                         ('leaf-b', 'lead-b', 'report'))
+        self.assertIn('Input batch-second for leaf-b could not be delivered', undelivered['body'])
+        sent = "SELECT count(*) FROM messages WHERE sender='root' AND id LIKE 'batch-%'"
         with closing(sqlite3.connect(self.db)) as db:
-            before = db.execute("SELECT count(*) FROM messages WHERE id LIKE 'batch-%'").fetchone()[0]
+            before = db.execute(sent).fetchone()[0]
         replay = self.call('message-batch', 'root',
                            json.dumps(messages, ensure_ascii=False, separators=(',', ':')))
         self.assertEqual([row['status'] for row in replay],
                          ['admitted', 'refused', 'admitted', 'refused'])
         with closing(sqlite3.connect(self.db)) as db:
-            after = db.execute("SELECT count(*) FROM messages WHERE id LIKE 'batch-%'").fetchone()[0]
+            after = db.execute(sent).fetchone()[0]
         self.assertEqual((before, after), (2, 2))
         outbox = self.call('outbox', 'root')
         self.assertEqual([row['id'] for row in outbox], ['batch-first', 'batch-second'])

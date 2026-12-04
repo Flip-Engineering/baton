@@ -7,6 +7,7 @@ The coordinator stores knowledge items, authored relationships and promotion rec
 ```text
 baton2 DATABASE record FINDING_ID AUTHOR CLAIM EVIDENCE LIMITS
 baton2 DATABASE record-typed FINDING_ID AUTHOR KIND CLAIM EVIDENCE LIMITS
+baton2 DATABASE record-claim FINDING_ID AUTHOR KIND CLAIM EVIDENCE LIMITS LINKS PROBABILITY UNKNOWN
 baton2 DATABASE relate RELATION_ID AUTHOR SOURCE RELATION TARGET
 baton2 DATABASE knowledge READER
 baton2 DATABASE knowledge-scope READER universal|worker|group|all SUBJECT
@@ -43,6 +44,12 @@ empty array.
 Any registered session can read all findings and their promotions. An unregistered reader receives an empty array. A promotion records the finding, its original author, source, destination, and promoting session. The promoter is the destination session or the recorded owner of a destination Ensemble. A session source can be the original author. A session or group source can hold the finding through an earlier promotion to that same endpoint kind and ID. Repeating a promotion ID with identical values returns its stored record; conflicting reuse fails.
 
 A promotion that cannot write a row returns `knowledge-promotion-refused` with the requested coordinates, stored finding author, destination owner and failed condition. `destination-owner-required` identifies a promoting session that differs from the destination's owner. The destination owner reviews the finding and supplies the promotion.
+
+## Probabilities and verification
+
+`record-claim` records a typed finding, or a linked finding when `LINKS` is a JSON link array, with the probability that its claim holds. Exactly one of `PROBABILITY` and `UNKNOWN` is non-empty. `PROBABILITY` is a decimal number from 0 to 1. `UNKNOWN` records the claim as unknown and names the fact that would settle it. Baton stores the value in `finding_probabilities` with the author's harness and model at record time; the model is the session's configured model, or its observed model when none is configured. The answer adds `probability` or `unknown` to the stored finding. The contextual form is `knowledge record --probability P` or `--unknown FACT`, and MCP `baton2_knowledge_record` accepts `probability` and `unknown`. Findings recorded without a probability keep their existing rows and answers.
+
+`verify FINDING holds|fails [EVIDENCE]` records in `finding_verifications` that a session executed the finding's evidence again and what it found. A verification by the finding's author is marked `own`. The first verification by another session is the finding's outcome. `verify` without arguments reads the Brier score and the stated-probability groups of each author route; an unknown is scored as 0.5 and counted separately. Under a CSP-1 plan stated with `inspection PLAYER I F`, each finding the Player records is drawn for verification and the draw is stored in `inspection_draws`. `docs/bend2/agent-commands.md` describes the reads and the plan's limits.
 
 ## Scoped graphs
 

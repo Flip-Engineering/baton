@@ -9,6 +9,7 @@
 # A range changes no admission, delay or continuation of any session.
 import Base
 import ../coordinator/commands.bend as C
+import ./claims.bend as Claims
 import ./delivery.bend as Delivery
 import ./store.bend as Store
 import ../host/sqlite.bend as DB
@@ -16,8 +17,10 @@ import ../git/text.bend as Tx
 
 # One row per stated range. outside holds the result of the latest evaluation:
 # NULL before the first evaluation of a statement, else 0 or 1.
+# The claims tables are created with it, because escaped-defect-share reads them.
 def schema() -> String:
   "CREATE TABLE IF NOT EXISTS ranges (owner TEXT NOT NULL REFERENCES sessions(id),variable TEXT NOT NULL,low REAL,high REAL,outside INTEGER,stated TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),PRIMARY KEY(owner,variable));"
+  ++ Claims.schema()
 
 # The members of the Orchestra of the range row being evaluated.
 def members() -> String:
@@ -61,6 +64,12 @@ def accepted_per_hour() -> String:
 def abnormal_end_share() -> String:
   "(SELECT round(sum(trim(substr(execution_change.summary,8))<>'exit 0')*1.0/count(*),4) FROM (SELECT change_row.summary, lag(change_row.summary) OVER (PARTITION BY change_row.entity_id ORDER BY change_row.change_id) AS previous FROM native_changes change_row WHERE change_row.entity='execution' AND change_row.entity_id IN " ++ members() ++ ") execution_change WHERE execution_change.summary LIKE 'exited %' AND execution_change.previous LIKE 'running%')"
 
+# The share of members' claims that failed among those no inspection draw
+# selected for verification. A claim's outcome is its first verification by
+# another session.
+def escaped_defect_share() -> String:
+  "(SELECT round(sum(first_check.result<>'holds')*1.0/count(*),4) FROM finding_verifications first_check JOIN inspection_draws unselected_draw ON unselected_draw.finding=first_check.finding AND unselected_draw.selected=0 WHERE first_check.own=0 AND first_check.author IN " ++ members() ++ " AND first_check.seq=(SELECT min(earlier_check.seq) FROM finding_verifications earlier_check WHERE earlier_check.finding=first_check.finding AND earlier_check.own=0))"
+
 # The variables: a name and the SQL expression of its current value. The
 # expression reads range_row.owner and the range_scope relation; NULL means no
 # record supports a value yet.
@@ -69,7 +78,8 @@ def variables() -> List<(String & String)>:
    ("answer-seconds", answer_seconds()),
    ("largest-recipient-share", largest_recipient_share()),
    ("accepted-per-hour", accepted_per_hour()),
-   ("abnormal-end-share", abnormal_end_share())]
+   ("abnormal-end-share", abnormal_end_share()),
+   ("escaped-defect-share", escaped_defect_share())]
 
 def value_case(row: (String & String)) -> String:
   match row:
