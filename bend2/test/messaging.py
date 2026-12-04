@@ -404,8 +404,10 @@ class Messaging(unittest.TestCase):
         self.assertEqual(result[2]['delivery']['body'], "Second recipient's body.")
         self.assertEqual(result[3]['admission']['cause'], 'batchItem:itemNotObject')
         # A failed delivery reports the undelivered input to the recipient's coordinator.
-        self.assertEqual(self.endpoint_output().splitlines(),
-                         [b'batch-first', b'batch-second:undelivered'])
+        # The failed delivery runs detached, so the report arrives after the batch returns.
+        self.eventually(lambda: self.endpoint_output().splitlines() ==
+                        [b'batch-first', b'batch-second:undelivered'],
+                        'The undelivered-input report did not reach the coordinator endpoint.')
         undelivered = self.call('delivery', 'batch-second:undelivered')
         self.assertEqual((undelivered['sender'], undelivered['recipient'], undelivered['kind']),
                          ('leaf-b', 'lead-b', 'report'))
