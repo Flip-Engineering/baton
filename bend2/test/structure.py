@@ -130,8 +130,11 @@ class Structure(unittest.TestCase):
         return json.loads(result.stdout)
 
     def shutdown(self):
+        # The instance owner writes the database until it exits; the directory
+        # is removed after --instance-wait returns.
         if self.db.exists():
-            self.run_coord('--instance-shutdown', self.db)
+            for flag in ('--instance-shutdown', '--instance-wait'):
+                self.run_coord(flag, self.db)
 
     def sql(self, statement, params=()):
         with sqlite3.connect(self.db) as db:
@@ -160,7 +163,7 @@ class Structure(unittest.TestCase):
         self.assertAlmostEqual(sum(row['weight'] for row in view['pairs']), paired, places=4)
         files = {row['path']: row['commits'] for row in view['files']}
         self.assertEqual(files[A1], sum(A1 in f for f in counted(history)))
-        self.assertEqual(files[B3], 2)
+        self.assertEqual(files[B3], sum(B3 in f for f in counted(history)))
         self.assertEqual(view['repository'], str(self.repo))
         self.assertIsNone(view['since'])
 
@@ -261,8 +264,8 @@ class Structure(unittest.TestCase):
         self.sql('UPDATE sessions SET parent=?, workspace=?, branch=?, base=? WHERE id=?',
                  ('lead', str(workspace), branch, base, session))
 
-    def worktree(self, path, *args):
-        self.git_ok('worktree', 'add', '-q', *args, str(path))
+    def worktree(self, path, *options, start=None):
+        self.git_ok('worktree', 'add', '-q', *options, str(path), *([start] if start else []))
         return Path(path)
 
     def test_overlap_reads_changed_paths_shared_paths_and_landing_conflicts(self):
@@ -280,11 +283,11 @@ class Structure(unittest.TestCase):
         self.player('p4', w4, 'player-4', base)
 
         scratch = self.repo / '.scratch'
-        conflicted = self.worktree(scratch / 'bend2-land-p1-0123456789ABCDEF', '--detach', 'player-1')
+        conflicted = self.worktree(scratch / 'bend2-land-p1-0123456789ABCDEF', '--detach', start='player-1')
         merged = self.git('merge', '--squash', 'player-2', cwd=conflicted)
         self.assertNotEqual(merged.returncode, 0)
-        target = self.worktree(scratch / 'bend2-land-p1-0123456789ABCDEF-target', '--detach', 'player-2')
-        other = self.worktree(scratch / 'bend2-land-p1-x-0123456789ABCDEF', '--detach', 'player-1')
+        target = self.worktree(scratch / 'bend2-land-p1-0123456789ABCDEF-target', '--detach', start='player-2')
+        other = self.worktree(scratch / 'bend2-land-p1-x-0123456789ABCDEF', '--detach', start='player-1')
         self.assertNotEqual(self.git('merge', '--squash', 'player-2', cwd=other).returncode, 0)
         self.assertTrue(target.exists())
 
