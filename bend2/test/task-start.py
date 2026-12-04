@@ -1126,8 +1126,10 @@ class TaskStart(unittest.TestCase):
                 self.assertEqual((root['harness'], root['native']), ('claude-code', 'saved-root'))
                 self.assertIn(str(script), json.loads(root['endpoint']))
                 before = owned_reads()
-                result = invoke(tool, arguments)
-                self.assertEqual(result['status'], 'admitted', result)
+                printed = invoke(tool, arguments)
+                self.assertEqual(printed['status'], 'admitted', printed)
+                self.assertEqual(list(printed)[:2], ['session', 'route'])
+                result = self.call('task-input-read', printed['requestId'])['result']
                 self.assert_retained_input(result, body)
                 self.assertEqual(self.call('delivery', result['task'])['sender'], 'root')
                 self.assertEqual(self.call('session', session)['parent'], 'root')
