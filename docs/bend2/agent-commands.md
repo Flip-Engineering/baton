@@ -520,6 +520,81 @@ refs of its worktrees. Its JSON object contains:
 `cochange` and `partition` give the log to SQLite through a spool file beside
 the database, named `DATABASE.structure-HEX.log`, and remove it before they
 answer.
+
+### Structure proposal
+
+```text
+baton propose [--since REVISION] [--target RATE] (--clusters | NAME=PATH[,PATH...] ...)
+baton propose score [ID]
+baton propose
+```
+
+`propose` with a division records a proposal for the caller and prints it. The
+division is the one `structure partition` takes: stated assignments, or
+`--clusters`. `RATE` is the target rate of outgoing defects, a decimal number
+above 0 and below 1. The answer has `id`, `owner`, `recordedAt` and `proposal`,
+which contains:
+
+- `partition`: the answer of `structure partition` for the division.
+- `coupling`: `pairs`, each pair of assignments with crossing weight, its
+  `weight`, the weight `expectedByChance` and `coupling`. With `W` the co-change
+  weight among owned files and `a` an assignment's share of all pair ends, a
+  random graph with the same shares gives the pair `2 W a_i a_j` (Newman 2006).
+  A pair above that weight is `tight`, any other pair is `loose`. `tight` lists
+  the groups that tight pairs connect and `loose` the assignments in no group.
+  `review` is `sealed`: reviewers of one piece of work record their verdicts
+  before they see each other's.
+- `routes`: `history`, one row per route (harness and model) with its `runs`,
+  `abnormalEnds`, `runHours`, `accepted` completions, `verifiedClaims`,
+  `failedClaims`, `failedShare`, `reviewVerdicts` and `reviewRejects`. `author`
+  is the route with the lowest `failedShare` among routes with a verified claim
+  (more verified claims first on a tie). `reviewers` lists the routes whose
+  model differs from the author route's, most review verdicts first. Without a
+  verified claim `author` is `null`, `reviewers` is empty and `authorReason`
+  says so.
+- `verification`: `target`, the author route's `observedFailedShare` and
+  `plans`, one CSP-1 plan for each sampling fraction of Dodge's table (1/2, 1/3,
+  1/4, 1/5, 1/7, 1/10, 1/15, 1/25, 1/50, 1/100, 1/200). A plan's `clearance` is
+  the smallest clearance number whose average outgoing quality limit
+  (`dodgeLimit`) is at or below the target. `liebermanLimit` is the limit that
+  holds without a constant defect rate. `expectedVerifiedShare` is
+  `f / (f + (1 - f) q^i)` at `q = 1 - observedFailedShare`. `plan` is the plan
+  with the lowest expected share. Without a target `plans` is empty; without a
+  verified claim `plan` is `null`; `planReason` states which.
+- `predictions`: `sessions`, one for each assignment and one for the caller.
+  `acceptedPerHour` is the fit of `measure scalability` at that number of
+  sessions, `null` with `acceptedPerHourReason` when the records do not identify
+  the fit; `scalability` is that fit. `outgoingDefectBound` holds the two limits
+  of `plan`. `usage` has one row per harness, account and usage window: the
+  recorded rise of the used fraction (`riseRecorded`, summed over reset
+  periods), the completions accepted from that harness's sessions between the
+  first and last usage record (`acceptedRecorded`), `risePerAccepted` and
+  `predictedRise`, the rise per accepted completion times the number of
+  assignments.
+
+Baton stores the proposal and changes nothing else. The caller creates the
+Ensembles, dispatches the assignments and states the inspection plans it
+chooses.
+
+`propose score` compares a proposal with the records made after it by its owner
+and every session under the owner by recorded parent. Without `ID` it scores the
+caller's latest proposal. Its JSON object contains:
+
+- `sessions`: the `predicted` number and the number that `ran`.
+- `acceptedPerHour`: the `predicted` rate, the completions `accepted`, the
+  `hours` from the proposal to the last message one of those sessions sent or
+  received, and the `actual` rate.
+- `outgoingDefects`: the `target`, the `predictedBound`, the `claims` recorded,
+  `verifiedClaims` and `failedClaims` (a claim's outcome is its first
+  verification by another session), and for claims that their inspection draw
+  did not select, `unselectedVerified`, `unselectedFailed` and `escapedShare`.
+- `usage`: the `predicted` rows and the `actual` rise of each harness, account
+  and window since the proposal.
+
+`propose` without arguments lists the caller's proposals, newest first, each with
+its `id`, `recordedAt`, `sessions`, `target`, number of `assignments`,
+`crossingShare` and `predictions`.
+
 ### Ranges of essential variables
 
 ```sh
