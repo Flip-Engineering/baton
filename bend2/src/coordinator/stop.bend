@@ -426,8 +426,12 @@ def observing_result(+db: String, +session: String, +attempt: String, +directory
     saved : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"UPDATE executions SET phase='running',status='' WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND directory=" ++ C.q(directory) ++ ";")
     observing_after_query(db,session,saved)
 
+# The stop request reads refusal_recoveries when it queues the coordinator's
+# continuation, so the table exists before the transaction begins.
 def request(+db: String, +session: String, +id: String, +reason: String, force: Bool) -> IO(Result<&1,&1,U32 & String,String>):
-  Store.transact_sql(db,Bool.pick(String,force,force_sql(session,id),request_sql(session,id,reason)))
+  do IO<Result<&1,&1,U32 & String,String>>:
+    ensured : Unit <- Store.ensure_before_begin(db)
+    Store.transact_sql(db,Bool.pick(String,force,force_sql(session,id),request_sql(session,id,reason)))
 
 # A stop of a session with live children or unresolved input reports them to the
 # session's current coordinator inside the stop transaction. The report wakes
