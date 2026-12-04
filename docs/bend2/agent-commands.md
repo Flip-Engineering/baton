@@ -445,6 +445,108 @@ Search accepts `--query` or `--query-file`. Promotion preserves the existing
 source holding, destination owner and notice delivery rules. Bare `knowledge`
 reads the actor's visible findings.
 
+`knowledge record --probability P` stores the probability, from 0 to 1, that
+the claim holds. `knowledge record --unknown FACT` records the claim as unknown
+with the fact that would settle it. A record accepts one of the two. The stored
+probability or unknown, with the author's harness and model at record time, is
+returned in the answer as `probability` or `unknown`. A record without either
+option returns its existing fields.
+
+## Claims, verification and sampling inspection
+
+```sh
+baton verify finding-one holds 'pytest bend2/test/claims.py: 13 passed'
+baton verify finding-two fails file:src/cache.py:41
+baton verify
+baton inspection worker 5 0.2
+baton inspection worker
+baton inspection
+```
+
+`verify FINDING holds|fails [EVIDENCE]` records that the current session
+executed the finding's evidence again, whether the claim holds or fails, and the
+evidence of that execution: the selected checks on target and candidate, a
+command with its retained output, or a file and line. The answer contains
+`sequence`, `finding`, `author`, `verifier`, `result`, `evidence`, `own`,
+`counts` and `recordedAt`. `own` is true when the verifier is the finding's
+author. The first verification of a finding by a session other than its author
+is the finding's outcome and has `counts` true. An own verification and a later
+verification of the same finding are recorded with `counts` false; no score and
+no plan state uses them. A finding ID that is not recorded returns
+`finding-missing`.
+
+`verify` without arguments reads the calibration of each author route, the
+harness and model of the author when the probability was recorded. Each entry of
+`routes` contains:
+
+- `claims`: findings recorded with a probability or an unknown.
+- `verified`: those with an outcome. `unknown`: verified unknowns, scored as
+  probability 0.5.
+- `brier`: the mean of (p − o)² over verified claims, with o = 1 when the claim
+  held and 0 when it failed; `null` without a verified claim.
+- `groups`: for each distinct stated probability, the verified `claims`, the
+  number that `held` and their `share`. `unknownGroup` gives the same for
+  unknowns.
+- `authorVerifiedOnly`: claims whose only verifications are the author's own.
+
+A route that states 0.99 for every claim, half of which fail, scores
+0.5 · 0.01² + 0.5 · 0.99² = 0.4901.
+
+`inspection PLAYER I F` states the continuous sampling plan CSP-1 (Dodge 1943)
+for the Player's claims: verify every claim until `I` claims in a row hold, then
+verify a fraction `F` of claims, and verify every claim again after one fails.
+`I` is a whole number of at least 1 and `F` is a decimal number above 0 and at
+most 1. A plan starts in the every-claim state with count zero. A later plan for
+the same Player replaces the earlier one and starts again. The answer is the
+Player's inspection read.
+
+When the Player records a finding under a plan, Baton draws a number uniform on
+[0, 1) and selects the finding for verification when the draw is below the
+selection probability: 1 in the every-claim state and `F` in the sampling state.
+The draw, its probability, the state and the plan are recorded with the finding.
+A selected finding without an outcome is due. A due finding blocks no command.
+
+`inspection PLAYER` reads:
+
+- `plan`: `sequence`, `clearance` (I), `fraction` (F), `statedBy` and
+  `recordedAt`; `null` without a plan.
+- `state`: `{"phase":"every","held":N,"clearance":I}` or
+  `{"phase":"sampling","fraction":F}`. It is the fold of the CSP-1 transition
+  over the outcomes of the Player's findings recorded after the plan, in
+  recorded order. `claims-laws.bend` proves the transition equations.
+- `claims` and `verifiedClaims`: the Player's findings and those with an
+  outcome.
+- `history`: every verification of the Player's findings with `own`, `counts`,
+  and `folded`, which marks the outcomes that enter the state.
+- `due`: selected findings without an outcome, in recorded order.
+- `draws`: every recorded draw with `phase`, `held`, `selectionProbability`,
+  `draw` and `selected`.
+- `limits`: the plan's bounds on the share of defective claims that pass without
+  verification.
+
+`limits.dodge.averageOutgoingQualityLimit` is the AOQL of CSP-1 under Dodge's
+assumptions: a constant defect rate p, q = 1 − p, and a defect found by
+verification is removed. The average outgoing quality is
+AOQ(p) = p(1 − f)qⁱ / (f + (1 − f)qⁱ) (McShane and Turnbull 1991, eq. 1, from
+Dodge 1943), and the AOQL is its maximum over p. At the maximum, x = q solves
+f·i·(1 − x) = f·x + (1 − f)·x^(i+1), and AOQL = (1 − f)·x^(i+1) / (f·i). Baton
+finds x by bisection and reports `incomingDefectRateAtLimit` = 1 − x.
+`limits.lieberman.averageOutgoingQualityLimit` is Lieberman's (1953) bound for
+any sequence of defects: UAOQL = (1/f − 1) / (i + 1/f) (McShane and Turnbull
+1991, eq. 3a).
+
+`inspection` without arguments returns `{"players":[...]}` with the read of each
+Player that has a plan. The reads change no record.
+
+Sources:
+
+- H. F. Dodge, "A Sampling Inspection Plan for Continuous Production", *Annals
+  of Mathematical Statistics* 14(3), 264–279, 1943.
+- G. J. Lieberman, "A Note on Dodge's Continuous Inspection Plan", *Annals of
+  Mathematical Statistics* 24(3), 480–484, 1953.
+- R. M. McShane and B. W. Turnbull, "Probability Limits on Outgoing Quality for
+  Continuous Sampling Plans", *Technometrics* 33(4), 393–404, 1991.
+
 ## Roles and groups
 
 ```sh
