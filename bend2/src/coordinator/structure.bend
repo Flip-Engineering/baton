@@ -143,7 +143,7 @@ def cluster_assignments_sql() -> String:
 
 # Weight inside each assignment, weight and commits across each pair of
 # assignments, and the files no assignment owns.
-def partition_json(+repo: String, +since: String) -> String:
+def partition_tables_sql() -> String:
   "CREATE INDEX own_ord ON own(ord);"
   ++ "CREATE TABLE inw(ord INTEGER PRIMARY KEY, weight REAL NOT NULL);"
   ++ "INSERT INTO inw(ord,weight) SELECT x.ord, sum(p.weight) FROM pr p JOIN own x ON x.path=p.a JOIN own y ON y.path=p.b WHERE x.ord=y.ord GROUP BY x.ord;"
@@ -153,7 +153,10 @@ def partition_json(+repo: String, +since: String) -> String:
   ++ "INSERT OR IGNORE INTO ca(c,ord) SELECT cf.c, own.ord FROM cf JOIN own ON own.path=cf.path;"
   ++ "CREATE TABLE crc(a INTEGER NOT NULL, b INTEGER NOT NULL, commits INTEGER NOT NULL, PRIMARY KEY(a,b));"
   ++ "INSERT INTO crc(a,b,commits) SELECT x.ord, y.ord, count(*) FROM ca x JOIN ca y ON y.c=x.c AND y.ord>x.ord GROUP BY x.ord, y.ord;"
-  ++ "SELECT json_object(" ++ head_json(repo,since)
+
+# The partition answer as one SQL expression over the tables above.
+def partition_object(+repo: String, +since: String) -> String:
+  "json_object(" ++ head_json(repo,since)
   ++ ",'assignments',json((SELECT json_group_array(json_object('name',p.name,'paths',json(p.paths),'files',(SELECT count(*) FROM own o WHERE o.ord=p.ord),'weight',round(coalesce((SELECT weight FROM inw WHERE inw.ord=p.ord),0),6))) FROM (SELECT ord, name, paths FROM part ORDER BY ord) p))"
   ++ ",'crossing',json((SELECT json_group_array(json_object('a',pa.name,'b',pb.name,'weight',round(r.weight,6),'commits',coalesce((SELECT commits FROM crc WHERE crc.a=r.a AND crc.b=r.b),0))) FROM (SELECT a, b, weight FROM crw ORDER BY weight DESC, a, b) r JOIN part pa ON pa.ord=r.a JOIN part pb ON pb.ord=r.b))"
   ++ ",'insideWeight',(SELECT round(coalesce(sum(weight),0),6) FROM inw)"
@@ -161,7 +164,10 @@ def partition_json(+repo: String, +since: String) -> String:
   ++ ",'crossingShare',(SELECT CASE WHEN i.w+c.w>0 THEN round(c.w/(i.w+c.w),6) END FROM (SELECT coalesce(sum(weight),0) AS w FROM inw) i, (SELECT coalesce(sum(weight),0) AS w FROM crw) c)"
   ++ ",'unownedWeight',(SELECT round(coalesce(sum(weight),0),6) FROM pr WHERE a NOT IN (SELECT path FROM own) OR b NOT IN (SELECT path FROM own))"
   ++ ",'unowned',json((SELECT json_group_array(path) FROM (SELECT path FROM tree WHERE path NOT IN (SELECT path FROM own) ORDER BY path)))"
-  ++ ");"
+  ++ ")"
+
+def partition_json(+repo: String, +since: String) -> String:
+  partition_tables_sql() ++ "SELECT " ++ partition_object(repo,since) ++ ";"
 
 # The caller's repository: its recorded workspace, else the current directory.
 def repository_of(+rows: String) -> String:
@@ -190,9 +196,9 @@ def answer(result: Result<&1,&1,U32 & String,String>) -> IO(Unit):
     case Fail{(code,text)}: IO.die(Unit,1,"The structure read failed: " ++ text)
 
 # Runs the log into a spool beside the database, reads it with the tree as
-# parameters 1 and 2 of `sql`, removes the spool and prints the answer.
-def matrix_read(+db: String, +repo: String, +since: String, +sql: String) -> IO(Unit):
-  do IO<Unit>:
+# parameters 1 and 2 of `sql`, removes the spool and returns the result.
+def matrix_result(+db: String, +repo: String, +since: String, +sql: String) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
     nonce : String <- IO.try(String,DB.Sql.read(db,"SELECT lower(hex(randomblob(8)));"))
     +spool : String = db ++ ".structure-" ++ Tx.trim_nl(nonce) ++ ".log"
     logged : T.GitOut <- Git.runGit(repo,["-c","core.quotePath=false","log","--no-merges","--no-renames","--no-color","--no-show-signature","--format=%x01%H","--name-only","--output=" ++ spool,"--end-of-options",range(since)])
@@ -202,6 +208,11 @@ def matrix_read(+db: String, +repo: String, +since: String, +sql: String) -> IO(
     tree : String <- git_text("git ls-tree HEAD",repo,listed)
     result : Result<&1,&1,U32 & String,String> <- DB.Sql.query_span_text(":memory:",spool,"0",U32.show(size),sql,tree)
     removed : Result<&1,&1,U32 & String,Unit> <- F.Files.remove(spool)
+    IO.pure(Result<&1,&1,U32 & String,String>,result)
+
+def matrix_read(+db: String, +repo: String, +since: String, +sql: String) -> IO(Unit):
+  do IO<Unit>:
+    result : Result<&1,&1,U32 & String,String> <- matrix_result(db,repo,since,sql)
     answer(result)
 
 def cochange(+db: String, +session: String, +since: String) -> IO(Unit):
