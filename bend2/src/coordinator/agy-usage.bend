@@ -16,7 +16,7 @@
 # Signed out, `agy usage --json` exits 1 with `Please sign in to view account
 # usage.` on stderr and nothing on stdout (measured with agy 1.5.22 and 1.5.23).
 import Base
-import ./commands.bend as C
+import ../coordinator/commands.bend as C
 
 def source() -> String:
   "agy usage --json"
