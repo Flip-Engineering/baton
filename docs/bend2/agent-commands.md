@@ -1013,7 +1013,8 @@ prints ends with `practice`, the record of its verification:
 `counted`, the first verification by another session (`sequence`, `result`,
 `verifier`, `evidence`, `recordedAt`), or null; and `runs`, the number of
 verifications by `others` and by the `author`, each as `holds` and `fails`. A
-finding that no session has verified reads `counted: null` with zero runs.
+finding that no session has verified reads `counted: null` with zero runs. A
+match of `knowledge search` carries `matchScore` after `practice`.
 
 ## Claims, verification and sampling inspection
 

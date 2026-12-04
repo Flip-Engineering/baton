@@ -89,8 +89,15 @@ class PracticeRecord(unittest.TestCase):
         for ident in found['knowledge']:
             [item] = self.call('knowledge', 'lead', '--id', ident)
             found['detail'][ident] = item
-        found['search'] = {item['id']: item for item in
-                           self.call('knowledge-search', 'lead', 'all', '', 'run')['matches']}
+        search = self.call('knowledge-search', 'lead', 'all', '', 'run')
+        found['search'] = {item['id']: item for item in search['matches']}
+        found['search-nodes'] = {item['id']: item for item in search['nodes']}
+        found['traverse'] = {}
+        for ident in found['knowledge']:
+            # No finding of these fixtures has a relation: the answer holds the one node.
+            [found['traverse'][ident]] = self.call(
+                'knowledge-traverse', 'lead', 'all', '', 'finding:' + ident,
+                'both', '', 'neighbors')['nodes']
         return found
 
     def test_each_read_prints_the_practice_record_of_each_state(self):
@@ -145,9 +152,12 @@ class PracticeRecord(unittest.TestCase):
                 self.assertEqual(set(items), set(expected))
                 for ident, record in expected.items():
                     self.assertEqual(self.practice(items[ident]), record, (read, ident))
-                    if read != 'search':
-                        # A search node merges the index and the whole finding.
-                        self.assertEqual(list(items[ident])[-1], 'practice', (read, ident))
+                    keys = list(items[ident])
+                    if read == 'search':
+                        # A match carries its score after the record.
+                        self.assertEqual(keys[-2:], ['practice', 'matchScore'], (read, ident))
+                    else:
+                        self.assertEqual(keys[-1], 'practice', (read, ident))
 
     def test_the_verifications_of_a_finding_are_found_through_an_index(self):
         # A knowledge read derives the record of every finding it prints from

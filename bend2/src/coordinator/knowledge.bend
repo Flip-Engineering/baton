@@ -128,6 +128,9 @@ def practice_record(claims: Bool) -> String:
   Bool.pick(String,claims,practice_recorded(),practice_none())
 
 # A finding as a read prints it: its fields in their order, then its practice record.
+# json_set keeps the record's null members. json_patch removes the null members of
+# an object that its patch adds, so a read that merges items sets the record after
+# the merge.
 def with_practice(item: String, claims: Bool) -> String:
   "json_set(" ++ item ++ ",'$.practice',json(" ++ practice_record(claims) ++ "))"
 
@@ -284,7 +287,7 @@ def read_value(db: String, reader: String) -> IO(String):
 # Knowledge references normalize bare stored IDs to finding:ID. Returned nodes
 # retain their authored kind, complete content and literal detailRead argv.
 def graph_nodes_sql(+reader: String, +scope: String, +subject: String, +typed: Bool, +groups: Bool, +sealed: Bool, claims: Bool) -> String:
-  "SELECT k.id,'finding:'||k.id AS reference," ++ Bool.pick(String,typed,"k.kind","'finding'") ++ " AS kind,k.claim,k.evidence,k.limits,json_set(json_patch(" ++ knowledge_index_item_with_types(reader,scope,subject,True{},typed,sealed_relation_filter(reader,sealed)) ++ ",json_patch(" ++ with_practice(knowledge_item_read(reader,typed,groups,sealed),claims) ++ ",json_object('reference','finding:'||k.id))),'$.evidenceReference'," ++ evidence_reference("k.evidence",typed) ++ ") AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed)
+  "SELECT k.id,'finding:'||k.id AS reference," ++ Bool.pick(String,typed,"k.kind","'finding'") ++ " AS kind,k.claim,k.evidence,k.limits,json_set(json_patch(" ++ knowledge_index_item_with_types(reader,scope,subject,True{},typed,sealed_relation_filter(reader,sealed)) ++ ",json_patch(" ++ knowledge_item_read(reader,typed,groups,sealed) ++ ",json_object('reference','finding:'||k.id))),'$.evidenceReference'," ++ evidence_reference("k.evidence",typed) ++ ",'$.practice',json(" ++ practice_record(claims) ++ ")) AS item FROM knowledge k WHERE EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(reader) ++ ") AND " ++ scope_findings_sql(scope,subject,groups) ++ sealed_filter(reader,sealed)
 
 def graph_edges_sql(+reader: String, scope: String, subject: String, groups: Bool, +typed: Bool, present: Bool, sealed: Bool) -> String:
   Bool.pick(String,present,
