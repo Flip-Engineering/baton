@@ -382,7 +382,7 @@ def help(action: String) -> String:
     case "propose": "propose ...\nRead a proposed structure for a task with its predictions.\n"
     case "phase": "phase ENSEMBLE ...\nState or read the coupling of an Ensemble for each phase.\n"
     case "handoff": "handoff [PLAYER]\nRead an assignment's source text, its task text, the share carried verbatim and the Player's restatement.\n"
-    case "inbox": "inbox\nRead every pending message for the current agent with complete bodies. Pending means delivered but not yet read.\n"
+    case "inbox": "inbox\nRead every pending message for the current agent with complete bodies. Pending means delivered but not yet read. Each message that inbox prints is recorded as read, and a later inbox call does not print it again; print the output where you read it. pending prints the same messages and leaves them pending.\n"
     case "read": "read ID...\nRead complete stored messages in argument order; the read is recorded as a real read event. Already read messages remain readable. Each ID has its own result.\n"
     case "session": "session [SESSION]\nRead the complete registered session record. Omitted SESSION selects the current agent.\n" ++ Domain.help("session")
     case "player": "player SESSION\nRead the complete registered Player record.\n" ++ Domain.help("player")

@@ -21,6 +21,14 @@ has its own result. Baton records a real read event internally when the recipien
 reads the input; the read persists even if the turn later fails or is
 interrupted. Pending input means delivered but not yet read.
 
+`inbox` records the read of every message it prints, and a later `inbox` call
+does not print that message again. A shell pipeline that reduces the output of
+`inbox` to a count therefore reads the messages and discards their text
+(issue #1582 records 24 Orchestras whose Conductors did this in a polling
+loop). `pending` prints the same messages and leaves them pending. A seat
+whose own worker holds live work can end its turn; Baton starts the seat's
+next turn with the worker's next message as its input.
+
 `report` and `ask` address the recorded coordinator. `send PLAYER TEXT` sends a
 report; `guide PLAYER TEXT` sends guidance. Baton creates the action identities.
 The named forms retain explicit kinds and independent message clauses:
