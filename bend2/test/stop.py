@@ -198,7 +198,14 @@ class Stop(unittest.TestCase):
         self.assertEqual(stopped['submittedSignal'], 15)
         self.assertTrue(hidden.is_dir())
         self.assertFalse(attempt_dir.exists())
-        self.assertEqual(self.stop(), stopped)
+        # The native exits on the first signal, so its owner may settle the stop
+        # before the repeated request. The repeat names the same stop and signal.
+        repeated = self.stop()
+        self.assertIn((repeated['status'], repeated['nativeStatus']),
+                      {('requested', None), ('stopped', 'signal 15')})
+        unsettled = lambda state: {key: value for key, value in state.items()
+                                   if key not in ('status', 'nativeStatus')}
+        self.assertEqual(unsettled(repeated), unsettled(stopped))
         shutil.move(str(hidden), str(attempt_dir))
         self.finish(observer, ok=False)
         completed = self.completed()
@@ -449,30 +456,52 @@ class Stop(unittest.TestCase):
         stopped = self.stop()
         self.assertEqual(stopped['pendingReports'], 1)
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
-        self.assertFalse((self.directory / 'parent-deliveries.jsonl').exists())
-        for _ in range(2):
-            self.coord('report', 'child-report', 'child', before['body'])
+        deliveries = self.directory / 'parent-deliveries.jsonl'
+
+        def delivered():
+            return [json.loads(line)['id'] for line in deliveries.read_text().splitlines()] \
+                if deliveries.exists() else []
+        # The stop reports the parent's live child and its unresolved input to
+        # root once; the child's report itself stays with the stopped parent.
+        ended = self.eventually(lambda: delivered() == ['ended:operator-stop'] or None,
+                                'root did not receive the session-ended report')
+        self.assertTrue(ended)
+        ended_body = json.loads(self.rows("SELECT body FROM messages WHERE id='ended:operator-stop'")[0]['body'])
+        self.assertEqual((ended_body['type'], ended_body['liveChildren'], ended_body['unresolvedInput']),
+                         ('session-ended', ['child'], ['child-report']))
+        notice_id = 'stopped-input:' + 'child-report'.encode().hex()
+        # Each retry hands the retained report to root through the delivery
+        # path; the first retry's notice is read before the second retry.
+        self.coord('report', 'child-report', 'child', before['body'])
+        self.eventually(lambda: receive.read_recorded(self.db, notice_id, 'root'),
+                        'root did not read the stopped-recipient notice')
+        self.coord('report', 'child-report', 'child', before['body'])
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
-        notices = self.rows("SELECT * FROM messages WHERE sender='parent' AND recipient='root'")
-        self.assertEqual(len(notices), 1)
-        self.assertTrue(receive.read_recorded(self.db, notices[0]['id'], 'root'))
+        notices = self.rows("SELECT * FROM messages WHERE sender='parent' AND recipient='root' "
+                            "AND id<>'ended:operator-stop'")
+        self.assertEqual([notice['id'] for notice in notices], [notice_id])
         body = json.loads(notices[0]['body'])
         self.assertEqual(body['originalMessage'], 'child-report')
         self.assertEqual(body['originalBody'], before['body'])
         self.assertEqual(body['recipient'], 'parent')
-        self.assertEqual(len((self.directory / 'parent-deliveries.jsonl').read_text().splitlines()), 1)
+        self.assertEqual(delivered(), ['ended:operator-stop', notice_id])
 
     def test_stopped_root_retains_question_with_explicit_delivery_condition(self):
         self.configure(parent_endpoint=False)
         self.player(harness='omp')
         self.coord('stop', 'root', 'stop-root', 'End root session.')
-        result = self.coord('ask', 'question', 'parent', 'Who reviews the retained work?', ok=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Higher-parent delivery is unavailable', result.stderr)
+        # A stopped root is over, so the parent's current coordinator is the
+        # registered operator. The question is committed to the operator and the
+        # result names the delivery condition: the operator has no endpoint.
+        result = self.coord('ask', 'question', 'parent', 'Who reviews the retained work?')
+        self.assertEqual((result['recipient'], result['committed']), ('operator', True))
+        self.assertEqual((result['noticeDelivery']['status'], result['noticeDelivery']['cause']),
+                         ('undelivered', 'no channel endpoint is registered'))
         message = self.rows("SELECT * FROM messages WHERE id='question'")[0]
-        self.assertEqual(message['body'], 'Who reviews the retained work?')
+        self.assertEqual((message['recipient'], message['body']), ('operator', 'Who reviews the retained work?'))
         self.assertIsNone(message['receipt'])
-        self.assertEqual(self.coord('inbox', 'root')[0]['executionDisposition'], 'retained-for-stopped-session')
+        self.assertEqual(self.coord('inbox', 'root'), [])
+        self.assertIn('question', [row['id'] for row in self.coord('inbox', 'operator')])
 
     def test_stop_refuses_pending_native_answer_while_original_native_is_alive(self):
         observer, stream, started = self.begin(resist=True)
@@ -526,10 +555,18 @@ class Stop(unittest.TestCase):
     def test_clear_only_removes_terminal_stop_preserves_state_and_keeps_usage_hold(self):
         observer, stream, started = self.begin(harness='omp')
         self.connect('parent')
-        self.message('queued', 'parent', 'This retained input must not execute.')
         self.stop()
         self.finish(observer, ok=False)
         self.assertEqual(self.completed()['nativeStatus'], 'signal 15')
+        # Input sent to a running native is delivered into its turn. Input sent
+        # after the stop is committed and retained for the stopped session.
+        queued = self.coord('message', 'queued', 'root', 'parent', 'guidance',
+                            'This retained input must not execute.', ok=False)
+        self.assertEqual(queued.returncode, 2)
+        self.assertIn('Session is terminally stopped; the retained input will not execute.', queued.stderr)
+        self.assertEqual(self.rows("SELECT recipient,receipt FROM messages WHERE id='queued'"),
+                         [{'recipient': 'parent', 'receipt': None}])
+        self.assertFalse(receive.read_recorded(self.db, 'queued', 'parent'))
         held_document = json.dumps({
             'schema': 'baton2-usage-read-v1', 'provider': 'kimi-code', 'source': 'fixture',
             'observedAt': 1, 'state': 'read',
