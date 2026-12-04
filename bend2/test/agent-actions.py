@@ -1383,8 +1383,11 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(retained, [('retained-report', 'child-a', 'cond-a', 'report')])
         self.stop_session('cond-a', 'stop-cond-a')
         self.invoke(self.db, 'as', 'cond-b', 'succeed', '--from', 'cond-a')
+        # The stop's detached delivery work commits its notices before the replay.
+        self.endpoint_output()
         before = self.stored_messages()
         self.legacy('report', 'retained-report', 'child-a', 'First body.')
+        self.endpoint_output()
         self.assertEqual(self.stored_messages(), before)
         self.legacy('report', 'retained-report', 'child-a', 'Changed body.', success=False)
         self.assertEqual(self.stored_messages(), before)
