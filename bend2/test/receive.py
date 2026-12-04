@@ -2,6 +2,7 @@
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -23,6 +24,10 @@ from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
+
+wake_wait_spec = importlib.util.spec_from_file_location('wake_wait', pathlib.Path(__file__).with_name('wake_wait.py'))
+wake_wait = importlib.util.module_from_spec(wake_wait_spec)
+wake_wait_spec.loader.exec_module(wake_wait)
 
 def require_candidate():
     """Require the bound candidate when qualification sets its SHA256."""
@@ -957,11 +962,16 @@ class Receive(unittest.TestCase):
         return stream, started
 
     def wait_replay_event(self, observation, description):
-        wake_wait.wait_for(
-            observation, description, self.owned_processes, self.db,
-            lambda: wake_wait.evidence(self.directory, self.db, self.owned_processes(),
-                                       lambda query: self.rows(query, ())),
-            timeout=120)
+        def rows(query):
+            with sqlite3.connect(f'{self.db.as_uri()}?mode=ro', uri=True) as database:
+                database.row_factory = sqlite3.Row
+                return [dict(row) for row in database.execute(query)]
+
+        def diagnostics():
+            return wake_wait.evidence(self.directory, self.db, self.owned_processes(), rows)
+
+        wake_wait.wait_for(observation, description, self.owned_processes, self.db,
+                           diagnostics, timeout=120)
 
     def accept_child(self, child, session, description=None, failure_stream=None):
         description = description or f'{session} native did not connect'
