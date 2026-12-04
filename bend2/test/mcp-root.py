@@ -470,7 +470,7 @@ class McpRoot(unittest.TestCase):
         self.assertEqual(json.loads(notification['params']['meta']['messageIds']), ['associate-report'])
         self.coord('as', associate, 'read', 'associate-report')
         self.assertEqual(json.loads(self.coord('inbox', associate)), [])
-        self.assertEqual(json.loads(self.coord('inbox', '')), [])
+        self.assertEqual(self.without_usage_announcements(json.loads(self.coord('inbox', ''))), [])
         self.tool(proc, 'baton2_guide',
                   {'id': 'selected-guide', 'player': 'child', 'body': 'Selected guidance.'})
         guidance = json.loads(self.coord('inbox', 'child'))
@@ -547,7 +547,7 @@ class McpRoot(unittest.TestCase):
         # read event records itself.
         self.coord('as', 'root', 'read', 'turn-1')
 
-        # Inbox should be empty.
+        # Inbox should hold no input other than usage-read announcements.
         send_mcp(proc, {
             'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
             'params': {'name': 'baton2_inbox', 'arguments': {}},
@@ -555,7 +555,7 @@ class McpRoot(unittest.TestCase):
         resp = read_mcp(proc)
         while 'method' in resp:
             resp = read_mcp(proc)
-        self.assertEqual(json.loads(resp['result']['content'][0]['text']), [])
+        self.assertEqual(self.without_usage_announcements(json.loads(resp['result']['content'][0]['text'])), [])
 
     def test_guide_sends_message_to_player_inbox(self):
         # Set up root and worker sessions
