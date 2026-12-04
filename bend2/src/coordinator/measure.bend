@@ -1,7 +1,7 @@
 import Base
 import ../host/sqlite.bend as DB
 import ../git/text.bend as Tx
-import ./commands.bend as C
+import ../coordinator/commands.bend as C
 
 # Coordination measurements derived from retained messages and the change
 # projection. Message commit and read times come from native_changes. A request
