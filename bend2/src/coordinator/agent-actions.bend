@@ -377,7 +377,7 @@ def help(action: String) -> String:
     case "inspection": "inspection [PLAYER [I F]]\nState or read the sampling inspection plan of a Player's claims and its current state.\n"
     case "review": "review start|verdict|read ...\nStart a review round of a Player's settled work, record a verdict, or read a round.\n"
     case "structure": "structure ...\nRead the co-change matrix of the repository and the cost of a partition into assignments.\n"
-    case "experiment": "experiment replay|noise|choose ...\nStart a replay from a recorded boundary, a noise audit, or a recorded random choice.\n"
+    case "experiment": "experiment replay BOUNDARY (--coupling POLICY | --route ROUTE)\nexperiment noise ROUTE K (--text TEXT | --file PATH)\nexperiment choose NAME OPTION OPTION...\nexperiment read [ID]\nexperiment record ID\nReplay a recorded branch round under one changed rule, audit the noise of one route over K fresh sessions given the same input, record a uniform random choice with its probability, read an experiment or every experiment and choice, or record an experiment's read as a finding. Use experiment --help for the complete usage.\n"
     case "urgent": "urgent ...\nSend or read an urgent message and its delivery time at each level.\n"
     case "propose": "propose ...\nRead a proposed structure for a task with its predictions.\n"
     case "phase": "phase ENSEMBLE ...\nState or read the coupling of an Ensemble for each phase.\n"
