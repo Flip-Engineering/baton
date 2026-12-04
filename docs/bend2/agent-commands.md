@@ -521,6 +521,14 @@ refs of its worktrees. Its JSON object contains:
 the database, named `DATABASE.structure-HEX.log`, and remove it before they
 answer.
 
+In a shallow clone, `git log` lists the boundary commit with every file of its
+tree, so that one commit pairs every counted file with every other. On a shallow
+clone of this repository whose boundary commit listed 4,342 files, the matrix
+held more than 9 million pairs and `cochange` failed after about 20 minutes with
+SQLite's "string or blob too big"; a full clone of the repository answered in
+16 seconds. Read a repository with its full history, or pass `--since` a
+revision at or after the boundary commit.
+
 ### Structure proposal
 
 ```text
