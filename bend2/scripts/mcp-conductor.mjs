@@ -597,6 +597,8 @@ const TOOLS = [
       kind: { type: 'string', description: 'Authored item type; omitted means finding. Types are free-form.' },
       evidence: { type: 'string', description: 'Use report for the unique authored report to the current coordinator after this actor\'s current assignment. Missing or ambiguous reports refuse. Explicit references, such as message:MESSAGE_ID, preserve deliberate selections.' },
       limits: { type: 'string' },
+      probability: { type: 'number', minimum: 0, maximum: 1, description: 'Probability that the claim holds.' },
+      unknown: { type: 'string', description: 'For a claim recorded as unknown: the fact that would settle it.' },
       links: { type: 'array', description: 'Authored relationships committed with this record', items: {
         type: 'object', properties: {
           id: { type: 'string' }, source: { type: 'string' },
@@ -1523,11 +1525,14 @@ function handleToolCall(msg) {
         break;
       }
       case 'baton2_knowledge_record':
-        if (args.evidence === 'report' || args.id === undefined || args.links?.some(link => link.id === undefined)) {
+        if (args.evidence === 'report' || args.id === undefined || args.links?.some(link => link.id === undefined)
+            || args.probability !== undefined || args.unknown !== undefined) {
           result = contextualAction('knowledge', ['record', '--kind', args.kind ?? 'finding',
             '--claim', args.claim, '--evidence', args.evidence, '--limits', args.limits,
             ...(args.id === undefined ? [] : ['--id', args.id]),
-            ...(args.links === undefined ? [] : ['--links', JSON.stringify(args.links)])]);
+            ...(args.links === undefined ? [] : ['--links', JSON.stringify(args.links)]),
+            ...(args.probability === undefined ? [] : ['--probability', String(args.probability)]),
+            ...(args.unknown === undefined ? [] : ['--unknown', args.unknown])]);
           break;
         }
         result = args.links !== undefined
