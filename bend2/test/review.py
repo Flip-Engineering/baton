@@ -14,6 +14,10 @@ import unittest
 
 import control
 
+# BATON2_EXE selects the coordinator under test; the control fixture reads it
+# through its module global.
+control.EXE = pathlib.Path(os.environ.get('BATON2_EXE', control.EXE)).absolute()
+
 
 ASSIGNMENT = 'Write parse(text) in parser.py: split text on whitespace.\nKeep "quotes", λ and 🙂.\n'
 AUTHOR_REPORT = 'Author report 7f3: parse handles every case and needs no review.'
