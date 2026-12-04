@@ -321,14 +321,22 @@ not merge time in MSR 2022.
    measurable cost once Rust is warm, so `--apk` is not proposed and the gate keeps its AAB
    packaging coverage.
 
-   Draft change (`e6508856`, flip-client, not yet published): when the runner's service
-   environment sets `FLIP_ANDROID_CARGO_TARGET_ROOT`, the gate sets `CARGO_TARGET_DIR` to
-   `<root>/<RUNNER_NAME>/rust-<toolchain>-ndk-<NDK>` and removes the runner's other keys. Runners
-   without the variable are unchanged. Both candidate volumes are nearly full (legacy runner root
-   96%, 38 GiB free; `/mnt/nvme4tb` 99%, 67–69 GiB free), so enabling it needs a volume chosen by
-   the operator. The cache is written by PR jobs of a private repository on single-tenant runners,
-   the same trust as the existing persisted Cargo registry and Gradle caches; release builds do
-   not read it. Constraint: only trusted jobs may write the persisted target, and the release workflow
+   With the warm target moved outside the checkout and `CARGO_TARGET_DIR` pointing at it, the
+   build succeeded in 419 s (load 67 falling to 50), compiled only the app crate per ABI, linked
+   the libraries from the external directory, and produced an APK whose 987 entries all matched
+   the clean build.
+
+   Draft change (`36477519`, flip-client, held unpublished): for `pull_request` events on a runner
+   whose service environment sets `FLIP_ANDROID_CARGO_TARGET_ROOT`, the gate sets
+   `CARGO_TARGET_DIR` to `<root>/flip-client-android-cargo-target/<RUNNER_NAME>/rust-<toolchain>-ndk-<NDK>`
+   and removes only other `rust-*-ndk-*` keys in that namespace. Push runs, which store the
+   trusted-main APK, and runners without the variable build from a clean target. Two operator
+   decisions block enabling it:
+   - Trust: pull requests run under the same service account that produces trusted-main receipts
+     and would share one writable target with each other. This is the cache-poisoning class in
+     the Actions cache and CREEP entries above (review by delivery-sol).
+   - Disk: both candidate volumes are nearly full (legacy runner root 96%, 38 GiB free;
+     `/mnt/nvme4tb` 99%, 67–69 GiB free), and each runner needs about 3.7 GB. Constraint: only trusted jobs may write the persisted target, and the release workflow
    keeps building from clean. Reducing the PR gate to fewer ABIs is not proposed because the gate
    certifies the exact pre-merge APK.
 3. **Process start cost on the shared host.** Measurement: the same `fork`+`exec` loop at low load
