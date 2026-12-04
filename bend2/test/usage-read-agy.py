@@ -21,6 +21,8 @@ SIGNED_OUT = ('Error: Please sign in to view account usage. '
 FAKE = """#!/usr/bin/env python3
 import os, sys
 assert sys.argv[1:] == ["usage", "--json"], sys.argv
+with open(os.environ["AGY_CALLS"], "a") as calls:
+    calls.write("call\n")
 sys.stdout.write(os.environ.get("AGY_STDOUT", ""))
 sys.stderr.write(os.environ.get("AGY_STDERR", ""))
 sys.exit(int(os.environ.get("AGY_EXIT", "0")))
@@ -34,14 +36,23 @@ class AgyUsage(unittest.TestCase):
         work = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(work.cleanup)
         self.fake = Path(work.name) / "agy"
+        self.calls = Path(work.name) / "calls"
+        self.staging = Path(work.name) / "staging"
+        self.staging.mkdir()
         self.fake.write_text(FAKE)
         self.fake.chmod(0o700)
 
     def read(self, reference="", stdout="", stderr="", status=0):
-        env = dict(os.environ, AGY_STDOUT=stdout, AGY_STDERR=stderr, AGY_EXIT=str(status))
+        self.calls.write_text("")
+        env = dict(os.environ, AGY_STDOUT=stdout, AGY_STDERR=stderr, AGY_EXIT=str(status),
+                   AGY_CALLS=str(self.calls), TMPDIR=str(self.staging))
         output = subprocess.run([HELPER, "antigravity", reference, self.fake], env=env,
                                 capture_output=True, text=True, check=True)
+        self.assertEqual(list(self.staging.iterdir()), [])
         return json.loads(output.stdout)
+
+    def assert_one_call(self):
+        self.assertEqual(self.calls.read_text().splitlines(), ["call"])
 
     def test_signed_out_requires_a_sign_in(self):
         document = self.read(stderr="Fetching usage...\n" + SIGNED_OUT, status=1)
@@ -50,6 +61,7 @@ class AgyUsage(unittest.TestCase):
         self.assertEqual(document["state"], "unreadable")
         self.assertEqual(document["credential"], "loginRequired")
         self.assertNotIn("funding", document)
+        self.assert_one_call()
 
     def test_other_failure_is_unclassified(self):
         document = self.read(stderr="Error: fixture transport failure\n", status=3)
@@ -57,6 +69,7 @@ class AgyUsage(unittest.TestCase):
         self.assertNotIn("credential", document)
         self.assertIn("exit 3", document["reason"])
         self.assertNotIn("fixture transport failure", json.dumps(document))
+        self.assert_one_call()
 
     def test_quota_buckets_and_plan(self):
         report = {
@@ -81,6 +94,7 @@ class AgyUsage(unittest.TestCase):
         self.assertNotIn("fixture-person", json.dumps(document))
         raw = json.loads(document["rawResponse"])
         self.assertEqual(raw["quota"]["fixture-amount"], {"remaining_amount": 0})
+        self.assert_one_call()
 
     def test_missing_quota_is_unreadable(self):
         document = self.read(stdout=json.dumps({"plan_tier": "Pro"}))
@@ -92,6 +106,7 @@ class AgyUsage(unittest.TestCase):
         document = self.read(reference="/fixture/store", stdout=json.dumps({"quota": {}}))
         self.assertEqual(document["state"], "unreadable")
         self.assertIn("selects an account store", document["reason"])
+        self.assertEqual(self.calls.read_text(), "")
 
 
 if __name__ == "__main__":

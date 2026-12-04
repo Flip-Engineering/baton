@@ -424,7 +424,10 @@ remaining amount is reported with `unit: null`, because agy does not state its
 unit. A successful quota read reports `funding: "subscription"`, and `plan`
 repeats the plan tier that agy reports. When agy states that no account is
 signed in, the route shows `loginRequired: true`, and the subscription's
-funding is `unknown`.
+funding is `unknown`. All agy seats share one route. Its catalog and quota reads
+use the agy command recorded for the first of those seats by session ID,
+or the installed `agy` when no seat records a command. `models --session
+SESSION` does not read an agy seat's catalog and reports `unsupportedHarness`.
 
 `models --session SESSION` reads the recorded session's native catalog in its
 workspace. The positional form `baton DATABASE models SESSION` also selects

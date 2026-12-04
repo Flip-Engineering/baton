@@ -22,6 +22,7 @@ import ../src/coordinator/omp-usage.bend as Omp
 import ../src/coordinator/harness-process.bend as H
 import ../src/coordinator/vibe-client.bend as Vibe
 import ../src/coordinator/agy-usage.bend as Agy
+import ../src/host/files.bend as F
 
 # usage-read PROVIDER CREDENTIAL_REF (#1025). Performs one live read of the provider's
 # usage API and prints one baton2-usage-read-v1 document: the normalized windows, or
@@ -540,33 +541,36 @@ def agy_classified(+observed: String, +status: String, signed_out: Result<&1,&1,
     IO.print(UR.unreadable_credential_document("antigravity",Agy.source(),observed,"agy reports that no account is signed in; run agy interactively as the account that runs Baton and sign in","loginRequired")),
     print_unreadable("antigravity",Agy.source(),observed,"agy usage ended with " ++ status))
 
-def captured_stdout(run: Result<&1,&1,U32 & String,H.Capture>) -> String:
-  match run:
-    case Fail{error}: ""
-    case Done{H.Captured{status,+out,err}}: out
-
-# The quota read keeps stdout free of agy's stderr. After a failed read, a second
-# read of the same command reports only its stderr, which names a missing sign-in.
-def agy_failed(+observed: String, +executable: String, +status: String) -> IO(Unit):
-  do IO<Unit>:
-    again : Result<&1,&1,U32 & String,H.Capture> <- H.capture(["/bin/sh","-c","\"$0\" usage --json 2>&1 >/dev/null",executable],".","/dev/null")
-    signed_out : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",Agy.signed_out_sql(captured_stdout(again)))
-    agy_classified(observed,status,signed_out)
-
-def agy_output(+observed: String, +executable: String, run: Result<&1,&1,U32 & String,H.Capture>) -> IO(Unit):
+def agy_output(+observed: String, run: Result<&1,&1,U32 & String,H.Capture>) -> IO(Unit):
   match run:
     case Fail{(code,detail)}: print_unreadable("antigravity",Agy.source(),observed,"agy did not start (" ++ U32.show(code) ++ ")")
-    case Done{H.Captured{+status,+out,err}}:
+    case Done{H.Captured{+status,+out,+err}}:
       Bool.pick(IO(Unit),String.eq(status,"exit 0"),
         filter_response("antigravity",Agy.source(),observed,out,"",clean => agy_response(observed,clean)),
-        agy_failed(observed,executable,status))
+        do IO<Unit>:
+          signed_out : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",Agy.signed_out_sql(err))
+          agy_classified(observed,status,signed_out))
+
+# One agy process supplies both the quota on stdout and, after a failure, the
+# stderr that names a missing sign-in. Its stderr goes to a private staged file.
+def agy_staged(+observed: String, +executable: String, stage: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+  match stage:
+    case Fail{(code,detail)}: print_unreadable("antigravity",Agy.source(),observed,"the agy stderr directory could not be created (" ++ U32.show(code) ++ ")")
+    case Done{+dir}: do IO<Unit>:
+      +stderr : String = dir ++ "/stderr"
+      run : Result<&1,&1,U32 & String,H.Capture> <- H.capture([executable,"usage","--json"],".",stderr)
+      printed : Unit <- agy_output(observed,run)
+      removed : Result<&1,&1,U32 & String,Unit> <- F.Files.remove(stderr)
+      cleared : Result<&1,&1,U32 & String,Unit> <- F.Files.rmdir(dir)
+      IO.pure(Unit,Unit{})
 
 def read_agy(+observed: String, +reference: String, +recorded: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.is_empty(reference),
     do IO<Unit>:
       +executable : String = Bool.pick(String,String.is_empty(recorded),"agy",recorded)
-      run : Result<&1,&1,U32 & String,H.Capture> <- H.capture([executable,"usage","--json"],".","/dev/null")
-      agy_output(observed,executable,run),
+      env : Result<&1,&1,U32 & String,String> <- IO.get_env("TMPDIR")
+      stage : Result<&1,&1,U32 & String,String> <- H.directory(H.value_or(env,"/tmp") ++ "/baton-agy-usage-XXXXXXXXXX",".")
+      agy_staged(observed,executable,stage),
     print_unreadable("antigravity",Agy.source(),observed,"Baton reads Antigravity quota only from the signed-in account of the user running Baton; this route selects an account store"))
 
 # --- dispatch ------------------------------------------------------------------------
