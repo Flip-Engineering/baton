@@ -11,7 +11,7 @@ import threading
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 MCP_SCRIPT = ROOT / 'bend2/scripts/mcp-conductor.mjs'
 
 
@@ -75,15 +75,23 @@ class McpRoot(unittest.TestCase):
         shutil.rmtree(self.temp)
 
     def shutdown_instance(self):
-        result = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                capture_output=True, text=True)
-        if result.returncode:
+        # --instance-shutdown starts the owner's drain and answers before the owner
+        # exits, while its attempts and native clients still write into the fixture
+        # directory. --instance-wait answers when that owner has exited.
+        def failed(flag, result):
             self.keep_temp = True
             raise AssertionError(
-                f'instance shutdown failed for {self.db}: exit {result.returncode}; '
+                f'{flag} failed for {self.db}: exit {result.returncode}; '
                 f'stdout={result.stdout!r}; stderr={result.stderr!r}; '
                 f'MCP output={self.mcp_output!r}; '
                 f'fixture state preserved at {self.temp}')
+
+        for flag in ('--instance-shutdown', '--instance-wait'):
+            result = subprocess.run([str(EXE), flag, str(self.db)], capture_output=True, text=True)
+            if result.returncode:
+                failed(flag, result)
+        if json.loads(result.stdout)['state'] != 'absent':
+            failed('--instance-wait', result)
 
     def register(self, name, parent, harness, model, effort, workspace=None, branch=None, base=None):
         """Recruit the session into this suite's fixture repository."""
