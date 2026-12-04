@@ -274,8 +274,12 @@ not merge time in MSR 2022.
    measurement. Succeeded Playwright jobs from 2026-11-20 to 2026-12-03 spent a median 485 s
    (29% of job time) before the browser suite; the Server job spent 197 s (19%). Both E2E shards
    ran `bin/test-clean-worktree-assets-build` (167 s mean), which builds in a temporary worktree
-   and produces nothing later steps read. Commit `d11f60ba` runs it in shard 1 only; shard 2 is
-   the longer shard (21.2 min mean against 18.6 min). Rollback: revert the commit.
+   and removes, and the workflow reads none of its output. The commit runs it in shard 1 only. In
+   24 same-run pairs where both shards succeeded, this saves 183 runner-seconds on average, and the
+   estimated two-shard wall time falls by 105 s on average (median 122 s, unchanged in 10 of 24)
+   (delivery-sol). delivery-sol is checking whether the verifier's compile into the job-local
+   `MIX_BUILD_PATH` matters to shard 2, and the two runs in which the verifier failed. Rollback:
+   revert the commit.
 
 ### Deferred, with the measurement that decides
 
