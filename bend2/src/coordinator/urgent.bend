@@ -71,7 +71,7 @@ def admitted(+db: String, +session: String, +coordinator: String, +text: String)
     random : String <- IO.try(String,DB.Sql.read(db,"SELECT lower(hex(randomblob(16)));"))
     +id : String = "urgent:1:" ++ session ++ ":" ++ Tx.trim_nl(random)
     item : String <- Batch.send_one(db,"0",id,session,coordinator,"urgent",text)
-    climbed : List<String> <- Climb.climb(db)
+    climbed : Unit <- Climb.climb(db)
     view : String <- IO.try(String,DB.Sql.read(db,sent_sql(session,id)))
     IO.write("{\"sent\":" ++ item ++ ",\"urgent\":" ++ Tx.trim_nl(view) ++ "}\n")
 

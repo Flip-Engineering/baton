@@ -269,7 +269,7 @@ def exited_sql(+session: String, +attempt: String, +status: String, +event: Stri
 def exited(+db: String, +session: String, +attempt: String, +status: String, +event: String, +error: String, +log: String) -> IO(Unit):
   do IO<Unit>:
     saved : String <- IO.try(String,DB.Sql.query(db,exited_sql(session,attempt,status,event,error,log)))
-    climbed : List<String> <- UrgentClimb.climb(db)
+    climbed : Unit <- UrgentClimb.climb(db)
     IO.pure(Unit,Unit{})
 
 def deliver(+db: String, +session: String, +attempt: String) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -465,7 +465,7 @@ def run(+db: String, +session: String, +id: String, +reason: String, +force: Boo
     released : Unit <- release_starting(db,session)
     reconciled : Unit <- reconcile_request(db,session)
     announced : Unit <- announce_ended(db,id,force)
-    climbed : List<String> <- UrgentClimb.climb(db)
+    climbed : Unit <- UrgentClimb.climb(db)
     runtime_stopped : Unit <- ContextRuntime.runtime_stop_owner(db,session)
     result : String <- IO.try(String,DB.Sql.query(db,result_sql(session)))
     IO.write(result)
