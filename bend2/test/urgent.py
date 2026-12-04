@@ -133,12 +133,15 @@ class Urgent(unittest.TestCase):
         ident = sent['sent']['id']
         self.assertTrue(ident.startswith('urgent:1:lead:'), ident)
         self.assertEqual(self.deliveries(), [(ident, 'lead', 'seat', 'The build host is out of disk.')])
-        inbox = self.call('as', 'seat', 'inbox')
-        self.assertEqual([item['kind'] for item in inbox], ['urgent', 'report'])
-        self.assertEqual(inbox[0]['id'], ident)
+        # The unread urgent message holds the resting seat's next turn end.
         held = json.loads(self.stop_hook('seat'))
         self.assertEqual(held['decision'], 'block')
         self.assertIn('unread inputs', held['reason'])
+        self.assertIn(ident, held['reason'])
+        # The inbox lists the urgent message before the earlier report; reading it records the reads.
+        inbox = self.call('as', 'seat', 'inbox')
+        self.assertEqual([item['kind'] for item in inbox], ['urgent', 'report'])
+        self.assertEqual(inbox[0]['id'], ident)
         # The admission wake delivers the message to the seat's receiver.
         waited = time.monotonic()
         while ident not in self.wakes('seat') and time.monotonic() - waited < 120:
