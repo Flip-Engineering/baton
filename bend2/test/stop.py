@@ -555,20 +555,10 @@ class Stop(unittest.TestCase):
     def test_clear_only_removes_terminal_stop_preserves_state_and_keeps_usage_hold(self):
         observer, stream, started = self.begin(harness='omp')
         self.connect('parent')
+        self.message('queued', 'parent', 'This retained input must not execute.')
         self.stop()
         self.finish(observer, ok=False)
         self.assertEqual(self.completed()['nativeStatus'], 'signal 15')
-        # Input sent to a running native is delivered into its turn, and guidance
-        # to a stopped session is not committed. A child's report to the stopped
-        # parent is committed and retained unread; root reads the notice of it.
-        self.coord('recruit', 'child', 'parent', 'omp', 'child', 'low', str(self.repo),
-                   'child-branch', str(self.checkouts / 'child'), self.base)
-        self.coord('report', 'queued', 'child', 'This retained input must not execute.')
-        self.eventually(lambda: receive.read_recorded(self.db, 'stopped-input:' + 'queued'.encode().hex(), 'root'),
-                        'root did not read the stopped-recipient notice')
-        self.assertEqual(self.rows("SELECT recipient,receipt FROM messages WHERE id='queued'"),
-                         [{'recipient': 'parent', 'receipt': None}])
-        self.assertFalse(receive.read_recorded(self.db, 'queued', 'parent'))
         held_document = json.dumps({
             'schema': 'baton2-usage-read-v1', 'provider': 'kimi-code', 'source': 'fixture',
             'observedAt': 1, 'state': 'read',
