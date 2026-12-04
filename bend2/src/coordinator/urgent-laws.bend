@@ -6,28 +6,38 @@
 import Base
 import ./urgent-climb.bend as Climb
 
+# A holder with the given levels above it, below the operator, passes the
+# message to the operator in one step more than the number of those levels.
+law a_holder_reaches_the_operator_after_the_levels_above_it:
+  for +above: List<String>
+  for +holder: String
+  for +operator: String
+  {Climb.climb_steps(1n+Climb.count(above),Con{holder,Climb.chain(above,operator)}) == Con{operator,Nil{}} : List<String>}
+
+def a_holder_reaches_the_operator_after_the_levels_above_it(above,holder,operator):
+  match above:
+    case Nil{}: {==}
+    case next <> higher: a_holder_reaches_the_operator_after_the_levels_above_it(higher,next,operator)
+
 law the_climb_reaches_the_operator_within_the_remaining_chain:
   for +levels: List<String>
   for +operator: String
-  {Climb.climb_steps(Climb.chain(levels,operator),Climb.count(levels)) == Con{operator,Nil{}} : List<String>}
+  {Climb.climb_steps(Climb.count(levels),Climb.chain(levels,operator)) == Con{operator,Nil{}} : List<String>}
 
 def the_climb_reaches_the_operator_within_the_remaining_chain(levels,operator):
   match levels:
     case Nil{}: {==}
-    case level <> rest:
-      match rest:
-        case Nil{}: {==}
-        case next <> higher: the_climb_reaches_the_operator_within_the_remaining_chain(Con{next,higher},operator)
+    case holder <> above: a_holder_reaches_the_operator_after_the_levels_above_it(above,holder,operator)
 
 law the_operator_keeps_the_message:
-  for +operator: String
   for steps: Nat
-  {Climb.climb_steps(Con{operator,Nil{}},steps) == Con{operator,Nil{}} : List<String>}
+  for +operator: String
+  {Climb.climb_steps(steps,Con{operator,Nil{}}) == Con{operator,Nil{}} : List<String>}
 
-def the_operator_keeps_the_message(operator,steps):
+def the_operator_keeps_the_message(steps,operator):
   match steps:
     case 0n: {==}
-    case 1n+rest: the_operator_keeps_the_message(operator,rest)
+    case 1n+rest: the_operator_keeps_the_message(rest,operator)
 
 law an_answer_keeps_the_message_at_its_level:
   for +levels: List<String>

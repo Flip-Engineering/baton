@@ -33,6 +33,7 @@ BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seat-activity.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/measure.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/range.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/handoff.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/urgent.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seats.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/mcp-seat-home.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/blocked-report.py
