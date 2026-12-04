@@ -945,6 +945,14 @@ probability or unknown, with the author's harness and model at record time, is
 returned in the answer as `probability` or `unknown`. A record without either
 option returns its existing fields.
 
+Each finding that `knowledge read`, `knowledge search` or `knowledge traverse`
+prints ends with `practice`, the record of its verification:
+`probability` and `unknown` as stated by the author (null when not stated);
+`counted`, the first verification by another session (`sequence`, `result`,
+`verifier`, `evidence`, `recordedAt`), or null; and `runs`, the number of
+verifications by `others` and by the `author`, each as `holds` and `fails`. A
+finding that no session has verified reads `counted: null` with zero runs.
+
 ## Claims, verification and sampling inspection
 
 ```sh
