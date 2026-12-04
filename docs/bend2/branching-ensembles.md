@@ -265,6 +265,7 @@ reviewed work that was defective, requiring every reviewer's accept costs
 `p * FALSE_ACCEPT * P(all accept | defective) + (1 - p) * FALSE_REJECT * P(any reject | correct)`,
 and requiring one accept costs
 `p * FALSE_ACCEPT * P(any accept | defective) + (1 - p) * FALSE_REJECT * P(all reject | correct)`.
+
 ## Experiments
 
 A branch round is the recorded boundary of an experiment. `experiment replay

@@ -239,11 +239,11 @@ any session exits and when a session is stopped. Each evaluation derives the
 deliveries due from the retained messages, reads, execution changes and
 session state of the whole database, so a cause that arose between these
 events is acted on at the next one. The identity of a delivery is fixed by its
-message and level, so a repeated evaluation or a crash during one stores no
-delivery twice. There is no timer, deadline or retry count, and no action is
-refused because an urgent message is open. A root Conductor that Baton does
-not run records no attempt exit; it passes an urgent message on only when it
-cannot run.
+message and level, so a repeated evaluation or a crash during one stores each
+delivery once. These three events are the only causes of an evaluation, and an
+open urgent message changes the admission of no other action. A root Conductor
+that Baton does not run records no attempt exit; it passes an urgent message
+on only when it cannot run.
 
 `urgent` with no argument reads the caller's urgent messages, sent and held.
 For each message it returns `id`, `role` (`sent` or `held`), `sender`, `body`,
