@@ -52,11 +52,12 @@ class ReviewRounds(unittest.TestCase):
             "session=config.get('sessions',{}).get(model,model)",
             "session=os.environ.get('BATON_SESSION') or model")
         self.fixture.write_text('#!' + sys.executable + '\n' + fixture)
-        # The Conductor is an Associate Conductor of the root. Until the
-        # round's notice, its endpoint launches nothing that the test drives.
+        # The Conductor is an Associate Conductor of the root with a saved
+        # conversation. Until the round's notice, its endpoint launches nothing
+        # that the test drives.
         self.recruit('lead')
         self.call('role', 'lead', 'associate-conductor')
-        self.call('connect', 'lead', '', json.dumps(['/usr/bin/true']))
+        self.call('connect', 'lead', 'saved-lead', json.dumps(['/usr/bin/true']))
         self.call('message', 'lead-task', 'root', 'lead', 'task', 'Deliver the parser and have it reviewed.')
         self.call('as', 'lead', 'read', 'lead-task')
         self.recruit('author', parent='lead')
