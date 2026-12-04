@@ -127,7 +127,9 @@ coordinates a delegated subtask. An Ensemble records a team owner and members.
 Sessions with the same current coordinator exchange messages directly.
 Tight coupling additionally permits non-operator peers sharing the Ensemble to
 exchange messages, including peers with different parents. Loose coupling
-removes the same-coordinator route between the sessions the Ensemble holds. Peers have no ancestor
+removes the same-coordinator route between the sessions the Ensemble holds. Sealed
+coupling removes both peer routes between those sessions until every member has
+sent its completion request in the current phase. Peers have no ancestor
 relationship; operators use the top-level Conductor route. The recorded Ensemble
 owner manages membership. A Section supplies capability labels and member subsets
 for work organization; routing, knowledge visibility and branching use Ensemble
@@ -462,13 +464,32 @@ Principal Conductor and operator require no parent; Associate Conductor requires
 a parent. Assignment updates the responsibility used by message routing and
 Conductor operations. Parentage, Ensemble ownership, live work and accepted input
 remain retained. `ensemble --id ID` reads a group. `--owner SESSION` ensures it
-for the named owner, and `--coupling loose|tight` creates or configures its coupling. An omitted
+for the named owner, and `--coupling loose|tight|sealed` creates or configures its coupling. An omitted
 configuration owner selects the current actor. `section` reads the named Section;
 `--capability TEXT` creates or configures it for `--owner`, which also defaults
 to the current actor. Membership actions require `--player` and `--action add|remove`.
 Native recorded-owner, role, Ensemble membership and Section membership checks
 apply to every item. An ownership refusal retains the group and later batch
 results.
+
+```sh
+baton phase review-team loose sealed tight
+baton phase review-team next
+baton phase review-team
+```
+
+`phase ENSEMBLE POLICY...` states the coupling schedule of an Ensemble, one
+policy (`loose`, `tight` or `sealed`) per phase, and begins its first phase.
+`phase ENSEMBLE next` begins the next phase, or a tight phase after the last
+stated phase. Only the recorded owner states the schedule or calls `next`; any
+other session receives a `phase-refused` JSON error and exit status 2. A sealed
+phase also ends when every member has sent its completion request: each member
+receives one `sealed-records` message with the other members' completion
+requests and findings, and the next phase begins. `phase ENSEMBLE` returns the
+current coupling, schedule number, phase position, the phases of the current
+schedule and their begin times (`beganAt`), the history of begun phases, and
+each member's completion request in the current phase. See
+[messaging](messaging.md#sealed-ensembles-and-phases).
 
 ## Project settings
 
