@@ -255,8 +255,9 @@ def order_sql() -> String:
 # ends (1 abnormal, 0 `exit 0`) and for the seconds from completion request to
 # confirmation. The reference mean and the standard deviation come from the
 # route's own sequence; values are standardized. The reference value k = 0.5
-# and the decision interval h = 5, in standard deviations, are the standard
-# design for detecting a shift of one standard deviation. The average run
+# and the decision interval h = 5, in standard deviations, are the design for
+# detecting a shift of one standard deviation given by Montgomery, Introduction
+# to Statistical Quality Control, section 9.1. The average run
 # lengths use Siegmund's approximation, ARL = (exp(-2Db)+2Db-1)/(2D^2) per side
 # with b = h + 1.166, combined over both sides.
 def reference_value() -> String:
