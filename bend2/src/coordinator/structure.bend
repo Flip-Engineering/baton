@@ -225,7 +225,7 @@ def malformed_sql(names: List<&2,String>) -> String:
   "CREATE TABLE arg(ord INTEGER PRIMARY KEY, text TEXT NOT NULL);" ++ assignment_rows(names,1)
   ++ "SELECT text FROM arg WHERE instr(text,'=')<2 OR replace(substr(text,instr(text,'=')+1),',','')='' ORDER BY ord;"
 
-def partition_checked(+db: String, +session: String, +since: String, clusters: Bool, +names: List<&2,String>) -> IO(Unit):
+def partition_checked(+db: String, +session: String, +since: String, +clusters: Bool, +names: List<&2,String>) -> IO(Unit):
   do IO<Unit>:
     +bad : String <- IO.try(String,DB.Sql.query(":memory:",malformed_sql(names)))
     +repo : String <- repository(db,session)
@@ -233,13 +233,13 @@ def partition_checked(+db: String, +session: String, +since: String, clusters: B
       matrix_read(db,repo,since,matrix_sql() ++ Bool.pick(String,clusters,clusters_sql() ++ cluster_assignments_sql(),assignments_sql(names)) ++ partition_json(repo,since)),
       IO.die(Unit,2,"Each assignment is NAME=PATH[,PATH...]; refused: " ++ Tx.trim_nl(bad)))
 
-def partition_run(+db: String, +session: String, +since: String, clusters: Bool, +names: List<&2,String>) -> IO(Unit):
+def partition_run(+db: String, +session: String, +since: String, +clusters: Bool, +names: List<&2,String>) -> IO(Unit):
   +empty = List.is_empty(&2,String,names)
   Bool.pick(IO(Unit),Bool.or(Bool.and(clusters,Bool.not(empty)),Bool.and(Bool.not(clusters),empty)),
     IO.die(Unit,2,"Give structure partition either --clusters or one or more NAME=PATH[,PATH...] assignments."),
     partition_checked(db,session,since,clusters,names))
 
-def partition(args: List<String>, +db: String, +session: String, +since: String, clusters: Bool, +names: List<&2,String>) -> IO(Unit):
+def partition(args: List<String>, +db: String, +session: String, +since: String, +clusters: Bool, +names: List<&2,String>) -> IO(Unit):
   match args:
     case Nil{}: partition_run(db,session,since,clusters,List.reverse(&2,String,names))
     case "--since" <> +revision <> rest: partition(rest,db,session,revision,clusters,names)
