@@ -116,8 +116,8 @@ def ended_report_id(command: C.Command) -> String:
 # message that is still owed wakes its recipient the same way.
 def sealed_request_id(command: C.Command) -> String:
   match command:
-    case C.Message{id,sender,recipient,"completion-request",body}: id
-    case other: ""
+    case C.Message{id,sender,recipient,kind,body}: Bool.pick(String,String.eq(kind,"completion-request"),id,"")
+    case _: ""
 
 def sealed_records_sql(+id: String) -> String:
   "SELECT m.id FROM messages m WHERE m.kind='sealed-records' AND m.seq>(SELECT r.seq FROM messages r WHERE r.id=" ++ C.q(id) ++ ") AND " ++ C.owed_sql("m") ++ " ORDER BY m.seq;"
@@ -133,7 +133,7 @@ def drive_sealed_found(+db: String, +id: String, empty: Bool) -> IO(Unit):
   match empty:
     case True{}: IO.pure(Unit,Unit{})
     case False{}: do IO<Unit>:
-      found : String <- IO.try(String,DB.Sql.query(db,sealed_records_sql(id)))
+      found : String <- IO.try(String,DB.Sql.read(db,sealed_records_sql(id)))
       drive_ids(db,Tx.split_lines(found))
 
 def drive_sealed(+db: String, +id: String) -> IO(Unit):
