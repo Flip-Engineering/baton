@@ -323,7 +323,31 @@ not merge time in MSR 2022.
 
 ## Contracts lane replay
 
-Pending: matched replay of baseline (`5a33dca04f` manifest) and candidate (`6b4e44117`) on the same
-tree, alternating order, 10 CPUs (`taskset -c 40-49`), nice 10, live-Docker members removed from
-both manifests, `DEPLOY_INTEGRITY_HOST_ADMISSION=unaffected`. Script:
-`evidence/opus/tools/bench_contracts.sh`.
+Setup: one tree at `6b4e44117`; two manifests that differ only in the two
+`DEPLOY_INTEGRITY_PARALLEL_SECONDS` entries (baseline is the `5a33dca04f` manifest); the four
+live-Docker members removed from both, leaving 101 members; 10 CPUs (`taskset -c 40-49`), nice 10,
+`FLIP_CI_LEASE_CORES=10`, `DEPLOY_INTEGRITY_HOST_ADMISSION=unaffected`; arms in alternating order.
+Script `evidence/opus/tools/bench_contracts.sh`, summary `evidence/opus/tools/compare_contracts.py`.
+
+| Arm | Wall s | User CPU-s | System CPU-s | Suite | Slowest member |
+| --- | --- | --- | --- | --- | --- |
+| 1 baseline (source-switched, reference only) | 975 | 968 | 667 | pass | `computer_install_test.sh` 425 s |
+| 2 candidate | 448 | 993 | 662 | pass | `computer_install_test.sh` 448 s |
+| 3 baseline | 989 | 951 | 645 | fail (see below) | `computer_install_test.sh` 447 s |
+| 4 candidate | 462 | 1,042 | 662 | pass | `computer_install_test.sh` 462 s |
+| 5 baseline | pending | | | | |
+
+Arm 1 is excluded from qualification: the tree was switched to `b3846155` for about one minute
+during it. The members running in that window used none of the changed files
+(`evidence/opus/bench-contracts/INCIDENT-tree-switch.txt`).
+
+The candidate halves the step's wall time at the same CPU cost. Its critical path is now the
+`computer_install_test.sh` lane, set by `vm_update_test.py`. Splitting that file by
+`DEPLOY_INTEGRITY_PARTITION` would bring the step down to the serial lane (about 300 s); this is a
+possible follow-up.
+
+Arm 3 failed in `redeploy_post_deploy_housekeeping_test.sh` case 10 ("wrapper wait not logged").
+That member is a parallel lane in the unchanged baseline. The fixture held the lock for 3 s; at
+load average 64 the Python request wrapper started after the holder released it and took the lock
+without waiting. delivery-sol reproduced the failure with a 4 s Python startup delay and fixed the
+fixture in Flip #3605 (`5323938ffc`); the production wrapper is unchanged.
