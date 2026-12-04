@@ -17,10 +17,10 @@ import ../git/text.bend as Tx
 
 
 def help() -> String:
-  "Branching compares alternative solutions on an owned Ensemble: snapshot a settled agent's workspace, start fresh conversations in separate worktrees, evaluate results, select a Player, then continue its existing conversation. The Ensemble's configured coupling can be loose or tight.\nbranch start [--ensemble NAME] [--from SESSION] --count N [--text TASK | --file PATH] --evaluator '[\"executable\",\"argument\"]' [--direction max|min] [--include '[\"path\"]'] [--knowledge '[\"finding\"]'] [--harness NAME] [--model MODEL] [--effort EFFORT] [--command EXECUTABLE]\nbranch evaluate|status|recover [--ensemble NAME] [--round ID]\nbranch select [--ensemble NAME] [--player PLAYER --reason TEXT] [--round ID]\nbranch continue [--ensemble NAME] [--text GUIDANCE | --file PATH] [--round ID]\nbranch stop [--ensemble NAME] --reason TEXT [--player PLAYER] [--round ID]\nOmit --ensemble only when the current Conductor owns exactly one Ensemble. Otherwise select an owned Ensemble explicitly; absent or ambiguous selection refuses. Omitted --round selects that Ensemble's latest round.\n--from defaults to the latest selected Player in this Ensemble, including explicit and score-based selections; before any selection it uses the current Conductor. The source needs a recorded Git workspace and settled native custody. Start inherits its complete task and native configuration; the options override these fields. An external managed endpoint may require --command.\nEvaluate records settled branches and complete evaluator stdout, stderr and wait status. Evaluator stdout must be one JSON object with boolean accepted and numeric score. Then run select without --player for score-based selection: every branch needs successful native settlement, no explicit stop and an accepted current evaluation, with one unique best score. Start uses --direction max by default; min selects the lowest score. Evaluate alone records evidence. To decide a tied, failed or partial round, select --player PLAYER --reason TEXT.\nContinue preserves the selected Player's conversation and workspace; omitted guidance uses the stored complete task. Recover retries recorded setup and owed input while preserving explicit stops. Stop records a supported session stop. All branches and artifacts remain retained. Use help ensemble to configure coupling.\n"
+  "Branching compares alternative solutions on an owned Ensemble: snapshot a settled agent's workspace, start fresh conversations in separate worktrees, evaluate results, select a Player, then continue its existing conversation. The Ensemble's configured coupling can be loose or tight.\nbranch start [--ensemble NAME] [--from SESSION] --count N [--text TASK | --file PATH] --evaluator '[\"executable\",\"argument\"]' [--direction max|min] [--include '[\"path\"]'] [--knowledge '[\"finding\"]'] [--harness NAME] [--model MODEL] [--effort EFFORT] [--command EXECUTABLE]\nbranch evaluate [--ensemble NAME] [--inputs '[\"argument\"]'] [--round ID]\nbranch status|recover [--ensemble NAME] [--round ID]\nbranch select [--ensemble NAME] [--player PLAYER --reason TEXT] [--round ID]\nbranch continue [--ensemble NAME] [--text GUIDANCE | --file PATH] [--round ID]\nbranch stop [--ensemble NAME] --reason TEXT [--player PLAYER] [--round ID]\nOmit --ensemble only when the current Conductor owns exactly one Ensemble. Otherwise select an owned Ensemble explicitly; absent or ambiguous selection refuses. Omitted --round selects that Ensemble's latest round.\n--from defaults to the latest selected Player in this Ensemble, including explicit and score-based selections; before any selection it uses the current Conductor. The source needs a recorded Git workspace and settled native custody. Start inherits its complete task and native configuration; the options override these fields. An external managed endpoint may require --command.\nEvaluate records settled branches and complete evaluator stdout, stderr and wait status. Evaluator stdout must be one JSON object with boolean accepted and numeric score. Then run select without --player for score-based selection: every branch needs successful native settlement, no explicit stop and an accepted current evaluation, with one unique best score. Start uses --direction max by default; min selects the lowest score. Evaluate alone records evidence. To decide a tied, failed or partial round, select --player PLAYER --reason TEXT.\nEach evaluate is one evaluation round: every settled branch runs the evaluator again, with the --inputs arguments appended to its argv, so that a round can name a fresh sample. An outcome is 1 for accepted true and 0 for false, or the score scaled into a \"range\": [low, high] that the evaluator prints, reversed for --direction min. Status and select report the bound: for the selected branch and for each branch taken as the selection, a bound on the probability that it is no better than a rejected branch, valid at every look at the evaluation rounds. It pairs the rounds in which both branches have an outcome; with no paired round, or one evaluation per branch, the bound is null with its reason. Selection does not depend on the bound.\nContinue preserves the selected Player's conversation and workspace; omitted guidance uses the stored complete task. Recover retries recorded setup and owed input while preserving explicit stops. Stop records a supported session stop. All branches and artifacts remain retained. Use help ensemble to configure coupling.\n"
 
 def flags() -> List<String>:
-  ["--ensemble","--round","--from","--count","--text","--file","--evaluator","--direction","--include","--knowledge","--player","--reason","--command","--harness","--model","--effort"]
+  ["--ensemble","--round","--from","--count","--text","--file","--evaluator","--direction","--include","--knowledge","--player","--reason","--command","--harness","--model","--effort","--inputs"]
 
 def options(args: List<String>, +found: List<&2,D.Option>) -> Result<&1,&1,U32 & String,List<&2,D.Option>>:
   match args:
@@ -36,6 +36,7 @@ def verb_flags(verb: String) -> List<String>:
     case "select": ["--ensemble","--round","--player","--reason"]
     case "continue": ["--ensemble","--round","--text","--file"]
     case "stop": ["--ensemble","--round","--player","--reason"]
+    case "evaluate": ["--ensemble","--round","--inputs"]
     case other: ["--ensemble","--round"]
 
 def options_allowed(+verb: String, options: List<&2,D.Option>) -> Bool:
@@ -244,7 +245,7 @@ def evaluate_created(+db: String, +round: String, +player: String, +id: String, 
       usage : String <- native_command(db,round,player,"observed-usage",["observed-usage",player])
       IO.pure(Unit,Unit{})
 
-def evaluate_owned(+db: String, +round: String, +player: String, +path: String, lock: Maybe<U32>) -> IO(Unit):
+def evaluate_owned(+db: String, +round: String, +sample: String, +argv: String, +player: String, +path: String, lock: Maybe<U32>) -> IO(Unit):
   match lock:
     case None{}: M.operation(db,round,player,"evaluate","{\"status\":\"pending\",\"cause\":\"The Player still owns its native attempt.\"}")
     case Some{handle}: do IO<Unit>:
@@ -252,31 +253,43 @@ def evaluate_owned(+db: String, +round: String, +player: String, +path: String, 
       +id : String <- M.identity(db,"evaluation-")
       includes : String <- M.field(db,"branch_rounds",round,"includes")
       +snapshot : String <- W.snapshot(db,path,id,includes)
-      +argv : String <- M.field(db,"branch_rounds",round,"evaluator")
       +evaluation_path : String = path ++ "-" ++ id
-      recorded : Unit <- M.write(db,"INSERT INTO branch_evaluations(id,round,session,snapshot,workspace,argv,native,attempt,phase,native_status) SELECT " ++ C.q(id) ++ "," ++ C.q(round) ++ ",s.id," ++ C.q(snapshot) ++ "," ++ C.q(evaluation_path) ++ "," ++ C.q(argv) ++ ",s.native,e.directory,e.phase,e.status FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(player) ++ ";")
+      recorded : Unit <- M.write(db,"INSERT INTO branch_evaluations(id,round,session,snapshot,workspace,argv,native,attempt,phase,native_status) SELECT " ++ C.q(id) ++ "," ++ C.q(round) ++ ",s.id," ++ C.q(snapshot) ++ "," ++ C.q(evaluation_path) ++ "," ++ C.q(argv) ++ ",s.native,e.directory,e.phase,e.status FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(player) ++ ";INSERT INTO branch_evaluation_round_members(evaluation,evaluation_round) SELECT id," ++ C.q(sample) ++ " FROM branch_evaluations WHERE id=" ++ C.q(id) ++ ";")
       released : Unit <- IO.try(Unit,Lock.SessionLock.release(handle))
       made : Result<&1,&1,G.GitFail,G.WorktreeCreated> <- CW.createWorktree(path,"baton/" ++ id,evaluation_path,snapshot)
       evaluated : Unit <- evaluate_created(db,round,player,id,evaluation_path,argv,made)
       IO.pure(Unit,Unit{})
 
-def evaluate_child(+db: String, +round: String, +player: String) -> IO(Unit):
+def evaluate_child(+db: String, +round: String, +sample: String, +argv: String, +player: String) -> IO(Unit):
   do IO<Unit>:
     +settled : String <- M.scalar(db,M.settled(C.q(player)))
     ready : Unit <- Bool.pick(IO(Unit),String.eq(settled,"1"),
       (do IO<Unit>:
         path : String <- M.scalar(db,"SELECT workspace FROM sessions WHERE id=" ++ C.q(player))
         lock : Maybe<U32> <- IO.try(Maybe<U32>,Lock.SessionLock.try_acquire(db,player))
-        evaluate_owned(db,round,player,path,lock)),
+        evaluate_owned(db,round,sample,argv,player,path,lock)),
       M.operation(db,round,player,"evaluate","{\"status\":\"pending\",\"cause\":\"Native settlement is running or unknown.\"}"))
     IO.pure(Unit,Unit{})
 
-def evaluate_children(+db: String, +round: String, rows: List<String>) -> IO(Unit):
+def evaluate_children(+db: String, +round: String, +sample: String, +argv: String, rows: List<String>) -> IO(Unit):
   match rows:
     case Nil{}: IO.pure(Unit,Unit{})
     case encoded <> rest: do IO<Unit>:
-      evaluated : Unit <- evaluate_child(db,round,Native.decoded(encoded))
-      evaluate_children(db,round,rest)
+      evaluated : Unit <- evaluate_child(db,round,sample,argv,Native.decoded(encoded))
+      evaluate_children(db,round,sample,argv,rest)
+
+# One evaluation round runs the round's evaluator on every settled branch with
+# the same appended --inputs arguments, and records which evaluations it holds.
+def evaluate_round(+db: String, +round: String, +options: List<&2,D.Option>) -> IO(Unit):
+  do IO<Unit>:
+    +inputs : String = D.value(options,"--inputs","[]")
+    valid : Unit <- M.check(db,W.inputs_valid(inputs),"--inputs must be a JSON array of strings, appended to the evaluator's argv for this evaluation round.")
+    +sample : String <- M.identity(db,"evaluation-round-")
+    recorded : Unit <- M.write(db,"INSERT INTO branch_evaluation_rounds(id,round,inputs) VALUES(" ++ C.q(sample) ++ "," ++ C.q(round) ++ ",json(" ++ C.q(inputs) ++ "));")
+    +argv : String <- M.scalar(db,W.round_argv("(SELECT evaluator FROM branch_rounds WHERE id=" ++ C.q(round) ++ ")",C.q(inputs)))
+    rows : String <- IO.try(String,DB.Sql.read(db,"SELECT hex(session) FROM branch_candidates WHERE round=" ++ C.q(round) ++ " ORDER BY ordinal;"))
+    evaluated : Unit <- evaluate_children(db,round,sample,argv,Tx.split_lines(rows))
+    M.status(db,round)
 
 def latest_evaluation(+round: String, +player: String) -> String:
   "(SELECT id FROM branch_evaluations WHERE round=" ++ C.q(round) ++ " AND session=" ++ player ++ " ORDER BY rowid DESC LIMIT 1)"
@@ -350,10 +363,7 @@ def recover(+db: String, +actor: String, +round: String) -> IO(Unit):
 def round_action(+db: String, +actor: String, +round: String, verb: String, +options: List<&2,D.Option>) -> IO(Unit):
   match verb:
     case "status": M.status(db,round)
-    case "evaluate": do IO<Unit>:
-      rows : String <- IO.try(String,DB.Sql.read(db,"SELECT hex(session) FROM branch_candidates WHERE round=" ++ C.q(round) ++ " ORDER BY ordinal;"))
-      evaluated : Unit <- evaluate_children(db,round,Tx.split_lines(rows))
-      M.status(db,round)
+    case "evaluate": evaluate_round(db,round,options)
     case "select": select(db,actor,round,options)
     case "continue": continue_selected(db,actor,round,options)
     case "recover": recover(db,actor,round)

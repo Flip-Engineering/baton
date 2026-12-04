@@ -13,6 +13,7 @@ import ./control-laws.bend as ControlLaws
 import ./naming-laws.bend as NamingLaws
 import ./land-laws.bend as LandLaws
 import ./claims-laws.bend as ClaimsLaws
+import ./branching-laws.bend as BranchingLaws
 import ./delivery.bend as Delivery
 import ./turn.bend as Turn
 import ./subscription-fallback.bend as Subs
