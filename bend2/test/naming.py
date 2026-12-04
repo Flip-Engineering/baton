@@ -311,14 +311,23 @@ class Naming(unittest.TestCase):
         self.assertEqual((report['sender'], report['recipient'], report['kind'],
                           report['body'], report['receipt']),
                          (child, '', 'report', 'Child report body λ\n', None))
-        self.assertEqual([(row['id'], row['sender'], row['body'])
-                          for row in self.call('inbox', '')],
-                         [('empty-parent-report', child, 'Child report body λ\n')])
+        # The task was committed while the child had no recorded endpoint, so the
+        # parent's inbox holds the report of that input before the child's report.
+        inbox = self.call('inbox', '')
+        self.assertEqual([(row['sender'], row['kind']) for row in inbox],
+                         [(child, 'report'), (child, 'report')])
+        unrouted, sent = inbox
+        self.assertTrue(unrouted['id'].startswith(f'endpointless:{child}:'), unrouted['id'])
+        self.assertIn('empty-parent-task', unrouted['body'])
+        self.assertEqual((sent['id'], sent['body']),
+                         ('empty-parent-report', 'Child report body λ\n'))
         self.call('as', '', 'read', 'empty-parent-report')
         self.assertGreater(self.read_count('empty-parent-report'), 0)
         delivered = self.call('delivery', 'empty-parent-report')
         self.assertEqual(delivered['body'], 'Child report body λ\n')
         self.assertIsNone(delivered['receipt'])
+        self.assertEqual([row['id'] for row in self.call('inbox', '')], [unrouted['id']])
+        self.call('as', '', 'read', unrouted['id'])
         self.assertEqual(self.call('inbox', ''), [])
 
 
