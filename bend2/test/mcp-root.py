@@ -10,6 +10,8 @@ import tempfile
 import threading
 import unittest
 
+import receive as receive_fixture
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 MCP_SCRIPT = ROOT / 'bend2/scripts/mcp-conductor.mjs'
@@ -76,8 +78,12 @@ class McpRoot(unittest.TestCase):
 
     def shutdown_instance(self):
         # --instance-shutdown starts the owner's drain and answers before the owner
-        # exits, while its attempts and native clients still write into the fixture
-        # directory. --instance-wait answers when that owner has exited.
+        # exits; --instance-wait answers when that owner has exited. A failed
+        # delivery launches a detached --redeliver-message process outside the
+        # owner's custody, and its receive can start a new owner of this database
+        # after the wait answered. The fixture directory is removed only when no
+        # process of this run names it; until then each remaining process is
+        # awaited, and an owner that only such a process started is shut down too.
         def failed(flag, result):
             self.keep_temp = True
             raise AssertionError(
@@ -86,12 +92,29 @@ class McpRoot(unittest.TestCase):
                 f'MCP output={self.mcp_output!r}; '
                 f'fixture state preserved at {self.temp}')
 
-        for flag in ('--instance-shutdown', '--instance-wait'):
-            result = subprocess.run([str(EXE), flag, str(self.db)], capture_output=True, text=True)
-            if result.returncode:
-                failed(flag, result)
-        if json.loads(result.stdout)['state'] != 'absent':
-            failed('--instance-wait', result)
+        # Native custody can also launch the owner through /proc/self/exe on Linux.
+        names = {'exe', 'omp'} | {path.name[:15] for path in EXE.parent.iterdir()}
+        database = str(self.db)
+
+        def only_owners():
+            processes = [process for process in receive_fixture.process_table(names=names)
+                         if str(self.temp) in process['command'] and not process['status'].startswith('Z')]
+            if all(' --instance-owner ' in process['command'] and database in process['command']
+                   for process in processes):
+                return (processes,)
+            return None
+
+        while True:
+            for flag in ('--instance-shutdown', '--instance-wait'):
+                result = subprocess.run([str(EXE), flag, database], capture_output=True, text=True)
+                if result.returncode:
+                    failed(flag, result)
+            if json.loads(result.stdout)['state'] != 'absent':
+                failed('--instance-wait', result)
+            owners, = receive_fixture.Receive.eventually(
+                self, only_owners, 'A process of this run still names the fixture directory.')
+            if not owners:
+                return
 
     def register(self, name, parent, harness, model, effort, workspace=None, branch=None, base=None):
         """Recruit the session into this suite's fixture repository."""
