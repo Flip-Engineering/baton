@@ -22,13 +22,13 @@ def policy_ok(policy: String) -> Bool:
 
 # The stated policies as a JSON array, or the empty string when one of them is
 # not loose, tight or sealed.
-def policies_json_from(+acc: String, policies: List<String>) -> String:
+def policies_json_from(policies: List<String>, +acc: String) -> String:
   match policies:
     case Nil{}: acc ++ "]"
-    case +policy <> rest: Bool.pick(String,policy_ok(policy),policies_json_from(acc ++ Bool.pick(String,String.eq(acc,"["),"",",") ++ "\"" ++ policy ++ "\"",rest),"")
+    case +policy <> rest: Bool.pick(String,policy_ok(policy),policies_json_from(rest,acc ++ Bool.pick(String,String.eq(acc,"["),"",",") ++ "\"" ++ policy ++ "\""),"")
 
 def policies_json(policies: List<String>) -> String:
-  policies_json_from("[",policies)
+  policies_json_from(policies,"[")
 
 # Databases written before the sealed policy constrain coupling to loose and
 # tight. SQLite changes a CHECK constraint only by rebuilding the table, so the
