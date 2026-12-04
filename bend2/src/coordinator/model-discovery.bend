@@ -165,17 +165,16 @@ def catalog_outcome(run: T.RunRes) -> String & String:
 
 # agy prints its catalog as text. A read catalog becomes the JSON catalog form;
 # text without a model line is an invalid catalog.
-def agy_converted(+db: String, outcome: String & String) -> IO(String & String):
-  (+cause,+out)=outcome
-  Bool.pick(IO(String & String),String.is_empty(cause),
-    do IO<String & String>:
-      +converted : String <- IO.try(String,DB.Sql.read(db,Agy.catalog_sql(out)))
-      +json : String = Tx.trim_nl(converted)
-      IO.pure(String & String,Bool.pick(String & String,String.is_empty(json),("invalidCatalog",""),("",json))),
-    IO.pure(String & String,(cause,out)))
+def agy_catalog(+db: String, +out: String) -> IO(String & String):
+  do IO<String & String>:
+    +converted : String <- IO.try(String,DB.Sql.read(db,Agy.catalog_sql(out)))
+    +json : String = Tx.trim_nl(converted)
+    IO.pure(String & String,Bool.pick(String & String,String.is_empty(json),("invalidCatalog",""),("",json)))
 
-def catalog_converted(+db: String, +harness: String, +outcome: String & String) -> IO(String & String):
-  Bool.pick(IO(String & String),String.eq(harness,"antigravity"),agy_converted(db,outcome),IO.pure(String & String,outcome))
+def catalog_converted(+db: String, +harness: String, outcome: String & String) -> IO(String & String):
+  (+cause,+out)=outcome
+  Bool.pick(IO(String & String),Bool.and(String.eq(harness,"antigravity"),String.is_empty(cause)),
+    agy_catalog(db,out),IO.pure(String & String,(cause,out)))
 
 # Every catalog shape becomes [{model,efforts,aliases?,default?}]. The exact model
 # key is Claude's resolvedModel, OMP's provider-qualified selector, Codex's slug,
