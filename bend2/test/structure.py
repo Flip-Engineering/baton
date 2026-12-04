@@ -168,13 +168,16 @@ class Structure(unittest.TestCase):
         # A path that is not in HEAD's tree is not counted.
         self.assertFalse(any(GONE in key for key in got))
         paired = sum(1 for files in counted(history) if len(files) > 1)
-        self.assertEqual(view['commits'], len(history) + 1)
+        # The root commit (HISTORY[0]) has no parent and is not read; the
+        # commit that removes GONE is read and changes no counted file.
+        self.assertEqual(view['commits'], len(history))
         self.assertEqual(view['pairedCommits'], paired)
         self.assertAlmostEqual(view['totalWeight'], paired, places=5)
         self.assertAlmostEqual(sum(row['weight'] for row in view['pairs']), paired, places=4)
         files = {row['path']: row['commits'] for row in view['files']}
         self.assertEqual(files[A1], sum(A1 in f for f in counted(history)))
         self.assertEqual(files[B3], sum(B3 in f for f in counted(history)))
+        self.assertEqual(files['README.md'], 1)
         self.assertEqual(view['repository'], str(self.repo))
         self.assertIsNone(view['since'])
 
@@ -259,6 +262,27 @@ class Structure(unittest.TestCase):
         self.assertAlmostEqual(view['insideWeight'] + view['crossingWeight'], cochange['totalWeight'], places=4)
         self.assertAlmostEqual(view['unownedWeight'], 0.0, places=6)
         self.assertEqual(view['unowned'], ['README.md'])
+
+    def test_a_shallow_clone_reads_only_commits_with_a_parent(self):
+        # The clone holds the side branch to depth 3: the side commit, the
+        # commit that removes GONE, and HISTORY[9] as the boundary commit,
+        # whose parent Git hides. Git lists the boundary commit with every file
+        # of its tree, so the read leaves it out like a root commit.
+        clone = self.dir / 'shallow'
+        result = subprocess.run(['git', 'clone', '-q', '--depth', '3', '--branch', 'side',
+                                 'file://' + str(self.repo), str(clone)],
+                                env={**os.environ, **GIT_ENV}, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git_ok('rev-parse', '--is-shallow-repository', cwd=clone), 'true')
+        self.sql('UPDATE sessions SET workspace=? WHERE id=?', (str(clone), 'lead'))
+        view = self.structure('cochange')
+        self.assertEqual(view['commits'], 2)
+        self.assertEqual(view['pairedCommits'], 1)
+        self.assertAlmostEqual(view['totalWeight'], 1.0, places=6)
+        self.assertEqual([(row['a'], row['b'], row['commits']) for row in view['pairs']], [(B2, B3, 1)])
+        self.assertAlmostEqual(view['pairs'][0]['weight'], 1.0, places=6)
+        self.assertEqual({row['path']: row['commits'] for row in view['files']}, {B2: 1, B3: 1})
+        self.assertEqual([row['files'] for row in view['clusters']], [sorted([B2, B3])])
 
     def test_malformed_partitions_are_refused(self):
         for args in (['partition'], ['partition', 'A'], ['partition', '=alpha/'], ['partition', 'A=,'],

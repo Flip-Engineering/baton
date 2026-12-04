@@ -455,15 +455,15 @@ baton structure partition [--since REVISION] (--clusters | NAME=PATH[,PATH...] .
 baton structure overlap
 ```
 
-`cochange` reads `git log --no-merges --no-renames --name-only` over `HEAD`, or
-over `REVISION..HEAD` with `--since`, and counts only paths in `HEAD`'s tree.
-Merge commits are not read. A commit that changes `n` counted files gives each of
-its `n(n-1)/2` file pairs the weight `2/(n(n-1))`, so each commit that changes
-two or more counted files contributes one unit in total, however many files it
-changes. Its JSON object contains:
+`cochange` reads `git log --no-merges --min-parents=1 --no-renames --name-only`
+over `HEAD`, or over `REVISION..HEAD` with `--since`, and counts only paths in
+`HEAD`'s tree. Merge commits and commits without a parent are not read. A commit
+that changes `n` counted files gives each of its `n(n-1)/2` file pairs the
+weight `2/(n(n-1))`, so each commit that changes two or more counted files
+contributes one unit in total, however many files it changes. Its JSON object contains:
 
 - `repository` and `since`: the directory read and the revision given, or `null`.
-- `commits`: the non-merge commits read. `pairedCommits`: those that changed two
+- `commits`: the commits read. `pairedCommits`: those that changed two
   or more counted files. `totalWeight`: the sum of all pair weights, which equals
   `pairedCommits`.
 - `files`: each counted file with the number of commits that changed it.
@@ -527,13 +527,13 @@ refs of its worktrees. Its JSON object contains:
 the database, named `DATABASE.structure-HEX.log`, and remove it before they
 answer.
 
-In a shallow clone, `git log` lists the boundary commit with every file of its
-tree, so that one commit pairs every counted file with every other. On a shallow
-clone of this repository whose boundary commit listed 4,342 files, the matrix
-held more than 9 million pairs and `cochange` failed after about 20 minutes with
-SQLite's "string or blob too big"; a full clone of the repository answered in
-16 seconds. Read a repository with its full history, or pass `--since` a
-revision at or after the boundary commit.
+The log reads only commits with one parent (`--no-merges --min-parents=1`). A
+root commit and the boundary commit of a shallow clone, whose parent Git hides,
+list every file of their tree and record no change against an earlier state, so
+they are not read. A shallow clone therefore gives the matrix of the commits it
+holds after its boundary. Before this rule, a shallow clone of this repository
+whose boundary commit listed 4,342 files gave more than 9 million pairs, and
+`cochange` failed after about 20 minutes with SQLite's "string or blob too big".
 
 ### Structure proposal
 
@@ -839,8 +839,13 @@ automatically. Use `--route NAME` for a
 named saved route, and explicit provider fields to override it. The printed JSON
 result starts with `session`, `route` (`harness`, `model`, `effort` and the route
 `name`) and `verbatim` (`share`, `sourceLines` and `carriedLines` of the hand-off,
-present when the dispatched text holds the session's current assignment), then
-`status`, `task`, `kind`, `requestId`, `next` and, where they apply, `taken`,
+present when the dispatched text holds the session's current assignment) and,
+for a task that a session dispatched and Baton admitted, `turnEnd`: one sentence
+that the dispatching session can end its turn now and that the new session's
+next message to it (a completion request, a blocked report, a question or the
+report of a failed turn) starts its next turn. The dispatching session is the
+coordinator of the new assignment, which holds live work for it while it is
+open. Then follow `status`, `task`, `kind`, `requestId`, `next` and, where they apply, `taken`,
 `wait`, `notify` and `error`. `read.record` is the command that prints the
 complete input request and setup outcome retained in the database, and
 `read.handoff` the command that prints the hand-off. A result that the database

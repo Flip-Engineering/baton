@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+import fixture_teardown
+
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
@@ -107,6 +109,8 @@ class Propose(unittest.TestCase):
         self.call('role', 'lead', 'principal-conductor')
         self.repo.mkdir()
         self.git('init', '-q', '-b', 'main')
+        # structure reads commits with exactly one parent, so the history starts below a root commit.
+        self.git('commit', '-q', '--allow-empty', '-m', 'root')
         for index, files in enumerate(HISTORY):
             for name in files:
                 path = self.repo / name
@@ -134,8 +138,7 @@ class Propose(unittest.TestCase):
         return json.loads(result.stdout)
 
     def shutdown(self):
-        if self.db.exists():
-            self.run_coord('--instance-shutdown', self.db)
+        fixture_teardown.shut_down(EXE, self.db, self.dir, self.env)
 
     def sql(self, statement, params=()):
         with sqlite3.connect(self.db) as db:
