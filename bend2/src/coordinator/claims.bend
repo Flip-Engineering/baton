@@ -57,6 +57,7 @@ def step(clearance: Nat, phase: Phase, check: Check) -> Phase:
     case Holds{}: held_in(phase)
     case Fails{}: Every{0n,clearance}
 
+# The outcomes come before the state so that each self-call shrinks the list.
 def fold(+clearance: Nat, outcomes: List<Check>, phase: Phase) -> Phase:
   match outcomes:
     case Nil{}: phase
