@@ -270,6 +270,12 @@ not merge time in MSR 2022.
    commit. Paired measurement: see "Contracts lane replay" below.
 2. **Remove the synchronous disk inventory from the deploy critical path (Flip #3602,
    delivery-sol).** Local evidence: 182 s of a 12 min 35 s deploy.
+3. **Check commit-level properties once per run (Flip E2E).** Supported by the Shopify overhead
+   measurement. Succeeded Playwright jobs from 2026-11-20 to 2026-12-03 spent a median 485 s
+   (29% of job time) before the browser suite; the Server job spent 197 s (19%). Both E2E shards
+   ran `bin/test-clean-worktree-assets-build` (167 s mean), which builds in a temporary worktree
+   and produces nothing later steps read. Commit `d11f60ba` runs it in shard 1 only; shard 2 is
+   the longer shard (21.2 min mean against 18.6 min). Rollback: revert the commit.
 
 ### Deferred, with the measurement that decides
 
