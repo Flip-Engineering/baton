@@ -57,10 +57,11 @@ def step(clearance: Nat, phase: Phase, check: Check) -> Phase:
     case Holds{}: held_in(phase)
     case Fails{}: Every{0n,clearance}
 
-def fold(+clearance: Nat, phase: Phase, outcomes: List<Check>) -> Phase:
+# The outcomes come before the state so that each self-call shrinks the list.
+def fold(+clearance: Nat, outcomes: List<Check>, phase: Phase) -> Phase:
   match outcomes:
     case Nil{}: phase
-    case check <> rest: fold(clearance,step(clearance,phase,check),rest)
+    case check <> rest: fold(clearance,rest,step(clearance,phase,check))
 
 # The recorded outcomes arrive as one letter each: h holds, f fails.
 def check_of(c: Char) -> Check:
@@ -80,7 +81,7 @@ def nat_of(text: String) -> Nat:
   nat_digits(text,0n)
 
 def outcome_state(+clearance: String, results: String) -> Phase:
-  fold(nat_of(clearance),start(nat_of(clearance)),checks(results))
+  fold(nat_of(clearance),checks(results),start(nat_of(clearance)))
 
 def phase_json(phase: Phase, clearance: String, fraction: String) -> String:
   match phase:
