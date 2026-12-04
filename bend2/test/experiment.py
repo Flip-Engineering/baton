@@ -210,6 +210,41 @@ class Experiment(unittest.TestCase):
             self.assertIn(identity, finding['evidence'])
         self.assertIn('single run', finding['limits'])
 
+    def test_replay_under_the_sealed_policy_seals_its_players_until_every_one_has_answered(self):
+        state, recorded, streams, _ = self.recorded_round(2)
+        for player in recorded:
+            self.settle(player, streams[player])
+        started = self.experiment('replay', state['round'], '--coupling', 'sealed')
+        ident = started['id']
+        self.assertEqual((started['rule'], started['value'], started['recordedValue']),
+                         ('coupling', 'sealed', 'tight'))
+        self.assertEqual(self.coupling(ident), 'sealed')
+        replayed = started['replay']['players']
+        streams, _ = self.started(replayed)
+        first, second = replayed
+        denied = self.call('message', 'sealed-peer', first, second, 'guidance', 'My answer is ready.', ok=False)
+        self.assertIn('message-route-denied', denied['stderr'])
+        self.call('message', 'sealed-up', first, 'root', 'guidance', 'My answer is ready.')
+        self.settle(first, streams[first], body='First judgment.')
+        self.assertEqual(self.result_message(ident), [])
+        self.settle(second, streams[second], body='Second judgment.')
+        message, = self.result_message(ident)
+        self.assertEqual((message['sender'], message['recipient']), (second, 'root'))
+        # The last completion request ends the sealed phase: each Player receives
+        # the other's record from the Ensemble owner and is woken to read it.
+        records = self.rows("SELECT recipient FROM messages WHERE kind='sealed-records' AND sender='root'")
+        self.assertEqual(sorted(row['recipient'] for row in records), sorted(replayed))
+        for _ in replayed:
+            stream, woken = self.accept_any()
+            self.assertIn(woken['session'], replayed)
+            self.assertEqual(self.action(stream, read_prompt=True), {'read': True})
+            self.settle(woken['session'], stream, body='Read the other judgment.')
+        read = self.experiment('read', ident)
+        self.assertEqual([read['recorded']['coupling'], read['replay']['coupling']], ['tight', 'sealed'])
+        self.assertEqual(read['replay']['betweenPlayers'], {'messages': 0, 'characters': 0})
+        self.assertEqual(read['replay']['toConductor'], {'messages': 1, 'characters': len('My answer is ready.')})
+        self.assertEqual(len(self.result_message(ident)), 1)
+
     def test_replay_on_a_route_binds_its_profile_and_refusals_create_nothing(self):
         state, recorded, streams, _ = self.recorded_round(1)
         self.settle(recorded[0], streams[recorded[0]])
