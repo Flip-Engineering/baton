@@ -231,14 +231,9 @@ class Experiment(unittest.TestCase):
         message, = self.result_message(ident)
         self.assertEqual((message['sender'], message['recipient']), (second, 'root'))
         # The last completion request ends the sealed phase: each Player receives
-        # the other's record from the Ensemble owner and is woken to read it.
+        # one record of the other Player from the Ensemble owner.
         records = self.rows("SELECT recipient FROM messages WHERE kind='sealed-records' AND sender='root'")
         self.assertEqual(sorted(row['recipient'] for row in records), sorted(replayed))
-        for _ in replayed:
-            stream, woken = self.accept_any()
-            self.assertIn(woken['session'], replayed)
-            self.assertEqual(self.action(stream, read_prompt=True), {'read': True})
-            self.settle(woken['session'], stream, body='Read the other judgment.')
         read = self.experiment('read', ident)
         self.assertEqual([read['recorded']['coupling'], read['replay']['coupling']], ['tight', 'sealed'])
         self.assertEqual(read['replay']['betweenPlayers'], {'messages': 0, 'characters': 0})
