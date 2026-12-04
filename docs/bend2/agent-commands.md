@@ -124,9 +124,10 @@ it as `--next`; the legacy `body` field names the request, as `request` does.
 
 A Principal Conductor coordinates the whole assignment; an Associate Conductor
 coordinates a delegated subtask. An Ensemble records a team owner and members.
-Configure loose coupling for parent-child and Conductor-descendant messaging.
+Sessions with the same current coordinator exchange messages directly.
 Tight coupling additionally permits non-operator peers sharing the Ensemble to
-exchange messages, including peers with different parents. Peers have no ancestor
+exchange messages, including peers with different parents. Loose coupling
+removes the same-coordinator route between the sessions the Ensemble holds. Peers have no ancestor
 relationship; operators use the top-level Conductor route. The recorded Ensemble
 owner manages membership. A Section supplies capability labels and member subsets
 for work organization; routing, knowledge visibility and branching use Ensemble
