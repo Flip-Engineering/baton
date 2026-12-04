@@ -127,7 +127,10 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
   match command:
     case C.Help{}: IO.write(AgentCommand.help() ++ usage() ++ Knowledge.tool_help())
     case C.Invalid{}: IO.die(Unit,2,usage() ++ Knowledge.tool_help())
-    case C.Stop{session,id,reason}: Stop.run(db,session,id,reason,False{})
+    case C.Stop{session,+id,reason}: do IO<Unit>:
+      stopped : Unit <- Stop.run(db,session,id,reason,False{})
+      woken : Result<&1,&1,U32 & String,Unit> <- Wake.drive_id(db,C.stop_continuation_id(id))
+      IO.pure(Unit,Unit{})
     case C.ForceStop{session,id}: Stop.run(db,session,id,"",True{})
     case C.StartSetup{session,harness,cmd,model,effort,cwd,log}:
       do IO<Unit>:
