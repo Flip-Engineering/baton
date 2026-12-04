@@ -358,10 +358,14 @@ class TaskStart(unittest.TestCase):
                                    capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         printed = json.loads(completed.stdout)
-        self.assertEqual(list(printed)[:3], ['session', 'route', 'verbatim'])
+        self.assertEqual(list(printed)[:4], ['session', 'route', 'verbatim', 'turnEnd'])
         self.assertEqual(printed['session'], session)
         self.assertEqual(printed['route'], {'harness': 'codex', 'model': 'gpt-6-astra', 'effort': 'low', 'name': None})
         self.assertEqual(printed['verbatim'], {'share': 0.5, 'sourceLines': 2, 'carriedLines': 1})
+        self.assertEqual(printed['turnEnd'],
+                         'This session can end its turn now. While share-child holds this task, its next message'
+                         ' to this session (a completion request, a blocked report, a question or the report of a'
+                         " failed turn) starts this session's next turn.")
         self.assertEqual((printed['status'], printed['kind']), ('admitted', 'task'))
         # What the caller supplied and the setup outputs stay in the stored record only.
         self.assertNotIn('Detail line', completed.stdout)
