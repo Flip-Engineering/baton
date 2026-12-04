@@ -17,18 +17,8 @@ spec.loader.exec_module(receive)
 
 # The fixture acknowledges TERM only when a test explicitly requests resistance.
 # Its socket commands establish process state before each stop or force request.
-FIXTURE = receive.FIXTURE.replace('import json,os,pathlib,re,socket,subprocess,sys',
-                                 'import json,os,pathlib,re,signal,socket,subprocess,sys')
-FIXTURE = FIXTURE.replace("""    json.loads(sys.stdin.readline())
-    state=json.loads(sys.stdin.readline())
-    prompt=json.loads(sys.stdin.readline())['message']""", """    state=None
-    while True:
-        request=json.loads(sys.stdin.readline())
-        if request['type']=='get_state': state=request
-        if request['type']=='prompt':
-            prompt=request['message']
-            break
-    assert state is not None""", 1)
+FIXTURE = receive.FIXTURE.replace('import json,os,pathlib,re,socket,sqlite3,subprocess,sys,time',
+                                 'import json,os,pathlib,re,signal,socket,sqlite3,subprocess,sys,time', 1)
 FIXTURE = FIXTURE.replace('args=sys.argv[1:]', '''args=sys.argv[1:]
 if args[:1]==['tool_fixture']:
     connection=socket.create_connection(('127.0.0.1',config['port']))
@@ -52,33 +42,6 @@ FIXTURE = FIXTURE.replace("    if action.get('progress'):", """    if action.get
         reply({'tool_spawned':tool.pid})
         continue
     if action.get('progress'):""", 1)
-
-# The stop helper runs one turn for each supported retained harness. The shared
-# fixture speaks Codex, OMP and DSH; these insertions add the Muse task-file
-# envelope and the Claude user-frame envelope.
-FIXTURE = FIXTURE.replace(r"""omp='--mode' in args""", r"""omp='--mode' in args
-muse='--prompt-file' in args
-claude='--input-format' in args""", 1)
-FIXTURE = FIXTURE.replace(r"""else:
-    prompt=sys.stdin.read()
-    native=resume or native
-    print(json.dumps({'type':'thread.started','thread_id':native}),flush=True)""", r"""elif muse:
-    prompt=pathlib.Path(args[args.index('--prompt-file')+1]).read_text()
-    print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'turn.input.user','payload':{'kind':'turn_input_user','command_id':'fixture-primary'}}),flush=True)
-elif claude:
-    prompt=json.loads(sys.stdin.readline())['message']['content']
-    print(json.dumps({'type':'system','subtype':'init','session_id':native}),flush=True)
-else:
-    prompt=sys.stdin.read()
-    native=resume or native
-    print(json.dumps({'type':'thread.started','thread_id':native}),flush=True)""", 1)
-FIXTURE = FIXTURE.replace(r"""        remaining_input=sys.stdin.read()
-    elif failure:""", r"""        remaining_input=sys.stdin.read()
-    elif muse:
-        print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'run.terminal.completed','payload':{'kind':'run_terminal','terminal':'completed','command_id':'fixture-primary','text':body}}),flush=True)
-    elif claude:
-        print(json.dumps({'type':'result','session_id':native,'result':body,'is_error':failure}),flush=True)
-    elif failure:""", 1)
 
 
 class Stop(unittest.TestCase):
