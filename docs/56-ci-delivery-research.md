@@ -317,7 +317,9 @@ not merge time in MSR 2022.
    (330 s on #1314). Launcher CPU excludes a detached Gradle daemon. In #1314's revised protected
    job 47263168947 on the legacy runner, Node setup took 1 s and `npm ci` 116 s; the previous job
    spent about 333 s in Node setup, 330 s of it restoring the npm archive, and 240 s in `npm ci`
-   under higher load (delivery-sol).
+   under higher load (delivery-sol). That protected job (144807382608) passed in 1,676 s, with
+   1,359 s in Tauri's APK and AAB build from a clean target; the APK is `app.flip.desktop` 0.2.9,
+   71,732,725 bytes.
 
    With a kept target, two alternating full-build arms took 948 s and 694 s (mean 821 s) and two
    APK-only (`--apk`) arms took 763 s and 909 s (mean 836 s), under load 81–157. No speedup from
@@ -345,6 +347,14 @@ not merge time in MSR 2022.
 3. **Process start cost on the shared host.** Measurement: the same `fork`+`exec` loop at low load
    and on another kernel. Shell-heavy suites (`vm_update_test.py` starts about 2,600 processes per
    case) scale with this cost.
+4. **Scope the Contracts brushwork renderer step.** The "Test brushwork renderer" step in Flip's
+   Contracts job runs on every pull request, about 400 s in recent runs and rising since
+   2026-12-01. `.github/scripts/contract-scope.cjs` already computes a `brushwork` output, and no
+   step in `ci.yml` reads it. #3469 added the step to run the full paint renderer suite in
+   Contracts, and the renderer uses the host Chromium, so a host Chromium update can break it with
+   no file change in the pull request. Design option: run the step on pull requests when the
+   `brushwork` scope is set, and on every push to `main`. Not proposed to the owners yet; it needs
+   their decision on whether a host Chromium change must be caught before merge.
 
 ### Rejected
 
@@ -389,11 +399,26 @@ Qualifying arms: baselines 3 and 5 (989 s and 834 s, mean 911 s) against candida
 Total CPU (user plus system) rose from a mean of 1,569 CPU-s (1,596 and 1,542) to 1,680 CPU-s
 (1,655 and 1,704), 7% more; against the passing baseline arm 5 alone it is 9% more. Arm 5 ran at
 a lower host load (28.9–53.5) than arms 2–4, which favours the baseline. Arm 5's process tree
-peaked at 111 MiB PSS (delivery-sol); no candidate arm was sampled. The candidate's critical path
-is now the
-`computer_install_test.sh` lane, set by `vm_update_test.py`. Splitting that file by
-`DEPLOY_INTEGRITY_PARTITION` would bring the step down to the serial lane (about 300 s); this is a
-possible follow-up.
+peaked at 111 MiB PSS (delivery-sol); no candidate arm was sampled. At a 10-core grant the
+candidate's critical path is the `computer_install_test.sh` lane, set by `vm_update_test.py`.
+Splitting that file by `DEPLOY_INTEGRITY_PARTITION` would bring the step down to the serial lane
+(about 300 s) at that width; this is a possible follow-up.
+
+Protected CI of #3603 (run 47242525511, Contracts job 144736625257, merge `aca09cf3`, runner-2)
+passed with a 729 s step. It is not matched to the 811–945 s baselines, for two reasons:
+
+- The PR edits `deploy_integrity_members.sh`, a host-admission input in `contract-scope.cjs`, so
+  `host_admission_test.sh` ran (three partitions: 153, 152 and 143 s). The baselines skipped it.
+- `ci-with-host-slots` granted 4 cores (2 of 12 leases) against 10 in the baselines and the
+  replay, so there were three lanes.
+
+The trace (`evidence/flip-client-android-temp/flip-3603-protected-contracts-144736625257.trace.log`,
+extracted by delivery-sol) shows lane member sums of 693, 689 and 728 s (2,110 s of lane work),
+a serial stream of 376 s and a Docker cohort of about 19 s, so the step was bound by total lane
+work at that width. With the pre-change manifest the two moved members (408 and 195 s) would have
+run in the serial stream, about 979 s, against about 502 s per lane. That puts the old layout at
+roughly 1,000 s under the same conditions; this is an estimate from one trace, not a measurement.
+The step's wall time depends on the width the slot pool grants at the time.
 
 Arm 3 failed in `redeploy_post_deploy_housekeeping_test.sh` case 10 ("wrapper wait not logged").
 That member is a parallel lane in the unchanged baseline. The fixture held the lock for 3 s; at
