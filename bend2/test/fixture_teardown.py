@@ -75,10 +75,16 @@ def shut_down(executable, database, directory, environment=None):
                 ended.add(process['pid'])
         return None if processes else (processes,)
 
-    if os.path.exists(database):
-        owner(['--instance-shutdown'])
-    receive_fixture.Receive.eventually(None, step, 'A process of this run still names the fixture directory.')
-    if os.path.exists(database):
+    # A command on DATABASE can itself launch a detached redelivery, so the scan
+    # follows the last command.
+    while True:
+        if os.path.exists(database):
+            owner(['--instance-shutdown'])
+        receive_fixture.Receive.eventually(None, step, 'A process of this run still names the fixture directory.')
+        if not os.path.exists(database):
+            return
         state = owner(['--instance-wait'])['state']
         if state != 'absent':
             raise AssertionError(f'--instance-wait answered state {state} for {database}')
+        if step() is not None:
+            return
