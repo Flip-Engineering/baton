@@ -64,6 +64,7 @@ class ReviewRounds(unittest.TestCase):
         self.receiver('author')
         self.call('message', 'author-task', 'lead', 'author', 'task', ASSIGNMENT)
         stream, start = self.accept('author')
+        self.running('author', start)
         self.assertIn(ASSIGNMENT, start['prompt'])
         committed = self.action(stream, git_commit=['parser.py', PARSER])['git_commit']
         self.assertEqual(committed['code'], 0, committed)
@@ -73,6 +74,12 @@ class ReviewRounds(unittest.TestCase):
         self.read_lead_inputs()
         self.assertTrue(self.rows("SELECT 1 FROM messages WHERE sender='author' AND body LIKE ?",
                                   ('%' + AUTHOR_REPORT + '%',)))
+
+    def running(self, session, start):
+        # A native read is admitted once Baton records the started conversation.
+        self.eventually(lambda: self.rows(
+            "SELECT s.id FROM sessions s JOIN executions e ON e.session=s.id "
+            "WHERE s.id=? AND s.native=? AND e.phase='running'", (session, start['native'])))
 
     def read_lead_inputs(self):
         for row in self.rows("SELECT m.id FROM messages m WHERE m.recipient='lead' AND NOT EXISTS("
@@ -91,6 +98,7 @@ class ReviewRounds(unittest.TestCase):
         for _ in reviewers:
             stream, start = self.accept_any()
             streams[start['session']], starts[start['session']] = stream, start
+            self.running(start['session'], start)
         self.assertEqual(set(streams), set(reviewers))
         return state, reviewers, streams, starts
 
