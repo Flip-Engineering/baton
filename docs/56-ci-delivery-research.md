@@ -52,10 +52,21 @@ flakiness from repeated results.
 
 delivery-sol fetched the Server job logs of runs 43347792637, 43361326426, 46745855630,
 46557909917, 43332338544, 43343452461, 43332422554, 46576525716, 46578161669 and 46580279559
-(`evidence/flip-server-failure-comparison`). The five 2026-11-13 jobs each contain 24–38 test
-failures and the same artifact storage quota failure. The 2026-12-01 jobs show three different
-classes: a pinned client checkout failure, source and fixture setup failures, and a main run with
-138 test failures.
+(`evidence/flip-server-failure-comparison/comparison.json`) and compared each PR with the push
+run of its exact merge base:
+
+- 2026-11-13: PR runs 43332338544, 43343452461 and 43332422554 merge onto base `2db4e097`, whose
+  push run 43182033695 had 24 failures out of 20,504 tests. All 24 recur in each PR by file, test
+  and failure class. The PRs had 24, 25 and 38 failures, so 0, 1 and 14 were PR-only; 72 of 87
+  failure instances were shared with the base. All four runs also hit the artifact storage quota.
+- 2026-12-01: PR 46576525716 and its base run 46572841754 both fail before tests on the same
+  gitlink mismatch (`56450e7` against manifest `78dfe89`). PR 46578161669 has the same mismatch;
+  its base had no Server job. PR 46580279559 passed pin verification and failed advisory and
+  formatting gates; its base run 46578166282 failed at pin verification. Main run 46745855630
+  later had 138 test failures.
+
+This sample shows inherited failures dominating one day's PR results. It does not classify the
+350 hours.
 
 **Contracts step regression.** `Test production deploy integrity contracts` had a median of about
 150 s in early September and 800–2,000 s from 2026-11-05 (222 runner-hours in the period).
@@ -114,8 +125,9 @@ Each entry: claim, numbers, source, type, label.
 - Uber, "CI at Scale: Lean, Green, and Fast" (ICSE 2025). Builds per change fell from 3.39 to 1.85
   (Go), 4.93 to 2.57 (iOS) and 5.43 to 1.96 (Android). Weekly CPU hours fell 35–52%. 21-week
   before/after comparison, no control group. <https://arxiv.org/abs/2501.03440>. Evidence. The
-  blog headline (53% CI resource reduction, 37% lower P95 wait) cannot be derived from the
-  per-repository figures: <https://www.uber.com/blog/slashing-ci-costs-at-uber/>.
+  paper's abstract separately reports the authors' aggregate estimates: about 53% less CI resource
+  use, 44% less CPU use and 37% lower P95 wait. These aggregates are not derivable from the
+  per-repository table. Blog version: <https://www.uber.com/blog/slashing-ci-costs-at-uber/>.
 - GitHub's own merge queue: about 2,500 PRs per month, average time to ship down 33%, groups of 30
   or more per deploy. Method not stated.
   <https://blog.github.com/engineering/engineering-principles/how-github-uses-merge-queue-to-ship-hundreds-of-changes-every-day/>.
@@ -134,7 +146,9 @@ Each entry: claim, numbers, source, type, label.
   Peer-reviewed. Evidence.
 - Concurrent agent PRs: 33,596 agent PRs in 2,807 repositories; 79.4% overlap in time with another;
   three-way merge replay of 747 pairs gave a 41.7% textual conflict rate for pairs from different
-  agents and 19.8% from the same agent. <https://arxiv.org/abs/2607.04697>. Preprint. Evidence.
+  agents and 19.8% from the same agent. Cross-agent pairs are only 0.5% of co-active pairs in the
+  population, so 41.7% is a rate within that subset, not a frequency across all agent PRs.
+  <https://arxiv.org/abs/2607.04697>. Preprint. Evidence.
 - AgenticFlict: 27.67% of 107K+ agent PRs conflict with their base.
   <https://arxiv.org/abs/2604.03551>. Peer-reviewed. Evidence. Its conflict definition differs from
   the previous entry.
@@ -164,8 +178,10 @@ Each entry: claim, numbers, source, type, label.
   <https://mpapad.github.io/publications/pdfs/ICSE-SEIP2019.pdf>. Peer-reviewed. Evidence.
 - GitHub Actions flaky builds: 3.2% of builds in 1,960 Java projects were rerun and 67.73% of
   reruns were flaky. <https://arxiv.org/abs/2602.02307>. Preprint. Evidence.
-- Concurrency groups keep one running and one pending run; `cancel-in-progress` cancels the
-  running one. No measured savings study was found; blog figures of 30–50% are hypotheses.
+- Concurrency groups default to `queue: single`, which keeps one running and one pending run;
+  `queue: max` allows up to 100 pending runs and cannot be combined with
+  `cancel-in-progress: true`, which cancels the running run. No measured savings study was found;
+  blog figures of 30–50% are hypotheses.
   <https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency>.
 - Shards should spend most of their time testing; Depot suggests test time of at least four times
   setup time. <https://depot.dev/blog/accelerating-test-suites>. Vendor blog. Opinion for the
@@ -259,10 +275,11 @@ not merge time in MSR 2022.
 
 1. **Keep main green as the throughput precondition.** Sources: Uber SubmitQueue and ICSE 2025,
    GitHub merge queue, DORA 2025. Local evidence: a pool of 350 failed PR runner-hours on red-main
-   days, not yet attributed. The next measurement compares the failed test identities and failure
-   classes of PR jobs with those of main on the same days (delivery-sol is extracting them from the
-   ten fetched logs). If most match, the candidate change is a gate that
-   compares a PR's failures with the target's failures for the same test and failure type. Baton's
+   days, not yet attributed. In the 2026-11-13 sample, 72 of 87 PR failure instances matched the
+   merge base's failures by file, test and failure class. The candidate change is a paired verdict:
+   a PR's failure blocks when the merge base has no failure with the same file, test and failure
+   type, and a verdict with incomplete base evidence cannot pass. The next measurement is the same
+   comparison over a larger sample of red-main days. Baton's
    own selected-test rule already works this way. Merge queue batching is deferred: with 43% of
    runner-hours in failed jobs, batches would bisect often, and Mergify's throughput claim depends
    on most PRs passing.
