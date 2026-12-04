@@ -2,7 +2,8 @@
 
 Three Players of one Conductor form an Ensemble. While it is sealed and one
 member has sent no completion request, the members exchange no direct message
-and read no finding another member recorded since the phase began. The last
+and read no finding or relation another member recorded since the phase began,
+and no relation of such a finding. The last
 completion request sends each member the other members' requests and findings,
 wakes each member through its endpoint and begins the next phase. Every call is
 its own process.
@@ -154,6 +155,45 @@ class Sealed(unittest.TestCase):
         self.send_refused('sealed-after-two', 'a', 'b')
         self.assertEqual(self.knowledge_ids('a'), ['a-sealed', 'before-seal'])
         self.assertEqual(self.sealed_records(), [])
+
+    def relation_ids(self, reader):
+        return sorted(row['id'] for row in self.call('knowledge-relations', reader, 'all', ''))
+
+    def test_a_sealed_member_reads_no_relation_of_another_member_or_of_a_hidden_finding(self):
+        self.finding('before-seal', 'b')
+        self.call('relate', 'before-relation', 'b', 'message:before-seal-evidence', 'Supports',
+                  'finding:before-seal')
+        self.team('sealed')
+        self.finding('a-sealed', 'a')
+        self.finding('b-sealed', 'b')
+        self.call('relate', 'a-relation', 'a', 'finding:a-sealed', 'Supports', 'finding:before-seal')
+        self.call('relate', 'b-relation', 'b', 'finding:before-seal', 'Refines', 'message:b-sealed-evidence')
+        self.call('relate', 'root-relation', 'root', 'message:a-sealed-evidence', 'Questions',
+                  'finding:b-sealed')
+
+        self.assertEqual(self.relation_ids('a'), ['a-relation', 'before-relation'])
+        self.assertEqual(self.relation_ids('b'), ['b-relation', 'before-relation', 'root-relation'])
+        self.assertEqual(self.relation_ids('c'), ['before-relation'])
+        self.assertEqual(self.relation_ids('root'),
+                         ['a-relation', 'b-relation', 'before-relation', 'root-relation'])
+        found = {row['id']: row for row in self.call('knowledge', 'a')}
+        self.assertEqual(sorted(row['id'] for row in found['before-seal']['relations']),
+                         ['a-relation', 'before-relation'])
+        index = {row['id']: row for row in self.call('knowledge-scope', 'a', 'all', '', '--index')}
+        self.assertEqual(index['before-seal']['relationCount'], 2)
+        walked = self.call('knowledge-traverse', 'a', 'all', '', 'finding:before-seal', 'both', '',
+                           'neighbors')
+        self.assertEqual(sorted(edge['id'] for edge in walked['edges']
+                                if edge.get('provenance') == 'authored'),
+                         ['a-relation', 'before-relation'])
+        searched = self.call('knowledge-search', 'c', 'all', '', 'Claim')
+        self.assertNotIn('b-relation', json.dumps(searched))
+        self.assertNotIn('root-relation', json.dumps(searched))
+
+        for member in MEMBERS:
+            self.record(member, member.upper() + ' concludes.')
+        self.assertEqual(self.relation_ids('a'),
+                         ['a-relation', 'b-relation', 'before-relation', 'root-relation'])
 
     def test_the_last_record_delivers_every_record_to_every_other_member_and_wakes_them(self):
         self.team('sealed')
