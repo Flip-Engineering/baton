@@ -651,16 +651,109 @@ class FlowMeasure(unittest.TestCase):
         self.assertIn(1.0, series[(('claude-code', 'model-b'), 'ends')])
         self.assertTrue(all(inside))
 
+    # A second and a third task of lead, for the path and yield reads.
+    # (offset, sender, recipient, kind, name); EXTRA_READS gives first-read offsets.
+    EXTRA = [
+        (3000, 'operator', 'lead', 'task', 't2'),
+        (3010, 'lead', 'w1', 'task', 'd1'),
+        (3020, 'lead', 'w2', 'task', 'e1'),
+        (3100, 'w1', 'lead', 'question', 'qa'),
+        (3150, 'w1', 'lead', 'completion-request', 'ra'),
+        (3200, 'lead', 'w1', 'guidance', 'ga'),
+        (3250, 'w2', 'lead', 'completion-request', 'rb'),
+        (3300, 'w1', 'lead', 'completion-request', 'rc'),
+        (3400, 'lead', 'operator', 'completion-request', 'r10'),
+        (3500, 'operator', 'lead', 'task', 't3'),
+        (3600, 'lead', 'operator', 'completion-request', 'r11'),
+    ]
+    EXTRA_READS = {'t2': 3005, 'd1': 3013, 'e1': 3023, 'rc': 3340}
+
+    def extend(self):
+        recipients = {name: recipient for offset, sender, recipient, kind, name in self.EXTRA}
+        with sqlite3.connect(self.db) as db:
+            for offset, sender, recipient, kind, name in self.EXTRA:
+                db.execute('INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)',
+                           (name, sender, recipient, kind, f'{kind} {name}'))
+                db.execute("UPDATE native_changes SET recorded_at=? WHERE entity='message' "
+                           "AND operation='insert' AND entity_id=?", (stamp(offset), name))
+            for name, offset in self.EXTRA_READS.items():
+                db.execute('INSERT INTO native_changes(recorded_at,entity,entity_id,session_id,operation,kind,summary) '
+                           "VALUES(?,'message',?,?,'update','read','read')", (stamp(offset), name, recipients[name]))
+
+    def segments(self, row):
+        return [row[key] for key in ('assignmentUnreadSeconds', 'beforeDispatchSeconds', 'dispatchUnreadSeconds',
+                                     'playerSeconds', 'answerSeconds', 'resultUnreadSeconds',
+                                     'afterLastResultSeconds')]
+
+    def test_path_splits_a_request_by_who_held_the_work(self):
+        # Expected values are worked out by hand from MESSAGES, LEAD_READS and EXTRA.
+        # r9 (2300): assignment lead-task at 1, first read by lead at 130. The latest Player request before r9
+        # is r8 (w2, 1880, read by lead at 1890); the latest task to w2 before it is b3 (1806, read at 1809).
+        # Lead sent w2 nothing between b3 and r8, so no answer wait. Segments: 130-1, 1806-130, 1809-1806,
+        # 1880-1809, 0, 1890-1880, 2300-1890. Slack: w1's latest request r7 at 1850 (30 s), w3's r5 at 1450.
+        first = dict(session='lead', request='r9', assignment='lead-task', player='w2', dispatch='b3',
+                     playerRequest='r8', seconds=2299, answers=0,
+                     slack=[dict(player='w1', seconds=30), dict(player='w3', seconds=430)])
+        view = self.call('as', 'lead', 'measure', 'path')
+        self.assertEqual(len(view['paths']), 1)
+        self.assertEqual((view['withoutPlayerRequest'], view['withoutAssignment']), (0, 0))
+        row = view['paths'][0]
+        self.assertEqual(self.segments(row), [129, 1676, 3, 71, 0, 10, 410])
+        self.assertEqual({key: row[key] for key in first}, first)
+        # r10 (3400): assignment t2 at 3000, read at 3005. The latest Player request is rc (w1, 3300, read
+        # at 3340); the dispatch is d1 (3010, read at 3013). w1 asked at 3100 (qa) and 3150 (ra) and lead's
+        # next message to it is ga at 3200: one answer wait of 3200-3100 = 100 s. Player seconds are
+        # 3300-3013-100 = 187. Slack: w2's rb at 3250 (50 s). r11 (3600) follows t3 (3500) with no Player
+        # request between them.
+        self.extend()
+        view = self.call('as', 'lead', 'measure', 'path')
+        self.assertEqual([row['request'] for row in view['paths']], ['r9', 'r10'])
+        self.assertEqual(self.segments(view['paths'][0]), [129, 1676, 3, 71, 0, 10, 410])
+        row = view['paths'][1]
+        self.assertEqual(self.segments(row), [5, 5, 3, 187, 100, 40, 60])
+        second = dict(session='lead', request='r10', assignment='t2', player='w1', dispatch='d1',
+                      playerRequest='rc', seconds=400, answers=1, slack=[dict(player='w2', seconds=50)])
+        self.assertEqual({key: row[key] for key in second}, second)
+        self.assertEqual((view['withoutPlayerRequest'], view['withoutAssignment']), (1, 0))
+
+    def test_yield_counts_confirmed_returned_and_open_requests_per_route(self):
+        # MESSAGES: r1 to r8 are confirmed (w1 sent four, w2 three, w3 one); r9 (lead) has no confirmation and
+        # nothing later, so it is open. Wilson's interval for k of n at z = 1.959963984540054 is
+        # (k + z^2/2 -+ z sqrt(k(n-k)/n + z^2/4)) / (n + z^2): 8 of 8 gives 0.6756 to 1, 7 of 7 gives 0.6457
+        # to 1, 1 of 1 gives 0.2065 to 1.
+        def check(row, requests, confirmed, returned, opened, value, low, high, per):
+            self.assertEqual((row['requests'], row['confirmed'], row['returned'], row['open']),
+                             (requests, confirmed, returned, opened))
+            for got, want in ((row['yield'], value), (row['yieldLow'], low), (row['yieldHigh'], high),
+                              (row['requestsPerConfirmation'], per)):
+                self.close(got, want, 3)
+        view = self.call('as', 'lead', 'measure', 'yield')
+        routes = {(row['harness'], row['model']): row for row in view['routes']}
+        self.assertEqual(sorted(routes), [('claude-code', 'model-a'), ('claude-code', 'model-b')])
+        check(view['overall'], 9, 8, 0, 1, 1.0, 0.6756, 1.0, 1.0)
+        check(routes['claude-code', 'model-a'], 8, 7, 0, 1, 1.0, 0.6457, 1.0, 1.0)
+        check(routes['claude-code', 'model-b'], 1, 1, 0, 0, 1.0, 0.2065, 1.0, 1.0)
+        # EXTRA: t2 to lead follows r9, so r9 is returned; ra is followed by w1's rc, and r10 by t3 to lead:
+        # three returned. rb, rc and r11 have nothing later and are open. 8 of 11 gives 0.7273 with the
+        # interval 0.4344 to 0.9025 and 11/8 requests per confirmation; model-a has 7 of 10: 0.7, 0.3968 to
+        # 0.8922, 10/7.
+        self.extend()
+        view = self.call('as', 'lead', 'measure', 'yield')
+        routes = {(row['harness'], row['model']): row for row in view['routes']}
+        check(view['overall'], 14, 8, 3, 3, 0.7273, 0.4344, 0.9025, 1.375)
+        check(routes['claude-code', 'model-a'], 13, 7, 3, 3, 0.7, 0.3968, 0.8922, 1.4286)
+        check(routes['claude-code', 'model-b'], 1, 1, 0, 0, 1.0, 0.2065, 1.0, 1.0)
+
     def test_topics_change_no_record(self):
         before = sqlite3.connect(self.db).execute('SELECT count(*), max(change_id) FROM native_changes').fetchall()
-        for topic in ('stations', 'scalability', 'checkpoint', 'delegation', 'order', 'limits'):
+        for topic in ('stations', 'scalability', 'checkpoint', 'delegation', 'order', 'limits', 'path', 'yield'):
             self.call('as', 'lead', 'measure', topic)
         after = sqlite3.connect(self.db).execute('SELECT count(*), max(change_id) FROM native_changes').fetchall()
         self.assertEqual(after, before)
 
     def test_unknown_topics_and_misplaced_windows_are_refused(self):
         for args in (('unknown',), ('stations', '60'), ('scalability', '0'), ('scalability', '1x'),
-                     ('scalability', '60', '60')):
+                     ('scalability', '60', '60'), ('path', '60'), ('yield', '60')):
             result = self.run_coord(self.db, 'as', 'lead', 'measure', *args)
             self.assertEqual(result.returncode, 2, (args, result.stdout + result.stderr))
 
