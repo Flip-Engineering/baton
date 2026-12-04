@@ -342,9 +342,12 @@ during it. The members running in that window used none of the changed files
 (`evidence/opus/bench-contracts/INCIDENT-tree-switch.txt`).
 
 Qualifying arms: baselines 3 and 5 (989 s and 834 s, mean 911 s) against candidates 2 and 4
-(448 s and 462 s, mean 455 s). The candidate halves the step's wall time, about 456 s per run, at
-the same CPU cost. Arm 5 ran at a lower host load (28.9–53.5) than arms 2–4, which favours the
-baseline. Its critical path is now the
+(448 s and 462 s, mean 455 s). The candidate halves the step's wall time, about 456 s per run.
+Total CPU (user plus system) rose from a mean of 1,569 CPU-s (1,596 and 1,542) to 1,680 CPU-s
+(1,655 and 1,704), 7% more; against the passing baseline arm 5 alone it is 9% more. Arm 5 ran at
+a lower host load (28.9–53.5) than arms 2–4, which favours the baseline. Arm 5's process tree
+peaked at 111 MiB PSS (delivery-sol); no candidate arm was sampled. The candidate's critical path
+is now the
 `computer_install_test.sh` lane, set by `vm_update_test.py`. Splitting that file by
 `DEPLOY_INTEGRITY_PARTITION` would bring the step down to the serial lane (about 300 s); this is a
 possible follow-up.
