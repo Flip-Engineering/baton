@@ -3,9 +3,8 @@
 A wake fixture waits for an event that its own processes produce: a receiver, a
 keeper, a native fixture or a dispatch. When every process of the fixture is an
 idle database owner (or none is left), nothing remains that could produce the
-awaited event, so the wait fails with the evidence the fixture holds. A wait on
-a slow but live fixture continues until its processes finish. No duration
-decides either outcome.
+awaited event, so the wait fails with the evidence the fixture holds.
+Protocol waits with a recorded live stall can also report an expired deadline.
 """
 import json
 import pathlib
@@ -65,11 +64,14 @@ def evidence(directory, database, processes, rows):
     return '\n'.join(parts)
 
 
-def wait_for(observation, description, processes, database, diagnostics, interval=0.05):
+def wait_for(observation, description, processes, database, diagnostics, interval=0.05,
+             *, timeout=None):
     """Returns the first true observation. Fails with the diagnostics when the
     observation is false while the fixture is stalled on two successive samples
     (the processes are sampled before each observation, so nothing that was
-    running can have produced the event unseen)."""
+    running can have produced the event unseen). A deadline reports a timeout
+    when the expected protocol event is still missing."""
+    deadline = time.monotonic() + timeout if timeout is not None else None
     quiet = 0
     while True:
         alive = processes()
@@ -80,7 +82,14 @@ def wait_for(observation, description, processes, database, diagnostics, interva
         if quiet >= 2:
             raise AssertionError(f'{description}\nThe fixture has no process left that could produce '
                                  f'this event.\n{diagnostics()}')
-        time.sleep(interval)
+        if deadline is None:
+            time.sleep(interval)
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'{description}\nThe fixture received no matching event '
+                               f'within {timeout} seconds.\n{diagnostics()}')
+        time.sleep(min(interval, remaining))
 
 
 def stop_owners(executable, database, processes, run=subprocess.run):

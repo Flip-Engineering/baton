@@ -36,9 +36,10 @@ def shim(directory, output):
     executable.chmod(0o755)
 
 
-def run_row(result, expected):
+def run_row(result, expected, timeouts):
     failures = [(test.id(), 'assertion') for test, _ in result.failures]
-    failures.extend((test.id(), 'error') for test, _ in result.errors)
+    failures.extend((test.id(), 'timeout' if index in timeouts else 'error')
+                    for index, (test, _) in enumerate(result.errors))
     failures.extend((test.id(), 'unexpected-success') for test in result.unexpectedSuccesses)
     return {'expected_tests': expected, 'tests_run': result.testsRun, 'failures': failures,
             'skipped': [test.id() for test, _ in result.skipped],
@@ -59,8 +60,21 @@ def observe(output, argv):
 
     def record(runner, suite):
         expected = suite.countTestCases()
-        result = original(runner, suite)
-        document['runs'].append(run_row(result, expected))
+        resultclass = runner.resultclass
+        timeouts = set()
+
+        class RecordingResult(resultclass):
+            def addError(self, test, error):
+                if isinstance(error[1], TimeoutError):
+                    timeouts.add(len(self.errors))
+                super().addError(test, error)
+
+        runner.resultclass = RecordingResult
+        try:
+            result = original(runner, suite)
+        finally:
+            runner.resultclass = resultclass
+        document['runs'].append(run_row(result, expected, timeouts))
         return result
 
     unittest.TextTestRunner.run = record
