@@ -251,6 +251,7 @@ def stage_adapters(payload, helper_binaries=None, system=None):
     shutil.copyfile(ROOT / 'bend2/scripts/dsh-worker.mjs', directory / 'dsh-worker.mjs')
     if (system or platform.system()) == 'Linux':
         shutil.copytree(ROOT / 'bend2/deploy/linux', payload / 'share/baton2/systemd/user')
+    shutil.copyfile(ROOT / 'bend2/scripts/vibe-client.mjs', directory / 'vibe-client.mjs')
     shutil.copyfile(ROOT / 'bend2/scripts/dsh-baton-hooks.mjs', directory / 'dsh-baton-hooks.mjs')
     shutil.copytree(ROOT / 'bend2/ui/orchestra', directory / 'ui')
     shutil.copyfile(ROOT / 'bend2/scripts/context-provider.mjs', directory / 'context-provider.mjs')

@@ -19,6 +19,7 @@ import ../src/coordinator/codex-rate-limits.bend as Codex
 import ../src/coordinator/muse-usage.bend as Muse
 import ../src/coordinator/omp-usage.bend as Omp
 import ../src/coordinator/harness-process.bend as H
+import ../src/coordinator/vibe-client.bend as Vibe
 
 # usage-read PROVIDER CREDENTIAL_REF (#1025). Performs one live read of the provider's
 # usage API and prints one baton2-usage-read-v1 document: the normalized windows, or
@@ -417,6 +418,19 @@ def codex_spawn(+observed: String, +reference: String, +recorded: String) -> IO(
 def read_codex(+observed: String, +reference: String, +recorded: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.eq(scheme_of(reference),"codex-home"),codex_spawn(observed,reference,recorded),print_unreadable("codex",Codex.codex_source(),observed,"unsupported credential reference; accepted forms: " ++ Reference.describe(["codex-home"])))
 
+def vibe_output(+observed: String, run: Result<&1,&1,U32 & String,H.Capture>) -> IO(Unit):
+  match run:
+    case Fail{(code,detail)}: print_unreadable("mistral","Vibe account/read",observed,detail)
+    case Done{H.Captured{+status,out,err}}:
+      Bool.pick(IO(Unit),String.eq(status,"exit 0"),IO.print(out),print_unreadable("mistral","Vibe account/read",observed,status))
+
+def vibe_quota(+observed: String, reference: String, +recorded: String) -> IO(Unit):
+  do IO<Unit>:
+    cmd : String = Bool.pick(String,String.is_empty(recorded),"vibe",recorded)
+    args : List<String> <- Vibe.arguments("quota",cmd,[observed],after_colon(reference))
+    run : Result<&1,&1,U32 & String,H.Capture> <- H.capture(args,".","/dev/null")
+    vibe_output(observed,run)
+
 def muse_argv(+home: String, +executable: String) -> List<String>:
   Bool.pick(List<String>,String.is_empty(home),
     ["/usr/bin/env","MUSE_NO_AUTO_UPDATE=1",executable,"serve","--no-session-log"],
@@ -477,6 +491,7 @@ def read_provider(+provider: String, +reference: String, +observed: String, +rec
     case "zai": read_omp_key(provider,Zai.zai_source(),observed,reference,recorded,key => zai_request(key),response => Zai.zai_windows_sql(response),response => Zai.zai_problem_sql(response))
     case "deepseek": read_deepseek(observed,reference)
     case "kimi-code": read_omp_key(provider,Kimi.kimi_source(),observed,reference,recorded,key => kimi_request(key),response => Kimi.kimi_windows_sql(response),response => Kimi.kimi_problem_sql(response))
+    case "mistral": Bool.pick(IO(Unit),String.eq(scheme_of(reference),"vibe-home"),vibe_quota(observed,reference,recorded),print_unreadable("mistral","Vibe account/read",observed,"select the Vibe login with " ++ Reference.describe(["vibe-home"])))
     case "codex": read_codex(observed,reference,recorded)
     case "claude": read_claude(observed,reference)
     case "muse": read_muse(observed,reference,recorded)

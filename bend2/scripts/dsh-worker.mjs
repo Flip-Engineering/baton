@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Worker MCP operations run in the DSH host with the recorded native context.
+// Worker MCP operations run in the native harness host with the recorded native context.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -36,9 +36,9 @@ function admit() {
   const child = run(coordinator, [database, 'agent-worker-context']);
   const context = JSON.parse(child.stdout);
   if (context.session !== session || context.directory !== attemptDirectory
-      || context.harness !== 'dsh' || !context.native || !context.attempt
+      || !['dsh', 'vibe'].includes(context.harness) || !context.native || !context.attempt
       || realpathSync(context.workspace) !== workspace) {
-    throw new Error('The worker operation requires its recorded DSH launch context.');
+    throw new Error('The worker operation requires its recorded native launch context.');
   }
   return context;
 }

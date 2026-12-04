@@ -91,7 +91,7 @@ def first_profile(profiles: List<&2,Profile>, harness: String) -> Maybe<&2,Profi
 # root through XDG_CONFIG_HOME; HOME is unchanged. A harness without a variable
 # gets no binding, so an unknown harness adds nothing to the spawn environment.
 def store_variable(+harness: String) -> Maybe<String>:
-  Bool.pick(Maybe<String>,String.eq(harness,"codex"),Some{"CODEX_HOME"},Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"claude-code"),String.eq(harness,"claude")),Some{"CLAUDE_CONFIG_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"omp"),Some{"PI_CODING_AGENT_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"muse"),Some{"XDG_CONFIG_HOME"},None{}))))
+  Bool.pick(Maybe<String>,String.eq(harness,"codex"),Some{"CODEX_HOME"},Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"claude-code"),String.eq(harness,"claude")),Some{"CLAUDE_CONFIG_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"omp"),Some{"PI_CODING_AGENT_DIR"},Bool.pick(Maybe<String>,String.eq(harness,"muse"),Some{"XDG_CONFIG_HOME"},Bool.pick(Maybe<String>,String.eq(harness,"vibe"),Some{"VIBE_HOME"},None{})))))
 
 def binding_for(variable: Maybe<String>, store: String) -> List<String>:
   match variable:
@@ -108,7 +108,7 @@ def store_binding(harness: String, store: String) -> List<String>:
 # profile advance records the selection and continues without a prepared
 # history home. Their store bindings remain launch bindings.
 def history_store_variable(+harness: String) -> Maybe<String>:
-  Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"omp"),String.eq(harness,"muse")),None{},store_variable(harness))
+  Bool.pick(Maybe<String>,Bool.or(String.eq(harness,"omp"),Bool.or(String.eq(harness,"muse"),String.eq(harness,"vibe"))),None{},store_variable(harness))
 
 # The profile after the one that refused, in operator order, or none when the
 # operator listed no further profile for that harness. Order is the file's own order.
@@ -345,7 +345,7 @@ def access_disabled_sql(+text: String) -> String:
 # funding fact for either route, and the documented tier-cap 429 and spend-limit
 # 400 shapes stay on wording until an observed fixture terminal names them.
 def exhausted_reason_sql(+event: String) -> String:
-  "WITH frame(value) AS (VALUES(CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN " ++ C.q(event) ++ " ELSE '{}' END)), diagnostic(failed,text,status_402) AS MATERIALIZED (SELECT " ++ failed_terminal_sql_expr("frame.value") ++ "," ++ usage_text_sql_expr("frame.value") ++ ",CASE WHEN json_extract(frame.value,'$.type')='result' AND json_extract(frame.value,'$.api_error_status')=402 THEN 1 ELSE 0 END FROM frame) SELECT CASE WHEN diagnostic.failed=0 THEN '' WHEN diagnostic.status_402=1 THEN 'provider-reported billing exhaustion (api_error_status 402): ' || diagnostic.text WHEN " ++ access_disabled_sql("diagnostic.text") ++ "=1 THEN 'provider-reported subscription access disabled: ' || diagnostic.text WHEN " ++ exhausted_marker_sql("diagnostic.text") ++ "=1 THEN 'provider-reported usage exhaustion: ' || diagnostic.text ELSE '' END FROM diagnostic;"
+  "WITH frame(value) AS (VALUES(CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN " ++ C.q(event) ++ " ELSE '{}' END)), diagnostic(failed,text,status_402,vibe_code) AS MATERIALIZED (SELECT " ++ failed_terminal_sql_expr("frame.value") ++ "," ++ usage_text_sql_expr("frame.value") ++ ",CASE WHEN json_extract(frame.value,'$.type')='result' AND json_extract(frame.value,'$.api_error_status')=402 THEN 1 ELSE 0 END,CASE WHEN frame.value->>'subtype'='vibe_error' THEN frame.value->>'code' END FROM frame) SELECT CASE WHEN diagnostic.failed=0 THEN '' WHEN diagnostic.vibe_code IN ('usage_limit','model_billing_denied') THEN 'provider-reported Vibe billing refusal: '||diagnostic.text WHEN diagnostic.vibe_code='rate_limit' THEN '' WHEN diagnostic.status_402=1 THEN 'provider-reported billing exhaustion (api_error_status 402): ' || diagnostic.text WHEN " ++ access_disabled_sql("diagnostic.text") ++ "=1 THEN 'provider-reported subscription access disabled: ' || diagnostic.text WHEN " ++ exhausted_marker_sql("diagnostic.text") ++ "=1 THEN 'provider-reported usage exhaustion: ' || diagnostic.text ELSE '' END FROM diagnostic;"
 
 # The operator list and the per-session record are plain files beside the database,
 # like the other coordinator sidecars: no schema, no daemon, no environment lookup.
