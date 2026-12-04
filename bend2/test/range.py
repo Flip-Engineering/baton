@@ -127,11 +127,17 @@ class Ranges(unittest.TestCase):
                 "SELECT 1 FROM message_reads r WHERE r.message=m.id AND r.recipient='seat') ORDER BY m.seq")]
 
     def test_a_stated_range_is_read_back_and_a_later_statement_replaces_it(self):
-        stated = self.call('as', 'seat', 'range', 'largest-recipient-share', '-', '0.5')
-        # The only message of the seat's Orchestra is the operator's task to the seat.
+        stated = self.call('as', 'seat', 'range', 'largest-recipient-share', '-', '0.4')
+        # Every message so far is between the operator and the seat, so the larger
+        # of the two recipients' shares is at least one half.
+        with sqlite3.connect(self.db) as db:
+            recipients = [row[0] for row in db.execute(
+                "SELECT recipient FROM messages WHERE (sender='seat' OR recipient='seat') AND kind<>'range'")]
+        share = round(max(map(recipients.count, recipients)) / len(recipients), 4)
+        self.assertGreaterEqual(share, 0.5)
         self.assertEqual({key: stated[key] for key in ('owner', 'variable', 'low', 'high', 'value', 'inside')},
-                         {'owner': 'seat', 'variable': 'largest-recipient-share', 'low': None, 'high': 0.5,
-                          'value': 1.0, 'inside': False})
+                         {'owner': 'seat', 'variable': 'largest-recipient-share', 'low': None, 'high': 0.4,
+                          'value': share, 'inside': False})
         self.assertEqual(self.call('as', 'seat', 'range', 'largest-recipient-share'), stated)
         self.assertEqual(self.call('as', 'seat', 'range'), [stated])
         replaced = self.call('as', 'seat', 'range', 'largest-recipient-share', '0.25', '1')
