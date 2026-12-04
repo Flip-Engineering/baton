@@ -50,10 +50,10 @@ def count(levels: List<String>) -> Nat:
     case level <> rest: 1n+count(rest)
 
 # The holder after the given number of unanswered passes.
-def climb_steps(levels: List<String>, steps: Nat) -> List<String>:
+def climb_steps(steps: Nat, levels: List<String>) -> List<String>:
   match steps:
     case 0n: levels
-    case 1n+rest: climb_steps(passed(levels),rest)
+    case 1n+rest: climb_steps(rest,passed(levels))
 
 # Every delivery of an urgent message with its level and the key that the
 # deliveries of one message share.
