@@ -947,8 +947,12 @@ while True:
         self.assertFalse(receive.read_recorded(self.db, 'initial-follow-input', 'root'))
 
         second, second_output, second_error = follower('second-follow')
-        self.eventually(lambda: decision(second, second_output, second_error, ('codexInboxTurnRetained',)),
-                        'the restarted follower did not retain its already-notified pending input')
+        wake_wait.wait_for(
+            lambda: decision(second, second_output, second_error, ('codexInboxTurnRetained',)),
+            'The restarted follower did not retain its already-notified pending input.',
+            self.owned_processes, self.db,
+            lambda: '\n'.join((second_output.read_text(), second_error.read_text(), self.diagnostics())),
+            timeout=120)
         self.assertEqual(len(queued.read_text().splitlines()), 1,
                          'restart retried the unchanged failed input snapshot')
         self.coord('report', 'fresh-after-follower-exit', 'child', 'A genuine newer report after connection recovery.')
