@@ -369,17 +369,23 @@ span. A batch with no later event has no service time. `stations` and
   each: `arrivals` (messages addressed to it with a commit time),
   `arrivalsPerHour` and `interarrivalSecondsMean` `E[A]` from the gaps between
   successive commits, `interarrivalScv` `c_a² = Var(A)/E[A]²`, `served`,
-  `serviceSecondsMean` `E[S]`, `serviceScv` `c_s²`, `utilization`
-  `ρ = E[S]/E[A]`, `kingmanWaitSeconds`
-  `W = ρ/(1−ρ) · (c_a²+c_s²)/2 · E[S]` (Kingman 1961), the measured wait from
-  commit to first read (`waitSecondsMean`, `waitSecondsMedian`), and
-  `marginalWaitSeconds`, the delay that one more arrival adds to the other
-  arrivals, `λ·dW/dλ = ρ · (c_a²+c_s²)/2 · E[S] / (1−ρ)²`. Both predictions are
-  `null` when `ρ ≥ 1`. Kingman's formula holds for stationary arrivals; a
-  predicted wait far from the measured wait shows that the arrivals or the
-  reader's presence were not stationary. Baton records no landing time in its
-  database (`land.bend` writes no row), so landing is not a station of this
-  read.
+  `serviceSecondsMean` `E[S]`, `serviceScv` `c_s²`, and `utilization`, the
+  share of the station's observed span that it spent in service: its summed
+  service spans over the seconds from its first arrival to the later of its
+  last arrival and the end of its last service span. `read` and `unread` count
+  the arrivals with and without a recorded read. A read takes every waiting
+  message at once, so the wait of a message is the time to the reader's next
+  read: `readBatches`, `readCycleSecondsMean` `E[G]` over the gaps `G` between
+  successive read batches, and `readCycleWaitSeconds` `E[G²]/(2·E[G])`, the
+  mean wait of an arrival at an instant independent of the reads (the vacation
+  term of Fuhrmann and Cooper 1985). The measured wait from commit to first
+  read is `waitSecondsMean` and `waitSecondsMedian`. `arrivalsInRun` and
+  `waitSecondsMeanInRun` cover the read messages committed while the recipient
+  had a run (a recorded run, or a `running` execution change with no later
+  change); `arrivalsOutsideRun` and `waitSecondsMeanOutsideRun` cover the
+  rest. A measured wait below `readCycleWaitSeconds` shows that arrivals
+  start reads. Baton records no landing time in its database (`land.bend`
+  writes no row), so landing is not a station of this read.
 - `measure scalability [SECONDS]` (principle 5). Accepted work is the number of
   confirmations in each window of `SECONDS` (default 3600) from the first run;
   `N` is the number of sessions with a run in the window. Gunther's universal
@@ -408,10 +414,12 @@ span. A batch with no later event has no service time. `stations` and
   assignment or a stop of the recipient comes first; its duration runs to that
   event. Open assignments are left out.
 - `measure delegation` (principle 17). For each Conductor (a session that is
-  the parent of another): `players`, `playerRunHours`, `escalations` (questions
-  and blocked notices from its Players to it), `escalationsPerPlayerHour` `q`,
-  `servedEscalations`, `hoursPerEscalation` `h` (the mean service time of those
-  escalations at the Conductor), and `span` `n = 1/(h·q)` (Garicano 2000).
+  the parent of another): `players`, `playerRunHours`, `demands` (questions,
+  blocked notices and completion requests from its Players to it),
+  `demandsPerPlayerHour` `q`, `servedDemands`, `hoursPerDemand` `h` (the mean
+  service time of those demands at the Conductor), and `span` `n = 1/(h·q)`
+  (Garicano 2000): the Player running hours that one hour of the Conductor's
+  service of demands carried.
 - `measure order` (principle 7). For each recipient with open requests (the
   `open` list of `measure`), `requests` in descending `index`, the cost of delay
   divided by the expected service time (Smith 1956; the `cμ` rule of Cox and

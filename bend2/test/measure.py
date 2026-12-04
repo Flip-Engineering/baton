@@ -199,6 +199,7 @@ class FlowMeasure(unittest.TestCase):
         (2300, 'lead', 'operator', 'completion-request', 'r9'),
         (2385, 'w3', 'lead', 'question', 'q3'),
         (2386, 'w2', 'lead', 'blocked', 'k2'),
+        (2394, 'lead', 'w1', 'guidance', 'g4'),
     ]
     # Instants at which lead reads every message committed before it.
     LEAD_READS = [130, 410, 720, 960, 1260, 1460, 1530, 1660, 1860, 1890, 2110]
@@ -208,6 +209,8 @@ class FlowMeasure(unittest.TestCase):
         ('w2', 1810, 2380, 'exit 0'), ('w3', 1220, 1770, 'exit 0'), ('w3', 1820, 2370, 'exit 1'),
         ('lead', 1830, 2390, 'exit 0'),
     ]
+    # Runs with a `running` change and no later change: (session, start).
+    LIVE = [('w1', 2392)]
     ROUTES = {'operator': 'model-o', 'lead': 'model-a', 'w1': 'model-a', 'w2': 'model-a', 'w3': 'model-b'}
     PHASES = {'lead': 'exited', 'w1': 'exited', 'w2': 'running', 'w3': 'exited'}
 
@@ -258,6 +261,7 @@ class FlowMeasure(unittest.TestCase):
                 reads.append((offset + 3, ident, recipient))
         changes = [(t0, 'execution', s, 'update', 'execution', 'running ') for s, t0, t1, end in self.RUNS]
         changes += [(t1, 'execution', s, 'update', 'execution', 'exited ' + end) for s, t0, t1, end in self.RUNS]
+        changes += [(t0, 'execution', s, 'update', 'execution', 'running ') for s, t0 in self.LIVE]
         changes += [(t, 'message', ident, 'update', 'read', 'read') for t, ident, recipient in reads]
         for offset, entity, entity_id, operation, kind, summary in sorted(changes, key=lambda c: c[0]):
             session = next((r for t, i, r in reads if i == entity_id), entity_id)
@@ -321,7 +325,7 @@ class FlowMeasure(unittest.TestCase):
         return msgs, read, runs, confs, route, parent, phases
 
     def services(self, msgs, read, runs):
-        got = [dict(station=m['recipient'], id=m['id'], r=read[m['id']], wait=read[m['id']] - m['t'])
+        got = [dict(station=m['recipient'], id=m['id'], t=m['t'], r=read[m['id']], wait=read[m['id']] - m['t'])
                for m in msgs if m['t'] is not None and m['id'] in read and read[m['id']] >= m['t']]
         batches = {}
         for g in got:
@@ -336,16 +340,31 @@ class FlowMeasure(unittest.TestCase):
                     service[(station, g['id'])] = (min(ends) - r) / len(members)
         return got, service
 
-    def test_stations_follow_kingman_from_the_recorded_times(self):
+    # Sessions whose latest execution change is `running`: (session, start).
+    def live_runs(self):
+        with sqlite3.connect(self.db) as db:
+            changes = db.execute("SELECT entity_id,recorded_at,summary FROM native_changes "
+                                 "WHERE entity='execution' ORDER BY change_id").fetchall()
+        last = {}
+        for session, at, summary in changes:
+            last[session] = (seconds(at), summary)
+        return [(session, t) for session, (t, summary) in last.items() if summary.startswith('running')]
+
+    def test_stations_give_utilization_read_cycle_and_wait_by_run_state(self):
         view = self.call('as', 'lead', 'measure', 'stations')
         msgs, read, runs, confs, route, parent, phases = self.records()
         got, service = self.services(msgs, read, runs)
+        live = self.live_runs()
+        self.assertEqual(live, [(s, float(seconds(stamp(t0)))) for s, t0 in self.LIVE])
         stations = {row['station']: row for row in view['stations']}
         expected = sorted({m['recipient'] for m in msgs if m['t'] is not None})
         self.assertEqual(sorted(stations), expected)
         lead = stations['lead']
         self.assertGreater(lead['served'], 0)
-        self.assertIsNotNone(lead['kingmanWaitSeconds'])
+        self.assertGreater(lead['arrivalsInRun'], 0)
+        self.assertGreater(lead['arrivalsOutsideRun'], 0)
+        self.assertGreater(lead['unread'], 0)
+        self.assertIsNotNone(lead['readCycleWaitSeconds'])
         for station in expected:
             row = stations[station]
             times = sorted(m['t'] for m in msgs if m['recipient'] == station and m['t'] is not None)
@@ -355,8 +374,24 @@ class FlowMeasure(unittest.TestCase):
             svc = [v for (s, i), v in service.items() if s == station]
             es = mean(svc)
             cs2 = mean([v * v for v in svc]) / (es * es) - 1 if es else None
-            rho = es / ea if ea and es is not None else None
-            waits = [g['wait'] for g in got if g['station'] == station]
+            mine = [g for g in got if g['station'] == station]
+            spans = {}
+            for g in mine:
+                if (station, g['id']) in service:
+                    spans[g['r']] = spans.get(g['r'], 0) + service[(station, g['id'])]
+            until = max([times[-1]] + [r + span for r, span in spans.items()])
+            rho = sum(spans.values()) / (until - times[0]) if until > times[0] else None
+            reads = sorted({g['r'] for g in mine})
+            cycles = [b - a for a, b in zip(reads, reads[1:])]
+            eg = mean(cycles)
+            cycle_wait = mean([c * c for c in cycles]) / (2 * eg) if eg else None
+
+            def in_run(t):
+                return (any(r['session'] == station and r['t0'] <= t < r['t1'] for r in runs)
+                        or any(s == station and t0 <= t for s, t0 in live))
+            inside = [g['wait'] for g in mine if in_run(g['t'])]
+            outside = [g['wait'] for g in mine if not in_run(g['t'])]
+            waits = [g['wait'] for g in mine]
             self.assertEqual(row['arrivals'], len(times))
             self.assertEqual(row['served'], len(svc))
             self.close(row['arrivalsPerHour'], 3600 / ea if ea else None, 3)
@@ -365,11 +400,17 @@ class FlowMeasure(unittest.TestCase):
             self.close(row['serviceSecondsMean'], es, 1)
             self.close(row['serviceScv'], cs2, 4)
             self.close(row['utilization'], rho, 4)
-            stable = rho is not None and rho < 1
-            self.close(row['kingmanWaitSeconds'],
-                       rho / (1 - rho) * (ca2 + cs2) / 2 * es if stable else None, 1)
-            self.close(row['marginalWaitSeconds'],
-                       rho * (ca2 + cs2) / 2 * es / (1 - rho) ** 2 if stable else None, 1)
+            if rho is not None:
+                self.assertLessEqual(row['utilization'], 1)
+            self.assertEqual(row['read'], len(mine))
+            self.assertEqual(row['unread'], len(times) - len(mine))
+            self.assertEqual(row['readBatches'], len(reads))
+            self.close(row['readCycleSecondsMean'], eg, 1)
+            self.close(row['readCycleWaitSeconds'], cycle_wait, 1)
+            self.assertEqual(row['arrivalsInRun'], len(inside))
+            self.assertEqual(row['arrivalsOutsideRun'], len(outside))
+            self.close(row['waitSecondsMeanInRun'], mean(inside), 1)
+            self.close(row['waitSecondsMeanOutsideRun'], mean(outside), 1)
             self.close(row['waitSecondsMean'], mean(waits), 1)
             self.close(row['waitSecondsMedian'], median(waits), 1)
 
@@ -403,6 +444,14 @@ class FlowMeasure(unittest.TestCase):
                     f = a[r][col] / a[col][col]
                     a[r] = [v - f * w for v, w in zip(a[r], a[col])]
         return [a[i][3] / a[i][i] for i in range(3)]
+
+    def test_a_message_committed_in_a_run_without_an_end_counts_in_the_run(self):
+        view = self.call('as', 'lead', 'measure', 'stations')
+        msgs, read, runs, confs, route, parent, phases = self.records()
+        row = next(r for r in view['stations'] if r['station'] == 'w1')
+        ended = sum(1 for m in msgs if m['recipient'] == 'w1' and m['id'] in read
+                    and any(r['session'] == 'w1' and r['t0'] <= m['t'] < r['t1'] for r in runs))
+        self.assertEqual(row['arrivalsInRun'], ended + 1)
 
     def test_scalability_fits_the_universal_law_on_accepted_work(self):
         view = self.call('as', 'lead', 'measure', 'scalability', str(WINDOW))
@@ -496,7 +545,7 @@ class FlowMeasure(unittest.TestCase):
         for key, row in routes.items():
             check(row, expect(lambda s, key=key: route[s] == key))
 
-    def test_delegation_gives_garicano_span_per_conductor(self):
+    def test_delegation_gives_garicano_span_over_player_demands(self):
         view = self.call('as', 'lead', 'measure', 'delegation')
         msgs, read, runs, confs, route, parent, phases = self.records()
         got, service = self.services(msgs, read, runs)
@@ -507,16 +556,16 @@ class FlowMeasure(unittest.TestCase):
             players = [s for s, p in parent.items() if p == c]
             hours = sum(r['t1'] - r['t0'] for r in runs if r['session'] in players) / 3600
             esc = [m['id'] for m in msgs if m['sender'] in players and m['recipient'] == c
-                   and m['kind'] in ('question', 'blocked')]
+                   and m['kind'] in ('question', 'blocked', 'completion-request')]
             svc = [service[(c, i)] for i in esc if (c, i) in service]
             q = len(esc) / hours if hours > 0 else None
             h = mean(svc) / 3600 if svc else None
             self.assertEqual(row['players'], len(players))
-            self.assertEqual(row['escalations'], len(esc))
-            self.assertEqual(row['servedEscalations'], len(svc))
+            self.assertEqual(row['demands'], len(esc))
+            self.assertEqual(row['servedDemands'], len(svc))
             self.close(row['playerRunHours'], hours, 4)
-            self.close(row['escalationsPerPlayerHour'], q, 4)
-            self.close(row['hoursPerEscalation'], h, 6)
+            self.close(row['demandsPerPlayerHour'], q, 4)
+            self.close(row['hoursPerDemand'], h, 6)
             self.close(row['span'], 1 / (h * q) if h and q else None, 2)
         self.assertIsNotNone(view['conductors'][0]['span'])
 
