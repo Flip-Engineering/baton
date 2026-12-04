@@ -29,10 +29,15 @@ def options(args: List<String>, +found: List<&2,D.Option>) -> Result<&1,&1,U32 &
         options(rest,Con{D.Field{name,value},found}),Fail{(2,"Experiment options must be known and supplied once. Use experiment --help.")})
     case other: Fail{(2,"Each experiment option requires its value. Use experiment --help.")}
 
-def allowed(+names: List<String>, options: List<&2,D.Option>) -> Bool:
+def action_flags(action: String) -> List<String>:
+  match action:
+    case "replay": ["--coupling","--route"]
+    case other: ["--text","--file"]
+
+def allowed(+action: String, options: List<&2,D.Option>) -> Bool:
   match options:
     case Nil{}: True{}
-    case D.Field{name,value} <> rest: Bool.and(D.member(name,names),allowed(names,rest))
+    case D.Field{name,value} <> rest: Bool.and(D.member(name,action_flags(action)),allowed(action,rest))
 
 # --- the read -----------------------------------------------------------------
 
@@ -301,7 +306,7 @@ def replay_args(+db: String, +actor: String, args: List<String>) -> IO(Unit):
   match args:
     case +boundary <> rest: do IO<Unit>:
       +parsed : List<&2,D.Option> <- IO.pass(List<&2,D.Option>,options(rest,Nil{}))
-      accepted : Unit <- M.require(allowed(["--coupling","--route"],parsed),"Replay accepts --coupling POLICY or --route ROUTE. Use experiment --help.")
+      accepted : Unit <- M.require(allowed("replay",parsed),"Replay accepts --coupling POLICY or --route ROUTE. Use experiment --help.")
       replay(db,actor,boundary,parsed)
     case Nil{}: IO.die(Unit,2,"Replay requires a BOUNDARY branch round. Use experiment --help.")
 
@@ -330,7 +335,7 @@ def noise_args(+db: String, +actor: String, args: List<String>) -> IO(Unit):
   match args:
     case +route <> +count <> rest: do IO<Unit>:
       +parsed : List<&2,D.Option> <- IO.pass(List<&2,D.Option>,options(rest,Nil{}))
-      accepted : Unit <- M.require(allowed(["--text","--file"],parsed),"Noise accepts --text TEXT or --file PATH. Use experiment --help.")
+      accepted : Unit <- M.require(allowed("noise",parsed),"Noise accepts --text TEXT or --file PATH. Use experiment --help.")
       noise(db,actor,route,Branching.number(count),parsed)
     case other: IO.die(Unit,2,"Noise requires ROUTE and K. Use experiment --help.")
 
