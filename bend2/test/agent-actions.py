@@ -63,16 +63,16 @@ class AgentActions(unittest.TestCase):
         database = self.db if database is None else database
         if not database.exists():
             return
-        owner = f'{EXE.resolve()} --instance-owner '
+        owner = ' --instance-owner '
         receive_fixture.Receive.eventually(self, lambda: all(
-            process['command'].startswith(owner)
+            owner in process['command']
             for process in receive_fixture.Receive.owned_processes(self)),
             'Asynchronous fixture work did not finish before owner shutdown.')
         result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         receive_fixture.Receive.eventually(self, lambda: not any(
-            process['command'] == owner + str(database.resolve())
+            process['command'].endswith(owner + str(database.resolve()))
             for process in receive_fixture.Receive.owned_processes(self)),
             'The fixture database owner did not exit after shutdown.')
 
@@ -949,6 +949,62 @@ class AgentActions(unittest.TestCase):
         # The owed confirmation stays unread evidence of the decision.
         self.assertEqual(request, self.completion('worker-a')['requestId'])
 
+    def test_direct_child_roster_tracks_assignment_and_retains_full_details(self):
+        self.legacy('recruit', 'grandchild', 'worker-a', 'fixture', 'model', 'low', str(self.repo),
+                    'grandchild-branch', str(self.directory / 'grandchild'), 'HEAD')
+        self.legacy('message', 'first-job', 'root', 'worker-a', 'task-assignment', 'First assignment')
+        full_text = 'λ' * 140 + '\nComplete details.'
+        self.legacy('message', 'updated-job', 'root', 'worker-a', 'task-assignment', full_text)
+        rows = {entry['seat']: entry for entry in self.legacy('child-roster', 'root')}
+        self.assertEqual(set(rows), {'worker-a', 'worker-b'})
+        self.assertEqual(rows['worker-a'], {'seat': 'worker-a', 'state': 'open',
+                                          'assignment': 'updated-job', 'summary': 'λ' * 95 + '…'})
+        self.assertEqual(rows['worker-b']['state'], 'available')
+        self.assertEqual(self.legacy('input', 'updated-job')['message']['body'], full_text)
+        self.assertEqual(self.legacy('child-roster', 'grandchild'), [])
+
+    def test_same_native_successor_sees_its_existing_and_inherited_direct_assignments(self):
+        self.associate('outgoing')
+        self.legacy('connect', 'outgoing', '', self.endpoint)
+        self.associate('successor', harness='claude-code')
+        self.legacy('connect', 'successor', 'native-successor', self.endpoint)
+        self.associate('intermediate', 'outgoing')
+        self.legacy('connect', 'intermediate', '', self.endpoint)
+        for seat, parent in [('existing', 'successor'), ('inherited', 'outgoing'), ('grandchild', 'intermediate')]:
+            self.legacy('recruit', seat, parent, 'fixture', 'model', 'low', self.repo, seat + '-branch',
+                        self.directory / seat, 'HEAD')
+            self.legacy('connect', seat, '', self.endpoint)
+            self.legacy('message', seat + '-task', parent, seat, 'task-assignment', 'Complete ' + seat)
+
+        def roster(text):
+            line = next(line for line in text.splitlines() if line.startswith('Direct child seats'))
+            return {row['seat']: row for row in json.loads(line[line.index('['):])}
+
+        initial_argv = [str(EXE), str(self.db), 'native-attachment-input', 'successor', 'initial-task']
+        initial = subprocess.run(initial_argv, input='Coordinate current work.', capture_output=True,
+                                 text=True, check=True).stdout
+        self.assertEqual(roster(initial)['existing']['assignment'], 'existing-task')
+        self.stop_session('intermediate', 'stop-intermediate')
+        self.stop_session('outgoing', 'stop-outgoing')
+        result = self.action('successor', 'succeed', '--from', 'outgoing')[0]
+        handoff = json.loads(result['stdout'])
+        self.assertEqual({row['seat'] for row in handoff['openAssignments']}, {'existing', 'inherited', 'grandchild'})
+
+        adapter = ['node', str(ROOT / 'bend2/scripts/mcp-conductor.mjs'), str(self.db), str(EXE),
+                   '--session', 'successor']
+        initialize = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}) + '\n'
+        reply = subprocess.run(adapter, input=initialize, capture_output=True, text=True, check=True)
+        prompt = next(json.loads(line)['result']['instructions'] for line in reply.stdout.splitlines()
+                      if json.loads(line).get('id') == 1)
+        rows = roster(prompt)
+        self.assertEqual(set(rows), {'existing', 'inherited', 'intermediate'})
+        self.assertEqual(rows['existing']['assignment'], 'existing-task')
+        self.assertEqual(rows['inherited']['assignment'], 'inherited-task')
+        self.assertEqual(rows['intermediate']['state'], 'stopped')
+        replay = subprocess.run(initial_argv, input='Coordinate current work.', capture_output=True,
+                                text=True, check=True).stdout
+        self.assertEqual(initial, replay)
+
     def test_succeed_transfers_authority_and_forwards_unresolved_input(self):
         self.associate('cond-a')
         self.associate('cond-b', harness='fixture')
@@ -972,6 +1028,9 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(outcome['status'], 'completed', outcome)
         succeeded = json.loads(outcome['stdout'])
         self.assertEqual(succeeded['record'], 'succession:cond-a:cond-b')
+        inherited = succeeded['openAssignments']
+        self.assertIn(('child-a', 'child-a-assignment'), [(entry['seat'], entry['assignment']) for entry in inherited])
+        self.assertIn('child-a', [entry['seat'] for entry in self.legacy('child-roster', 'cond-b')])
         stored = {row[0]: row for row in self.stored_messages()}
         self.assertEqual(stored['succession:cond-a:cond-b'][1:4],
                          ('cond-b', 'cond-a', 'succession'))

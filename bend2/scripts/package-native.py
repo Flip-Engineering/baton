@@ -217,7 +217,7 @@ def stage_adapters(payload, helper_binaries=None, system=None):
             name = harness + '-' + suffix + '.mjs'
             shutil.copyfile(ROOT / 'bend2/scripts' / name, directory / name)
     for name in ('codex-root-relay.mjs', 'root-channel-config.mjs', 'root-notice.mjs',
-                 'seat-events.mjs', 'mcp-seat-home.mjs'):
+                 'seat-events.mjs', 'child-roster.mjs', 'mcp-seat-home.mjs'):
         shutil.copyfile(ROOT / 'bend2/scripts' / name, directory / name)
     skill = payload / 'share/baton2/skills/baton-operator'
     skill.mkdir(parents=True, exist_ok=True)
