@@ -42,20 +42,27 @@ Largest jobs by runner-hours: `Server — Build and Test` 361 h (997 jobs, mean 
 Playwright chat suite 376 h across unsharded and sharded variants, `Contracts — deploy integrity +
 run-reaper` 277 h (982 jobs, mean 16.9 min).
 
-**Main was red for long periods.** The Server job on pushes to `main` failed on every push from
-2026-11-06 to 2026-11-22 and from 2026-11-30 to 2026-12-01 (128 failed and 75 passed in the
-period). Pull-request jobs on those 19 days numbered 3,626, against 1,043 on the 11 other days.
-Failed pull-request jobs on red-main days used 350 runner-hours, 31% of all Flip runner-hours.
-This is an upper bound on the cost of the red main: the gate output that would show whether each
-failure was inherited from main was not retained. Same-commit reruns are too rare (39 jobs) to
-measure flakiness from repeated results.
+**Main was red for long periods.** In the observed runner sample, the Server job on pushes to
+`main` failed on every push from 2026-11-06 to 2026-11-22 and from 2026-11-30 to 2026-12-01 (128
+failed and 75 passed in the period). Pull-request jobs on those 19 days numbered 3,626, against
+1,043 on the 11 other days. Failed pull-request jobs on red-main days used 350 runner-hours, 31% of
+all observed Flip runner-hours. These 350 hours are the comparison pool; none of them is yet
+attributed to a failure inherited from main. Same-commit reruns are too rare (39 jobs) to measure
+flakiness from repeated results.
+
+delivery-sol fetched the Server job logs of runs 43347792637, 43361326426, 46745855630,
+46557909917, 43332338544, 43343452461, 43332422554, 46576525716, 46578161669 and 46580279559
+(`evidence/flip-server-failure-comparison`). The five 2026-11-13 jobs each contain 24–38 test
+failures and the same artifact storage quota failure. The 2026-12-01 jobs show three different
+classes: a pinned client checkout failure, source and fixture setup failures, and a main run with
+138 test failures.
 
 **Contracts step regression.** `Test production deploy integrity contracts` had a median of about
 150 s in early September and 800–2,000 s from 2026-11-05 (222 runner-hours in the period).
 Retained pages for runs 47170403281 and 47174681407 (2026-12-03) show:
 
-- `bin/ci-with-host-slots` granted 10 cores from 5 of 12 leases within 3 s, so the step time is
-  execution.
+- `bin/ci-with-host-slots` granted 10 cores from 5 of 12 leases within 3 s. This bounds the slot
+  wait only; the member timings below account for the rest of the step.
 - The serial lane ran `computer_install_test.sh` for 292 s and 449 s and
   `deploy_build_transfer_test.sh` for 164 s and 146 s. The other serial members took about 300 s.
   The nine parallel lanes finished before the serial lane.
@@ -251,9 +258,10 @@ not merge time in MSR 2022.
 ### Deferred, with the measurement that decides
 
 1. **Keep main green as the throughput precondition.** Sources: Uber SubmitQueue and ICSE 2025,
-   GitHub merge queue, DORA 2025. Local evidence: 350 failed PR runner-hours on red-main days
-   (upper bound). The next measurement is gate output for failed PR jobs on red-main days, to count
-   failures that match main's own failure. If most match, the candidate change is a gate that
+   GitHub merge queue, DORA 2025. Local evidence: a pool of 350 failed PR runner-hours on red-main
+   days, not yet attributed. The next measurement compares the failed test identities and failure
+   classes of PR jobs with those of main on the same days (delivery-sol is extracting them from the
+   ten fetched logs). If most match, the candidate change is a gate that
    compares a PR's failures with the target's failures for the same test and failure type. Baton's
    own selected-test rule already works this way. Merge queue batching is deferred: with 43% of
    runner-hours in failed jobs, batches would bisect often, and Mergify's throughput claim depends
@@ -270,12 +278,19 @@ not merge time in MSR 2022.
 
 ### Rejected
 
-1. **GPU offload for compilation, Node, Electron, browser or shell test suites.** No published
-   measurement supports it, and the measured Flip bottlenecks are process starts and serial
-   scheduling. The Flip runners also carry `PrivateDevices=true` because headless Chromium in CI
-   held V100 contexts and caused Xid 79 and Xid 154 GPU failures on 2026-06-08 and 2026-06-11. The
-   one remaining candidate, Android emulator rendering with `-gpu host`, would need a dedicated
-   runner outside that isolation and a measurement with concurrent GPU load.
+1. **GPU offload for the measured Flip workloads.** The measured Flip bottlenecks are process
+   starts, serial scheduling and a red main; none is GPU-shaped, and no published measurement
+   supports GPU offload for compilation, Node, Electron, browser or shell test suites. Transfer
+   cost alone does not rule GPU offload out. delivery-sol measured pinned host-to-device and
+   device-to-host transfer at 3.31 and 3.37 GB/s on a V100 and 12.67 and 10.41 GB/s on the wider
+   GPU, with context creation of 0.23 s and 4.17 s. On the exact Baton tar, nvCOMP on the V100 took
+   4.38 s wall and 4.17 CPU-s, writing 88.91 MB with about 5.66 GiB of device memory; four-thread
+   `pigz -6` took 4.09 s wall and 15.72 CPU-s, writing 85.60 MB. Both outputs decompressed to the
+   same SHA-256. The deciding factors are the matched CPU alternative, output size, contention and
+   runner device isolation: the Flip runners carry `PrivateDevices=true` because headless Chromium
+   in CI held V100 contexts and caused Xid 79 and Xid 154 GPU failures on 2026-06-08 and
+   2026-06-11. Android emulator rendering with `-gpu host` remains a candidate that would need a
+   dedicated runner outside that isolation and a measurement under concurrent GPU load.
 2. **More automatic retries.** Same-commit reruns are rare in Flip, and the dominant failure
    pattern is a persistently red main.
 
