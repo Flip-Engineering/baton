@@ -8,7 +8,9 @@ remains pending until the actor handles it in the current turn or continuation.
 import importlib.util
 import json
 import pathlib
+import re
 import select
+import sqlite3
 import sys
 import unittest
 
@@ -46,6 +48,10 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.action(stream, native_request=value)
         self.assertEqual(json.loads(stream.readline()), {'request_written': value})
 
+    def stored_body(self, ident):
+        with sqlite3.connect(f'{self.db.as_uri()}?mode=ro', uri=True) as database:
+            return database.execute('SELECT body FROM messages WHERE id=?', (ident,)).fetchone()[0]
+
     def arrivals(self):
         found = []
         while select.select([self.server], [], [], 0)[0]:
@@ -60,7 +66,9 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         acceptance = {'type': 'response', 'command': 'steer', 'success': True,
                       'id': 'boundary-guidance'}
         self.frame(stream, acceptance)
-        self.assertIsNone(self.coord('delivery', 'boundary-guidance')['receipt'])
+        # The stored reads give the read state. A delivery call for the message records the
+        # recipient's read of it, and the continuation then starts without the guidance.
+        self.assertFalse(RECEIVE.read_recorded(self.db, 'boundary-guidance'))
         self.frame(stream, late_terminal('Aborted episode body.'))
         self.action(stream, exit_fixture=True)
         continuation, resumed = self.accept('parent')
@@ -133,7 +141,10 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.assertEqual(len(arrivals), 1, 'one root report produced one native call')
         self.assertEqual({event['session'] for _, event in arrivals}, {'root'})
         stream, event = arrivals[0]
-        self.assertIn(report, event['prompt'])
+        # A report reaches the prompt of its recipient as a reference to the stored body.
+        references = re.findall(r'^Message \(report\) from parent \[id: ([^\]]+)\] retained [0-9]+ bytes; '
+                                r'read the complete body with baton read \1\.$', event['prompt'], re.M)
+        self.assertEqual([self.stored_body(ident) for ident in references], [report])
         self.assertNotIn('[id: replay-guidance]', event['prompt'])
         self.action(stream)
         self.assertEqual(stream.readline(), b'')
