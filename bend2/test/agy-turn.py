@@ -92,6 +92,18 @@ class AgyTurn(unittest.TestCase):
         self.assertTrue(any(ERROR_TEXT in body for body in values(output, 'report')))
         self.assertEqual(values(output, 'terminal'), ['1'])
 
+    def test_unsigned_turn_delivers_sign_in_guidance_without_a_native_identity(self):
+        output, _, _ = self.run_turn('fresh', 'auth-failure-1.4.5.jsonl', 'auth')
+        self.assertEqual(values(output, 'native'), [''])
+        self.assertEqual(values(output, 'kind'), ['result'])
+        self.assertEqual(values(output, 'terminal'), ['1'])
+        turn = json.loads(values(output, 'turn')[0])
+        self.assertEqual(turn['result'], 'authentication failed or timed out')
+        self.assertEqual(turn['is_error'], 1)
+        report = json.loads(values(output, 'report')[0])
+        self.assertEqual(report, turn)
+        self.assertIn('verify sign-in', report['next'])
+
 
 class FakeAgy(unittest.TestCase):
     def setUp(self):
