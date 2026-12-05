@@ -280,6 +280,17 @@ static void baton_control_call(IoWork *w) {
   else if(!S_ISDIR(info.st_mode)) call->error=ENOTDIR;
 }
 
+/* The failure text of a command lookup (kind 5) names the command that is absent
+   or not executable (#1645). The caller frees the text. */
+static char *baton_control_command_failure(const BatonControl *call) {
+  if(call->kind!=5 || !call->input || (call->error!=ENOENT && call->error!=EACCES)) return NULL;
+  char *subject=baton_control_join("The native command ",call->input);
+  char *text=subject?baton_control_join(subject,strchr(call->input,'/')
+    ?" is not an executable file.":" is not an executable file on PATH."):NULL;
+  free(subject);
+  return text;
+}
+
 static Term baton_control_pack(Env e,IoWork *w) {
   BatonControl *call=(BatonControl *)w->data;
   Term value=0;
@@ -290,7 +301,9 @@ static Term baton_control_pack(Env e,IoWork *w) {
       value=io_str(e,text,strlen(text));
     } else value=io_str(e,call->path,strlen(call->path));
   }
-  Term result=call->error?io_fail(e,call->error,"Native control setup failed; inspect the registered session and retained input."):io_done(e,value);
+  char *named=call->error?baton_control_command_failure(call):NULL;
+  Term result=call->error?io_fail(e,call->error,named?named:"Native control setup failed; inspect the registered session and retained input."):io_done(e,value);
+  free(named);
   free(call->input);free(call->database);free(call->id);free(call->path);free(call->helper);free(call->out);free(call->err);free(call);
   w->data=NULL;return result;
 }
