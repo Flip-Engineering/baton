@@ -50,15 +50,19 @@ def balance_windows() -> String:
 # still be usable. The caller gets only the named fields in this projection.
 def observation_sql_with_history(+provider: String, +account: String, +document: String, previous: Bool) -> String:
   "WITH wire(d) AS (VALUES(" ++ C.q(document) ++ ")),"
-  ++ " current(d,cause) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END,"
-  ++ " CASE WHEN NOT json_valid(d) THEN 'helperUnavailable'"
-  ++ " WHEN d->>'$.schema'=" ++ C.q(Usage.read_schema()) ++ " AND d->>'$.provider'=" ++ C.q(provider)
-  ++ " AND d->>'$.state'='unreadable' AND d->>'$.credential' IN ('missing','loginRequired') THEN 'loginRequired'"
-  ++ " ELSE 'providerReadUnavailable' END FROM wire),"
+  ++ " input(d,valid) AS (SELECT CASE WHEN json_valid(d) THEN d ELSE '{}' END,json_valid(d) FROM wire),"
+  ++ " checked(d,valid,bound) AS (SELECT d,valid,d->>'$.schema'=" ++ C.q(Usage.read_schema())
+  ++ " AND d->>'$.provider'=" ++ C.q(provider) ++ " FROM input),"
+  ++ " current(d,cause,funding) AS (SELECT d,CASE WHEN NOT valid THEN 'helperUnavailable'"
+  ++ " WHEN bound AND d->>'$.state'='unreadable' AND d->>'$.credential' IN ('missing','loginRequired') THEN 'loginRequired'"
+  ++ " WHEN bound AND " ++ C.q(provider) ++ "='mistral' AND d->>'$.state'='unreadable'"
+  ++ " AND d->>'$.cause' IN ('credentialSetupRequired','noSubscriptionAllowance') THEN d->>'$.cause'"
+  ++ " ELSE 'providerReadUnavailable' END,"
+  ++ " CASE WHEN bound AND " ++ C.q(provider) ++ "='mistral' AND d->>'$.funding' IN ('api','subscription') THEN d->>'$.funding' END FROM checked),"
   ++ " live(d) AS (SELECT d FROM current WHERE " ++ Windows.readable_document_sql(provider) ++ "),"
   ++ " previous(d) AS (SELECT document FROM usage_reads WHERE provider=" ++ C.q(provider)
   ++ " AND account=" ++ C.q(account) ++ " AND state='read' AND NOT EXISTS(SELECT 1 FROM live)"
-  ++ " AND (SELECT cause FROM current)<>'loginRequired'"
+  ++ " AND (SELECT cause FROM current) NOT IN ('loginRequired','noSubscriptionAllowance')"
   ++ Bool.pick(String,previous,""," AND 0")
   ++ " ORDER BY observed_at DESC,id DESC LIMIT 1),"
   ++ " choice(d,state) AS (SELECT d,'fresh' FROM live UNION ALL SELECT d,'stale' FROM previous),"
@@ -74,8 +78,9 @@ def observation_sql_with_history(+provider: String, +account: String, +document:
   ++ " THEN json_object('payAsYouGo',json(wire->'$.budget.paygEnabled'))"
   ++ " ELSE '{}' END),"
   ++ " CASE WHEN state='stale' THEN json_object('cause',(SELECT cause FROM current)) ELSE '{}' END) FROM sample)"
-  ++ " SELECT coalesce((SELECT result FROM observed),"
-  ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]'),'cause',(SELECT cause FROM current)))"
+  ++ " SELECT json_patch(coalesce((SELECT result FROM observed),"
+  ++ " json_object('state','unavailable','observedAt',NULL,'windows',json('[]'),'cause',(SELECT cause FROM current))),"
+  ++ " json_object('funding',(SELECT funding FROM current)))"
 
 def observation_sql(provider: String, account: String, document: String) -> String:
   observation_sql_with_history(provider,account,document,True{})

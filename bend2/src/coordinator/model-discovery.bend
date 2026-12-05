@@ -286,9 +286,11 @@ def subscriptions_sql(+routes: String) -> String:
   ++ " FROM s WHERE instr(command,char(31))=0 AND instr(command,char(10))=0 ORDER BY provider,account,store;"
 
 def subscription_json_sql(+provider: String, +account: String, +harnesses: String, +seats: String, +key: String, +allowance: String) -> String:
-  "SELECT json_patch('{}',json_object('key'," ++ C.q(key) ++ ",'provider'," ++ C.q(provider) ++ ",'account',nullif(" ++ C.q(account) ++ ",''),'login',CASE WHEN " ++ C.q(account) ++ "='' THEN 'native' END,"
-  ++ "'funding',CASE WHEN " ++ C.q(provider) ++ "='deepseek' THEN 'api-credit' ELSE 'subscription' END,"
-  ++ "'harnesses',json(" ++ C.q(harnesses) ++ "),'seats',json(" ++ C.q(seats) ++ "),'allowance',CASE WHEN json_valid(" ++ C.q(allowance) ++ ") THEN json(" ++ C.q(allowance) ++ ") ELSE json_object('state','unavailable','cause','allowanceUnreadable') END));"
+  "WITH allowance(d) AS (SELECT CASE WHEN json_valid(" ++ C.q(allowance) ++ ") THEN " ++ C.q(allowance)
+  ++ " ELSE json_object('state','unavailable','cause','allowanceUnreadable') END)"
+  ++ " SELECT json_patch('{}',json_object('key'," ++ C.q(key) ++ ",'provider'," ++ C.q(provider) ++ ",'account',nullif(" ++ C.q(account) ++ ",''),'login',CASE WHEN " ++ C.q(account) ++ "='' THEN 'native' END,"
+  ++ "'funding',CASE " ++ C.q(provider) ++ " WHEN 'deepseek' THEN 'api-credit' WHEN 'mistral' THEN coalesce(d->>'$.funding','unknown') ELSE 'subscription' END,"
+  ++ "'harnesses',json(" ++ C.q(harnesses) ++ "),'seats',json(" ++ C.q(seats) ++ "),'allowance',json_remove(d,'$.funding'))) FROM allowance;"
 
 # A configured store is read through its own reference; only a native login
 # uses the provider's default reference.

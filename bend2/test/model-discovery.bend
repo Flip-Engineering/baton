@@ -39,7 +39,13 @@ def main() -> IO(Unit):
     pools : Unit <- check("Shared store keys agree and different stores have different keys",
       Models.keyed_routes_sql(routes) ++ " SELECT count(*)=3 AND count(DISTINCT key)=2 AND count(DISTINCT CASE WHEN store='/private/a' THEN key END)=1 FROM r;")
     +subscriptions : String = "[{\"key\":\"claude/fixture/profile-1\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"loginRequired\"}},{\"key\":\"claude/fixture/profile-2\",\"allowance\":{\"state\":\"unavailable\",\"cause\":\"providerReadUnavailable\"}}]"
-    check("Login-required pool suppresses models for all its routes",
+    login : Unit <- check("Login-required pool suppresses models for all its routes",
       "WITH document(d) AS (" ++ Models.document_sql(subscriptions,routes) ++ "), routes(r) AS (SELECT value FROM document,json_each(d,'$.routes'))"
       ++ " SELECT count(*)=3 AND sum(json_type(r,'$.loginRequired')='true' AND r->>'$.catalog'='read' AND json_array_length(r,'$.models')=0)=2"
       ++ " AND sum(r->>'$.subscription'='claude/fixture/profile-2' AND r->>'$.models[0].model'='fixture-model' AND json_type(r,'$.loginRequired') IS NULL)=1 FROM routes;")
+    +api : String <- IO.try(String,DB.Sql.query(":memory:",Models.subscription_json_sql("mistral","fixture","[\"vibe\"]","[]","mistral/fixture","{\"state\":\"unavailable\",\"cause\":\"noSubscriptionAllowance\",\"funding\":\"api\",\"windows\":[]}")))
+    +unknown : String <- IO.try(String,DB.Sql.query(":memory:",Models.subscription_json_sql("mistral","fixture","[\"vibe\"]","[]","mistral/fixture","{\"state\":\"unavailable\",\"cause\":\"credentialSetupRequired\",\"windows\":[]}")))
+    check("Vibe account funding is projected once and only when identified",
+      "WITH observed(api,unknown) AS (VALUES(" ++ C.q(api) ++ "," ++ C.q(unknown) ++ "))"
+      ++ " SELECT api->>'$.funding'='api' AND json_type(api,'$.allowance.funding') IS NULL"
+      ++ " AND unknown->>'$.funding'='unknown' AND unknown->>'$.allowance.cause'='credentialSetupRequired' FROM observed;")

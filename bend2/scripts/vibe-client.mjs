@@ -74,9 +74,46 @@ async function request(method, params) {
   for (;;) {
     const data = await frame();
     if (data.id !== id || data.method) continue;
-    if (data.error) throw Object.assign(new Error(data.error.message), { code: data.error.code });
+    if (data.error) throw Object.assign(new Error(data.error.message), {
+      method, code: data.error.code, detail: data.error.data,
+    });
     return data.result;
   }
+}
+
+function setupRequired(error) {
+  return error.method === 'session/start' && error.code === 'unauthorized' &&
+    error.detail?.provider === 'mistral' && error.detail.env_key === 'MISTRAL_API_KEY';
+}
+
+function accountAllowance(account) {
+  if (account.status === 'missing_key') {
+    return { state: 'unreadable', cause: 'credentialSetupRequired',
+      reason: 'Vibe requires credentials for the Mistral provider' };
+  }
+  if (account.status !== 'ready') {
+    return { state: 'unreadable', reason: 'Vibe could not read the selected account' };
+  }
+
+  const { plan, budget } = account;
+  if (plan?.kind === 'api') {
+    return { state: 'unreadable', cause: 'noSubscriptionAllowance', funding: 'api',
+      reason: 'The selected Vibe plan does not report a monthly subscription allowance' };
+  }
+  if (plan?.kind !== 'chat') {
+    return { state: 'unreadable', reason: 'Vibe did not report a chat or API plan for the selected account' };
+  }
+  if (!Number.isFinite(budget?.usagePercentage)) {
+    return { state: 'unreadable', funding: 'subscription',
+      reason: 'The selected account did not report its monthly Vibe allowance' };
+  }
+
+  const { usagePercentage, resetAt, paygEnabled } = budget;
+  return { state: 'read', funding: 'subscription',
+    windows: [{ window: 'monthly', usedPercent: usagePercentage,
+      resetsAt: resetAt == null || !Number.isFinite(Date.parse(resetAt)) ? null : Date.parse(resetAt),
+      exhausted: usagePercentage >= 100 && paygEnabled === false }],
+    rawResponse: { plan: plan.title ?? null, budget: { usagePercentage, resetAt, paygEnabled } } };
 }
 
 async function run() {
@@ -106,12 +143,7 @@ async function run() {
   }
   if (operation === 'quota') {
     const { account } = await request('account/read', { sessionId });
-    const budget = account.budget;
-    if (!Number.isFinite(budget?.usagePercentage)) throw new Error('The selected account did not report its monthly Vibe allowance');
-    const { usagePercentage, resetAt, paygEnabled } = budget;
-    emit({ ...usage, state: 'read', windows: [{ window: 'monthly', usedPercent: usagePercentage,
-      resetsAt: resetAt == null || !Number.isFinite(Date.parse(resetAt)) ? null : Date.parse(resetAt), exhausted: usagePercentage >= 100 && paygEnabled === false }],
-      rawResponse: { plan: account.plan?.title ?? null, budget: { usagePercentage, resetAt, paygEnabled } } });
+    emit({ ...usage, ...accountAllowance(account) });
     return;
   }
   if (!isTurn) throw new Error('Expected turn, models, or quota');
@@ -147,7 +179,9 @@ try {
   await run();
 } catch (error) {
   if (operation === 'quota') {
-    emit({ ...usage, state: 'unreadable', reason: error.message });
+    emit({ ...usage, state: 'unreadable', ...(setupRequired(error)
+      ? { cause: 'credentialSetupRequired', reason: 'Vibe requires credentials for the Mistral provider' }
+      : { reason: error.message }) });
   } else {
     if (operation === 'turn') emit({ type: 'result', subtype: 'vibe_error', is_error: true, result: error.message, code: error.code });
     else process.stderr.write('Vibe model discovery failed: ' + error.message + '\n');
