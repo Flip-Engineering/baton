@@ -860,6 +860,10 @@ class Control(unittest.TestCase):
                         self.assertIn(failed['id'], instruction)
                         self.assertIn('Continue unfinished work', instruction)
                         self.assertIn('The latest read task is ' + task_id + '.', instruction)
+                        # The native reads the instruction its prompt refers to; an OMP native
+                        # already has it as a steer frame.
+                        self.assertEqual(self.action(continued, read_message=references[0]),
+                                         {'read': references[0]})
                         self.assertGreater(self.read_count(task_id, session), 0)
                         self.assertEqual(self.call('turns', session), original_turns)
                     finally:
