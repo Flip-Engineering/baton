@@ -82,6 +82,16 @@ class Configure(unittest.TestCase):
             return db.execute('SELECT id, sender, recipient, kind, body, receipt '
                               'FROM messages ORDER BY seq').fetchall()
 
+    def ended(self, pid):
+        """Wait for the end of a process that is not a child of this test."""
+        def absent():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+        self.eventually(absent)
+
     def session_lock_path(self, session):
         info = os.stat(self.db)
         key = 'owner-%x-%x' % (info.st_dev, info.st_ino)
@@ -463,13 +473,16 @@ class Configure(unittest.TestCase):
                 self.assertEqual(changed['parent'], 'root')
                 self.assertEqual(changed['branch'], 'leaf-branch')
                 message = harness + '-configured-task'
-                self.dispatch('dispatch-file', message, 'root', 'leaf', 'task', self.task)
+                delivery = self.dispatch('dispatch-file', message, 'root', 'leaf', 'task', self.task)
                 stream, native = self.accept('leaf')
                 self.assertIn('[id: ' + message + ']', native['prompt'])
                 self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
                 self.finish(stream)
                 self.exited('leaf')
                 self.assertGreater(self.read_count(message), 0)
+                # The delivery process holds the session lock until it ends, and a route change is
+                # refused while the lock is held.
+                self.ended(delivery['deliveryPid'])
                 expected = (harness, 'gpt-6-astra', 'high')
 
     def test_the_configured_route_launches_its_next_receive_with_the_new_model(self):
