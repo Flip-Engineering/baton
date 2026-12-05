@@ -379,7 +379,7 @@ law receiver_setup_resolves_native_paths_and_model_identity:
   present : Unit <- Control.command_present(String.is_empty(cmd))
   +selected_workspace : String <- Control.endpoint_workspace(db,session,workspace)
   +repository : String <- Control.workspace_repository(selected_workspace)
-  native : String <- IO.try(String,Host.Control.command(cmd))
+  native : String <- IO.try(String,Host.Control.receiver_command(cmd))
   +executable : String <- IO.try(String,Lock.SessionLock.executable())
   database : String <- IO.try(String,Lock.SessionLock.canonical(db))
   output : String <- IO.try(String,Host.Control.output(log))

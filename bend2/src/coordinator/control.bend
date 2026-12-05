@@ -176,7 +176,7 @@ def configured_endpoint(+db: String, +session: String, +cmd: String, log: String
     present : Unit <- command_present(String.is_empty(cmd))
     +selected_workspace : String <- endpoint_workspace(db,session,workspace)
     +repository : String <- workspace_repository(selected_workspace)
-    native : String <- IO.try(String,Host.Control.command(cmd))
+    native : String <- IO.try(String,Host.Control.receiver_command(cmd))
     +executable : String <- IO.try(String,Lock.SessionLock.executable())
     database : String <- IO.try(String,Lock.SessionLock.canonical(db))
     output : String <- IO.try(String,Host.Control.output(log))
