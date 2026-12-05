@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import fixture_teardown
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('hierarchy', ROOT / 'bend2/scripts/accept-kimi-hierarchy.py')
 DRIVER = importlib.util.module_from_spec(SPEC)
@@ -514,6 +516,8 @@ class GeneratedCheck(unittest.TestCase):
             shutil.copy2(ROOT / dependency, destination)
         coordinator = self.fixture / '.scratch/bend2/baton2'
         self.assertFalse(coordinator.exists(), 'the fixture tree started with a coordinator')
+        database = self.fixture / 'selected-native.db'
+        self.addCleanup(fixture_teardown.shut_down, coordinator, database, self.fixture)
         selected = self.select('bend2/test/hierarchy-check-native.py', '''
 import json
 from pathlib import Path
@@ -525,8 +529,6 @@ class NativeSelection(unittest.TestCase):
     def test_built_coordinator_returns_the_attached_player(self):
         binary = str(Path('.scratch/bend2/baton2').resolve())
         database = str(Path('selected-native.db').resolve())
-        self.addCleanup(subprocess.run, [binary, '--instance-shutdown', database],
-                        check=True, capture_output=True)
         subprocess.run([binary, database, 'attach', 'selected', 'fixture', '', ''],
                        check=True, capture_output=True, text=True)
         players = subprocess.run([binary, database, 'players'], check=True,
