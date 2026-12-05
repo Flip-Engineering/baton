@@ -233,6 +233,13 @@ if '--profile' in args and config.get('dsh_public_read'):
     model=session
 ''' + textwrap.indent(COMPLETION_EXCHANGE, '    ') + r'''    print(json.dumps({'type':'session','sessionId':'dsh-native-'+str(os.getpid()),'cwd':os.getcwd()},separators=(',',':')),flush=True)
     task=sys.stdin.read()
+    # An owned read needs the running execution and this native recorded for the session (#1412).
+    while True:
+        with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
+            if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                                "WHERE s.id=? AND s.native=? AND e.phase='running'",
+                                (session,'dsh-native-'+str(os.getpid()))).fetchone(): break
+        time.sleep(.01)
     identifiers=list(dict.fromkeys(re.findall(r'\[id: ([^\]]+)\]',task)))
     late=config.get('dsh_late_read','')
     if late:
