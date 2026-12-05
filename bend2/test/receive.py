@@ -4568,7 +4568,9 @@ class Receive(unittest.TestCase):
                                                  'Continue from the first result.', kind='report')
                     self.assertEqual(receipt['id'], seat + '-verdict')
 
-                    next_turn = self.spawn(*self.receive_args(seat))
+                    self.coord('connect', seat, started['native'], configured['endpoint'])
+                    self.assertEqual(self.coord('player', seat)['native'], '')
+                    next_turn = self.spawn('resume', seat)
                     second, resumed = self.accept_child(next_turn, seat)
                     self.assertNotEqual(resumed['native'], started['native'])
                     self.assertEqual(resumed['resume'], '')
