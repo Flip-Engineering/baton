@@ -99,6 +99,14 @@ class Configure(unittest.TestCase):
         self.addCleanup(lambda: (fcntl.flock(held, fcntl.LOCK_UN), os.close(held)))
         return held
 
+    def receiver_released(self, session):
+        with self.session_lock_path(session).open('rb') as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
+
     def test_route_change_rebuilds_the_endpoint_and_preserves_the_assignment(self):
         self.root()
         self.recruit('leaf')
@@ -496,6 +504,7 @@ class Configure(unittest.TestCase):
                 self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
                 self.finish(stream)
                 self.exited('leaf')
+                self.eventually(lambda: self.receiver_released('leaf'))
                 self.assertGreater(self.read_count(message), 0)
                 expected = (harness, 'gpt-6-astra', 'high')
 
