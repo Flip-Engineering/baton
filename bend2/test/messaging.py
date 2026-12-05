@@ -472,6 +472,9 @@ class Messaging(unittest.TestCase):
         self.assertEqual(detail['recipientCurrent']['taskCompletion']['assignmentId'],
                          'input-detail')
         self.assertEqual(detail['attemptRelation']['status'], 'unrecorded')
+        # input and delivery run by a caller other than the recipient record no read (#1587).
+        self.assertEqual(self.call('input', 'input-detail')['attemptRelation'],
+                         {'status': 'unrecorded', 'attempts': []})
         self.assertEqual(detail['reads'], {
             'message': ['delivery', 'input-detail'],
             'recipient': ['player', 'leaf-a'],
@@ -486,7 +489,10 @@ class Messaging(unittest.TestCase):
             'status': 'read', 'owner': 'leaf-a', 'receipt': None,
         })
         self.assertEqual(settled['wake']['current']['pending'], 0)
-        self.assertEqual(settled['attemptRelation']['status'], 'unrecorded')
+        # The recipient's read through the CLI is stored with the CLI attempt and identity.
+        self.assertEqual(settled['attemptRelation']['status'], 'recorded')
+        self.assertEqual([(read['id'], read['recipient'], read['identity'])
+                          for read in settled['attemptRelation']['attempts']], [('cli', 'leaf-a', 'cli')])
 
     def test_changed_coordinates_cannot_reuse_an_accepted_message_identity(self):
         self.send('accepted', 'root', 'leaf-a')
