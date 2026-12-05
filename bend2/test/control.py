@@ -1663,8 +1663,11 @@ else:
         self.assertEqual((retained['sender'], retained['recipient'], retained['kind'], retained['body']),
                          ('leaf', 'root', 'report', body))
         self.assertEqual(self.call('session', 'root')['endpointArgv'], ['/usr/bin/true'])
+        # inbox with its bodies records root's reads, so a second call lists nothing. The index of
+        # every state is the inbox read that two calls answer alike.
         for args in (('status',), ('players',), ('orchestra',), ('pending',), ('player', 'leaf'),
-                     ('session', 'leaf'), ('inbox', 'root'), ('delivery', 'review-report'), ('turns', 'leaf')):
+                     ('session', 'leaf'), ('inbox', 'root', '--index', '--state', 'all'),
+                     ('delivery', 'review-report'), ('turns', 'leaf')):
             with self.subTest(args=args):
                 ordinary = self.call(*args, raw=True)
                 readable = self.call(*args, '--pretty', raw=True)
