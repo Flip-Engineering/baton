@@ -279,6 +279,49 @@ class HarnessUpdate(unittest.TestCase):
         self.assertEqual({(r['harness'], r['newVersion'], r['result']) for r in receipts},
                          {('claude-code', '2.0.0', 'updated'), ('muse', '2.0.0', 'updated')})
 
+    def test_claude_receiver_keeps_the_standard_launcher_across_update(self):
+        versions = self.home / '.local/share/claude/versions'
+        old = versions / '1.0.0'
+        self.write_client(old, 'claude-code', '1.0.0')
+        self.write_client(versions / '2.0.0', 'claude-code', '2.0.0')
+        launcher = self.bin / 'claude'
+        launcher.symlink_to(old)
+        custom = self.root / 'pinned-claude'
+        self.write_client(custom, 'claude-code', '1.0.0')
+        self.env['PATH'] = str(self.bin) + os.pathsep + self.env.get('PATH', os.defpath)
+        log = self.root / 'native.log'
+
+        started = json.loads(self.call('start-setup', 'worker', 'claude-code', 'claude',
+                                       'fixture-model', 'low', self.root, log))
+        self.assertEqual(started['endpointArgv'][-5], str(launcher))
+        self.call('connect', 'worker', 'native-fixture', json.dumps(started['endpointArgv']))
+        registered = json.loads(self.call('receiver', 'worker', launcher, log))
+        self.assertEqual(registered['endpoint'][-5], str(launcher))
+        self.call('start-setup', 'custom', 'claude-code', custom, 'fixture-model',
+                  'low', self.root, self.root / 'custom.log')
+
+        with subprocess.Popen([launcher, 'hold'], env=self.env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as running:
+            try:
+                self.assertEqual(running.stdout.readline().strip(), '1.0.0')
+                receipt = json.loads(self.call('harness-update'))
+                self.assertEqual(receipt['result'], 'updated')
+                old.unlink()
+                self.assertEqual(subprocess.check_output([launcher, '--version'], text=True).strip(),
+                                 'claude-code 2.0.0')
+            finally:
+                output, _ = running.communicate('\n', timeout=10)
+            self.assertEqual((running.returncode, output.strip()), (0, '1.0.0'))
+
+        worker = json.loads(self.call('session', 'worker'))
+        self.assertEqual((worker['harness'], worker['model'], worker['native'], worker['workspace']),
+                         ('claude-code', 'fixture-model', 'native-fixture', str(self.root)))
+        self.assertEqual(worker['endpointArgv'], registered['endpoint'])
+        pinned = json.loads(self.call('session', 'custom'))
+        self.assertEqual(pinned['endpointArgv'][-5], str(custom))
+        self.assertEqual(subprocess.check_output([custom, '--version'], text=True).strip(),
+                         'claude-code 1.0.0')
+
 
 if __name__ == '__main__':
     unittest.main()
