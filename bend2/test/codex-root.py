@@ -793,6 +793,42 @@ class CodexRootAdapter(unittest.TestCase):
         self.assertNotIn('acknowledge', stdin_content)
         self.assertNotIn('ack ID', stdin_content)
 
+    def test_pending_report_is_delivered_when_the_database_is_locked_at_start(self):
+        """The adapter waits for a locked database; the lock does not read as an empty inbox (#1636)."""
+        self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
+        self.coord('report', 'r1', 'w1', 'done')
+        mock_codex = pathlib.Path(self.temp.name) / 'mock-codex.sh'
+        stdin_file = pathlib.Path(self.temp.name) / 'stdin.txt'
+        mock_codex.write_text(
+            '#!/bin/sh\n'
+            f'cat > {stdin_file}\n'
+            'echo \'{"type":"thread.started","thread_id":"mock"}\'\n'
+            'echo \'{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"ok"}}\'\n'
+            'echo \'{"type":"turn.completed"}\'\n'
+        )
+        mock_codex.chmod(0o755)
+        # In exclusive locking mode a connection keeps the exclusive lock of the database file after its
+        # write transaction. A connection that writes the log back at its close holds the same lock.
+        holder = sqlite3.connect(self.db, timeout=60, isolation_level=None)
+        try:
+            holder.execute('PRAGMA locking_mode=EXCLUSIVE')
+            holder.execute('BEGIN IMMEDIATE')
+            holder.execute('COMMIT')
+            conductor = subprocess.Popen(
+                ['node', str(CODEX_CONDUCTOR_SCRIPT), str(self.db), str(EXE), str(mock_codex), '--once'],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                conductor.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            holder.close()
+        stdout, stderr = conductor.communicate(timeout=120)
+        self.assertNotIn('no pending messages', stderr)
+        self.assertEqual(conductor.returncode, 0, stderr)
+        self.assertIn('baton inbox', stdin_file.read_text())
+
     def test_adapter_passes_json_and_exec_flags(self):
         """Codex is started with exec --json flags."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)

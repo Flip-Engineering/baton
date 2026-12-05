@@ -66,12 +66,16 @@ const DB = resolve(dbPath);
 
 // Database access (node:sqlite, Node 22+).
 let db = null;
+// The coordinator's own connections wait up to 30 s for a locked database (baton_sql_busy in
+// bend2/src/host/sqlite.c: 3000 tries of 10 ms). This connection waits as long.
+const BUSY_WAIT_MS = 30000;
 
 async function openDb() {
   if (db) return db;
   if (!existsSync(DB)) return null;
   const { DatabaseSync } = await import('node:sqlite');
   db = new DatabaseSync(DB, { open: true, readOnly: true });
+  db.exec('PRAGMA busy_timeout=' + BUSY_WAIT_MS);
   return db;
 }
 
@@ -100,8 +104,9 @@ function pendingConductorMessages() {
          AND (? IS NULL OR m.id = ?)
        ORDER BY m.seq`,
     ).all(sessionId, messageId, messageId);
-  } catch {
-    return [];
+  } catch (error) {
+    // A read that fails is not an empty inbox (#1636): the caller ends with the cause.
+    throw new Error(`The pending input of ${sessionId} could not be read: ${error.message}`, { cause: error });
   }
 }
 
