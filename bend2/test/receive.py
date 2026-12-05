@@ -3242,6 +3242,88 @@ class Receive(unittest.TestCase):
     def test_completed_live_keeper_observer_handoff_recovers_original_and_pending_input(self):
         self.exercise_completed_observer(stopped=False, keeper_loss=False)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Live observer retirement uses Linux pidfds')
+    def test_live_observer_handoff_preserves_omp_rpc_and_checkpoint(self):
+        self.player(harness='omp')
+        self.prepare_input('first', 'parent', 'Start the original turn.', kind='task')
+        observer = self.spawn(*self.receive_args('parent'))
+        control, started = self.accept_child(observer, 'parent')
+        native = self.selected_process(started['pid'])
+        attempt = pathlib.Path(self.execution('parent')[2])
+        checkpoint = attempt / 'checkpoint'
+        spool = attempt / 'stdout'
+        log = self.output_log('parent')
+
+        def checkpoint_with(marker):
+            if not checkpoint.exists():
+                return None
+            record = checkpoint.read_bytes()
+            state = json.loads(record[record.index(b'{"schema":1,'):])
+            return (record, state) if marker in state.get('last_message', '') else None
+
+        before = 'before-live-handoff'
+        self.action(control, emit_checkpoint_message=before)
+        self.assertEqual(json.loads(control.readline()), {'checkpoint_message_written': before})
+        saved_checkpoint, saved_state = self.eventually(
+            lambda: checkpoint_with(before), 'Original observer did not checkpoint the RPC output.')
+        spool_stat = spool.stat()
+        saved_spool = spool.read_bytes()
+        saved_output = log.read_bytes()
+        self.assertFalse((attempt / 'status').exists())
+
+        recovery = self.spawn('recover-observer', 'parent', observer.pid)
+        self.finish_observer_during_recovery(observer, recovery)
+        self.assertEqual(observer.returncode, -signal.SIGTERM)
+        self.assertIsNone(recovery.poll())
+        self.assertFalse((attempt / 'status').exists())
+        self.assertEqual(self.execution('parent'), ('running', '', str(attempt)))
+        self.assertEqual(self.selected_process(started['pid'])['start'], native['start'])
+        self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
+        self.assertEqual((spool.stat().st_dev, spool.stat().st_ino),
+                         (spool_stat.st_dev, spool_stat.st_ino))
+        self.assertEqual(spool.read_bytes(), saved_spool)
+        self.assertEqual(checkpoint.read_bytes(), saved_checkpoint)
+
+        # The retired observer and keeper PIDs both identify the same executable.
+        # Only the current peer owns the observation socket.
+        for pid in (observer.pid, started['ppid']):
+            refused = self.coord('recover-observer', 'parent', pid, ok=False)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn(os.strerror(errno.ESTALE), refused.stderr)
+        self.assertIsNone(recovery.poll())
+
+        body = 'Complete guidance after handoff.\nSecond line café λ.'
+        self.action(control, read_steer=True, signal_steer_wait=True)
+        self.assertEqual(json.loads(control.readline()), {'waiting_for_steer': True})
+        self.message('after-handoff', 'parent', body)
+        steer = json.loads(control.readline())['steer_received']
+        self.assertEqual((steer['id'], steer['message']),
+                         ('after-handoff', f'Message (guidance) from root [id: after-handoff]:\n{body}'))
+
+        after = 'after-live-handoff'
+        self.action(control, emit_checkpoint_message=after)
+        self.assertEqual(json.loads(control.readline()), {'checkpoint_message_written': after})
+        _, current_state = self.eventually(
+            lambda: checkpoint_with(after), 'Replacement observer did not checkpoint the RPC output.')
+        self.assertGreater(int(current_state['output']), int(saved_state['output']))
+        self.assertTrue(spool.read_bytes().startswith(saved_spool))
+        output = log.read_bytes()
+        self.assertTrue(output.startswith(saved_output))
+        self.assertEqual(output.count(before.encode()), saved_output.count(before.encode()))
+        self.assertIn(after.encode(), output)
+        self.assert_no_start()
+
+        self.action(control, body='Completed after live handoff.', hold_exit=True, report_input=True)
+        self.assertEqual(json.loads(control.readline()), {'terminal_written': True, 'input_after_prompt': ''})
+        self.action(control, exit_fixture=True)
+        self.assertEqual(control.readline(), b'')
+        self.finish_without_start(recovery)
+        self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
+                         ['Completed after live handoff.'])
+        self.assertEqual(self.coord('inbox', 'parent'), [])
+        self.assertTrue((attempt / 'acknowledged').exists())
+        self.shutdown_idle_database_owner('The live handoff owner did not exit naturally.')
+
     def test_released_unacknowledged_observer_recovers_original_and_pending_input(self):
         self.exercise_completed_observer(stopped=False, keeper_loss=False, released=True)
 
