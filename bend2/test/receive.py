@@ -3071,6 +3071,7 @@ class Receive(unittest.TestCase):
         original, started = self.accept_child(observer, 'parent')
         native_id = self.eventually(lambda: self.coord('player', 'parent')['native'],
                                     'The original native identity was not recorded.')
+        self.coord('receiver', 'parent', self.fixture, self.directory / 'parent.jsonl')
         with sqlite3.connect(self.db) as database:
             attempt = pathlib.Path(database.execute(
                 "SELECT directory FROM executions WHERE session='parent' AND mode='retained'"
@@ -3249,6 +3250,7 @@ class Receive(unittest.TestCase):
         self.prepare_input('first', 'parent', 'Start the original turn.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         control, started = self.accept_child(observer, 'parent')
+        self.coord('receiver', 'parent', self.fixture, self.directory / 'parent.jsonl')
         native = self.selected_process(started['pid'])
         attempt = pathlib.Path(self.execution('parent')[2])
         checkpoint = attempt / 'checkpoint'
