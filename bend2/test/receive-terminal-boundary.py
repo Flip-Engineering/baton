@@ -27,15 +27,19 @@ def late_terminal(text):
 
 class ReceiveTerminalBoundary(RECEIVE.Receive):
     def observed_player(self):
-        """Recruit the OMP Player and return its recorded wake endpoint, disconnected.
+        """Recruit the OMP Player and disconnect it.
 
-        A message to a connected session starts a receive through the endpoint. These cases start
-        the attempt with their own receive, so the session has no endpoint when its task arrives.
+        A message to a connected session starts a receive through the endpoint, and the endpoint
+        of a recruit runs the omp that PATH resolves (#1598). These cases start the attempt with
+        their own receive, so the session has no endpoint when its task arrives.
         """
         self.player(harness='omp')
-        recorded = self.coord('session', 'parent')
-        self.coord('connect', 'parent', recorded['native'], '')
-        return recorded['endpoint']
+        self.coord('connect', 'parent', self.coord('session', 'parent')['native'], '')
+
+    def fixture_endpoint(self, session):
+        """The endpoint a recruit records, with the native fixture as its command."""
+        return json.dumps([str(RECEIVE.EXE), str(self.db), 'receive', session, str(self.fixture),
+                           '', '', '', str(self.directory / (session + '.native.jsonl'))])
 
     def sealed_attempt(self, task, body, guidance=None):
         """Run the first terminal of an attempt and return its sealed report ID."""
@@ -125,13 +129,14 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.shutdown_idle_database_owner('boundary fixtures did not exit')
 
     def test_replayed_response_before_the_first_terminal_keeps_handled_guidance_receipt(self):
-        endpoint = self.observed_player()
+        self.observed_player()
         self.coord('message', 'replay-task', 'root', 'parent', 'task', 'Work before the replay.')
         observer = self.spawn(*self.receive_args('parent'))
         original, started = self.accept_child(observer, 'parent',
                                               'Replay receive exited before native startup')
         # The attempt outlives its observer below, and its recovery runs through the endpoint.
-        self.coord('connect', 'parent', self.coord('player', 'parent')['native'], endpoint)
+        self.coord('connect', 'parent', self.coord('player', 'parent')['native'],
+                   self.fixture_endpoint('parent'))
         # Root gets its endpoint after the task is admitted: the admission to a session without
         # an endpoint reports to root, and a connected root would start a native for that report.
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))

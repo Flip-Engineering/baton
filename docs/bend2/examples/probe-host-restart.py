@@ -273,7 +273,7 @@ def main():
             processes = owned_processes(directory)
             if (not select.select([fixture.server], [], [], 0)[0]
                     and all(child.poll() is not None for child in fixture.children)
-                    and len(processes) == 1 and fixture.instance_owner(processes[0])):
+                    and len(processes) == 1 and receive.instance_owner(fixture.db, processes[0])):
                 evidence['ownerBeforeShutdown'] = processes
                 fixture.shutdown_idle_database_owner('Recovered probe owner did not exit.',
                                                        reject_start=True)
