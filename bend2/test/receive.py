@@ -660,12 +660,22 @@ while True:
     # A native reads the stored body of every input its prompt names by pointer.
     reference_inputs=re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: ([^\]]+)\] retained [0-9]+ bytes; read the complete body with baton read \1\.$',prompt,re.M)
     read_inputs=action.get('read',reference_inputs)
+    body=action.get('body','native review complete')
+    prior_report=action.get('continue_from_history')
+    if prior_report:
+        pointer=re.search(r'^Continue your Baton assignment from the history file (.+?)\. Open the file ',
+                          prompt,re.M)
+        history=json.loads(pathlib.Path(pointer.group(1)).read_text())
+        messages={record['id']:record for record in history['messages']}
+        brief=messages[history['brief']]
+        assert brief['recipient']==session,brief
+        body=brief['body']+' Previous result: '+messages[prior_report]['body']
+        read_inputs=[record['id'] for record in messages.values() if record['owed']]
     for ident in dict.fromkeys(read_inputs):
         read=coordinator('read',ident)
         with (home/'native-reads.jsonl').open('a') as reads:
             reads.write(json.dumps({'id':ident,'read':read})+ '\n')
     failure=action.get('fail',False)
-    body=action.get('body','native review complete')
     if not failure and 'fail_status' not in action and action.get('complete_task',True):
         confirm_finished_fixture_task(body)
     if omp:
@@ -4552,7 +4562,8 @@ class Receive(unittest.TestCase):
             first, started = self.accept_child(initial, seat)
             self.action(first, body='Established the first result.',
                         read=[seat + '-brief'], exit_after_terminal=True)
-            self.finish(initial)
+            self.finish_without_start(initial)
+            previous_report = self.coord('turns', seat)[0]['id']
 
             if harness == 'omp':
                 store = pathlib.Path(str(self.db) + '.session-' + seat.encode().hex())
@@ -4610,10 +4621,9 @@ class Receive(unittest.TestCase):
             print(json.dumps({'harness': harness, 'earlierTranscriptBytes': transcript_bytes,
                               'firstProviderInputBytes': len(resumed['prompt'].encode()),
                               'previousNative': started['native'], 'freshNative': resumed['native']}))
-            result = rows[seat + '-next']['body'] + ' Continued in the new conversation.'
-            self.action(second, body=result, read=[seat + '-next'],
-                        exit_after_terminal=True)
-            self.finish(next_turn)
+            result = 'Continue from the first result. Previous result: Established the first result.'
+            self.action(second, continue_from_history=previous_report, exit_after_terminal=True)
+            self.finish_without_start(next_turn)
             self.assertTrue(read_recorded(self.db, seat + '-next'))
             self.assertEqual([turn['reportBody'] for turn in self.coord('turns', seat)],
                              ['Established the first result.', result])
