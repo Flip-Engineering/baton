@@ -53,7 +53,9 @@ def admit_pending(fixture, ident, recipient, body):
         capture_output=True, text=True)
     fixture.assertEqual(result.returncode, 0, result.stderr)
     fixture.assertEqual(json.loads(result.stdout)[0]['admission']['status'], 'admitted')
-    stored = fixture.coord('delivery', ident)
+    # The stored row comes from the database. A `delivery` read by this driver records the
+    # recipient's read of the message (#1587), and the receive that follows finds nothing pending.
+    stored = next(row for row in message_rows(fixture) if row['id'] == ident)
     fixture.assertEqual((stored['id'], stored['sender'], stored['recipient'], stored['kind'],
                          stored['body'], stored['receipt']),
                         (ident, 'root', recipient, 'guidance', body, None))
