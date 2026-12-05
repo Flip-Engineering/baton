@@ -4412,7 +4412,10 @@ class Receive(unittest.TestCase):
         self.assertEqual([message for message in self.coord('inbox', 'root')
                           if 'subscription profile handoff' in message['body']], [])
         self.assertFalse((self.directory / ('state.db.profile-' + 'parent'.encode().hex())).exists())
-        self.action(second)
+        history = self.route_history(resumed)
+        self.assertEqual(history['previous']['native'], original['native'])
+        self.assertTrue(any(row['id'] == 'input' for row in history['messages']))
+        self.action(second, read=[row['id'] for row in history['messages'] if row['owed']])
         self.finish(failed)
         turns = self.coord('turns', 'parent')
         self.assertEqual(len(turns), 2)
@@ -4515,6 +4518,93 @@ class Receive(unittest.TestCase):
         self.assertEqual(len(handoff), 1)
         self.assertIn(cause, handoff[0]['body'])
 
+    def route_history(self, started):
+        intro = next(line for line in started['prompt'].splitlines()
+                     if line.startswith('Continue your Baton assignment from the history file '))
+        path = pathlib.Path(intro.split('history file ', 1)[1].split('. Open the file', 1)[0])
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        return json.loads(path.read_text())
+
+    def test_provider_route_change_continues_from_history_with_a_fresh_native_conversation(self):
+        for harness in ('omp', 'codex', 'claude-code'):
+            with self.subTest(harness=harness):
+                seat = 'route-' + harness
+                old = self.player(seat, harness=harness)
+                provider_store = self.directory / (seat + '-provider')
+                with patch.dict(os.environ, {'CODEX_HOME': str(provider_store),
+                                            'CLAUDE_CONFIG_DIR': str(provider_store)}):
+                    self.prepare_input(seat + '-brief', seat,
+                                       'Assignment to retain for ' + harness, kind='task')
+                    initial = self.spawn(*self.receive_args(seat))
+                    first, started = self.accept_child(initial, seat)
+                    self.action(first, body='Established the first result.',
+                                exit_after_terminal=True)
+                    self.finish(initial)
+
+                    if harness == 'omp':
+                        store = pathlib.Path(str(self.db) + '.session-' + seat.encode().hex())
+                        transcript = store / ('2026-09-28_' + started['native'] + '.jsonl')
+                    elif harness == 'codex':
+                        transcript = provider_store / 'sessions' / (started['native'] + '.jsonl')
+                    else:
+                        transcript = (provider_store / 'projects' / 'fixture-project'
+                                      / (started['native'] + '.jsonl'))
+                    raw_only = 'earlier-provider-only content'
+                    with transcript.open('a') as retained:
+                        for turn in range(256):
+                            retained.write(json.dumps({'type': 'provider-event', 'turn': turn,
+                                                      'content': raw_only * 80}) + '\n')
+                    transcript_bytes = transcript.stat().st_size
+
+                    log = self.directory / (seat + '-new.jsonl')
+                    configured = self.coord('configure', seat, harness, seat + '-new', 'low',
+                                            self.fixture, log, harness, seat, 'low')
+                    self.assertEqual(configured['native'], '')
+                    self.assertEqual(configured['workspace'], old['workspace'])
+                    self.assertEqual(configured['branch'], old['branch'])
+                    self.coord('connect', seat, started['native'], '')
+                    self.assertEqual(self.coord('player', seat)['native'], '')
+                    receipt = self.prepare_input(seat + '-verdict', seat,
+                                                 'Continue from the first result.', kind='report')
+                    self.assertEqual(receipt['id'], seat + '-verdict')
+
+                    next_turn = self.spawn(*self.receive_args(seat))
+                    second, resumed = self.accept_child(next_turn, seat)
+                    self.assertNotEqual(resumed['native'], started['native'])
+                    self.assertEqual(resumed['resume'], '')
+                    self.assertIn(seat + '-brief', resumed['prompt'])
+                    self.assertIn(old['workspace'], resumed['prompt'])
+                    self.assertIn(old['branch'], resumed['prompt'])
+                    self.assertLess(len(resumed['prompt'].encode()) * 30, transcript_bytes)
+
+                    history = self.route_history(resumed)
+                    self.assertEqual(history['previous']['transcript'], str(transcript))
+                    self.assertNotIn(raw_only, json.dumps(history))
+                    rows = {row['id']: row for row in history['messages']}
+                    self.assertEqual(rows[seat + '-brief']['body'],
+                                     'Assignment to retain for ' + harness)
+                    self.assertEqual(rows[seat + '-verdict']['body'], 'Continue from the first result.')
+                    ids = list(rows)
+                    self.assertLess(ids.index(seat + '-brief'), ids.index(seat + '-verdict'))
+                    self.assertTrue(any(row['sender'] == seat and
+                                        row['body'] == 'Established the first result.'
+                                        for row in rows.values()))
+                    self.assertTrue(any(row['kind'] == 'completion-confirmed' for row in rows.values()))
+                    print(json.dumps({'harness': harness, 'earlierTranscriptBytes': transcript_bytes,
+                                      'firstProviderInputBytes': len(resumed['prompt'].encode()),
+                                      'previousNative': started['native'], 'freshNative': resumed['native']}))
+                    result = rows[seat + '-verdict']['body'] + ' Continued in the new conversation.'
+                    self.action(second, body=result, read=[seat + '-verdict'],
+                                exit_after_terminal=True)
+                    self.finish(next_turn)
+                    self.assertTrue(read_recorded(self.db, seat + '-verdict'))
+                    self.assertEqual([turn['reportBody'] for turn in self.coord('turns', seat)],
+                                     ['Established the first result.', result])
+
+                    reconnect = self.coord('configure', seat, harness, seat + '-new', 'high',
+                                           self.fixture, log, harness, seat + '-new', 'low')
+                    self.assertEqual(reconnect['native'], resumed['native'])
+
     def test_omp_exhaustion_continues_on_operator_listed_route(self):
         """All accounts refused with no .profiles file: the :profile-exhausted report is
         recorded, the first viable operator-listed route in state.db.routes is selected,
@@ -4575,7 +4665,7 @@ class Receive(unittest.TestCase):
         """A raw turn on a parentless actor that fails with provider-reported usage
         exhaustion and no .profiles file records :profile-exhausted, selects the
         operator-listed route, reconfigures the session, and writes continuation
-        guidance carrying the saved complete task and the original native lineage.
+        guidance referencing the saved task and the original native lineage.
         The refused omp pair is recorded in the per-session route lineage and the
         original cause travels on the chosen report. The reconfiguration also stores
         the new receiver endpoint, so the ordinary wake launches the continuation
@@ -4621,10 +4711,12 @@ class Receive(unittest.TestCase):
             self.assertEqual(database.execute(
                 "SELECT task FROM direct_turn_requests WHERE session='routed' AND id='routed-turn'").fetchone()[0],
                 task.read_text())
-        self.assertIn('[id: follow]', resumed['prompt'])
-        self.assertIn('Direct retained work.', resumed['prompt'])
-        self.assertIn('previous native conversation lineage is saved-routed', resumed['prompt'])
-        self.action(second)
+        history = self.route_history(resumed)
+        self.assertEqual(history['previous']['native'], 'saved-routed')
+        self.assertEqual(history['previous']['transcript'], str(saved_session))
+        self.assertEqual(history['directTask'], task.read_text())
+        self.assertNotIn('Direct retained work.', resumed['prompt'])
+        self.action(second, read=[row['id'] for row in history['messages'] if row['owed']])
         self.finish(child)
         turns = self.coord('turns', 'routed')
         self.assertEqual(len(turns), 2)
@@ -4647,7 +4739,7 @@ class Receive(unittest.TestCase):
             guidance = database.execute(
                 "SELECT body FROM messages WHERE id LIKE '%:route-guidance'").fetchall()
         self.assertEqual(len(guidance), 1)
-        self.assertIn('Direct retained work.', guidance[0][0])
+        self.assertIn('its direct task remain recorded', guidance[0][0])
         self.assertIn('previous native conversation lineage is saved-routed', guidance[0][0])
         self.assertIn('harness=muse', guidance[0][0])
         self.assertNotIn('SELECT', guidance[0][0])

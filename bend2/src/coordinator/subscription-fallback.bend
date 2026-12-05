@@ -1013,18 +1013,6 @@ def report_route_unavailable(+db: String, +session: String, id: String, harness:
     +base : String <- refusal_report_base(db,session,id)
     report_body(db,session,base,"route-unavailable",route_unavailable_body(harness,cause))
 
-# A cross-harness route change drops only the incompatible native binding; the same
-# harness keeps its conversation. Old attempt, event, request and history rows stay.
-def clear_when(clear: Bool, +db: String, +session: String) -> IO(Unit):
-  match clear:
-    case True{}: IO.pure(Unit,Unit{})
-    case False{}: do IO<Unit>:
-      cleared : String <- IO.try(String,DB.Sql.query(db,"UPDATE sessions SET native='' WHERE id=" ++ C.q(session) ++ ";"))
-      IO.pure(Unit,Unit{})
-
-def clear_incompatible_native(db: String, session: String, old_harness: String, new_harness: String) -> IO(Unit):
-  clear_when(String.eq(old_harness,new_harness),db,session)
-
 # --- recorded harness/account inventory (#792) --------------------------------
 #
 # A native session assembling a heterogeneous ensemble reads the recorded

@@ -452,7 +452,17 @@ class Configure(unittest.TestCase):
                 message = harness + '-configured-task'
                 self.dispatch('dispatch-file', message, 'root', 'leaf', 'task', self.task)
                 stream, native = self.accept('leaf')
-                self.assertIn('[id: ' + message + ']', native['prompt'])
+                if harness == 'claude-code':
+                    intro = next(line for line in native['prompt'].splitlines()
+                                 if line.startswith('Continue your Baton assignment from the history file '))
+                    history = pathlib.Path(intro.split('history file ', 1)[1].split('. Open the file', 1)[0])
+                    snapshot = json.loads(history.read_text())
+                    self.assertEqual(snapshot['brief'], message)
+                    self.assertEqual(snapshot['previous']['harness'], 'muse')
+                    self.assertNotIn(self.task.read_text(), native['prompt'])
+                    self.call('as', 'leaf', 'read', message)
+                else:
+                    self.assertIn('[id: ' + message + ']', native['prompt'])
                 self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
                 self.finish(stream)
                 self.exited('leaf')
