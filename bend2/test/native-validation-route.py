@@ -145,7 +145,7 @@ class Workflow(unittest.TestCase):
 
     def test_node_route_runs_the_existing_root_channel_suite(self):
         selection = self.jobs['select-validation']
-        self.assertEqual(selection['runs-on']['group'], 'baton2-native-homelab')
+        self.assertEqual(selection['runs-on'], 'ubuntu-24.04')
         step = next(step for step in selection['steps'] if step['name'] == 'Run root-channel Node checks')
         self.assertIn("steps.route.outputs.route == 'node-root-channel'", step['if'])
         self.assertIn('node --test bend2/test/root-channel-attach.test.mjs bend2/test/codex-root-relay.test.mjs', step['run'])

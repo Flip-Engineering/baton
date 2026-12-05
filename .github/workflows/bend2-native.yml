@@ -124,9 +124,9 @@ env:
 
 jobs:
   select-validation:
-    runs-on:
-      group: baton2-native-homelab
-      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
+    # The selection checks out the candidate, compares it with its base and runs the
+    # root-channel Node suite. It uses no native toolchain or homelab state.
+    runs-on: ubuntu-24.04
     outputs:
       route: ${{ steps.route.outputs.route }}
     steps:
