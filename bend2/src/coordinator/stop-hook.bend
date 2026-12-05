@@ -22,11 +22,14 @@ def owed_lines_sql() -> String:
 def blocked_reported_sql(+session: String) -> String:
   "(" ++ C.task_blocked_sql(C.q(session),"blocked_report.seq") ++ " IS NOT NULL)"
 
-# The hook's answer: a JSON block decision, or empty to let the turn end.
+# The hook's answer: a JSON block decision, or empty to let the turn end. A seat
+# whose own worker holds live work may end its turn with its assignment open:
+# it has nothing to do until that worker's next message, which wakes it. The
+# hook holds it again once no worker of its holds live work.
 def decision_sql(+session: String) -> String:
   "WITH owed(value) AS (" ++ InputHook.selection_sql(session) ++ ") "
   ++ "SELECT CASE WHEN " ++ owed_sql() ++ ">0 THEN json_object('decision','block','reason','Baton holds ' || " ++ owed_sql() ++ " || ' unread inputs for ' || " ++ C.q(session) ++ " || '. Read the complete bodies and continue the work. When the assignment is ready, run completion-request --text SUMMARY:' || char(10) || " ++ owed_lines_sql() ++ ")"
-  ++ " WHEN " ++ C.task_open_sql(C.q(session)) ++ " AND " ++ C.task_request_sql(C.q(session)) ++ " IS NULL AND NOT " ++ blocked_reported_sql(session) ++ " THEN json_object('decision','block','reason','Assignment ' || (SELECT id FROM messages WHERE seq=" ++ C.task_assignment_sql(C.q(session)) ++ ") || ' is still open and you have sent no completion request. When the work is ready, run completion-request --text SUMMARY; when it cannot go on, run blocked --text WHAT_IT_NEEDS; otherwise continue the work.')"
+  ++ " WHEN " ++ C.task_open_sql(C.q(session)) ++ " AND " ++ C.task_request_sql(C.q(session)) ++ " IS NULL AND NOT " ++ blocked_reported_sql(session) ++ " AND NOT " ++ C.live_worker_sql(C.q(session)) ++ " THEN json_object('decision','block','reason','Assignment ' || (SELECT id FROM messages WHERE seq=" ++ C.task_assignment_sql(C.q(session)) ++ ") || ' is still open and you have sent no completion request. When the work is ready, run completion-request --text SUMMARY; when it cannot go on, run blocked --text WHAT_IT_NEEDS; otherwise continue the work.')"
   ++ " ELSE '' END;"
 
 def input_text(result: Result<&1,&1,U32 & String,String>) -> String:

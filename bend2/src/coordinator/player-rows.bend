@@ -16,8 +16,11 @@ import ../git/text.bend as Tx
 def session_value(+hex: String) -> String:
   "CAST(X'" ++ hex ++ "' AS TEXT)"
 
+# One line per selected session: the letter h, then the hexadecimal form of its
+# identity. The letter keeps the line of the identity '' (hexadecimal '')
+# non-empty, so that session has a row.
 def ids_sql(+condition: String) -> String:
-  "SELECT hex(s.id) FROM sessions s WHERE " ++ condition ++ " ORDER BY s.id;"
+  "SELECT 'h'||hex(s.id) FROM sessions s WHERE " ++ condition ++ " ORDER BY s.id;"
 
 def row_sql(+session: String, +task: String, +state: String) -> String:
   "SELECT " ++ C.player_item_sql("json(" ++ C.q(task) ++ ")","json(" ++ C.q(state) ++ ")") ++ " FROM sessions s WHERE s.id=" ++ session ++ ";"
@@ -33,8 +36,8 @@ def row(+db: String, +hex: String) -> IO(String):
 def rows(+db: String, ids: List<String>) -> IO(String):
   match ids:
     case Nil{}: IO.pure(String,"")
-    case +hex <> rest: do IO<String>:
-      +first : String <- Bool.pick(IO(String),String.is_empty(hex),IO.pure(String,""),row(db,hex))
+    case +line <> rest: do IO<String>:
+      +first : String <- Bool.pick(IO(String),String.is_empty(line),IO.pure(String,""),row(db,String.drop(line,1n)))
       +tail : String <- rows(db,rest)
       IO.pure(String,Bool.pick(String,String.is_empty(first),tail,Bool.pick(String,String.is_empty(tail),first,first ++ "," ++ tail)))
 

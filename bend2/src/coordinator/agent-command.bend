@@ -6,6 +6,8 @@ import ./agent-input.bend as AgentInput
 import ../coordinator/message-status.bend as MessageStatus
 import ./branching.bend as Branching
 import ./repl.bend as Repl
+import ./measure.bend as Measure
+import ./science.bend as Science
 import ../coordinator/commands.bend as C
 import ./store.bend as Store
 import ./message-batch.bend as Batch
@@ -443,6 +445,8 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
       IO.write(saved)
     case A.Branch{args}: Branching.execute(db,session,args)
     case A.Repl{args}: Repl.execute(db,session,args)
+    case A.Measure{args}: Measure.execute(db,session,args)
+    case A.Science{verb,args}: Science.execute(db,session,verb,args)
     case A.Native{items}: do IO<Unit>:
       saved : String <- Native.operations(db,session,items)
       IO.write(saved)

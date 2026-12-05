@@ -17,18 +17,8 @@ spec.loader.exec_module(receive)
 
 # The fixture acknowledges TERM only when a test explicitly requests resistance.
 # Its socket commands establish process state before each stop or force request.
-FIXTURE = receive.FIXTURE.replace('import json,os,pathlib,re,socket,subprocess,sys',
-                                 'import json,os,pathlib,re,signal,socket,subprocess,sys')
-FIXTURE = FIXTURE.replace("""    json.loads(sys.stdin.readline())
-    state=json.loads(sys.stdin.readline())
-    prompt=json.loads(sys.stdin.readline())['message']""", """    state=None
-    while True:
-        request=json.loads(sys.stdin.readline())
-        if request['type']=='get_state': state=request
-        if request['type']=='prompt':
-            prompt=request['message']
-            break
-    assert state is not None""", 1)
+FIXTURE = receive.FIXTURE.replace('import json,os,pathlib,re,socket,sqlite3,subprocess,sys,time',
+                                 'import json,os,pathlib,re,signal,socket,sqlite3,subprocess,sys,time', 1)
 FIXTURE = FIXTURE.replace('args=sys.argv[1:]', '''args=sys.argv[1:]
 if args[:1]==['tool_fixture']:
     connection=socket.create_connection(('127.0.0.1',config['port']))
@@ -43,6 +33,20 @@ FIXTURE = FIXTURE.replace("    if action.get('progress'):", """    if action.get
         reply({'resists_term': True})
         continue
     if action.get('read_only'):
+        # The coordinator accepts a read once it has recorded the running
+        # execution and this native conversation, which can follow the start
+        # of this process (#1412). A read before that record exits 2. The
+        # shared fixture waits for the same record for an OMP native.
+        while True:
+            with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
+                binding=database.execute(
+                    "SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                    "WHERE s.id=? AND s.native=? AND (? IS NULL OR e.directory=?) AND e.phase='running' "
+                    "AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=s.id)",
+                    (session,native,os.environ.get('BATON_ATTEMPT_DIRECTORY'),
+                     os.environ.get('BATON_ATTEMPT_DIRECTORY'))).fetchone()
+            if binding: break
+            time.sleep(.01)
         for ident in re.findall(r'^Message \\([^\\n]*\\) from [^\\n]* \\[id: (.*?)\\]:$',prompt,re.M):
             subprocess.run([config['exe'],config['db'],'as',model,'read',ident],check=True,stdout=subprocess.DEVNULL)
         reply({'read': True})
@@ -53,33 +57,6 @@ FIXTURE = FIXTURE.replace("    if action.get('progress'):", """    if action.get
         continue
     if action.get('progress'):""", 1)
 
-# The stop helper runs one turn for each supported retained harness. The shared
-# fixture speaks Codex, OMP and DSH; these insertions add the Muse task-file
-# envelope and the Claude user-frame envelope.
-FIXTURE = FIXTURE.replace(r"""omp='--mode' in args""", r"""omp='--mode' in args
-muse='--prompt-file' in args
-claude='--input-format' in args""", 1)
-FIXTURE = FIXTURE.replace(r"""else:
-    prompt=sys.stdin.read()
-    native=resume or native
-    print(json.dumps({'type':'thread.started','thread_id':native}),flush=True)""", r"""elif muse:
-    prompt=pathlib.Path(args[args.index('--prompt-file')+1]).read_text()
-    print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'turn.input.user','payload':{'kind':'turn_input_user','command_id':'fixture-primary'}}),flush=True)
-elif claude:
-    prompt=json.loads(sys.stdin.readline())['message']['content']
-    print(json.dumps({'type':'system','subtype':'init','session_id':native}),flush=True)
-else:
-    prompt=sys.stdin.read()
-    native=resume or native
-    print(json.dumps({'type':'thread.started','thread_id':native}),flush=True)""", 1)
-FIXTURE = FIXTURE.replace(r"""        remaining_input=sys.stdin.read()
-    elif failure:""", r"""        remaining_input=sys.stdin.read()
-    elif muse:
-        print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'run.terminal.completed','payload':{'kind':'run_terminal','terminal':'completed','command_id':'fixture-primary','text':body}}),flush=True)
-    elif claude:
-        print(json.dumps({'type':'result','session_id':native,'result':body,'is_error':failure}),flush=True)
-    elif failure:""", 1)
-
 
 class Stop(unittest.TestCase):
     def setUp(self):
@@ -89,7 +66,10 @@ class Stop(unittest.TestCase):
                        check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.repo), 'remote', 'add', 'origin', str(origin)],
                        check=True, capture_output=True)
-        (self.directory / 'omp').symlink_to(self.fixture)
+        # Recruitment resolves the harness command on PATH; the fixture serves as
+        # the OMP and DSH command so the test does not depend on installed CLIs.
+        for command in ('omp', 'dsh'):
+            (self.directory / command).symlink_to(self.fixture)
         private_home = self.directory / 'home'
         private_home.mkdir()
         self.environment = dict(os.environ, HOME=str(private_home))
@@ -217,7 +197,7 @@ class Stop(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertEqual(self.stop(), stopped)
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.type')='session-stop-custody-missing'")
+                            "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'")
         self.assertEqual(len(reports), 1)
         self.assertEqual(json.loads(reports[0]['body'])['stopId'], stopped['stopId'])
 
@@ -232,13 +212,22 @@ class Stop(unittest.TestCase):
         self.assertEqual(stopped['submittedSignal'], 15)
         self.assertTrue(hidden.is_dir())
         self.assertFalse(attempt_dir.exists())
-        self.assertEqual(self.stop(), stopped)
+        # The native exits on the first signal, so its owner may settle the stop
+        # before the repeated request. The repeat names the same stop and signal.
+        repeated = self.stop()
+        self.assertIn((repeated['status'], repeated['nativeStatus']),
+                      {('requested', None), ('stopped', 'signal 15')})
+        unsettled = lambda state: {key: value for key, value in state.items()
+                                   if key not in ('status', 'nativeStatus')}
+        self.assertEqual(unsettled(repeated), unsettled(stopped))
         shutil.move(str(hidden), str(attempt_dir))
         self.finish(observer, ok=False)
         completed = self.completed()
         self.assertEqual(completed['nativeStatus'], 'signal 15')
+        # Turn reports to root carry plain text; only JSON bodies name a stop.
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.stopId')=?", [completed['stopId']])
+                            "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.stopId') END=?",
+                            [completed['id']])
         self.assertEqual(len(reports), 1)
         by_type = {json.loads(row['body'])['type']: row for row in reports}
         self.assertEqual(set(by_type), {'session-stopped'})
@@ -288,21 +277,21 @@ class Stop(unittest.TestCase):
         self.assertEqual(pending['status'], 'requested')
         self.assertIsNone(pending['submittedSignal'])
         self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                   "AND json_extract(body,'$.type')='session-stop-custody-missing'"), [])
+                                   "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
 
         shutil.move(str(hidden), str(attempt_dir))
         restored = self.stop()
         self.assertEqual(restored['status'], 'requested')
         self.assertEqual(restored['submittedSignal'], 15)
         self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                   "AND json_extract(body,'$.type')='session-stop-custody-missing'"), [])
+                                   "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
         selected_native = self.selected_process(started['pid'])
         self.signal_selected(selected_native, signal.SIGKILL)
         self.finish(observer, ok=False)
         completed = self.completed()
         self.assertEqual(completed['status'], 'stopped')
         self.assertEqual(len(self.rows("SELECT id FROM messages WHERE recipient='root' "
-                                       "AND json_extract(body,'$.stopId')=?", [completed['stopId']])), 1)
+                                       "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.stopId') END=?", [completed['id']])), 1)
         self.shutdown_idle_database_owner('launch-window stop left processes running')
 
     def test_recover_observer_restores_missing_stop_and_delivers_signal_before_exit(self):
@@ -336,8 +325,10 @@ class Stop(unittest.TestCase):
         self.finish(recovery, ok=False)
         completed = self.completed()
         self.assertEqual(completed['status'], 'stopped')
+        # Turn reports to root carry plain text; only JSON bodies name a stop.
         reports = self.rows("SELECT id,body FROM messages WHERE recipient='root' "
-                            "AND json_extract(body,'$.stopId')=?", [completed['stopId']])
+                            "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.stopId') END=?",
+                            [completed['id']])
         self.assertEqual(len(reports), 2)
         by_type = {json.loads(row['body'])['type']: row for row in reports}
         self.assertEqual(set(by_type), {'session-stop-custody-missing', 'session-stopped'})
@@ -479,30 +470,52 @@ class Stop(unittest.TestCase):
         stopped = self.stop()
         self.assertEqual(stopped['pendingReports'], 1)
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
-        self.assertFalse((self.directory / 'parent-deliveries.jsonl').exists())
-        for _ in range(2):
-            self.coord('report', 'child-report', 'child', before['body'])
+        deliveries = self.directory / 'parent-deliveries.jsonl'
+
+        def delivered():
+            return [json.loads(line)['id'] for line in deliveries.read_text().splitlines()] \
+                if deliveries.exists() else []
+        # The stop reports the parent's live child and its unresolved input to
+        # root once; the child's report itself stays with the stopped parent.
+        ended = self.eventually(lambda: delivered() == ['ended:operator-stop'] or None,
+                                'root did not receive the session-ended report')
+        self.assertTrue(ended)
+        ended_body = json.loads(self.rows("SELECT body FROM messages WHERE id='ended:operator-stop'")[0]['body'])
+        self.assertEqual((ended_body['type'], ended_body['liveChildren'], ended_body['unresolvedInput']),
+                         ('session-ended', ['child'], ['child-report']))
+        notice_id = 'stopped-input:' + 'child-report'.encode().hex()
+        # Each retry hands the retained report to root through the delivery
+        # path; the first retry's notice is read before the second retry.
+        self.coord('report', 'child-report', 'child', before['body'])
+        self.eventually(lambda: receive.read_recorded(self.db, notice_id, 'root'),
+                        'root did not read the stopped-recipient notice')
+        self.coord('report', 'child-report', 'child', before['body'])
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
-        notices = self.rows("SELECT * FROM messages WHERE sender='parent' AND recipient='root'")
-        self.assertEqual(len(notices), 1)
-        self.assertTrue(receive.read_recorded(self.db, notices[0]['id'], 'root'))
+        notices = self.rows("SELECT * FROM messages WHERE sender='parent' AND recipient='root' "
+                            "AND id<>'ended:operator-stop'")
+        self.assertEqual([notice['id'] for notice in notices], [notice_id])
         body = json.loads(notices[0]['body'])
         self.assertEqual(body['originalMessage'], 'child-report')
         self.assertEqual(body['originalBody'], before['body'])
         self.assertEqual(body['recipient'], 'parent')
-        self.assertEqual(len((self.directory / 'parent-deliveries.jsonl').read_text().splitlines()), 1)
+        self.assertEqual(delivered(), ['ended:operator-stop', notice_id])
 
     def test_stopped_root_retains_question_with_explicit_delivery_condition(self):
         self.configure(parent_endpoint=False)
         self.player(harness='omp')
         self.coord('stop', 'root', 'stop-root', 'End root session.')
-        result = self.coord('ask', 'question', 'parent', 'Who reviews the retained work?', ok=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Higher-parent delivery is unavailable', result.stderr)
+        # A stopped root is over, so the parent's current coordinator is the
+        # registered operator. The question is committed to the operator and the
+        # result names the delivery condition: the operator has no endpoint.
+        result = self.coord('ask', 'question', 'parent', 'Who reviews the retained work?')
+        self.assertEqual((result['recipient'], result['committed']), ('operator', True))
+        self.assertEqual((result['noticeDelivery']['status'], result['noticeDelivery']['cause']),
+                         ('undelivered', 'no channel endpoint is registered'))
         message = self.rows("SELECT * FROM messages WHERE id='question'")[0]
-        self.assertEqual(message['body'], 'Who reviews the retained work?')
+        self.assertEqual((message['recipient'], message['body']), ('operator', 'Who reviews the retained work?'))
         self.assertIsNone(message['receipt'])
-        self.assertEqual(self.coord('inbox', 'root')[0]['executionDisposition'], 'retained-for-stopped-session')
+        self.assertEqual(self.coord('inbox', 'root'), [])
+        self.assertIn('question', [row['id'] for row in self.coord('inbox', 'operator')])
 
     def test_stop_refuses_pending_native_answer_while_original_native_is_alive(self):
         observer, stream, started = self.begin(resist=True)
