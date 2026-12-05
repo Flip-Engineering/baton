@@ -419,11 +419,14 @@ static int br_monitor_lock(BatonRetained *retained);
 static int br_custody_write(const char *directory,BatonRetained *retained);
 /* One filesystem-watch instance serves every attempt's spool in a process.
    A keeper holds the instance's watch token, so concurrent sessions add
-   watches in one bounded instance per owner. */
+   watches in one bounded instance per owner. A database owner adds one watch
+   of its database file to the same instance: `database` is that watch's token
+   and `database_changed` marks an event for it that the owner has not read. */
 typedef struct {
   int fd;
   size_t count;
   struct BrKeeper **attempts;
+  int database,database_changed;
 } BrWatcher;
 typedef struct BrKeeper {
   struct BrKeeper *next;
@@ -566,6 +569,8 @@ static int br_lifecycle_prepare_check(const char *directory);
 static int br_manifest_store(const char *directory,const char *manifest_path,BrManifestHeader *header,char **fields,size_t *lengths,int count);
 typedef struct {
   int listener,lock,finishing,single,database_fd,bound;
+  /* Set when the database file has no pathname left (#1632). */
+  int unnamed;
   uint64_t token,epoch,device,inode,birth,parent_device,parent_inode;
   uint64_t cursor;
   char *database,*ipc,*key,*socket_path,*record_path,*generation_path,*cursor_path;
@@ -896,6 +901,7 @@ static int br_lifetime(const char *directory,int *ended) {
 static int br_watch_file(int spool,const char *path);
 static void br_watch_drain(int fd);
 static int br_watch_add(BrWatcher *watchers,int spool,const char *path);
+static void br_watch_database(BrWatcher *watchers,int database);
 static void br_watch_remove(BrWatcher *watchers,int token);
 static void br_spool_watch_dispatch(BrWatcher *watchers,BrKeeper *attempts);
 static void br_spool_watch_overflow(BrKeeper *attempts);
@@ -2593,9 +2599,13 @@ static void br_spool_watch_dispatch(BrWatcher *watchers,BrKeeper *attempts) {
 #ifdef __APPLE__
   struct kevent events[8];struct timespec zero={0,0};
   int ready=kevent(watchers->fd,NULL,0,events,8,&zero);
-  for(int i=0;i<ready;i++) if(events[i].filter==EVFILT_VNODE)
+  for(int i=0;i<ready;i++) if(events[i].filter==EVFILT_VNODE) {
+    if(watchers->database>=0 && watchers->database==(int)events[i].ident) {
+      watchers->database_changed=1;continue;
+    }
     for(BrKeeper *keeper=attempts;keeper;keeper=keeper->next)
       if(keeper->watch==(int)events[i].ident) {keeper->spool_changed=1;break;}
+  }
 #else
   char buffer[4096];
   for(;;) {
@@ -2604,12 +2614,52 @@ static void br_spool_watch_dispatch(BrWatcher *watchers,BrKeeper *attempts) {
     if(n<=0)break;
     for(char *cursor=buffer;cursor<buffer+n;) {
       struct inotify_event *event=(struct inotify_event *)cursor;
-      if(!(event->mask&IN_IGNORED))
+      /* A dropped event may be the database's: the owner reads the file again. */
+      if((event->mask&IN_Q_OVERFLOW) && watchers->database>=0)watchers->database_changed=1;
+      if(watchers->database>=0 && (int)event->wd==watchers->database)watchers->database_changed=1;
+      else if(!(event->mask&IN_IGNORED))
         br_spool_watch_event(attempts,event->mask,(int)event->wd);
       cursor+=sizeof(*event)+event->len;
     }
   }
 #endif
+}
+/* Adds the owner's database file to the shared watch instance. The watch
+   reports a change of the file's link count: clients find an owner through the
+   device and inode of the database, which they read from a pathname, so an
+   owner whose database has no pathname left can never be reached again
+   (#1632). The watch names the open file, so a replaced pathname is not
+   watched in its place. Without a watch the owner runs as before. */
+static void br_watch_database(BrWatcher *watchers,int database) {
+  if(watchers->fd<0) {
+#ifdef __APPLE__
+    watchers->fd=kqueue();
+    if(watchers->fd>=0)fcntl(watchers->fd,F_SETFD,FD_CLOEXEC);
+#else
+    watchers->fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+#endif
+    if(watchers->fd<0)return;
+  }
+  int token;
+#ifdef __APPLE__
+  struct kevent event;EV_SET(&event,database,EVFILT_VNODE,EV_ADD|EV_CLEAR,NOTE_DELETE|NOTE_LINK,0,NULL);
+  token=kevent(watchers->fd,&event,1,NULL,0,NULL)<0?-1:database;
+#else
+  char path[64];
+  snprintf(path,sizeof(path),"/proc/self/fd/%d",database);
+  token=inotify_add_watch(watchers->fd,path,IN_ATTRIB);
+#endif
+  if(token<0) {
+    if(!watchers->count) {close(watchers->fd);watchers->fd=-1;}
+    return;
+  }
+  watchers->database=token;
+  watchers->count++;
+}
+/* True when no pathname names the open database file. */
+static int br_database_unnamed(int database) {
+  struct stat info;
+  return !fstat(database,&info) && info.st_nlink==0;
 }
 /* Releases one attempt's descriptors, buffers and record. It runs after the
    attempt's last observer and control connection has finished, and never
@@ -3679,7 +3729,13 @@ static int br_owner_loop(BrOwner *owner) {
       }
       slots++;link=&keeper->next;
     }
-    if(owner->finishing && !owner->attempts)return 0;
+    if(owner->watcher.database_changed) {
+      owner->watcher.database_changed=0;
+      if(br_database_unnamed(owner->database_fd))owner->unnamed=1;
+    }
+    /* An owner of a database without a pathname serves the attempts it holds
+       and exits with the last of them. */
+    if((owner->finishing || owner->unnamed) && !owner->attempts)return 0;
     size_t head=owner->listener>=0?1:0,watch_slot=owner->watcher.fd>=0?1:0,
       total=head+watch_slot+owner_controls+slots*5+attempt_controls;
     struct pollfd *fds=calloc(total?total:1,sizeof(*fds));
@@ -3846,9 +3902,15 @@ static void br_owner_sweep(const char *database) {
   free(self);
 }
 static int br_owner_serve(const char *database) {
-  BrOwner owner={.listener=-1,.lock=-1,.database_fd=-1,.watcher={.fd=-1}};
+  BrOwner owner={.listener=-1,.lock=-1,.database_fd=-1,.watcher={.fd=-1,.database=-1}};
   owner.watcher.attempts=&owner.attempts;
   int error=br_owner_bind(&owner,database);
+  if(!error) {
+    /* The mark makes the loop read the link count once after the watch exists,
+       so a pathname removed before the watch existed is not missed. */
+    br_watch_database(&owner.watcher,owner.database_fd);
+    owner.watcher.database_changed=1;
+  }
   /* The elected owner resumes publications retained for this database birth. */
   if(!error)br_owner_cursor_load(&owner);
   if(!error)br_owner_sweep(owner.database);
@@ -3875,14 +3937,14 @@ static int br_owner_serve(const char *database) {
   }
   if(owner.lock>=0){close(owner.lock);owner.lock=-1;}
   /* A drained owner has released the election and its socket: the sweep may
-     start the successor. */
-  if(owner.bound && owner.finishing && owner.database)br_owner_sweep(owner.database);
+     start the successor. A database without a pathname has no successor. */
+  if(owner.bound && owner.finishing && !owner.unnamed && owner.database)br_owner_sweep(owner.database);
   free(owner.database);free(owner.socket_path);
   return error;
 }
 static int br_keeper(const char *directory,int lock) {
   BrKeeper keeper={.listener=-1,.client=3,.input=-1,.lock=lock,.watch=-1,.wake={-1,-1},.spool=-1,.native_life=-1,.generation=1};
-  BrOwner owner={.listener=-1,.lock=-1,.single=1,.watcher={.fd=-1}};
+  BrOwner owner={.listener=-1,.lock=-1,.single=1,.watcher={.fd=-1,.database=-1}};
   owner.watcher.attempts=&owner.attempts;
   BrState state={0,0,0,0,0};
   int error=0;

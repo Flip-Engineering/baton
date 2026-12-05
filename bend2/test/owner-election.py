@@ -134,6 +134,52 @@ class OwnerElection(unittest.TestCase):
                 self.assertEqual(stopped.get('returncode'), 0, proof)
                 self.assertIn('shutdown-ok', stopped.get('stdout', ''), proof)
 
+    def started(self, root, database):
+        env = self.environment(root, 'home', True)
+        owner = subprocess.Popen([str(EXE), '--instance-owner', str(database)],
+                                 env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.reap, owner)
+        self.witness(owner, env, database)
+        return env, owner
+
+    def exited(self, owner):
+        """The owner's exit code, or None while it runs at the end of the wait."""
+        try:
+            return owner.wait(timeout=WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def test_an_owner_exits_when_its_database_has_no_pathname(self):
+        # Clients find an owner through the device and inode they read from the
+        # database's pathname, so no client can reach this owner again (#1632).
+        with tempfile.TemporaryDirectory(prefix='b2oe-', dir='/tmp') as temporary:
+            root = Path(temporary).resolve()
+            database = root / 'instance.db'
+            database.touch(mode=0o600)
+            env, owner = self.started(root, database)
+            database.unlink()
+            self.assertEqual(self.exited(owner), 0, 'The owner of a removed database kept running.')
+
+    def test_an_owner_stays_while_another_pathname_names_its_database(self):
+        with tempfile.TemporaryDirectory(prefix='b2oe-', dir='/tmp') as temporary:
+            root = Path(temporary).resolve()
+            database = root / 'instance.db'
+            database.touch(mode=0o600)
+            alias = root / 'alias.db'
+            os.link(database, alias)
+            env, owner = self.started(root, database)
+            original = self.command(env, 'owner-witness', database).stdout.strip()
+            database.unlink()
+            moved = root / 'moved.db'
+            alias.rename(moved)
+            time.sleep(1)
+            self.assertIsNone(owner.poll(), 'The owner left a database that a pathname still names.')
+            current = self.command(env, 'owner-witness', moved)
+            self.assertEqual((current.returncode, current.stdout.strip()), (0, original), current.stderr)
+            moved.unlink()
+            self.assertEqual(self.exited(owner), 0, 'The owner of a removed database kept running.')
+
     def test_distinct_runtime_and_home_directories_share_one_owner(self):
         self.compare(True, True, None)
 
