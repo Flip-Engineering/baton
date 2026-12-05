@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -229,7 +230,8 @@ if '--profile' in args and config.get('dsh_public_read'):
     # with the launch's BATON_DATABASE/BATON_SESSION/BATON_ATTEMPT_DIRECTORY
     # context, so the coordinator records the complete read itself.
     session=os.environ.get('BATON_SESSION','')
-    print(json.dumps({'type':'session','sessionId':'dsh-native-'+str(os.getpid()),'cwd':os.getcwd()},separators=(',',':')),flush=True)
+    model=session
+''' + textwrap.indent(COMPLETION_EXCHANGE, '    ') + r'''    print(json.dumps({'type':'session','sessionId':'dsh-native-'+str(os.getpid()),'cwd':os.getcwd()},separators=(',',':')),flush=True)
     task=sys.stdin.read()
     identifiers=list(dict.fromkeys(re.findall(r'\[id: ([^\]]+)\]',task)))
     late=config.get('dsh_late_read','')
@@ -263,6 +265,9 @@ if '--profile' in args and config.get('dsh_public_read'):
             recorded.write(json.dumps({'id':ident,'code':result.returncode,
                                        'stdout':result.stdout,'stderr':result.stderr})+'\n')
         if result.returncode: sys.exit(result.returncode)
+    # The assignment stays open until its coordinator confirms it, and receive continues an open
+    # assignment after each turn. The stub requests completion once its reads are logged.
+    confirm_finished_fixture_task('read recorded' if identifiers else 'no input')
     print(json.dumps({'type':'final','text':'read recorded' if identifiers else 'no input'},separators=(',',':')),flush=True)
     sys.exit(0)
 if args[:1]==['legacy_keeper']:
