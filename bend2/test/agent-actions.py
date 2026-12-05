@@ -1851,6 +1851,43 @@ class AgentActions(unittest.TestCase):
                          [('pointer-report', 'Retained after pointer errors.')])
         self.assertEqual(self.legacy('inbox', 'root'), [])
 
+    def test_inbox_index_lists_pending_input_and_records_no_read(self):
+        # A session that counts its pending input must not use the messages up
+        # before it reads them (#1582).
+        expected = []
+        for name in ('worker-a', 'worker-b'):
+            self.legacy('message', name + '-report', name, 'root', 'report',
+                        f'Complete report of {name}.\nSecond line λ.\n')
+            expected.append((name + '-report', name, 'root', 'report'))
+        self.legacy('message', 'guidance-for-a', 'root', 'worker-a', 'guidance', 'Input for worker-a.')
+        self.legacy('project', self.repo)
+        nested = self.repo / 'nested'
+        nested.mkdir()
+        env = {'BATON_DATABASE': str(self.db), 'BATON_SESSION': 'root'}
+        routes = (
+            ('implicit', ('inbox', '--index'), self.directory, env),
+            ('current', ('as', 'root', 'inbox', '--index'), self.directory, {'BATON_DATABASE': str(self.db)}),
+            ('database', (self.db, 'inbox', '--index'), self.directory, {'BATON_SESSION': 'root'}),
+            ('named', (self.db, 'as', 'root', 'inbox', '--index'), None, None),
+            ('project', ('--project', nested, 'inbox', '--index'), self.directory, {'BATON_SESSION': 'root'}),
+        )
+        for label, args, cwd, environment in routes:
+            with self.subTest(route=label):
+                rows = self.invoke(*args, cwd=cwd, environment=environment)
+                self.assertEqual([(row['id'], row['sender'], row['recipient'], row['kind']) for row in rows],
+                                 expected)
+                self.assertFalse(any('body' in row for row in rows), rows)
+        for identity, _, _, _ in expected:
+            self.assertFalse(receive_fixture.read_recorded(self.db, identity))
+        inbox = self.invoke('inbox', cwd=self.directory, environment=env)
+        self.assertEqual([(row['id'], row['body']) for row in inbox],
+                         [(name + '-report', f'Complete report of {name}.\nSecond line λ.\n')
+                          for name in ('worker-a', 'worker-b')])
+        for identity, _, _, _ in expected:
+            self.assertTrue(receive_fixture.read_recorded(self.db, identity, 'root'))
+        self.assertEqual(self.invoke('inbox', '--index', cwd=self.directory, environment=env), [])
+        self.assertEqual([row['id'] for row in self.action('worker-a', 'inbox', '--index')], ['guidance-for-a'])
+
     def test_named_domain_help_precedes_project_and_session_resolution(self):
         cases = [('attempt', '--help'), ('configure', '--help'),
                  ('resume', '--help'), ('receiver', '--help'), ('stop', '--help'),
