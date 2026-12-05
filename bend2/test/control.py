@@ -859,7 +859,7 @@ class Control(unittest.TestCase):
                         instruction = self.rows('SELECT body FROM messages WHERE id=?', (references[0],))[0]['body']
                         self.assertIn(failed['id'], instruction)
                         self.assertIn('Continue unfinished work', instruction)
-                        self.assertIn('The latest accepted task is ' + task_id + '.', instruction)
+                        self.assertIn('The latest read task is ' + task_id + '.', instruction)
                         self.assertGreater(self.read_count(task_id, session), 0)
                         self.assertEqual(self.call('turns', session), original_turns)
                     finally:
