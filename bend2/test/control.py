@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import select
 import signal
 import socket
@@ -636,7 +637,10 @@ class Control(unittest.TestCase):
         stream, _ = self.accept('root')
         self.finish(stream)
         self.exited('root')
-        before = self.call('player', 'root')
+        # The wake claim of root's finished turn is live state. The row is compared once it has
+        # settled, so a difference below comes from a refused start.
+        before = self.eventually(lambda: next(
+            (row for row in [self.call('player', 'root')] if not row['wake']['claim']), None))
         for harness, model, effort, cwd in (('omp', 'root', 'high', self.repo),
                                            ('codex', 'other-model', 'high', self.repo),
                                            ('codex', 'root', 'low', self.repo),
@@ -848,9 +852,14 @@ class Control(unittest.TestCase):
                         else:
                             self.assertEqual(start['resume'], first['native'])
                         self.assertEqual(start['cwd'], assignment['workspace'])
-                        self.assertIn(failed['id'], start['prompt'])
-                        self.assertIn('Continue unfinished work', start['prompt'])
-                        self.assertIn('The latest accepted task is ' + task_id + '.', start['prompt'])
+                        # The resume instruction reaches the prompt as a reference to its stored body.
+                        references = re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: (resume:[^\]]+)\] retained',
+                                                start['prompt'], re.M)
+                        self.assertEqual(len(references), 1, start['prompt'])
+                        instruction = self.rows('SELECT body FROM messages WHERE id=?', (references[0],))[0]['body']
+                        self.assertIn(failed['id'], instruction)
+                        self.assertIn('Continue unfinished work', instruction)
+                        self.assertIn('The latest accepted task is ' + task_id + '.', instruction)
                         self.assertGreater(self.read_count(task_id, session), 0)
                         self.assertEqual(self.call('turns', session), original_turns)
                     finally:
