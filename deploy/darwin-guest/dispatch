@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# GitHub Actions custom shell. The step file runs only inside the disposable guest.
+set -euo pipefail
+umask 077
+export SHELL=/bin/bash LC_ALL=C
+base=$(cd -- "$(dirname -- "$0")" && pwd -P)
+step=${1:?expected an Actions step file}
+[[ -f $step && ! -L $step && $BATON2_SOURCE_SHA =~ ^[0-9a-f]{40}$ ]]
+[[ $GITHUB_RUN_ID =~ ^[0-9]+$ && $GITHUB_RUN_ATTEMPT =~ ^[0-9]+$ ]]
+[[ $(git -C "$GITHUB_WORKSPACE" rev-parse HEAD) == "$BATON2_SOURCE_SHA" ]]
+run=baton2-darwin-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+package=$RUNNER_TEMP/$run/package
+receipt=$RUNNER_TEMP/baton2-darwin-install-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+mkdir -m 700 "$receipt"
+job=
+vm=
+cleanup() {
+  local result=$?
+  local remove_status=0
+  trap - EXIT
+  set +e
+  if [[ -n $job ]]; then
+    if [[ -S $job/master ]]; then ssh -F /dev/null -S "$job/master" -O exit admin@baton-darwin-guest 2>/dev/null; fi
+    if [[ -n $vm ]]; then
+      if jobs -pr | grep -Fxq "$vm"; then kill -TERM "$vm" 2>/dev/null; fi
+      wait "$vm" 2>/dev/null
+    fi
+    for log in qemu.log serial.log; do
+      if [[ -f $job/$log ]]; then cp -- "$job/$log" "$receipt/$log"; fi
+    done
+    rm -rf -- "$job" 2> "$receipt/cleanup.stderr" || remove_status=$?
+    if (( remove_status != 0 )); then cat "$receipt/cleanup.stderr" >&2; fi
+  fi
+  printf '%s\n' "$remove_status" > "$receipt/cleanup-exit-code"
+  if (( result == 0 )); then result=$remove_status; fi
+  printf '%s\n' "$result" > "$receipt/dispatch-exit-code"
+  exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+read -r digest archive < "$package/SHA256SUMS"
+[[ $digest =~ ^[0-9a-f]{64}$ && $archive == baton2-*-darwin-arm64-"$BATON2_SOURCE_SHA".tar.gz && $archive != */* ]]
+for entry in "$archive" SHA256SUMS manifest.json; do
+  [[ -f $package/$entry && ! -L $package/$entry ]]
+  ln -- "$package/$entry" "$receipt/$entry"
+done
+printf '%s  %s\n' "$digest" "$archive" | cmp - "$package/SHA256SUMS"
+(cd "$package" && sha256sum --check --strict SHA256SUMS)
+python3 - "$package/manifest.json" "$BATON2_SOURCE_SHA" <<'PY'
+import json, sys
+with open(sys.argv[1]) as stream:
+    manifest = json.load(stream)
+if manifest['source']['commit'] != sys.argv[2] or manifest['platform']['artifact'] != 'darwin-arm64':
+    sys.exit('Darwin package manifest disagrees with the selected source or target')
+PY
+{
+  printf 'source=%s\narchive_sha256=%s\n' "$BATON2_SOURCE_SHA" "$digest"
+  sha256sum "$step" "$base/dispatch" "$base/read-receipts.py"
+  cat "$base/image-id"
+} > "$receipt/dispatch.txt"
+# Both registered Linux cross runners share this read-only image and host lock.
+exec 9<"$base/image-id"
+flock -x 9
+job=$(mktemp -d /tmp/baton-mac.XXXXXXXX)
+for device in aux disk; do
+  qemu-img create -q -f qcow2 -F raw -b "$base/$device.img" "$job/$device.qcow2"
+done
+read -r ecid < "$base/ecid"
+[[ $ecid =~ ^[0-9]+$ ]]
+setpriv --pdeathsig TERM -- env -i HOME="$job" PATH=/usr/bin:/bin LC_ALL=C "$base/qemu-system-aarch64" \
+  -accel tcg,thread=multi -M "vmapple,uuid=$ecid,dump-guest-core=off" -m 8G -smp 4 -bios "$base/firmware.bin" \
+  -drive "file=$base/aux.img,if=pflash,format=raw,readonly=on" -drive "file=$base/disk.img,if=pflash,format=raw,readonly=on" \
+  -drive "file=$job/aux.qcow2,if=none,id=aux,format=qcow2" -drive "file=$job/disk.qcow2,if=none,id=root,format=qcow2" \
+  -device vmapple-virtio-blk-pci,variant=aux,drive=aux -device vmapple-virtio-blk-pci,variant=root,drive=root \
+  -netdev "user,id=net,restrict=on,ipv6=off,hostfwd=unix:$job/ssh.sock-:22" \
+  -device virtio-net-pci,netdev=net,romfile= -display none -serial "file:$job/serial.log" -monitor none > "$job/qemu.log" 2>&1 &
+vm=$!
+install -m 600 "$base/identity" "$job/identity"
+guest=(ssh -F /dev/null -i "$job/identity" -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no
+  -o StrictHostKeyChecking=yes -o HostKeyAlias=baton-darwin-guest -o "UserKnownHostsFile=$base/known_hosts"
+  -o "ProxyCommand=/usr/bin/nc -U $job/ssh.sock" -o HostKeyAlgorithms=ssh-ed25519 -o KexAlgorithms=curve25519-sha256
+  -o Ciphers=chacha20-poly1305@openssh.com -o ConnectTimeout=120 -o ServerAliveInterval=45 -o ServerAliveCountMax=5
+  -o ControlMaster=auto -o ControlPersist=5m -o "ControlPath=$job/master" admin@baton-darwin-guest)
+boot_started=$SECONDS
+until [[ -S $job/ssh.sock ]] && "${guest[@]}" true 2>> "$receipt/boot.log"; do
+  if ! kill -0 "$vm" 2>/dev/null; then cat "$job/qemu.log" >&2; exit 1; fi
+  if (( SECONDS - boot_started >= 5400 )); then echo 'Darwin guest did not reach authenticated SSH within 90 minutes' >&2; exit 1; fi
+  sleep 3
+done
+"${guest[@]}" /bin/bash -s <<'GUEST' | tee "$receipt/guest.txt"
+set -euo pipefail
+uname -srm; sw_vers
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]]
+sip=$(csrutil status); root=$(csrutil authenticated-root status); printf '%s\n%s\n' "$sip" "$root"
+[[ $sip == 'System Integrity Protection status: enabled.' && ${root%.} == 'Authenticated Root status: enabled' ]]
+[[ -z $(/usr/sbin/sysctl -n kern.bootargs) ]]
+export PATH="$HOME/baton-ci-tools/bin:$PATH"; git --version; python3 --version; node --version
+umask 077; mkdir "$HOME/baton-run"; mkdir "$HOME/baton-run/checkout" "$HOME/baton-run/temp"
+GUEST
+"${guest[@]}" "mkdir -p baton-run/temp/$run/package"
+git -C "$GITHUB_WORKSPACE" archive --format=tar.gz -1 "$BATON2_SOURCE_SHA" | "${guest[@]}" 'cd baton-run/checkout && tar xzf -'
+tar -cf - -C "$package" SHA256SUMS manifest.json "$archive" | "${guest[@]}" "cd baton-run/temp/$run/package && tar xf -"
+"${guest[@]}" 'cat > baton-run/verify.sh' < "$step"
+transport=0
+"${guest[@]}" /bin/bash -s "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$BATON2_SOURCE_SHA" <<'GUEST' > "$receipt/step.stdout" 2> "$receipt/step.stderr" || transport=$?
+set -euo pipefail
+cd "$HOME/baton-run/checkout"
+export PATH="$HOME/baton-ci-tools/bin:$PATH" GITHUB_WORKSPACE="$PWD" RUNNER_TEMP="$HOME/baton-run/temp"
+export GITHUB_RUN_ID="$1" GITHUB_RUN_ATTEMPT="$2" BATON2_SOURCE_SHA="$3" LC_ALL=C
+status=0
+/bin/bash --noprofile --norc "$HOME/baton-run/verify.sh" || status=$?
+printf '%s\n' "$status" > "$HOME/baton-run/exit-code"
+exit "$status"
+GUEST
+printf '%s\n' "$transport" > "$receipt/ssh-exit-code"
+if ! status=$("${guest[@]}" 'cat baton-run/exit-code') || [[ ! $status =~ ^[0-9]{1,3}$ ]] || (( 10#$status > 255 )); then
+  echo 'The guest did not return a completed step status' >&2
+  exit 1
+fi
+printf '%s\n' "$status" > "$receipt/exit-code"
+marker=$(cat /proc/sys/kernel/random/uuid)
+printf '::stop-commands::%s\n' "$marker"
+cat "$receipt/step.stdout"; cat "$receipt/step.stderr" >&2
+printf '::%s::\n' "$marker"
+# The full guest log archive stays opaque to the host. Copy only fixed regular-file summaries for convenient review.
+collected=0
+"${guest[@]}" /bin/bash -s "$run" <<'GUEST' | gzip -1 > "$receipt/guest-evidence.tar.gz" || collected=$?
+set -euo pipefail
+cd "$HOME/baton-run/temp/$1/package"
+files=()
+for file in smoke install-check smoke.stdout smoke.stderr install-check.stdout install-check.stderr; do
+  if [[ -e $file ]]; then files+=("$file"); fi
+done
+if [[ ${#files[@]} -eq 0 ]]; then /usr/bin/tar cf - -T /dev/null; else /usr/bin/tar --exclude smoke/extracted -cf - "${files[@]}"; fi
+GUEST
+if (( collected == 0 )); then
+  python3 "$base/read-receipts.py" "$receipt" "$status" || collected=$?
+fi
+if (( status != 0 )); then exit "$status"; fi
+exit "$collected"
