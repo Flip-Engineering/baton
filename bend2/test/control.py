@@ -128,6 +128,7 @@ def owned_read(ident):
         time.sleep(.01)
     read=command('read',ident)
     assert read['code']==0,read
+    return read
 def read_prompt_inputs():
     for ident in re.findall(r'^Message \([^\n]*\) from [^\n]* \[id: (.*?)\]:$',prompt,re.M):
         owned_read(ident)
@@ -145,7 +146,7 @@ while True:
         continue
     if action.get('read_message'):
         ident=action['read_message']
-        owned_read(ident)
+        read=owned_read(ident)
         reply({'read':ident})
         continue
     if action.get('public_report'):
