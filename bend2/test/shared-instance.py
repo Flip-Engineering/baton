@@ -1598,12 +1598,83 @@ class SharedInstance(unittest.TestCase):
         foreign.unlink()
         self.end_attempt(directory, child)
 
-    def sweep_count(self):
+    def sweep_count(self, database=None):
         try:
-            with sqlite3.connect(self.db) as connection:
+            with sqlite3.connect(database or self.db) as connection:
                 return connection.execute('SELECT count(*) FROM sweeps').fetchone()[0]
         except sqlite3.OperationalError:
             return 0
+
+    def start_fixture_owner(self, database):
+        owner = self.spawn('--instance-owner', database)
+        self.eventually(lambda: self.owner_status(database).get('pid') == owner.pid,
+                        f'owner {owner.pid} did not publish its socket')
+        self.eventually(lambda: self.sweep_count(database) == 1,
+                        'the startup sweep did not finish')
+        return owner
+
+    def test_idle_owner_retires_when_its_database_directory_is_deleted(self):
+        root = self.home / 'removed-root'
+        root.mkdir()
+        database = root / 'state.db'
+        database.touch()
+        owner = self.start_fixture_owner(database)
+        _, _, _, record, address = self.election_paths(database)
+
+        shutil.rmtree(root)
+
+        self.assertEqual(owner.wait(timeout=10), 0)
+        self.assertFalse(record.exists())
+        self.assertFalse(address.exists())
+        self.assertFalse(root.exists())
+
+    def test_replacement_keeps_its_owner_and_the_old_attempt_finishes(self):
+        original = self.start_fixture_owner(self.db)
+        _, _, _, original_record, _ = self.election_paths()
+        directory, attempt = self.begin('retiring', payload='before\n')
+        self.hold(directory / 'stdout', 'echo:before', child=attempt)
+
+        replacement = self.home / 'replacement.db'
+        replacement.touch()
+        replacement.replace(self.db)
+        successor = self.start_fixture_owner(self.db)
+        _, _, _, successor_record, _ = self.election_paths()
+        self.assertNotEqual(successor_record, original_record)
+        self.assertIsNone(original.poll())
+        self.write(directory, 'after-replacement\n')
+        self.hold(directory / 'stdout', 'echo:after-replacement', child=attempt)
+
+        self.write(directory, 'exit\n')
+        self.assertIn('attempt-complete', self.wait_run(attempt))
+        self.assertEqual(original.wait(timeout=10), 0)
+        self.assertFalse(original_record.exists())
+        self.assertEqual(self.owner_status()['pid'], successor.pid)
+        self.assertEqual(self.sweep_count(), 1)
+
+    def test_deleted_database_retires_after_an_interrupted_observers_native_exits(self):
+        database = self.home / 'interrupted.db'
+        database.touch()
+        owner = self.start_fixture_owner(database)
+        directory = pathlib.Path(f'{database}.attempt-interrupted')
+        gate = self.home / 'native-gate'
+        gate.touch()
+        native = ('import pathlib, sys, time\n'
+                  'print("native-started", flush=True)\n'
+                  'while pathlib.Path(sys.argv[1]).exists(): time.sleep(.02)\n'
+                  'sys.exit(7)\n')
+        observer = self.spawn('admit', database, 'interrupted', directory, self.home,
+                              '\n', sys.executable, '-c', native, gate)
+        self.hold(directory / 'stdout', 'native-started', child=observer)
+        database.unlink()
+        observer.terminate()
+        self.assertEqual(observer.wait(timeout=10), -signal.SIGTERM)
+        self.assertIsNone(owner.poll())
+
+        gate.unlink()
+        self.assertEqual(owner.wait(timeout=10), 0)
+        status = int((directory / 'status').read_text())
+        self.assertEqual(os.waitstatus_to_exitcode(status), 7)
+        self.assertFalse(database.exists())
 
     def test_the_owner_launches_the_drain_sweep_when_it_starts_and_after_its_drain(self):
         self.assertEqual(self.sweep_count(), 0)
