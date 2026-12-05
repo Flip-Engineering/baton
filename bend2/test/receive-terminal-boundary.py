@@ -125,7 +125,6 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.shutdown_idle_database_owner('boundary fixtures did not exit')
 
     def test_replayed_response_before_the_first_terminal_keeps_handled_guidance_receipt(self):
-        self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
         endpoint = self.observed_player()
         self.coord('message', 'replay-task', 'root', 'parent', 'task', 'Work before the replay.')
         observer = self.spawn(*self.receive_args('parent'))
@@ -133,6 +132,9 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
                                               'Replay receive exited before native startup')
         # The attempt outlives its observer below, and its recovery runs through the endpoint.
         self.coord('connect', 'parent', self.coord('player', 'parent')['native'], endpoint)
+        # Root gets its endpoint after the task is admitted: the admission to a session without
+        # an endpoint reports to root, and a connected root would start a native for that report.
+        self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
         self.coord('message', 'replay-guidance', 'root', 'parent', 'guidance',
                    'Guidance accepted before the first terminal.')
         self.frame(original, {'type': 'message_end', 'message': {'role': 'user', 'content': []}})
@@ -154,10 +156,11 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.assertEqual(len(arrivals), 1, 'one root report produced one native call')
         self.assertEqual({event['session'] for _, event in arrivals}, {'root'})
         stream, event = arrivals[0]
-        # A report reaches the prompt of its recipient as a reference to the stored body.
+        # A report reaches the prompt of its recipient as a reference to the stored body. Root's
+        # prompt also refers to the report that the Player had no endpoint when its task arrived.
         references = re.findall(r'^Message \(report\) from parent \[id: ([^\]]+)\] retained [0-9]+ bytes; '
                                 r'read the complete body with baton read \1\.$', event['prompt'], re.M)
-        self.assertEqual([self.stored_body(ident) for ident in references], [report])
+        self.assertIn(report, [self.stored_body(ident) for ident in references])
         self.assertNotIn('[id: replay-guidance]', event['prompt'])
         self.action(stream)
         self.assertEqual(stream.readline(), b'')
