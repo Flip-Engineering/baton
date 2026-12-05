@@ -61,10 +61,24 @@ def transcript(+db: String, +session: String, harness: String, +native: String, 
     case "claude-code": locate_provider_history(db,session,"claude-code",native,cwd)
     case _: IO.pure(String,"")
 
+def retained_output(+directory: String, existing: String) -> IO(String):
+  match existing:
+    case "": Bool.pick(IO(String),String.is_empty(directory),IO.pure(String,""),
+      do IO<String>:
+        +path : String <- IO.pure(String,directory ++ "/stdout")
+        size : U32 <- IO.try(U32,F.Files.size(path))
+        IO.pure(String,Bool.pick(String,U32.is_eq(size,0),"",path)))
+    case path: IO.pure(String,path)
+
+# A native terminal event can also be stored as a report when the adapter has
+# no authored result. The complete frame remains available in its native log.
+def history_body_sql() -> String:
+  "CASE WHEN t.event=m.body AND json_valid(t.event) THEN coalesce(CASE WHEN json_type(t.event,'$.nativeEvent.error.message')='text' THEN json_extract(t.event,'$.nativeEvent.error.message') END,CASE WHEN json_type(t.event,'$.error.message')='text' THEN json_extract(t.event,'$.error.message') END,CASE WHEN json_type(t.event,'$.result')='text' THEN json_extract(t.event,'$.result') END,'Native turn ended with ' || coalesce(json_extract(t.event,'$.type'),json_extract(t.event,'$.payload_type'),'a terminal result')) ELSE m.body END"
+
 # The projection reads Baton records in sequence. Provider frames remain in
 # the native transcript and are referenced by its path.
 def history_sql(+session: String, +record: String, +path: String, direct: String) -> String:
-  "SELECT json_object('session',s.id,'brief',coalesce((SELECT id FROM messages WHERE seq=" ++ C.task_assignment_sql("s.id") ++ "),json_extract(" ++ C.q(direct) ++ ",'$.id')),'worktree',s.workspace,'branch',s.branch,'previous',json_set(json_extract(" ++ C.q(record) ++ ",'$.previous'),'$.transcript',nullif(" ++ C.q(path) ++ ",'')),'directTask',json_extract(" ++ C.q(direct) ++ ",'$.body'),'messages',json((SELECT coalesce(json_group_array(json(item)),'[]') FROM (SELECT json_object('id',m.id,'sender',m.sender,'recipient',m.recipient,'kind',m.kind,'body',m.body,'owed',json(CASE WHEN m.recipient=s.id AND " ++ C.owed_sql("m") ++ " THEN 'true' ELSE 'false' END)) AS item FROM messages m WHERE m.sender=s.id OR m.recipient=s.id ORDER BY m.seq)))) FROM sessions s WHERE s.id=" ++ C.q(session) ++ ";"
+  "SELECT json_object('session',s.id,'brief',coalesce((SELECT id FROM messages WHERE seq=" ++ C.task_assignment_sql("s.id") ++ "),json_extract(" ++ C.q(direct) ++ ",'$.id')),'worktree',s.workspace,'branch',s.branch,'previous',json_set(json_extract(" ++ C.q(record) ++ ",'$.previous'),'$.transcript',nullif(" ++ C.q(path) ++ ",'')),'directTask',json_extract(" ++ C.q(direct) ++ ",'$.body'),'messages',json((SELECT coalesce(json_group_array(json(item)),'[]') FROM (SELECT json_object('id',m.id,'sender',m.sender,'recipient',m.recipient,'kind',m.kind,'body'," ++ history_body_sql() ++ ",'owed',json(CASE WHEN m.recipient=s.id AND " ++ C.owed_sql("m") ++ " THEN 'true' ELSE 'false' END)) AS item FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.sender=s.id OR m.recipient=s.id ORDER BY m.seq)))) FROM sessions s WHERE s.id=" ++ C.q(session) ++ ";"
 
 def saved_direct(+db: String, +session: String, exists: Bool) -> IO(String):
   match exists:
@@ -74,9 +88,11 @@ def saved_direct(+db: String, +session: String, exists: Bool) -> IO(String):
 def file_contents(+db: String, +session: String, +record: String) -> IO(String):
   do IO<String>:
     harness : String <- scalar(db,record,"$.previous.harness")
-    native : String <- scalar(db,record,"$.previous.native")
+    +native : String <- scalar(db,record,"$.previous.native")
     cwd : String <- scalar(db,record,"$.previous.workspace")
-    path : String <- transcript(db,session,harness,native,cwd)
+    directory : String <- scalar(db,record,"$.previous.directory")
+    found : String <- Bool.pick(IO(String),String.is_empty(native),IO.pure(String,""),transcript(db,session,harness,native,cwd))
+    path : String <- retained_output(directory,found)
     table : String <- IO.try(String,DB.Sql.read(db,"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_turn_requests');"))
     task : String <- saved_direct(db,session,String.eq(table,"1\n"))
     IO.try(String,DB.Sql.read(db,history_sql(session,record,path,Tx.trim_nl(task))))
