@@ -71,6 +71,14 @@ while True:
     time.sleep(1)
 '''
 
+GATED_EXIT = r'''import pathlib,sys,time
+print('native-started', flush=True)
+while pathlib.Path(sys.argv[1]).exists():
+    time.sleep(.02)
+print('native-finished', flush=True)
+sys.exit(int(sys.argv[2]))
+'''
+
 
 class SharedInstance(unittest.TestCase):
     CHECKPOINT_HEADER = struct.Struct('=8sIIQQQQQQQQi4xQQ')
@@ -1631,8 +1639,10 @@ class SharedInstance(unittest.TestCase):
     def test_replacement_keeps_its_owner_and_the_old_attempt_finishes(self):
         original = self.start_fixture_owner(self.db)
         _, _, _, original_record, _ = self.election_paths()
-        directory, attempt = self.begin('retiring', payload='before\n')
-        self.hold(directory / 'stdout', 'echo:before', child=attempt)
+        gate = self.home / 'native-gate'
+        gate.touch()
+        directory, attempt = self.begin('retiring', program=[sys.executable, '-c', GATED_EXIT, gate, 0])
+        self.hold(directory / 'stdout', 'native-started', child=attempt)
 
         replacement = self.home / 'replacement.db'
         replacement.touch()
@@ -1641,11 +1651,12 @@ class SharedInstance(unittest.TestCase):
         _, _, _, successor_record, _ = self.election_paths()
         self.assertNotEqual(successor_record, original_record)
         self.assertIsNone(original.poll())
-        self.write(directory, 'after-replacement\n')
-        self.hold(directory / 'stdout', 'echo:after-replacement', child=attempt)
+        self.assertIsNone(attempt.poll())
 
-        self.write(directory, 'exit\n')
-        self.assertIn('attempt-complete', self.wait_run(attempt))
+        gate.unlink()
+        output = self.wait_run(attempt)
+        self.assertIn('native-finished', output)
+        self.assertIn('native-exit 0', output)
         self.assertEqual(original.wait(timeout=10), 0)
         self.assertFalse(original_record.exists())
         self.assertEqual(self.owner_status()['pid'], successor.pid)
@@ -1658,12 +1669,8 @@ class SharedInstance(unittest.TestCase):
         directory = pathlib.Path(f'{database}.attempt-interrupted')
         gate = self.home / 'native-gate'
         gate.touch()
-        native = ('import pathlib, sys, time\n'
-                  'print("native-started", flush=True)\n'
-                  'while pathlib.Path(sys.argv[1]).exists(): time.sleep(.02)\n'
-                  'sys.exit(7)\n')
         observer = self.spawn('admit', database, 'interrupted', directory, self.home,
-                              '\n', sys.executable, '-c', native, gate)
+                              '\n', sys.executable, '-c', GATED_EXIT, gate, 7)
         self.hold(directory / 'stdout', 'native-started', child=observer)
         database.unlink()
         observer.terminate()
