@@ -26,9 +26,20 @@ def late_terminal(text):
 
 
 class ReceiveTerminalBoundary(RECEIVE.Receive):
+    def observed_player(self):
+        """Recruit the OMP Player and return its recorded wake endpoint, disconnected.
+
+        A message to a connected session starts a receive through the endpoint. These cases start
+        the attempt with their own receive, so the session has no endpoint when its task arrives.
+        """
+        self.player(harness='omp')
+        recorded = self.coord('session', 'parent')
+        self.coord('connect', 'parent', recorded['native'], '')
+        return recorded['endpoint']
+
     def sealed_attempt(self, task, body, guidance=None):
         """Run the first terminal of an attempt and return its sealed report ID."""
-        self.player(harness='omp')
+        self.observed_player()
         self.coord('connect', 'root', 'native-root', json.dumps([sys.executable, '-c', 'pass']))
         self.coord('message', task, 'root', 'parent', 'task', 'Task before the settled terminal.')
         observer = self.spawn(*self.receive_args('parent'))
@@ -115,11 +126,13 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
 
     def test_replayed_response_before_the_first_terminal_keeps_handled_guidance_receipt(self):
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
-        self.player(harness='omp')
+        endpoint = self.observed_player()
         self.coord('message', 'replay-task', 'root', 'parent', 'task', 'Work before the replay.')
         observer = self.spawn(*self.receive_args('parent'))
         original, started = self.accept_child(observer, 'parent',
                                               'Replay receive exited before native startup')
+        # The attempt outlives its observer below, and its recovery runs through the endpoint.
+        self.coord('connect', 'parent', self.coord('player', 'parent')['native'], endpoint)
         self.coord('message', 'replay-guidance', 'root', 'parent', 'guidance',
                    'Guidance accepted before the first terminal.')
         self.frame(original, {'type': 'message_end', 'message': {'role': 'user', 'content': []}})
