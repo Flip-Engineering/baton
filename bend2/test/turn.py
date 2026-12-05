@@ -280,13 +280,13 @@ else:
                 execution = connection.execute(
                     'SELECT id, mode, status, directory FROM executions WHERE session=?',
                     ('worker',)).fetchone()
+                retained = connection.execute(
+                    'SELECT id, body FROM messages WHERE recipient=?', ('worker',)).fetchall()
             turn, mode, status, directory = execution
             self.assertEqual((turn, mode, status), ('turn-1', 'direct', 'exit 7'))
             self.assertEqual((pathlib.Path(directory) / 'native.stderr').read_text(), 'diagnosis')
             self.assertFalse(wakes.exists())
-            inbox = json.loads(self.call('inbox', 'worker'))
-            self.assertEqual([(message['id'], message['body']) for message in inbox],
-                             [('turn-1:task-input', self.task.read_text())])
+            self.assertEqual(retained, [('turn-1:task-input', self.task.read_text())])
             self.assertEqual(self.read_count('turn-1:task-input'), 0)
 
     def test_failed_direct_turn_wakes_later_guidance(self):
@@ -295,15 +295,16 @@ else:
             self.run_turn(child)
             ident, body = guidance
             self.assertEqual(wakes.read_text().splitlines(), [ident])
-            delivery = json.loads(self.call('delivery', ident))
-            self.assertEqual((delivery['recipient'], delivery['body']), ('worker', body))
+            with sqlite3.connect(self.db) as connection:
+                stored = connection.execute(
+                    'SELECT recipient, body FROM messages WHERE id=?', (ident,)).fetchone()
+            self.assertEqual(stored, ('worker', body))
             self.call('as', 'root', 'read', ident)
             self.assertEqual(self.read_count(ident), 0)
             self.call('as', 'worker', 'read', ident)
             self.assertGreater(self.read_count(ident, 'worker'), 0)
             self.assertEqual(self.read_count(ident), self.read_count(ident, 'worker'))
-            self.assertEqual([message['id'] for message in json.loads(self.call('inbox', 'worker'))],
-                             ['turn-1:task-input'])
+            self.assertEqual(self.read_count('turn-1:task-input'), 0)
 
     def test_successful_direct_turn_wakes_from_the_first_owed_input(self):
         with self.direct_wake_fixture(success=True) as (child, wakes):
