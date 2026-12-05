@@ -17,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILT_ARTIFACTS = ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test',
                    'instance-test', 'git-test', 'land-test', 'stop-hook-entry',
                    'prompt-status-entry', 'account-order-entry', 'usage-read',
-                   'compile-queue-test')
+                   'compile-queue-test', 'claude-credit-observe', 'api-key-exec')
 
 
 def write(path, value):
