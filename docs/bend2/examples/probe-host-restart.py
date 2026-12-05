@@ -190,7 +190,9 @@ def main():
             'status': fixture.coord('status'),
             'worktrees': git('worktree', 'list', '--porcelain', cwd=repo).splitlines(),
             'branches': {n: git('rev-parse', 'bend2/' + n, cwd=repo) for n in NAMES},
-            'inbox': {n: fixture.coord('inbox', n) for n in NAMES},
+            # The index lists the pending input and records no read; inbox with bodies would
+            # record each session's read, and the restarted turn would carry no pending input.
+            'inbox': {n: fixture.coord('inbox', n, '--index') for n in NAMES},
             'messages': message_rows(fixture),
         }
 
@@ -214,7 +216,9 @@ def main():
             'workers': fixture.coord('workers'),
             'worktree': {n: fixture.coord('worktree', n) for n in NAMES},
             'turns': {n: fixture.coord('turns', n) for n in NAMES},
-            'inbox': {n: fixture.coord('inbox', n) for n in NAMES},
+            # The index lists the pending input and records no read; inbox with bodies would
+            # record each session's read, and the restarted turn would carry no pending input.
+            'inbox': {n: fixture.coord('inbox', n, '--index') for n in NAMES},
         }
 
         # Every session's worktree and branch are back.
