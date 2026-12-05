@@ -14,6 +14,7 @@ import ../host/control.bend as HostControl
 import ./guidance.bend as Guidance
 import ./native-requests.bend as NativeRequests
 import ./native-initial-input.bend as NativeInitialInput
+import ./route-history.bend as RouteHistory
 import ./harness-update.bend as HarnessUpdate
 import ./usage-windows.bend as UW
 import ./observer-checkpoint.bend as Observer
@@ -404,7 +405,7 @@ def codex_span_observe_sql(+id: String, +player: String, +message_value: String,
   +event = codex_span_result_sql(message_value,terminal_value)
   "BEGIN IMMEDIATE;CREATE TEMP TABLE baton_observation_frame(value TEXT NOT NULL);"
   ++ "INSERT INTO temp.baton_observation_frame(value) SELECT value FROM (" ++ event ++ ") WHERE json_valid(value);"
-  ++ C.observe_identity_sql_expr(player,frame,"codex")
+  ++ C.observe_identity_sql_expr(id,player,frame,"codex")
   ++ Bool.pick(String,sealed,"",C.completion_sql_expr(id,player,frame))
   ++ "SELECT coalesce((SELECT json_object('type','result','is_error',json_extract(value,'$.is_error')) FROM temp.baton_observation_frame),'');"
   ++ "DROP TABLE temp.baton_observation_frame;COMMIT;"
@@ -1713,8 +1714,10 @@ def retained_prepare_checked(+db: String, +player: String, +directory: String, +
   match checked:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,RetainedLaunch>,Fail{error})
     case Done{made}: do IO<Result<&1,&1,U32 & String,RetainedLaunch>>:
-      +initial : String <- IO.try(String,NativeInitialInput.prepare(db,player,directory,prompt,predecessor))
-      +native : String <- retained_native(db,player,sessions,session,harness)
+      guidance : String <- IO.try(String,RouteHistory.initial_prompt(db,player,directory,prompt))
+      +initial : String <- IO.try(String,NativeInitialInput.prepare(db,player,directory,guidance,predecessor))
+      candidate : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ C.launch_native_sql(C.q(player),C.q(session)) ++ ";"))
+      +native : String <- retained_native(db,player,sessions,Tx.trim_nl(candidate),harness)
       +prompt_file : String <- IO.pure(String,directory ++ "/prompt.txt")
       +executable : String <- IO.try(String,Lock.SessionLock.executable())
       +kind : String <- IO.pure(String,Tx.trim_nl(harness))
@@ -2079,8 +2082,7 @@ def direct_event(outcome: Outcome) -> String:
 # Parentless turns keep no :task-input row; the saved request row carries the task.
 def direct_route_guidance(+db: String, +player: String, +id: String, conversation: String, harness: String, model: String) -> IO(Unit):
   do IO<Unit>:
-    task : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT task FROM direct_turn_requests WHERE id=" ++ C.q(id) ++ " AND session=" ++ C.q(player) ++ "),'');"))
-    noted : String <- IO.try(String,DB.Sql.query(db,"INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(id ++ ":route-guidance") ++ ",id,id,'guidance'," ++ C.q("All subscription accounts refused with provider-reported usage exhaustion and the task continues on another operator-listed route: harness=" ++ harness ++ " model=" ++ model ++ ". Continue the original direct turn from its assignment and context; the previous native conversation lineage is " ++ conversation ++ "; the failed turn stays recorded with the provider cause; the complete saved direct task: " ++ Tx.trim_nl(task)) ++ " FROM sessions WHERE id=" ++ C.q(player) ++ " AND NOT " ++ C.stopped_session_sql(C.q(player)) ++ ";"))
+    noted : String <- IO.try(String,DB.Sql.query(db,"INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(id ++ ":route-guidance") ++ ",id,id,'guidance'," ++ C.q("All subscription accounts refused with provider-reported usage exhaustion and the task continues on another operator-listed route: harness=" ++ harness ++ " model=" ++ model ++ ". Continue the original direct turn from its assignment and context; the previous native conversation lineage is " ++ conversation ++ "; the failed turn and its direct task remain recorded.") ++ " FROM sessions WHERE id=" ++ C.q(player) ++ " AND NOT " ++ C.stopped_session_sql(C.q(player)) ++ ";"))
     IO.pure(Unit,Unit{})
 
 # A route switch runs only on a complete, clean exhaustion terminal that recorded the
@@ -2115,7 +2117,6 @@ def direct_route_applied(+db: String, +player: String, +id: String, +log: String
     case Some{+route}: do IO<Result<&1,&1,U32 & String,Unit>>:
       noted : Unit <- Subs.report_route_chosen(db,player,id,route,cause)
       configured : String <- Control.configure(db,player,Subs.route_harness(route),Subs.route_model(route),effort,Subs.route_cmd(route),log,old_harness,old_model,effort)
-      cleared : Unit <- Subs.clear_incompatible_native(db,player,old_harness,Subs.route_harness(route))
       guided : Unit <- direct_route_guidance(db,player,id,conversation,Subs.route_harness(route),Subs.route_model(route))
       wake : Result<&1,&1,U32 & String,Unit> <- direct_wake(db,player,id,outcome)
       IO.pure(Result<&1,&1,U32 & String,Unit>,wake)
