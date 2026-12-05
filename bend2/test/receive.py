@@ -4395,14 +4395,14 @@ class Receive(unittest.TestCase):
         self.receive_transient('omp', cause, 429)
 
     def test_omp_entitlement_denial_stops_before_the_unread_input_nudge(self):
-        self.player(harness='omp')
+        self.coord('attach', 'root', 'omp', '', '')
         task = 'entitlement-task'
         body = 'Review this change after subscription access is available.'
-        self.prepare_input(task, 'parent', body, kind='task')
-        observer = self.spawn(*self.receive_args('parent'))
-        stream, started = self.accept_child(observer, 'parent')
+        self.prepare_input(task, 'root', body, kind='task')
+        observer = self.spawn(*self.receive_args('root'))
+        stream, started = self.accept_child(observer, 'root')
         self.assertIn('[id: ' + task + ']', started['prompt'])
-        self.connect('parent')
+        self.connect('root')
         assistant = json.loads((ROOT / 'bend2/test/fixtures/kimi-code-entitlement-denial.json').read_text())
         diagnostic = json.loads(assistant['errorMessage'][4:])
         cause = diagnostic['error']['message']
@@ -4417,40 +4417,42 @@ class Receive(unittest.TestCase):
             'error': {'type': 'permission_error', 'message': "You've reached your 5-hour usage limit."},
             'type': 'error',
         }))
+        rate = dict(assistant, errorStatus=429, errorMessage='429 Rate limit reached for requests')
+        self.assertEqual(stop_hook(rate)['decision'], 'block')
         self.assertEqual(stop_hook(quota)['decision'], 'block')
         self.assertEqual(stop_hook(assistant), {'continue': True})
         pending = self.coord('delivery', task)
         self.assertEqual(pending['body'], body)
         self.assertEqual(pending['executionDisposition'], 'stopped')
         self.assertFalse(read_recorded(self.db, task))
-        self.assertEqual(self.coord('session', 'parent')['wake'], {'pending': 0, 'claim': ''})
+        self.assertEqual(self.coord('session', 'root')['wake'], {'pending': 0, 'claim': ''})
 
         terminal = {'type': 'agent_end', 'isTerminal': True, 'messages': [assistant]}
         self.action(stream, native_request=terminal)
         self.assertEqual(json.loads(stream.readline()), {'request_written': terminal})
         self.action(stream, exit_fixture=True)
         self.finish_without_start(observer, ok=False)
-        state = self.coord('session', 'parent')
+        state = self.coord('session', 'root')
         self.assertEqual(state['blockedCause'], 'terminal-stop')
         self.assertEqual(state['stop']['status'], 'stopped')
         self.assertIsNone(state['stop']['submittedSignal'])
         report = self.coord('delivery', state['stop']['reportId'])
-        self.assertEqual(report['recipient'], 'root')
+        self.assertEqual(report['recipient'], 'operator')
         reason = json.loads(report['body'])['reason']
         self.assertIn(cause, reason)
-        self.assertIn('resume parent --lift-stop', reason)
-        self.assertEqual(len(self.coord('turns', 'parent')), 1)
+        self.assertIn('resume root --lift-stop', reason)
+        self.assertEqual(len(self.coord('turns', 'root')), 1)
 
-        retry = self.spawn(*self.receive_args('parent'))
+        retry = self.spawn(*self.receive_args('root'))
         self.finish_without_start(retry, ok=False)
-        resumed = self.spawn('resume', 'parent', '--lift-stop')
-        stream, started_again = self.accept_child(resumed, 'parent')
+        resumed = self.spawn('resume', 'root', '--lift-stop')
+        stream, started_again = self.accept_child(resumed, 'root')
         self.assertEqual(started_again['native'], started['native'])
         self.assertIn('[id: ' + task + ']', started_again['prompt'])
         self.action(stream, body='Entitlement restored. Review complete.')
         self.finish_without_start(resumed)
         self.assertTrue(read_recorded(self.db, task))
-        self.assertEqual(len(self.coord('turns', 'parent')), 2)
+        self.assertEqual(len(self.coord('turns', 'root')), 2)
 
     def test_omp_socket_closure_continues_the_accepted_task(self):
         cause = 'The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()'
