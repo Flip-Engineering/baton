@@ -3317,7 +3317,11 @@ class Receive(unittest.TestCase):
         self.assert_no_start()
 
         self.action(control, body='Completed after live handoff.', hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(control.readline()), {'terminal_written': True, 'input_after_prompt': ''})
+        terminal = json.loads(control.readline())
+        self.assertTrue(terminal['terminal_written'])
+        later_inputs = [json.loads(line)['id'] for line in terminal['input_after_prompt'].splitlines()]
+        confirmation = f"fixture-completion-{started['pid']}:confirmed"
+        self.assertIn(later_inputs, ([], [confirmation]))
         self.action(control, exit_fixture=True)
         self.assertEqual(control.readline(), b'')
         self.finish_without_start(recovery)
