@@ -91,5 +91,11 @@ public log keeps the raw line of every frame. Observed usage is the
   documented `agy models` text lines. The quota parser follows the documented
   statusline `quota` fields. A signed-in `agy usage --json` capture has not been
   recorded, so the parser has not yet been checked against real quota output.
+- Discovery is measured only for the Google account sign-in. The Antigravity
+  documentation (read 2026-12-05) states that a Gemini API key sign-in never
+  establishes an account session and that Google Cloud pay-as-you-go has no
+  included quotas. The `agy models` and `agy usage --json` output for those
+  sign-ins, and for ADC, has not been recorded. The documented AI credit
+  balance has no field in the statusline JSON, and discovery does not read it.
 - Unrecognized stderr refusal text is not mapped to the restart-with-note path
   that `dsh` and Codex have.

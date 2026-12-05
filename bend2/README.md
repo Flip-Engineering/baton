@@ -421,8 +421,10 @@ Baton. A slug that ends in an effort word, such as `gemini-4-neon-xhigh`, lists
 that effort. The allowance comes from `agy usage --json` and keeps each quota
 bucket ID from agy. A remaining fraction is reported as a percentage. A
 remaining amount is reported with `unit: null`, because agy does not state its
-unit. A successful quota read reports `funding: "subscription"`, and `plan`
-repeats the plan tier that agy reports. When agy states that no account is
+unit. A successful quota read reports `funding: "subscription"`. Every
+Antigravity individual plan, including the $0 plan, has an included quota, so
+this value applies to each of them. `plan` repeats the plan tier only when agy
+reports one. When agy states that no account is
 signed in, the route shows `loginRequired: true`, and the subscription's
 funding is `unknown`. All agy seats share one route. Its catalog and quota reads
 use the agy command recorded for the first of those seats by session ID,
