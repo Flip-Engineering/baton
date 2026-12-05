@@ -77,6 +77,14 @@ class Configure(unittest.TestCase):
         return {key: row[key] for key in ('id', 'parent', 'harness', 'model', 'effort', 'native',
                                           'endpoint', 'endpointArgv', 'workspace', 'branch', 'base')}
 
+    def native_recorded(self, session, native):
+        """Wait until the session records the started native's identity.
+
+        The fixture reads its prompt's input with `read`, and a read by a native whose identity
+        the session does not record yet is refused (#1412).
+        """
+        self.eventually(lambda: self.call('session', session)['native'] == native['native'])
+
     def input_index(self, session):
         """The session's input of every state by sequence, ID, sender and kind.
 
@@ -138,6 +146,7 @@ class Configure(unittest.TestCase):
         self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
         self.assertEqual(native['cwd'], before['workspace'])
         self.assertIn('[id: retained-task]', native['prompt'])
+        self.native_recorded('leaf', native)
         self.assertIsNone(self.call('delivery', 'retained-task')['receipt'])
         self.finish(stream)
         self.exited('leaf')
@@ -485,6 +494,7 @@ class Configure(unittest.TestCase):
                 stream, native = self.accept('leaf')
                 self.assertIn('[id: ' + message + ']', native['prompt'])
                 self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
+                self.native_recorded('leaf', native)
                 self.finish(stream)
                 self.exited('leaf')
                 self.assertGreater(self.read_count(message), 0)
@@ -506,6 +516,7 @@ class Configure(unittest.TestCase):
         self.assertEqual(native['args'][native['args'].index('--thinking') + 1], 'high')
         self.assertEqual(native['cwd'], changed['workspace'])
         self.assertIn('retained-task', native['prompt'])
+        self.native_recorded('leaf', native)
         self.assertEqual(self.action(stream, read_prompt=True), {'read': True})
         body = 'The selected provider executed the retained input.'
         self.finish(stream, body)
