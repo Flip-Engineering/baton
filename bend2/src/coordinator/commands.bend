@@ -186,6 +186,35 @@ def log_schema() -> String:
 def wake_claim_schema() -> String:
   "CREATE TABLE IF NOT EXISTS wake_claims (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), state TEXT NOT NULL DEFAULT 'claimed', owner TEXT NOT NULL DEFAULT '', generation INTEGER NOT NULL DEFAULT 0);"
   ++ "CREATE TABLE IF NOT EXISTS wake_claim_tickets (session TEXT NOT NULL REFERENCES sessions(id), directory TEXT NOT NULL, owner TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(session,directory));"
+  ++ "CREATE TABLE IF NOT EXISTS drain_deferred (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), generation INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)));"
+
+def refusal_schema() -> String:
+  "CREATE TABLE IF NOT EXISTS refusal_recoveries("
+  ++ "id TEXT PRIMARY KEY,"
+  ++ "source TEXT NOT NULL,"
+  ++ "conductor TEXT,"
+  ++ "instruction TEXT,"
+  ++ "harness TEXT,"
+  ++ "model TEXT,"
+  ++ "initial_turn TEXT,"
+  ++ "initial_refusal TEXT,"
+  ++ "status TEXT,"
+  ++ "cause TEXT,"
+  ++ "report TEXT,"
+  ++ "created TEXT DEFAULT CURRENT_TIMESTAMP);"
+  ++ "CREATE TABLE IF NOT EXISTS refusal_attempts("
+  ++ "id TEXT PRIMARY KEY,"
+  ++ "recovery TEXT NOT NULL,"
+  ++ "stage TEXT,"
+  ++ "ordinal INTEGER,"
+  ++ "session TEXT NOT NULL,"
+  ++ "instruction TEXT,"
+  ++ "refusal_description TEXT,"
+  ++ "status TEXT,"
+  ++ "turn TEXT,"
+  ++ "round TEXT,"
+  ++ "message TEXT,"
+  ++ "created TEXT DEFAULT CURRENT_TIMESTAMP);"
 
 def task_input_schema() -> String:
   "CREATE TABLE IF NOT EXISTS task_input_requests (id TEXT PRIMARY KEY NOT NULL,request TEXT NOT NULL CHECK(json_valid(request) AND json_type(request)='object'),result TEXT CHECK(result IS NULL OR (json_valid(result) AND json_type(result)='object')));"
@@ -204,8 +233,10 @@ def task_state_index_schema() -> String:
   "CREATE INDEX IF NOT EXISTS messages_sender_kind_seq ON messages(sender,kind,seq);"
   ++ "CREATE INDEX IF NOT EXISTS messages_recipient_kind_seq ON messages(recipient,kind,seq);"
 
+# The projection installer records the schema cookie after this DDL commits.
 def schema() -> String:
   wake_claim_schema()
+  ++ refusal_schema()
   ++ task_input_schema()
   ++ usage_windows_schema()
   ++ "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY NOT NULL, parent TEXT REFERENCES sessions(id), harness TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', native TEXT NOT NULL DEFAULT '', observed_harness TEXT NOT NULL DEFAULT '', observed_model TEXT NOT NULL DEFAULT '', observed_effort TEXT NOT NULL DEFAULT '', endpoint TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '');"

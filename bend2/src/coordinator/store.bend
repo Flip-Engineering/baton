@@ -51,53 +51,15 @@ def refused(+saved: String) -> Bool:
 # so a fresh database converges atomically and later commits pay existence
 # checks. Installation lives with the host owner; this call site carries
 # no copy of the projection text.
-def refusal_recovery_sql() -> String:
-  "CREATE TABLE IF NOT EXISTS refusal_recoveries("
-  ++ "id TEXT PRIMARY KEY,"
-  ++ "source TEXT NOT NULL,"
-  ++ "conductor TEXT,"
-  ++ "instruction TEXT,"
-  ++ "harness TEXT,"
-  ++ "model TEXT,"
-  ++ "initial_turn TEXT,"
-  ++ "initial_refusal TEXT,"
-  ++ "status TEXT,"
-  ++ "cause TEXT,"
-  ++ "report TEXT,"
-  ++ "created TEXT DEFAULT CURRENT_TIMESTAMP);"
-
-def refusal_attempt_sql() -> String:
-  "CREATE TABLE IF NOT EXISTS refusal_attempts("
-  ++ "id TEXT PRIMARY KEY,"
-  ++ "recovery TEXT NOT NULL,"
-  ++ "stage TEXT,"
-  ++ "ordinal INTEGER,"
-  ++ "session TEXT NOT NULL,"
-  ++ "instruction TEXT,"
-  ++ "refusal_description TEXT,"
-  ++ "status TEXT,"
-  ++ "turn TEXT,"
-  ++ "round TEXT,"
-  ++ "message TEXT,"
-  ++ "created TEXT DEFAULT CURRENT_TIMESTAMP);"
-
-def ensure_refusal_schema(+db: String) -> IO(Unit):
-  do IO<Unit>:
-    empty : String <- IO.try(String,DB.Sql.query(db,refusal_recovery_sql()))
-    made : String <- IO.try(String,DB.Sql.query(db,refusal_attempt_sql()))
-    IO.pure(Unit,Unit{})
-
 def ensure_before_begin(+db: String) -> IO(Unit):
   do IO<Unit>:
     ensured : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
-    recovery : Unit <- ensure_refusal_schema(db)
     IO.pure(Unit,Unit{})
 
 law ensure_before_begin_installs_through_the_canonical_installer:
   for +db: String
   {ensure_before_begin(db) == (do IO<Unit>:
     ensured : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
-    recovery : Unit <- ensure_refusal_schema(db)
     IO.pure(Unit,Unit{})) : IO(Unit)}
 
 def ensure_before_begin_installs_through_the_canonical_installer(db):
@@ -268,9 +230,7 @@ def query_through_busy(+db: String, +sql: String) -> IO(Result<&1,&1,U32 & Strin
 # The drain-deferred row remains as an inactive generation high-water after a
 # sweep clears it. This prevents a delayed worker from matching a later deferral.
 def claim_schema_sql() -> String:
-  "CREATE TABLE IF NOT EXISTS wake_claims (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), state TEXT NOT NULL DEFAULT 'claimed', owner TEXT NOT NULL DEFAULT '', generation INTEGER NOT NULL DEFAULT 0);"
-  ++ "CREATE TABLE IF NOT EXISTS wake_claim_tickets (session TEXT NOT NULL REFERENCES sessions(id), directory TEXT NOT NULL, owner TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(session,directory));"
-  ++ "CREATE TABLE IF NOT EXISTS drain_deferred (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id), generation INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)));"
+  C.wake_claim_schema()
   ++ "INSERT OR IGNORE INTO drain_deferred(session,generation,active) SELECT session,generation,1 FROM wake_claims WHERE state='drain-deferred';"
 
 def claim_sql(+session: String, +owner: String) -> String:

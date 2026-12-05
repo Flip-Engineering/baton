@@ -589,7 +589,7 @@ def rr_begin_recovery(+db: String, +player: String, +turn_id: String, +descripti
 
 def rr_observe_impl(+db: String, +player: String, +turn_id: String, +event: String) -> IO(Unit):
   do IO<Unit>:
-    ensured : Unit <- Store.ensure_refusal_schema(db)
+    ensured : Unit <- Store.ensure_before_begin(db)
     seen : String <- rr_scalar(db,"SELECT CASE WHEN EXISTS(SELECT 1 FROM refusal_recoveries WHERE source=" ++ C.q(player) ++ " AND initial_turn=" ++ C.q(turn_id) ++ ") OR EXISTS(SELECT 1 FROM refusal_attempts WHERE turn=" ++ C.q(turn_id) ++ ") THEN 1 ELSE 0 END")
     Bool.pick(IO(Unit),String.eq(seen,"1"),IO.pure(Unit,Unit{}),
       (do IO<Unit>:
