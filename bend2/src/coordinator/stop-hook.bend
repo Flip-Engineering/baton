@@ -8,6 +8,7 @@ import ../host/sqlite.bend as DB
 import ../git/text.bend as Tx
 import ./input-hook.bend as InputHook
 import ./agy-hook.bend as AgyHook
+import ./stop.bend as Stop
 import ./claude-input-evidence.bend as ClaudeInputEvidence
 
 def owed_sql() -> String:
@@ -61,12 +62,27 @@ def claude_routed(+db: String, +session: String, +event: String, +directory: Str
     evidence : Unit <- ClaudeInputEvidence.run(db,session,directory,event)
     Bool.pick(IO(Unit),tool,InputHook.run_claude(db,session),other_routed(db,session,False{}))
 
+# OMP's Kimi Code diagnostic contains the HTTP status and provider JSON.
+def kimi_denial_sql(+event: String) -> String:
+  "WITH failure(value) AS (SELECT json_extract(" ++ C.q(event) ++ ",'$.omp_provider_error')), diagnostic(message) AS (SELECT substr(json_extract(value,'$.message'),5) FROM failure WHERE json_extract(value,'$.provider')='kimi-code' AND json_extract(value,'$.status')=403 AND substr(json_extract(value,'$.message'),1,4)='403 ')"
+  ++ " SELECT coalesce((SELECT CASE WHEN json_valid(message) THEN CASE WHEN json_extract(message,'$.error.type')='permission_error' AND instr(json_extract(message,'$.error.message'),'Your current subscription does not have access to Kimi Code right now.')=1 THEN json_extract(message,'$.error.message') END END FROM diagnostic),'');"
+
+# Record the denial before the hook can ask OMP to continue unread work.
+def omp_routed(+db: String, +session: String, +event: String, +directory: String) -> IO(Unit):
+  do IO<Unit>:
+    diagnostic : String <- IO.try(String,DB.Sql.read(db,kimi_denial_sql(event)))
+    +cause : String = Tx.trim_nl(diagnostic)
+    stopped : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),Stop.provider_denied(db,session,directory,cause))
+    other_routed(db,session,False{})
+
 def routed(+db: String, +session: String, +event: String, +directory: String, +tool: Bool, result: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match result:
     case Fail{error}: IO.pure(Unit,Unit{})
-    case Done{+harness}:
-      Bool.pick(IO(Unit),String.eq(Tx.trim_nl(harness),"claude-code"),
-        claude_routed(db,session,event,directory,tool),other_routed(db,session,tool))
+    case Done{harness}:
+      match Tx.trim_nl(harness):
+        case "claude-code": claude_routed(db,session,event,directory,tool)
+        case "omp": Bool.pick(IO(Unit),tool,other_routed(db,session,True{}),omp_routed(db,session,event,directory))
+        case other: other_routed(db,session,tool)
 
 def route(+db: String, +session: String, +event: String, tool: Bool) -> IO(Unit):
   do IO<Unit>:
