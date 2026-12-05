@@ -290,28 +290,29 @@ def mcp_record_scope(scope: HandlingScope, +db: String, +session: String, saved:
         ++ "DELETE FROM wake_claims WHERE session=" ++ C.q(session) ++ " AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.recipient=" ++ C.q(session) ++ " AND " ++ Status.owed_sql("m") ++ ");COMMIT;"))
       IO.pure(Unit,Unit{})
 
-def external_record_if(empty: Bool, +db: String, +session: String, +saved: String, +read: Bool, context: String) -> IO(Unit):
-  match empty:
-    case True{}: codex_record(db,session,saved,read)
-    case False{}: do IO<Unit>:
-      scope : HandlingScope <- mcp_handling(db,session,context)
-      mcp_record_scope(scope,db,session,saved,read)
-
-def external_record(+db: String, +session: String, +saved: String, +read: Bool) -> IO(Unit):
-  do IO<Unit>:
-    +context : String <- environment("BATON_MCP_INPUT")
-    external_record_if(String.is_empty(context),db,session,saved,read,context)
-
 def cli_read(+db: String, +session: String, +saved: String) -> IO(Unit):
   do IO<Unit>:
     ensured : Unit <- Store.ensure_before_begin(db)
     stored : String <- IO.try(String,Store.transact_sql(db,Status.cli_read_sql(session,saved)))
     IO.pure(Unit,Unit{})
 
+# An MCP adapter exports BATON_MCP_INPUT even before it can prove a read.
+# A native CLI invocation has no such variable.
+def external_source(+db: String, +session: String, +saved: String, +read: Bool, source: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+  match source:
+    case Done{""}: IO.pure(Unit,Unit{})
+    case Done{witness}: do IO<Unit>:
+      scope : HandlingScope <- mcp_handling(db,session,witness)
+      mcp_record_scope(scope,db,session,saved,read)
+    case Fail{(2,cause)}: do IO<Unit>:
+      observed : Unit <- codex_record(db,session,saved,read)
+      Bool.pick(IO(Unit),read,cli_read(db,session,saved),IO.pure(Unit,Unit{}))
+    case Fail{error}: IO.pass(Unit,Fail{error})
+
 def external_read(+db: String, +session: String, +saved: String, +read: Bool) -> IO(Unit):
   do IO<Unit>:
-    external : Unit <- external_record(db,session,saved,read)
-    Bool.pick(IO(Unit),read,cli_read(db,session,saved),IO.pure(Unit,Unit{}))
+    source : Result<&1,&1,U32 & String,String> <- IO.get_env("BATON_MCP_INPUT")
+    external_source(db,session,saved,read,source)
 
 def after_output(+db: String, +session: String, +directory: String, +saved: String, +read: Bool, output: Result<&1,&1,U32 & String,Unit>) -> IO(Unit):
   match output:
@@ -340,6 +341,13 @@ def command_message_output(+db: String, +saved: String, detail: Bool) -> IO(Unit
     observed : String <- IO.try(String,DB.Sql.read(db,"SELECT json_array(json_object('status','found','delivery',json(" ++ message ++ ")));"))
     command_owned_output(db,recipient,saved,observed,True{})
 
+# The MCP input tool inspects the stored message and its existing receipts.
+def input_detail_source(+db: String, +saved: String, source: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+  match source:
+    case Done{witness}: IO.try(Unit,Text.Text.control_output(saved))
+    case Fail{(2,cause)}: command_message_output(db,saved,True{})
+    case Fail{error}: IO.pass(Unit,Fail{error})
+
 def batch_session(+db: String) -> IO(String):
   do IO<String>:
     +selected : String <- environment("BATON_SESSION")
@@ -360,7 +368,9 @@ def command_output_value(+db: String, command: C.Command, +saved: String) -> IO(
   match command:
     case C.Pretty{inner}: command_output_value(db,inner,saved)
     case C.Delivery{id}: command_message_output(db,saved,False{})
-    case C.InputDetail{id}: command_message_output(db,saved,True{})
+    case C.InputDetail{id}: do IO<Unit>:
+      source : Result<&1,&1,U32 & String,String> <- IO.get_env("BATON_MCP_INPUT")
+      input_detail_source(db,saved,source)
     case C.Inbox{session}: command_owned_output(db,session,saved,saved,True{})
     case C.Pending{}: command_pending_output(db,saved)
     case other: IO.try(Unit,Text.Text.control_output(saved))
