@@ -657,6 +657,11 @@ while True:
         result=subprocess.run([config['exe'],config['db'],'promote',*action['promote']],capture_output=True,text=True)
         reply({'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
         continue
+    if action.get('close_omp_input'):
+        assert omp
+        os.close(sys.stdin.fileno())
+        reply({'input_closed':True})
+        continue
     if 'omp_stop' in action:
         assert omp
         extension=args[args.index('--extension')+1]
@@ -4409,13 +4414,16 @@ class Receive(unittest.TestCase):
         identity.chmod(0o600)
         self.environment = dict(os.environ, BATON2_GIT_REGISTRY=str(registry))
         self.coord('attach', 'root', 'omp', '', '')
+        self.prepare_input('entitlement-seed', 'root', 'Begin the review.', kind='task')
         task = 'entitlement-task'
         body = 'Review this change after subscription access is available.'
-        self.prepare_input(task, 'root', body, kind='task')
         observer = self.spawn(*self.receive_args('root'))
         stream, started = self.accept_child(observer, 'root')
-        self.assertIn('[id: ' + task + ']', started['prompt'])
         self.connect('root')
+        self.action(stream, close_omp_input=True)
+        self.assertEqual(json.loads(stream.readline()), {'input_closed': True})
+        self.coord('message', task, 'operator', 'root', 'task', body)
+        self.assertFalse(read_recorded(self.db, task))
         assistant = json.loads((ROOT / 'bend2/test/fixtures/kimi-code-entitlement-denial.json').read_text())
         diagnostic = json.loads(assistant['errorMessage'][4:])
         cause = diagnostic['error']['message']
@@ -4431,12 +4439,13 @@ class Receive(unittest.TestCase):
             'type': 'error',
         }))
         rate = dict(assistant, errorStatus=429, errorMessage='429 Rate limit reached for requests')
-        self.assertEqual(stop_hook(rate)['decision'], 'block')
+        rate_decision = stop_hook(rate)
+        self.assertEqual(rate_decision['decision'], 'block')
+        self.assertIn('unread inputs', rate_decision['reason'])
         self.assertEqual(stop_hook(quota)['decision'], 'block')
         self.assertEqual(stop_hook(assistant), {'continue': True})
-        pending = self.coord('delivery', task)
-        self.assertEqual(pending['body'], body)
-        self.assertEqual(pending['executionDisposition'], 'stopped')
+        with sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True) as database:
+            self.assertEqual(database.execute('SELECT body FROM messages WHERE id=?', (task,)).fetchone(), (body,))
         self.assertFalse(read_recorded(self.db, task))
         self.assertEqual(self.coord('session', 'root')['wake'], {'pending': 0, 'claim': ''})
 
@@ -4448,7 +4457,7 @@ class Receive(unittest.TestCase):
         state = self.coord('session', 'root')
         self.assertEqual(state['blockedCause'], 'terminal-stop')
         self.assertEqual(state['stop']['status'], 'stopped')
-        self.assertIsNone(state['stop']['submittedSignal'])
+        self.assertIsNone(state['stop'].get('submittedSignal'))
         report = self.coord('delivery', state['stop']['reportId'])
         self.assertEqual(report['recipient'], 'operator')
         reason = json.loads(report['body'])['reason']
