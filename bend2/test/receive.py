@@ -3079,12 +3079,10 @@ class Receive(unittest.TestCase):
                         'The original observer did not record its checkpoint.')
         if not released:
             self.coord('message', 'second', 'root', 'parent', 'task', 'Retain this queued input.')
-        owner_command = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        owner = [process for process in self.owned_processes()
-                 if process['command'] == owner_command]
-        self.assertEqual(len(owner), 1)
         selected_observer = self.selected_process(observer.pid)
-        selected_owner = self.selected_process(owner[0]['pid'])
+        selected_owner = self.selected_process(started['ppid'])
+        self.assertIsNotNone(selected_owner)
+        self.assertTrue(selected_owner['command'].endswith(f' --instance-owner {self.db.resolve()}'))
         if not released:
             self.suspend_observer_without_database_reader(selected_observer)
         body = ('Original result after native exit.\nComplete Unicode result caféλ🙂.'
