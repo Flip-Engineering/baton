@@ -202,6 +202,21 @@ class DshWorker(unittest.TestCase):
             self.assertEqual(json.loads(operation['stdin']), action)
             self.assertEqual(operation['session'], 'worker')
 
+    def test_models_returns_the_project_discovery_document(self):
+        discovery = {'schema': 'baton2-models-v1', 'routes': [], 'subscriptions': []}
+        self.state['stdout'] = json.dumps(discovery)
+        for harness in ('dsh', 'vibe'):
+            self.state['context']['harness'] = harness
+            self.save_state()
+            result = self.call('models', {})
+            self.assertIn('models', self.tools)
+            self.assertFalse(result.get('isError'), result)
+            self.assertEqual(json.loads(result['content'][0]['text']), discovery)
+            check, operation = self.calls()[-2:]
+            self.assertEqual(check['argv'], [str(self.database), 'agent-worker-context'])
+            self.assertEqual(operation['argv'], [str(self.database), 'agent-contextual-input', 'worker'])
+            self.assertEqual(json.loads(operation['stdin']), ['models'])
+
     def test_read_custody_failure_preserves_printed_body_and_readonly_cause(self):
         self.state.update(code=8, stdout=json.dumps([{'status': 'found', 'delivery': {
             'id': 'owed', 'recipient': 'worker', 'body': 'Already printed λ🙂\n' * 10000}}]),
