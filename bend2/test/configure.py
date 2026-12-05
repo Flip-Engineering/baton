@@ -51,12 +51,20 @@ class Configure(unittest.TestCase):
         config.write_text(json.dumps(settings))
 
     def recruit(self, session, harness='omp', model='kimi-code/k3', effort='low'):
-        return self.call('recruit', session, 'root', harness, model, effort, self.repo,
-                         session + '-branch', self.checkouts / session, self.base)
+        """Recruit a Player and disconnect the default receiver of its recruitment.
+
+        recruit registers a receiver that runs the harness command found on PATH, which is an
+        installed client on a runner. These cases record their receiver with configure or
+        receiver, so input sent before that step stays pending.
+        """
+        self.call('recruit', session, 'root', harness, model, effort, self.repo,
+                  session + '-branch', self.checkouts / session, self.base)
+        return self.call('connect', session, '', '')
 
     def receiver_endpoint(self, session, model, log):
         return ['node', str(self.helper.resolve()), 'launch', '--registry', str(self.registry.resolve()),
-                '--model-key', model, '--', str(self.binary.resolve()), str(self.db.resolve()),
+                '--model-key', model, '--repository', 'Flip-Engineering/baton',
+                '--', str(self.binary.resolve()), str(self.db.resolve()),
                 'receive', session, str(self.fixture.resolve()), '', '', '', str(log.resolve())]
 
     def route(self, session, harness, model, effort, expected, log=None, ok=True):
@@ -170,8 +178,8 @@ class Configure(unittest.TestCase):
         self.assertIn('configure-refused', active['stderr'])
         self.assertEqual(self.assignment('leaf'), before)
         execution = self.rows("SELECT * FROM executions WHERE session='leaf'")
-        changed = self.route('leaf', 'omp', 'kimi-code/k3', 'max',
-                             ('omp', 'kimi-code/k3', 'low'))
+        changed = self.call('configure', 'leaf', 'omp', 'kimi-code/k3', 'max', '',
+                            self.directory / 'unused-log.jsonl', 'omp', 'kimi-code/k3', 'low')
         self.assertEqual(changed['effort'], 'max')
         self.assertEqual(self.assignment('leaf'), dict(before, effort='max'))
         self.assertEqual(self.rows("SELECT * FROM executions WHERE session='leaf'"), execution)
@@ -190,22 +198,26 @@ class Configure(unittest.TestCase):
         self.assertEqual(missing['code'], 2)
         self.assertIn('not registered', missing['stderr'])
 
-    def test_route_change_retires_a_starting_attempt_without_its_recorded_directory(self):
+    def test_route_change_keeps_a_starting_attempt_without_its_recorded_directory(self):
+        """A missing directory is no evidence that the attempt's native is absent."""
         self.root()
         self.recruit('leaf')
+        before = self.assignment('leaf')
         missing = self.directory / 'missing-attempt'
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("INSERT INTO executions(session,id,mode,directory,phase,status) "
                        "VALUES('leaf','attempt-missing','retained',?,'starting','')",
                        (str(missing),))
             db.commit()
-        changed = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
-                             ('omp', 'kimi-code/k3', 'low'))
-        self.assertEqual(changed['model'], 'gpt-6-astra')
+        refused = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
+                             ('omp', 'kimi-code/k3', 'low'), ok=False)
+        self.assertEqual(refused['code'], 2)
+        self.assertIn('configure-refused', refused['stderr'])
+        self.assertEqual(self.assignment('leaf'), before)
         self.assertFalse(missing.exists())
         execution = self.rows("SELECT * FROM executions WHERE session='leaf'")
         self.assertEqual([(row['id'], row['phase'], row['status']) for row in execution],
-                         [('attempt-missing', 'exited', 'start failed')])
+                         [('attempt-missing', 'starting', '')])
 
     def test_route_change_retires_a_held_starting_attempt_without_a_launch(self):
         self.root()
@@ -432,7 +444,8 @@ class Configure(unittest.TestCase):
         self.assertEqual(self.assignment('leaf'), before)
         empty = self.route('leaf', 'omp', '', 'high', ('omp', 'kimi-code/k3', 'low'), ok=False)
         self.assertEqual(empty['code'], 2)
-        self.assertIn('identity check failed for recorded model :', empty['stderr'])
+        self.assertIn('identity check failed for recorded model  for repository Flip-Engineering/baton:',
+                      empty['stderr'])
         self.assertEqual(self.assignment('leaf'), before)
 
     def test_route_change_to_muse_and_claude_keeps_delivery_available(self):
