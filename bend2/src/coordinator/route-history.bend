@@ -103,7 +103,12 @@ def store_history(+db: String, session: String, +path: String, record: String, f
     case Fail{(+code,error)}: Bool.pick(IO(Result<&1,&1,U32 & String,String>),U32.is_eq(code,2),
       do IO<Result<&1,&1,U32 & String,String>>:
         +document : String <- file_contents(db,session,record)
-        written : Unit <- IO.try(Unit,F.Files.write_private(path,document))
+        +staging : String <- IO.pure(String,path ++ ".pending")
+        # The session lock owns this attempt. Replace any unfinished write from
+        # a dead process before publishing the complete private history file.
+        removed : Unit <- IO.try(Unit,F.Files.remove(staging))
+        written : Unit <- IO.try(Unit,F.Files.write_private(staging,document))
+        published : Unit <- IO.try(Unit,F.Files.rename(staging,path))
         IO.pure(Result<&1,&1,U32 & String,String>,Done{document}),
       IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,error)}))
 
