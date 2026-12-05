@@ -1,5 +1,5 @@
 import Base
-import ./commands.bend as C
+import ../coordinator/commands.bend as C
 import ./subscription-fallback.bend as Subs
 import ./usage.bend as Usage
 import ../git/process.bend as Process
@@ -31,7 +31,7 @@ def retained_transcript(+db: String, +session: String, +harness: String, +native
     path : String <- Subs.history_path(db,session)
     text : String <- Subs.file_text(path)
     +record : String <- IO.pure(String,Subs.last_line(Tx.split_lines(text)))
-    line : String <- IO.pure(String,Bool.pick(String,String.is_empty(record),"{}",record))
+    +line : String <- IO.pure(String,Bool.pick(String,String.is_empty(record),"{}",record))
     saved : String <- IO.try(String,DB.Sql.read(db,"SELECT CASE WHEN json_extract(" ++ C.q(line) ++ ",'$.harness')=" ++ C.q(harness) ++ " AND json_extract(" ++ C.q(line) ++ ",'$.native')=" ++ C.q(native) ++ " THEN coalesce(json_extract(" ++ C.q(line) ++ ",'$.historyPath'),'') ELSE '' END;"))
     IO.pure(String,Tx.trim_nl(saved))
 
@@ -77,7 +77,7 @@ def history_body_sql() -> String:
 
 # The projection reads Baton records in sequence. Provider frames remain in
 # the native transcript and are referenced by its path.
-def history_sql(+session: String, +record: String, +path: String, direct: String) -> String:
+def history_sql(+session: String, +record: String, +path: String, +direct: String) -> String:
   "SELECT json_object('session',s.id,'brief',coalesce((SELECT id FROM messages WHERE seq=" ++ C.task_assignment_sql("s.id") ++ "),json_extract(" ++ C.q(direct) ++ ",'$.id')),'worktree',s.workspace,'branch',s.branch,'previous',json_set(json_extract(" ++ C.q(record) ++ ",'$.previous'),'$.transcript',nullif(" ++ C.q(path) ++ ",'')),'directTask',json_extract(" ++ C.q(direct) ++ ",'$.body'),'messages',json((SELECT coalesce(json_group_array(json(item)),'[]') FROM (SELECT json_object('id',m.id,'sender',m.sender,'recipient',m.recipient,'kind',m.kind,'body'," ++ history_body_sql() ++ ",'owed',json(CASE WHEN m.recipient=s.id AND " ++ C.owed_sql("m") ++ " THEN 'true' ELSE 'false' END)) AS item FROM messages m LEFT JOIN turns t ON t.id=m.id WHERE m.sender=s.id OR m.recipient=s.id ORDER BY m.seq)))) FROM sessions s WHERE s.id=" ++ C.q(session) ++ ";"
 
 def saved_direct(+db: String, +session: String, exists: Bool) -> IO(String):

@@ -527,7 +527,7 @@ def route_changed(+harness: String, +model: String, +previous_harness: String, +
   "(" ++ q(harness) ++ "<>" ++ q(previous_harness) ++ " OR " ++ q(model) ++ "<>" ++ q(previous_model) ++ ")"
 
 def configure_route_handoff_sql(+session: String, +harness: String, +model: String, +previous_harness: String, +previous_model: String, +admitted: String) -> String:
-  +attempt = "(SELECT id FROM executions WHERE session=sessions.id)"
+  +attempt : String = "(SELECT id FROM executions WHERE session=sessions.id)"
   +prior = route_handoff_record("sessions.id")
   +previous = "CASE WHEN native<>'' OR (" ++ attempt ++ " IS NOT NULL AND " ++ attempt ++ " IS NOT json_extract(" ++ prior ++ ",'$.previous.attempt')) THEN json_object('harness',harness,'model',model,'native',native,'workspace',workspace,'attempt'," ++ attempt ++ ",'directory',(SELECT directory FROM executions WHERE session=sessions.id)) ELSE json_extract(" ++ prior ++ ",'$.previous') END"
   "INSERT INTO native_changes(entity,entity_id,session_id,operation,kind,summary) SELECT 'route-handoff',id,id,'insert','configuration',json_object('previous',json(" ++ previous ++ "),'harness'," ++ q(harness) ++ ",'model'," ++ q(model) ++ ") FROM sessions WHERE id=" ++ q(session) ++ " AND " ++ admitted ++ " AND " ++ route_changed(harness,model,previous_harness,previous_model) ++ " AND (" ++ previous ++ ") IS NOT NULL;"
