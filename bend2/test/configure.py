@@ -77,6 +77,15 @@ class Configure(unittest.TestCase):
         return {key: row[key] for key in ('id', 'parent', 'harness', 'model', 'effort', 'native',
                                           'endpoint', 'endpointArgv', 'workspace', 'branch', 'base')}
 
+    def input_index(self, session):
+        """The session's input of every state by sequence, ID, sender and kind.
+
+        The index records no read. inbox with bodies records the session's reads, and the
+        native that the new route starts would then find no task.
+        """
+        return [(row['seq'], row['id'], row['sender'], row['kind'])
+                for row in self.call('inbox', session, '--index', '--state', 'all')]
+
     def messages(self):
         with closing(sqlite3.connect(self.db)) as db:
             return db.execute('SELECT id, sender, recipient, kind, body, receipt '
@@ -112,7 +121,7 @@ class Configure(unittest.TestCase):
         self.call('message', 'retained-task', 'root', 'leaf', 'task', self.task.read_text())
         log = self.directory / 'leaf.jsonl'
         before = self.assignment('leaf')
-        inbox = self.call('inbox', 'leaf')
+        inbox = self.input_index('leaf')
         messages = self.messages()
         changed = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
                              ('omp', 'kimi-code/k3', 'low'), log=log)
@@ -123,9 +132,8 @@ class Configure(unittest.TestCase):
         self.assertNotIn('kimi-code/k3', changed['endpoint'])
         for field in ('id', 'parent', 'native', 'workspace', 'branch', 'base'):
             self.assertEqual(changed[field], before[field], field)
-        self.assertEqual(self.call('inbox', 'leaf'), inbox)
+        self.assertEqual(self.input_index('leaf'), inbox)
         self.assertEqual(self.messages(), messages)
-        self.assertEqual(self.call('delivery', 'retained-task')['body'], self.task.read_text())
         stream, native = self.accept('leaf')
         self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
         self.assertEqual(native['cwd'], before['workspace'])
