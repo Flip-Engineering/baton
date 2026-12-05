@@ -79,10 +79,11 @@ def routed(+db: String, +session: String, +event: String, +directory: String, +t
   match result:
     case Fail{error}: IO.pure(Unit,Unit{})
     case Done{harness}:
-      match Tx.trim_nl(harness):
-        case "claude-code": claude_routed(db,session,event,directory,tool)
-        case "omp": Bool.pick(IO(Unit),tool,other_routed(db,session,True{}),omp_routed(db,session,event,directory))
-        case other: other_routed(db,session,tool)
+      +name = Tx.trim_nl(harness)
+      Bool.pick(IO(Unit),String.eq(name,"claude-code"),
+        claude_routed(db,session,event,directory,tool),
+        Bool.pick(IO(Unit),Bool.and(String.eq(name,"omp"),Bool.not(tool)),
+          omp_routed(db,session,event,directory),other_routed(db,session,tool)))
 
 def route(+db: String, +session: String, +event: String, tool: Bool) -> IO(Unit):
   do IO<Unit>:
