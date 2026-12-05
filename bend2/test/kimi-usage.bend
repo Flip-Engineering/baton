@@ -18,6 +18,7 @@ def main_args(args: List<String>) -> IO(Unit):
       check(db,"kimi-weekly-exhausted","{\"usages\":{\"limit_5h\":{\"used_ratio\":0,\"reset_time\":\"2026-10-24T05:41:23Z\"},\"limit_7d\":{\"used_ratio\":1,\"reset_time\":\"2026-10-27T05:41:23Z\"}}}","json_extract(v,'$[0].usedPercent')=0 AND json_extract(v,'$[0].exhausted')=0 AND json_extract(v,'$[1].usedPercent')=100 AND json_extract(v,'$[1].exhausted')=1 AND json_extract(v,'$[0].resetsAt')=1792820483000")
       check(db,"kimi-fractional-usage","{\"usages\":{\"limit_5h\":{\"used_ratio\":0.03,\"reset_time\":\"2026-10-24T13:41:23.300829+08:00\"},\"limit_7d\":{\"used_ratio\":0.2}}}","json_extract(v,'$[0].usedPercent')=3 AND json_extract(v,'$[1].usedPercent')=20 AND json_extract(v,'$[0].resetsAt')=1792820483301 AND json_extract(v,'$[1].resetsAt') IS NULL")
       check(db,"kimi-missing-weekly","{\"usages\":{\"limit_5h\":{\"used_ratio\":0}}}","v IS NULL")
+      check(db,"kimi-empty-response","{}","v IS NULL")
       check(db,"kimi-wrong-ratio-type","{\"usages\":{\"limit_5h\":{\"used_ratio\":\"0\"},\"limit_7d\":{\"used_ratio\":0}}}","v IS NULL")
       check(db,"kimi-malformed","not json","v IS NULL")
       IO.print("fixture-kimi-usage-ok")
