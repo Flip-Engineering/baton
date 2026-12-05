@@ -18,6 +18,8 @@ BUILT_ARTIFACTS = ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test
                    'instance-test', 'git-test', 'land-test', 'stop-hook-entry',
                    'prompt-status-entry', 'account-order-entry', 'usage-read',
                    'compile-queue-test', 'claude-credit-observe', 'api-key-exec')
+HELPER_VARIABLES = {'BATON2_API_KEY_EXEC': 'api-key-exec', 'BATON2_CREDIT_OBSERVE': 'claude-credit-observe',
+                    'BATON2_USAGE_READ': 'usage-read'}
 
 
 def write(path, value):
@@ -147,6 +149,10 @@ def main():
                                FINAL_NATIVE_CONTEXT_EVIDENCE=str(native_evidence))
             if spec['label'] in ('test_compile_queue_history_group.py', 'test_compile_queue_history_fallback.py'):
                 environment['BATON2_COMPILE_QUEUE_BIN'] = str(source / '.scratch/bend2/compile-queue-test')
+            if spec['label'] == 'native-helper-install.py':
+                # The file installs the three helpers and exits when one of its variables is unset.
+                for variable, helper in HELPER_VARIABLES.items():
+                    environment[variable] = str(source / '.scratch/bend2' / helper)
             # The inherited Python shim records each selected suite in its original output directory.
             with (evidence / 'stdout').open('wb') as stdout, (evidence / 'stderr').open('wb') as stderr:
                 child = subprocess.Popen(spec['argv'], cwd=source, env=environment,

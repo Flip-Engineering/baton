@@ -71,7 +71,7 @@ class NativeSuiteCleanupTest(unittest.TestCase):
             self.assertTrue(ipc.is_dir())
 
     def make_repository(self, root):
-        (root / 'bend2/test').mkdir(parents=True)
+        (root / 'bend2/test').mkdir(parents=True, exist_ok=True)
         (root / '.scratch/bend2').mkdir(parents=True)
         (root / '.gitignore').write_text('.scratch/\n')
         (root / 'bend2/test/one.py').write_text('print("fixture")\n')
@@ -98,7 +98,8 @@ class NativeSuiteCleanupTest(unittest.TestCase):
                 return real_popen(argv, *args, **kwargs)
             env = kwargs['env']
             destination = Path(env['FINAL_NATIVE_CONTEXT_EVIDENCE'])
-            (destination / 'fixture.json').write_text(json.dumps({'argv': argv}))
+            (destination / 'fixture.json').write_text(json.dumps({
+                'argv': argv, 'helpers': {name: env.get(name) for name in MODULE.HELPER_VARIABLES}}))
             return FinishedProcess()
 
         stream = io.StringIO()
@@ -135,6 +136,31 @@ class NativeSuiteCleanupTest(unittest.TestCase):
                 self.assertTrue((native / 'fixture.json').is_file())
                 self.assertTrue(Path(row['stdout']).is_file())
             self.assertEqual(evidence_root.parent, root / '.scratch/bend2')
+
+    def test_main_names_the_copy_helpers_for_the_helper_install_file(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name) / 'repository'
+            root.mkdir()
+            (root / 'bend2/test').mkdir(parents=True)
+            (root / 'bend2/test/native-helper-install.py').write_text('print("fixture")\n')
+            self.make_repository(root)
+            # check-native.sh starts the parallel run with the first variable only.
+            with patch.dict(os.environ, {'BATON2_API_KEY_EXEC': str(root / '.scratch/bend2/api-key-exec')}):
+                os.environ.pop('BATON2_CREDIT_OBSERVE', None)
+                os.environ.pop('BATON2_USAGE_READ', None)
+                result, summary = self.run_main_fixture(root, {}, 0)
+
+            self.assertEqual(result, 0)
+            rows = {row['label']: row for row in json.loads(Path(summary['results']).read_text())}
+            for label, row in rows.items():
+                helpers = json.loads((Path(row['native_evidence']) / 'fixture.json').read_text())['helpers']
+                if label == 'native-helper-install.py':
+                    self.assertEqual(helpers, {variable: row['cwd'] + '/.scratch/bend2/' + helper
+                                               for variable, helper in MODULE.HELPER_VARIABLES.items()})
+                else:
+                    self.assertIsNone(helpers['BATON2_CREDIT_OBSERVE'], label)
+                    self.assertIsNone(helpers['BATON2_USAGE_READ'], label)
+            self.assertIn('one.py', rows)
 
     def test_main_external_output_and_failed_suite_preserve_work(self):
         with tempfile.TemporaryDirectory() as name:
