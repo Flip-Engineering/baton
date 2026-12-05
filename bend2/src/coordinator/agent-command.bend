@@ -417,6 +417,9 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
     case A.Inbox{}: do IO<Unit>:
       saved : String <- IO.try(String,Store.read(db,C.Inbox{session}))
       AgentInput.output(db,session,saved,True{})
+    case A.InboxIndex{}: do IO<Unit>:
+      saved : String <- IO.try(String,Store.read(db,C.InboxIndex{session}))
+      AgentInput.command_output(db,C.InboxIndex{session},saved)
     case A.Read{ids}: do IO<Unit>:
       saved : String <- ids_json(db,session,ids)
       AgentInput.output(db,session,saved,True{})
