@@ -493,13 +493,13 @@ def endpoint_admitted(+endpoint: String) -> String:
   "(" ++ q(endpoint) ++ "='' OR CASE WHEN json_valid(" ++ q(endpoint) ++ ") THEN json_type(" ++ q(endpoint) ++ ")='array' AND json_array_length(" ++ q(endpoint) ++ ")>0 AND NOT EXISTS(SELECT 1 FROM json_each(" ++ q(endpoint) ++ ") WHERE type<>'text' OR instr(value,char(0))>0) AND coalesce(json_extract(" ++ q(endpoint) ++ ",'$[0]'),'')<>'' ELSE 0 END)"
 
 # A route change retains the old native identity in its change record.
-# A receiver registering that old identity before the first new launch
-# retains the fresh conversation selected by configure.
+# A receiver registering a retired identity keeps the conversation selected
+# by the current configuration, even after several route changes.
 def route_handoff_record(+session: String) -> String:
   "(SELECT summary FROM native_changes WHERE entity='route-handoff' AND entity_id=" ++ session ++ " ORDER BY change_id DESC LIMIT 1)"
 
 def launch_native_sql(+session: String, +native: String) -> String:
-  "CASE WHEN " ++ native ++ "=json_extract(" ++ route_handoff_record(session) ++ ",'$.previous.native') THEN (SELECT native FROM sessions WHERE id=" ++ session ++ ") ELSE " ++ native ++ " END"
+  "CASE WHEN " ++ native ++ "<>'' AND EXISTS(SELECT 1 FROM native_changes route WHERE route.entity='route-handoff' AND route.entity_id=" ++ session ++ " AND " ++ native ++ "=json_extract(route.summary,'$.previous.native')) THEN (SELECT native FROM sessions WHERE id=" ++ session ++ ") ELSE " ++ native ++ " END"
 
 def connect_sql(+id: String, native: String, +endpoint: String) -> String:
   "UPDATE sessions SET native=" ++ launch_native_sql(q(id),q(native)) ++ ",endpoint=" ++ q(endpoint) ++ " WHERE id=" ++ q(id) ++ " AND " ++ endpoint_admitted(endpoint) ++ ";"
