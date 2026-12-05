@@ -527,7 +527,7 @@ def route_changed(+harness: String, +model: String, +previous_harness: String, +
   "(" ++ q(harness) ++ "<>" ++ q(previous_harness) ++ " OR " ++ q(model) ++ "<>" ++ q(previous_model) ++ ")"
 
 def configure_route_handoff_sql(+session: String, +harness: String, +model: String, +previous_harness: String, +previous_model: String, +admitted: String) -> String:
-  +previous = "CASE WHEN native<>'' THEN json_object('harness',harness,'model',model,'native',native,'workspace',workspace) ELSE json_extract(" ++ route_handoff_record("sessions.id") ++ ",'$.previous') END"
+  +previous = "CASE WHEN native<>'' THEN json_object('harness',harness,'model',model,'native',native,'workspace',workspace,'attempt',(SELECT id FROM executions WHERE session=sessions.id)) ELSE json_extract(" ++ route_handoff_record("sessions.id") ++ ",'$.previous') END"
   "INSERT INTO native_changes(entity,entity_id,session_id,operation,kind,summary) SELECT 'route-handoff',id,id,'insert','configuration',json_object('previous',json(" ++ previous ++ "),'harness'," ++ q(harness) ++ ",'model'," ++ q(model) ++ ") FROM sessions WHERE id=" ++ q(session) ++ " AND " ++ admitted ++ " AND " ++ route_changed(harness,model,previous_harness,previous_model) ++ " AND (" ++ previous ++ ") IS NOT NULL;"
 
 def configure_update_sql(+session: String, +harness: String, +model: String, +effort: String, +endpoint: String, +expected_harness: String, +expected_model: String, expected_effort: String, +admitted: String) -> String:
@@ -685,11 +685,14 @@ def assistant_text_sql_expr(+event: String) -> String:
 def terminal_body_expr(+event: String) -> String:
   "CASE WHEN json_valid(" ++ event ++ ") THEN coalesce(" ++ omp_terminal_error_text_sql_expr(event) ++ ",CASE WHEN json_extract(" ++ event ++ ",'$.is_error')=1 OR (json_extract(" ++ event ++ ",'$.payload.kind')='run_terminal' AND json_extract(" ++ event ++ ",'$.payload.terminal')<>'completed') THEN " ++ event ++ " ELSE coalesce(json_extract(" ++ event ++ ",'$.result'),CASE WHEN json_extract(" ++ event ++ ",'$.payload.kind')='run_terminal' THEN json_extract(" ++ event ++ ",'$.payload.text') END," ++ assistant_text_sql_expr(event) ++ "," ++ event ++ ") END) ELSE " ++ event ++ " END"
 
-# Identity and model frames update the session only when the attempt ran under the
-# session's configured harness. A replayed frame of an earlier harness, after a route
-# change, matches no row, so it cannot write its conversation id back to the session.
-def observe_identity_sql_expr(+player: String, +event: String, +harness: String) -> String:
-  "UPDATE sessions SET native=coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.sessionId') END,CASE WHEN json_extract(" ++ event ++ ",'$.type')='thread.started' THEN json_extract(" ++ event ++ ",'$.thread_id') END,json_extract(" ++ event ++ ",'$.session_id'),CASE WHEN json_extract(" ++ event ++ ",'$.type')='session' THEN json_extract(" ++ event ++ ",'$.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.stream.kind')='session' THEN json_extract(" ++ event ++ ",'$.stream.id') END,native),observed_model=coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.model.provider') || '/' || json_extract(" ++ event ++ ",'$.data.model.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.payload_type')='run.model.configured' THEN json_extract(" ++ event ++ ",'$.payload.model_id') END,CASE WHEN json_extract(" ++ event ++ ",'$.message.provider') IS NOT NULL AND json_extract(" ++ event ++ ",'$.message.model') IS NOT NULL THEN json_extract(" ++ event ++ ",'$.message.provider') || '/' || json_extract(" ++ event ++ ",'$.message.model') END,json_extract(" ++ event ++ ",'$.message.model'),json_extract(" ++ event ++ ",'$.model'),observed_model) WHERE id=" ++ q(player) ++ " AND harness=" ++ q(harness) ++ ";"
+def observe_native_sql_expr(+event: String) -> String:
+  "coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.sessionId') END,CASE WHEN json_extract(" ++ event ++ ",'$.type')='thread.started' THEN json_extract(" ++ event ++ ",'$.thread_id') END,json_extract(" ++ event ++ ",'$.session_id'),CASE WHEN json_extract(" ++ event ++ ",'$.type')='session' THEN json_extract(" ++ event ++ ",'$.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.stream.kind')='session' THEN json_extract(" ++ event ++ ",'$.stream.id') END )"
+
+# A retired route cannot bind a conversation or overwrite observed model
+# metadata when its retained observer replays earlier frames.
+def observe_identity_sql_expr(+id: String, +player: String, +event: String, +harness: String) -> String:
+  +native = observe_native_sql_expr(event)
+  "UPDATE sessions SET native=coalesce(" ++ native ++ ",native),observed_model=coalesce(CASE WHEN json_extract(" ++ event ++ ",'$.type')='response' AND json_extract(" ++ event ++ ",'$.command')='get_state' AND json_extract(" ++ event ++ ",'$.success')=1 THEN json_extract(" ++ event ++ ",'$.data.model.provider') || '/' || json_extract(" ++ event ++ ",'$.data.model.id') END,CASE WHEN json_extract(" ++ event ++ ",'$.payload_type')='run.model.configured' THEN json_extract(" ++ event ++ ",'$.payload.model_id') END,CASE WHEN json_extract(" ++ event ++ ",'$.message.provider') IS NOT NULL AND json_extract(" ++ event ++ ",'$.message.model') IS NOT NULL THEN json_extract(" ++ event ++ ",'$.message.provider') || '/' || json_extract(" ++ event ++ ",'$.message.model') END,json_extract(" ++ event ++ ",'$.message.model'),json_extract(" ++ event ++ ",'$.model'),observed_model) WHERE id=" ++ q(player) ++ " AND harness=" ++ q(harness) ++ " AND NOT EXISTS(SELECT 1 FROM native_changes route WHERE route.entity='route-handoff' AND route.entity_id=" ++ q(player) ++ " AND (" ++ q(id) ++ "=json_extract(route.summary,'$.previous.attempt') OR " ++ native ++ "=json_extract(route.summary,'$.previous.native')));"
 
 # Completion record for issue #685. Every terminal observation records its
 # completion report and turn row. The answer carries the pending-input
@@ -724,7 +727,7 @@ def observe_completion_sql(+id: String, +player: String, +event: String, sealed:
 
 def observe_sql(+id: String, +player: String, +event: String, sealed: Bool, +harness: String) -> String:
   observation_frame_sql(event)
-  ++ observe_identity_sql_expr(player,observation_frame(),harness)
+  ++ observe_identity_sql_expr(id,player,observation_frame(),harness)
   ++ Bool.pick(String,sealed,"",completion_sql_expr(id,player,observation_frame()))
   ++ "DROP TABLE temp.baton_observation_frame;"
 

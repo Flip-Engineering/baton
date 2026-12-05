@@ -1,13 +1,11 @@
-# Route-change identity fixture for #1023. It runs the sequence that resumed a
-# retained attempt with the previous harness's conversation id: configure to a new
-# route, bind --native '', then replay the attempt's frames. A replayed frame of the
-# previous harness must not write sessions.native or observed_model. A frame of the
-# configured harness still records its conversation id.
+# The route change starts a fresh native conversation. Replaying frames from
+# the prior route leaves the new binding and observed model intact.
 #
 # usage: route-change-identity DB
 import Base
 import ../src/coordinator/commands.bend as C
 import ../src/coordinator/receive.bend as Receive
+import ../src/coordinator/store.bend as Store
 import ../src/host/process.bend as P
 import ../src/host/sqlite.bend as DB
 import ../src/git/text.bend as Tx
@@ -30,7 +28,7 @@ def expect_read(+db: String, +text: String, +expected: String, +label: String) -
 
 def setup(+db: String) -> IO(Unit):
   do IO<Unit>:
-    made : String <- IO.try(String,DB.Sql.query(db,C.schema()))
+    made : Unit <- Store.ensure_before_begin(db)
     root : Unit <- query(db,"INSERT OR IGNORE INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('root',NULL,'operator','','','','');")
     IO.pure(Unit,Unit{})
 
@@ -38,12 +36,8 @@ def setup(+db: String) -> IO(Unit):
 def seat(+db: String, +id: String, +harness: String, +model: String, +native: String) -> IO(Unit):
   query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES(" ++ C.q(id) ++ ",'root'," ++ C.q(harness) ++ "," ++ C.q(model) ++ ",'high'," ++ C.q(native) ++ ",'');")
 
-# The operator route change: configure with the expected previous route, then bind --native ''.
 def route_change(+db: String, +id: String, +harness: String, +model: String, +previous_harness: String, +previous_model: String) -> IO(Unit):
-  do IO<Unit>:
-    configured : Unit <- query(db,"BEGIN IMMEDIATE;" ++ C.configure_sql(id,harness,model,"high","",previous_harness,previous_model,"high") ++ "COMMIT;")
-    bound : Unit <- query(db,C.sql(C.Bind{id,"",harness,model,"high"}))
-    IO.pure(Unit,Unit{})
+  query(db,"BEGIN IMMEDIATE;" ++ C.configure_sql(id,harness,model,"high","",previous_harness,previous_model,"high") ++ "COMMIT;")
 
 # One replayed frame of a retained attempt, observed under the attempt's own harness.
 def replay(+db: String, +id: String, +attempt: String, +attempt_harness: String, +event: String) -> IO(Unit):
@@ -56,7 +50,7 @@ def omp_to_codex(+db: String) -> IO(Unit):
     moved : Unit <- route_change(db,"film","codex","gpt-6.1-sol","omp","kimi-code/kimi-for-coding")
     stale : Unit <- replay(db,"film","attempt-omp","omp","{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"OLD-OMP-ID\",\"model\":{\"provider\":\"kimi-code\",\"id\":\"kimi-for-coding\"}}}")
     none : Unit <- expect_read(db,"SELECT '[' || native || ']' FROM sessions WHERE id='film';","[]\n","omp-replay-leaves-native-empty")
-    model : Unit <- expect_read(db,"SELECT '[' || observed_model || ']' FROM sessions WHERE id='film';","[gpt-6.1-sol]\n","omp-replay-leaves-observed-model")
+    model : Unit <- expect_read(db,"SELECT '[' || observed_model || ']' FROM sessions WHERE id='film';","[]\n","omp-replay-leaves-observed-model")
     current : Unit <- replay(db,"film","attempt-codex","codex","{\"type\":\"thread.started\",\"thread_id\":\"NEW-THREAD-ID\"}")
     recorded : Unit <- expect_read(db,"SELECT '[' || native || ']' FROM sessions WHERE id='film';","[NEW-THREAD-ID]\n","codex-frame-records-native")
     IO.pure(Unit,Unit{})
@@ -95,6 +89,18 @@ def recorded_case(+db: String) -> IO(Unit):
     none : Unit <- expect_read(db,"SELECT '[' || native || ']' FROM sessions WHERE id='argv-film';","[]\n","recorded-argv-replay-leaves-native-empty")
     IO.pure(Unit,Unit{})
 
+def omp_model_change(+db: String) -> IO(Unit):
+  do IO<Unit>:
+    made : Unit <- seat(db,"same-harness","omp","kimi/k3","OLD-OMP-ID")
+    recorded_attempt : Unit <- query(db,"INSERT INTO executions(session,id,mode,directory,phase) VALUES('same-harness','attempt-old','retained','prior','exited');")
+    moved : Unit <- route_change(db,"same-harness","omp","zai/glm","omp","kimi/k3")
+    stale : Unit <- replay(db,"same-harness","attempt-old","omp","{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"OLD-OMP-ID\",\"model\":{\"provider\":\"kimi\",\"id\":\"k3\"}}}")
+    none : Unit <- expect_read(db,"SELECT '[' || native || ']' FROM sessions WHERE id='same-harness';","[]\n","same-harness-old-id-stays-retired")
+    current : Unit <- replay(db,"same-harness","attempt-fresh","omp","{\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"NEW-OMP-ID\",\"model\":{\"provider\":\"zai\",\"id\":\"glm\"}}}")
+    stale_model : Unit <- replay(db,"same-harness","attempt-old","omp","{\"type\":\"message_end\",\"message\":{\"provider\":\"kimi\",\"model\":\"k3\"}}")
+    recorded : Unit <- expect_read(db,"SELECT native || ' ' || observed_model FROM sessions WHERE id='same-harness';","NEW-OMP-ID zai/glm\n","same-harness-fresh-binding-survives-replay")
+    IO.pure(Unit,Unit{})
+
 def main_args(args: List<String>) -> IO(Unit):
   match args:
     case +db <> Nil{}: do IO<Unit>:
@@ -102,6 +108,7 @@ def main_args(args: List<String>) -> IO(Unit):
       omp_to_codex(db)
       codex_to_claude(db)
       recorded_case(db)
+      omp_model_change(db)
       IO.print("fixture-route-change-identity-ok")
     case other: IO.die(Unit,2,"usage")
 
