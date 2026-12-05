@@ -765,6 +765,7 @@ class Receive(unittest.TestCase):
         self.fixture = self.directory / 'native fixture'
         self.fixture.write_text('#!' + sys.executable + '\n' + FIXTURE)
         self.fixture.chmod(0o755)
+        (self.directory / 'omp').symlink_to(self.fixture)
         self.server = socket.socket()
         self.server.bind(('127.0.0.1', 0))
         self.server.listen()
