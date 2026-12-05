@@ -4397,13 +4397,16 @@ class Receive(unittest.TestCase):
     def test_omp_entitlement_denial_stops_before_the_unread_input_nudge(self):
         registry = self.directory / 'series.json'
         registry.write_text(json.dumps({'models': {'root': 'kimi'}, 'series': {'kimi': str(self.directory)}}))
-        (self.directory / 'identity-series.json').write_text(json.dumps({
+        registry.chmod(0o600)
+        identity = self.directory / 'identity-series.json'
+        identity.write_text(json.dumps({
             'seriesKey': 'kimi', 'displaySeries': 'Kimi',
             'github': {'appId': 1, 'clientId': 'fixture-client', 'slug': 'fixture-kimi',
                        'botLogin': 'fixture-kimi[bot]', 'botId': 2,
                        'commitEmail': '2+fixture-kimi[bot]@users.noreply.github.com',
                        'permissions': {'contents': 'write', 'pull_requests': 'write', 'metadata': 'read'}},
         }))
+        identity.chmod(0o600)
         self.environment = dict(os.environ, BATON2_GIT_REGISTRY=str(registry))
         self.coord('attach', 'root', 'omp', '', '')
         task = 'entitlement-task'
