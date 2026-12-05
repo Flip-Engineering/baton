@@ -866,6 +866,12 @@ class Receive(unittest.TestCase):
 
     def player(self, name='parent', harness='codex'):
         """Recruit the session into a fixture repository of this run."""
+        # Recruitment resolves the harness command on PATH, and setUp puts this directory first on
+        # PATH. The fixture serves as the dsh command, so a DSH recruit runs without a DSH
+        # installation (#1645).
+        command = self.directory / harness
+        if harness == 'dsh' and not command.is_symlink():
+            command.symlink_to(self.fixture)
         return self.coord('recruit', name, 'root', harness, name, 'low', str(self.repo),
                           name + '-branch', str(self.checkouts / name), self.base)
 
