@@ -34,7 +34,8 @@ class RecruitCommandAbsent(unittest.TestCase):
         (self.fx.directory / 'dsh').symlink_to(self.fx.fixture)
         self.recruit()
         endpoint = self.fx.coord('session', 'worker')['endpointArgv']
-        self.assertEqual(endpoint[2:5], ['receive', 'worker', str(self.fx.fixture.resolve())])
+        # The receiver arguments end the endpoint; a configured series identity puts its launcher before them.
+        self.assertEqual(endpoint[-7:-4], ['receive', 'worker', str(self.fx.fixture.resolve())])
 
 
 if __name__ == '__main__':
