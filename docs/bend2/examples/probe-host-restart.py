@@ -156,9 +156,12 @@ def main():
         for name in NAMES:
             fixture.coord('recruit', name, parent, 'codex', name, 'low', repo,
                           'bend2/' + name, directory / (name + '-wt'), base)
+            # recruit registers a default receiver. The probe disconnects it and
+            # connects its own endpoint below.
+            fixture.coord('connect', name, '', '')
             parent = name
 
-        # Input that must survive: one message per session, queued before any
+        # Input that must survive: one message per session, queued while no
         # endpoint is connected, so posting does not start a native turn.
         for name in NAMES:
             admit_pending(fixture, 'pending-' + name, name, 'work after process loss')
