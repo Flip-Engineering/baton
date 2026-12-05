@@ -148,6 +148,9 @@ class NativeSuiteCleanupTest(unittest.TestCase):
             self.assertEqual(result, 1)
             self.assertEqual(summary['scratch_cleanup'], 'preserved')
             self.assertTrue(Path(summary['work']).is_dir())
+            # Packaging in a test copy reads these two helpers from the copy's build directory.
+            for helper in ('claude-credit-observe', 'api-key-exec'):
+                self.assertTrue((Path(summary['work']) / 'seed/.scratch/bend2' / helper).is_file(), helper)
             self.assertTrue(Path(summary['results']).is_file())
             rows = json.loads(Path(summary['results']).read_text())
             self.assertTrue(rows)
