@@ -119,12 +119,14 @@ def fixture_completion(body):
     read=command('delivery',confirmation)
     assert read['code']==0,read
 def owned_read(ident):
-    # An owned read needs the running execution and this native recorded for the session (#1412).
+    # An owned read needs this attempt's running execution and this native recorded for the session (#1412).
+    attempt=os.environ.get('BATON_ATTEMPT_DIRECTORY')
     while True:
         with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
             if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
-                                "WHERE s.id=? AND s.native=? AND e.phase='running'",
-                                (session,native)).fetchone(): break
+                                "WHERE s.id=? AND s.native=? AND (? IS NULL OR e.directory=?) "
+                                "AND e.phase='running'",
+                                (session,native,attempt,attempt)).fetchone(): break
         time.sleep(.01)
     read=command('read',ident)
     assert read['code']==0,read
