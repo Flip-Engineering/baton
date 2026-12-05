@@ -43,3 +43,23 @@ The configuration process uses the runner home and working directory. On registr
 After startup, use the organization runner inventory to verify the registered runner ID, runner group, labels, online state, and idle state. Then confirm job `darwin-arm64` in the existing release run receives a runner and continue through artifact upload. Preserve the workflow's queue configuration and all active runner jobs. If registration or startup fails, retain the staged directory and inspect runner and service state before retrying.
 
 To retry Darwin packaging after a package-only failure when the original Linux producer succeeded, dispatch the workflow at the corrected workflow ref with the exact source commit and the producer run ID and attempt. For the retained producer run, use source commit `87ab1cf124e62a5ada61a688ba90f8d55d423431` and set `reuse_generated_c_producer` to `40753657208/1`; leave `target_commit` blank. The workflow downloads the existing `baton2-generated-c-<source-commit>-<attempt>` artifact from that run and verifies its source, compiler selection, C digest, producer checks, and embedded run identity before packaging. The dispatch omits the Linux candidate and Linux native qualification jobs. It packages the verified C artifact without running the Main C producer again.
+
+## Validation selector runner
+
+The native workflow's `select-validation` job requests runner group `baton2-native-homelab` and labels `self-hosted`, `Linux`, `X64`, and `baton2-native-select`. The job checks out the candidate, runs `.github/scripts/native-validation-route.py`, and for the `node-root-channel` route runs the root-channel Node suite. It does not use the compile queue or the Darwin toolchain.
+
+`deploy/provision-baton2-native-homelab-select.sh` provisions runner `atari-homelab-baton2-native-select` for that job. It verifies the pinned Actions Runner 2.337.0 archive, creates account `batonci-select`, registers the runner in group `baton2-native-homelab` with labels `self-hosted,Linux,X64,baton2-native-select`, installs `deploy/systemd/baton2-native-homelab-select.service`, and starts only that service. Registration runs under `umask 077`, and the script sets mode 0600 on `.runner`, `.credentials`, and `.credentials_rsaparams`. The service uses the same systemd isolation profile as runner 3 without the compile queue group, the compile queue bind, or the LLVM bind. The script accepts only a fresh host state: an existing account, runner directory, or unit stops it before any change.
+
+```sh
+gh api --method POST orgs/Flip-Engineering/actions/runners/registration-token --jq .token \
+  | sudo ./deploy/provision-baton2-native-homelab-select.sh
+```
+
+The three native Linux runners also carry label `baton2-native-select`. When the selector runner is offline or busy, the selection job runs on the first idle native runner. Add the label to an existing registered runner through the organization runner label API:
+
+```sh
+gh api --method POST orgs/Flip-Engineering/actions/runners/RUNNER_ID/labels \
+  -f 'labels[]=baton2-native-select'
+```
+
+Register the selector runner and add the label to the native runners before the workflow change reaches the default branch. A job whose labels match no registered runner in the group stays queued.

@@ -126,7 +126,7 @@ jobs:
   select-validation:
     runs-on:
       group: baton2-native-homelab
-      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
+      labels: [self-hosted, Linux, X64, baton2-native-select]
     outputs:
       route: ${{ steps.route.outputs.route }}
     steps:

@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -146,6 +147,12 @@ class Workflow(unittest.TestCase):
     def test_node_route_runs_the_existing_root_channel_suite(self):
         selection = self.jobs['select-validation']
         self.assertEqual(selection['runs-on']['group'], 'baton2-native-homelab')
+        self.assertEqual(selection['runs-on']['labels'], ['self-hosted', 'Linux', 'X64', 'baton2-native-select'])
+        for script in ('provision-baton2-native-homelab-select.sh', 'provision-baton2-native-homelab-runner-3.sh'):
+            with self.subTest(script=script):
+                text = (ROOT / 'deploy' / script).read_text()
+                labels = re.search(r'^readonly RUNNER_LABELS=(\S+)$', text, re.M).group(1).split(',')
+                self.assertTrue(set(selection['runs-on']['labels']) <= set(labels))
         step = next(step for step in selection['steps'] if step['name'] == 'Run root-channel Node checks')
         self.assertIn("steps.route.outputs.route == 'node-root-channel'", step['if'])
         self.assertIn('node --test bend2/test/root-channel-attach.test.mjs bend2/test/codex-root-relay.test.mjs', step['run'])
