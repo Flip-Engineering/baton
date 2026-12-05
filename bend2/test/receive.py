@@ -3059,6 +3059,7 @@ class Receive(unittest.TestCase):
               f'device_renumbered={device_renumbered}, released={released}', file=sys.stderr, flush=True)
         self.coord('connect', 'root', 'native-root', json.dumps([str(self.fixture), 'parent_endpoint']))
         self.player(harness='omp')
+        self.coord('connect', 'parent', '', '')
         config_path = self.directory / 'fixture.json'
         config = json.loads(config_path.read_text())
         config['record_launches'] = True
@@ -3246,6 +3247,7 @@ class Receive(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'linux', 'Live observer retirement uses Linux pidfds')
     def test_live_observer_handoff_preserves_omp_rpc_and_checkpoint(self):
         self.player(harness='omp')
+        self.coord('connect', 'parent', '', '')
         self.prepare_input('first', 'parent', 'Start the original turn.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         control, started = self.accept_child(observer, 'parent')
@@ -5660,6 +5662,7 @@ class Receive(unittest.TestCase):
 
     def test_output_only_frames_replay_from_durable_checkpoint(self):
         self.player(harness='omp')
+        self.coord('connect', 'parent', '', '')
         self.prepare_input('output-replay-task', 'parent', 'Replay output from the last semantic checkpoint.')
         observer = self.spawn(*self.receive_args('parent'))
         control, started = self.accept('parent')

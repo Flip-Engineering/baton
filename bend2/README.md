@@ -715,13 +715,13 @@ describes the coordinator derivation.
 
 `recover-observer SESSION OBSERVER_PID` replaces the selected receive observer.
 The operator supplies the PID of that receive process. On Linux, a keeper that
-supports live transfer hands over the observation socket and session lock while
-the native process is running. The command sends TERM and CONT to the selected
-observer and waits for its exit. Recovery restores the recorded observation
-checkpoint and continues reading the same output spool. After native exit,
-recovery retains the original report and inbox cutoff and continues pending
-input in the recorded conversation. An orphan attempt is adopted under its
-existing session lock.
+supports live transfer connects the replacement observer and hands over the
+session lock while the native process is running. The command sends TERM and
+CONT to the selected observer and waits for its exit. Recovery restores the
+recorded observation checkpoint and continues reading the same output spool.
+After native exit, recovery retains the original report and inbox cutoff and
+continues pending input in the recorded conversation. An orphan attempt is
+adopted under its existing session lock.
 Explicit stops remain in effect. The retained native process, manifest, output,
 messages and receipts remain recorded. Older keepers use ordinary attachment
 after observer exit. If another recovery process attaches first, the command
