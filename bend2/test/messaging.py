@@ -538,9 +538,10 @@ class Messaging(unittest.TestCase):
                          {'principal-question', 'principal-question-file'})
         self.assertEqual({row['id'] for row in self.call('inbox', 'deep-lead')},
                          {'evidence', 'question', 'child-question-file'})
+        # The operator has no parent. Input to a parentless session goes through its attached
+        # conversation, and the fixture's argv endpoint is not one: the two questions stay owed.
         self.assertEqual(self.endpoint_output().splitlines(),
-                         [b'evidence', b'question', b'child-question-file',
-                          b'principal-question', b'principal-question-file'])
+                         [b'evidence', b'question', b'child-question-file'])
         event = self.directory / 'terminal.json'
         event.write_text(json.dumps({'type': 'result', 'result': 'Native completed.'}))
         self.call('observe-file', 'native-result', 'deep-leaf', str(event))
