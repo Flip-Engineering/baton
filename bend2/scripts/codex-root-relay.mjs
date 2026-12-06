@@ -15,13 +15,8 @@ const USAGE = 'usage: codex-root-relay.mjs --ssh HOST [--ssh HOST ...] --databas
 const RECONNECT_MS = 2000;
 
 const POLL_MS = 1000;
-// How long a recorded or fresh queue is trusted while its item is missing
-// from the thread history before the notice is queued again. The app-server
-// can restart after accepting input and drop it before it appears in the
-// thread, while the queue record survives; only the history proves the item
-// arrived. The wait only spaces repeated queues: the delivery keeps retrying
-// until the item is found or the delivery ends.
-const STALE_QUEUE_REQUEUE_MS = 5000;
+// Space provider queue checks while polling for the returned item.
+const QUEUE_CHECK_MS = 5000;
 const PAGE_TURNS = 8;
 const LOCK_HOLDER = "process.stdout.write('locked\\n'); process.stdin.resume();";
 
@@ -45,9 +40,8 @@ function rootThreadLockFile(thread) {
 // Delivery state for one database's notices into one thread. `lastReadTurn` is
 // the turn of the last recorded read: a copy left by an earlier attempt is
 // always newer, so history scans stop there. `queued` names the notice this
-// database's relays most recently accepted through `codex queue`. The record
-// alone does not prove the input reached the thread, so a history scan that
-// misses the item queues the notice again after a wait.
+// database's relays most recently accepted through `codex queue`. The relay
+// checks this exact notice against the provider queue before retrying it.
 function rootThreadStateFile(database, thread) {
   const directory = rootThreadLockDirectory();
   const name = createHash('sha256').update(database + '\n' + thread).digest('hex') + '.json';
@@ -393,6 +387,7 @@ async function openAppServer(options, onServer) {
     await server.ws.upgrade();
     const initialized = await server.request('initialize', {
       clientInfo: { name: 'baton_codex_root_relay', title: 'Baton Codex root relay', version: '1' },
+      capabilities: { experimentalApi: true },
     });
     if (initialized.error) throw appError('Codex app-server initialization failed: ' + JSON.stringify(initialized.error));
     server.send({ method: 'initialized' });
@@ -463,7 +458,11 @@ class AppSession {
           this.server = server;
         }
         const reply = await this.server.request(method, params);
-        if (reply.error) throw appError(`Codex app-server ${method} failed: ` + JSON.stringify(reply.error));
+        if (reply.error) {
+          const error = appError(`Codex app-server ${method} failed: ` + JSON.stringify(reply.error));
+          error.code = reply.error.code;
+          throw error;
+        }
         this.lost = '';
         return reply.result;
       } catch (error) {
@@ -614,30 +613,47 @@ function noticeThread(options, params) {
   return thread;
 }
 
+// The app-server removes a queued item after admitting its turn. Read the
+// thread status after reading the queue so an admitted turn can finish and
+// publish its history before the caller decides whether to retry.
+async function queueAbsentOnIdleThread(session, thread, content) {
+  let cursor = null;
+  do {
+    let page;
+    try {
+      page = await session.request('thread/queue/list', { threadId: thread, ...(cursor ? { cursor } : {}) });
+    } catch (error) {
+      if (error.code === -32601 || (error.code === -32600 && error.message.includes('thread/queue/list'))) {
+        return false;
+      }
+      throw error;
+    }
+    if (!Array.isArray(page?.data)) return false;
+    if (page.data.some(item => userText({ content: item.input }).includes(content))) return false;
+    cursor = page.nextCursor ?? null;
+  } while (cursor);
+  const result = await session.request('thread/read', { threadId: thread, includeTurns: false });
+  return result?.thread?.status?.type === 'idle';
+}
+
 // The locked delivery section: the history scan and the queue operation. The
 // app-server can start one relay per active context, so the lock serializes
 // these steps and only one context creates a user item for this notice. The
 // waits before and after run without the lock. A lost app-server session
 // throws `lostAppSession` so the caller releases the lock and retries.
-async function scanAndQueue(session, options, thread, id, content, { forceQueue = false } = {}) {
+async function scanAndQueue(session, options, thread, id, content) {
   const threadLock = await acquireRootThreadLock(thread);
   session.releaseOnLoss = true;
   try {
     const before = await newestTurn(session, thread);
     const state = readDeliveryState(options.database, thread);
-    // A prior relay can queue the complete notice and exit before its read
-    // callback completes. Reuse that exact message on retry: the root thread
-    // then holds one copy of the notice. The scan stops at the turn of the
-    // last recorded read, which a leftover copy is always newer than.
+    const recorded = state.queued?.id === id && state.queued.content === content;
+    const queueMissing = recorded && await queueAbsentOnIdleThread(session, thread, content);
+    // An admitted item can reach history after the provider queue lookup.
+    // Scan after checking the queue and idle state, within the same relay lock.
     const received = await findUserMessage(session, thread, content, { after: state.lastReadTurn });
     if (received) return { before, received, reused: true };
-    // A recorded queue is trusted once: the app-server can drop accepted
-    // input before it appears in the thread, so a scan that still misses the
-    // item after the wait queues the notice again. `forceQueue` marks that
-    // second pass, when the record no longer suppresses the queue.
-    if (!forceQueue && state.queued && state.queued.id === id && state.queued.content === content) {
-      return { before, received: null, alreadyQueued: true };
-    }
+    if (recorded && !queueMissing) return { before, received: null, alreadyQueued: true };
     const queued = await queueMessage({ ...options, thread }, id, content);
     writeDeliveryState(options.database, thread, { ...state, queued: { id, content } });
     return { before, received: null, queued };
@@ -676,11 +692,10 @@ async function deliverNotice(peer, delivery, options, params) {
       await awaitLoadedThread(delivery, session, thread);
       const after = readDeliveryState(options.database, thread).lastReadTurn;
       let before = null;
-      let forceQueue = false;
       for (;;) {
         if (delivery.exited) throw endedDelivery(delivery, 'Baton message ' + id + ' was queued.');
         try {
-          const scan = await scanAndQueue(session, options, thread, id, params.content, { forceQueue });
+          const scan = await scanAndQueue(session, options, thread, id, params.content);
           before = scan.before;
           received = scan.received;
           reused = Boolean(scan.reused);
@@ -694,13 +709,9 @@ async function deliverNotice(peer, delivery, options, params) {
           continue;
         }
         if (received) break;
-        // The queue record alone does not prove the input reached the
-        // thread. When the item is still missing after the wait, the loop
-        // scans and queues again instead of polling the record without end.
         received = await awaitUserMessage(delivery, session, id, thread, params.content, before, after,
-          { waitMs: STALE_QUEUE_REQUEUE_MS });
+          { waitMs: QUEUE_CHECK_MS });
         if (received) break;
-        forceQueue = true;
       }
     } finally {
       await session.close();

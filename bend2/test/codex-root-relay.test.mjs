@@ -116,7 +116,9 @@ const NOTICE = "Message (completion-request) from lead [id: request-1]:\nFull bo
 // A fake Codex CLI. 'queue' records the message. 'app-server proxy' answers the
 // app-server protocol from a state directory. ROOT_RELAY_APP_MODE selects when
 // the queued message appears as a user message: 'consume' after two history
-// reads, 'never' not at all, 'owner-waits' hides a queued item from its owner,
+// reads, 'never' not at all, 'slow-accepted' keeps it in the queue for
+// eighteen reads, 'slow-dispatched' keeps its turn active for eight reads,
+// 'owner-waits' hides a queued item from its owner,
 // 'first-never' not at all for thread-1, 'loads-late' lists the thread as loaded from the
 // fourth request on, 'no-upgrade' closes without answering the Upgrade request
 // (what the proxy does for a non-WebSocket byte stream), 'drop-once' ends the first proxy that is asked for history
@@ -182,6 +184,16 @@ function handle(request) {
     }
     const calls = fs.readFileSync(dir + '/loaded-calls', 'utf8').length;
     send(request.id, { data: mode === 'loads-late' && calls < 4 ? [] : ['thread-1', 'thread-2'] });
+  } else if (request.method === 'thread/queue/list') {
+    const thread = request.params.threadId;
+    const queued = fs.existsSync(dir + '/queued-' + thread) ? fs.readFileSync(dir + '/queued-' + thread, 'utf8') : null;
+    const data = queued === null || mode === 'slow-dispatched' ? [] : [
+      { id: 'submission-1', input: [{ type: 'text', text: queued }] },
+    ];
+    send(request.id, { data, nextCursor: null });
+  } else if (request.method === 'thread/read') {
+    const active = mode === 'slow-dispatched' && fs.existsSync(dir + '/queued-' + request.params.threadId);
+    send(request.id, { thread: { status: active ? { type: 'active', activeFlags: [] } : { type: 'idle' } } });
   } else if (request.method === 'thread/turns/list') {
     const thread = request.params.threadId;
     const queued = fs.existsSync(dir + '/queued-' + thread) ? fs.readFileSync(dir + '/queued-' + thread, 'utf8') : null;
@@ -201,8 +213,9 @@ function handle(request) {
       const marks = queued === null ? [] : fs.readFileSync(dir + '/queue-marks-' + thread, 'utf8').trim().split('\\n').map(Number);
       if (mode === 'preexisting') turns.push({ id: 'turn-existing', status: 'completed', items: [user('item-existing', 'queued: ' + notice)] });
       else if (ownerReleased && mode !== 'never' && mode !== 'old-copy' && !(mode === 'first-never' && thread === 'thread-1')) {
+        const delay = mode === 'slow-accepted' ? 18 : mode === 'slow-dispatched' ? 8 : 2;
         marks.forEach((mark, index) => {
-          if (reads >= mark + 2) turns.unshift({ id: 'turn-' + (index + 1), status: 'completed', items: [
+          if (reads >= mark + delay) turns.unshift({ id: 'turn-' + (index + 1), status: 'completed', items: [
             { type: 'agentMessage', id: 'item-a' + (index + 1), text: 'working' }, user('item-' + (index + 1), 'queued: ' + queued)] });
         });
       }
@@ -449,7 +462,37 @@ test('a queued notice that the root thread has not returned stays unread', async
   assert.match(run.diagnostic, /codexRootMessageUnread/);
 });
 
-test('a recorded queue that the root thread never returned is queued again and read', async (t) => {
+test('an admitted notice with delayed history is submitted once', async (t) => {
+  const run = await runRelay(t, 'slow-dispatched');
+  await until(run, 'codexRootMessageReceived');
+  const queues = readFileSync(join(run.directory, 'queues.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(queues.length, 1);
+  const reads = readFileSync(run.readLog, 'utf8').trim().split('\n');
+  assert.equal(reads.length, 1);
+  run.child.stdin.end();
+  const [code] = await run.closed;
+  assert.equal(code, 0, run.diagnostic);
+});
+
+test('two waiting relays share one pending submission through delayed acceptance', async (t) => {
+  const directory = scratch(t);
+  const first = await runRelay(t, 'slow-accepted', { directory });
+  await until(first, 'codexRootMessageQueued');
+  const second = await runRelay(t, 'slow-accepted', { directory });
+  await Promise.all([until(first, 'codexRootMessageReceived'), until(second, 'codexRootMessageReceived')]);
+  const queues = readFileSync(join(directory, 'queues.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(queues.length, 1);
+  const reads = readFileSync(first.readLog, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].item, reads[1].item);
+  for (const run of [first, second]) {
+    run.child.stdin.end();
+    const [code] = await run.closed;
+    assert.equal(code, 0, run.diagnostic);
+  }
+});
+
+test('a missing provider submission on an idle thread is queued again and read', async (t) => {
   const directory = scratch(t);
   // A previous relay accepted the notice through `codex queue` and recorded
   // the queue, but the app-server restarted before the input appeared in the
@@ -461,8 +504,8 @@ test('a recorded queue that the root thread never returned is queued again and r
     JSON.stringify({ lastReadTurn: null, queued: { id: 'request-1', content: NOTICE } }));
   const run = await runRelay(t, 'consume', { directory });
   await until(run, 'codexRootMessageQueued');
-  // The stale record alone must not suppress the queue: the missing thread
-  // item is queued again and completes its native read.
+  // The queue is empty and the thread is idle, so the relay can recover the
+  // accepted notice whose item never appeared.
   await until(run, 'codexRootMessageReceived');
   assert.ok(existsSync(join(directory, 'queue.json')), 'The lost queue was not queued again.');
   assert.ok(existsSync(join(directory, 'queues.jsonl')), 'The lost queue was not queued again.');

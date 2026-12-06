@@ -131,12 +131,13 @@ exchanges masked JSON text frames, answering pings. The relay then:
    an earlier attempt. The scan stops after the turn of the last recorded read,
    which the relay stores per database and thread; a leftover copy is always
    newer than that turn, so the scan does not grow with the age of the thread.
-4. Runs `codex queue` with the complete notification when no copy was found and
-   no relay has recorded a queue for this notice. Queued input is stored
-   durably by the app-server, so the relay records each accepted queue and
-   later attempts for the same notice do not queue it again.
-5. Releases the lock, then reads the thread's turns until a `userMessage` item
-   that was not present in step 2 contains the complete notification text.
+4. Runs `codex queue` with the complete notification when no copy was found
+   and no relay has recorded a queue for it. For a recorded queue, the relay
+   retries only after the app-server reports the submission absent and the
+   thread idle, followed by a history scan that finds no copy.
+5. Releases the lock and polls the thread for a new `userMessage` with the
+   complete notification text. While waiting it periodically repeats the
+   provider queue and history checks under the thread lock.
 6. Calls the conductor's `baton2_root_delivery` with the thread, the complete
    notification, and the turn and item IDs that returned it.
 
@@ -168,10 +169,11 @@ while the relay was reading a thread item for the conductor. A conductor that ca
 or initialized the first time ends the relay with status 1, as does a failed
 delivery such as a queue error or refused read evidence. The refusal text names
 the first custody condition that failed. Queue
-acceptance does not record a read. A notification that is queued while the root
-is in a long turn stays unread until the thread returns it. If the relay or the
-root client closes first, the message stays unread and the next connection
-sends it again, which can add a second copy of the notification to the thread.
+acceptance does not record a read. A notification queued during a long turn
+stays unread until the thread returns it. If the relay closes first, the next
+relay checks the recorded submission against the provider queue and thread
+history. A pending submission or an active turn keeps the relay waiting for
+the returned item.
 
 ## Read the existing backlog
 
