@@ -513,7 +513,9 @@ class CodexRootAdapter(unittest.TestCase):
             self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-root')
         observed = [json.loads(line) for line in calls.read_text().splitlines()]
         self.assertEqual(len(observed), 3)
-        self.assertIn('Later report during the live turn.', observed[1]['prompt'])
+        # A report reaches a native prompt as a reference by ID and size; the native reads the body.
+        self.assertIn('Message (report) from sender [id: during-turn] retained 34 bytes; '
+                      'read the complete body with baton read during-turn.', observed[1]['prompt'])
         self.assertGreater(self.read_count('during-turn'), 0)
         self.assertEqual(json.loads(self.coord('inbox', 'root')), [])
         for call in observed[1:]:
