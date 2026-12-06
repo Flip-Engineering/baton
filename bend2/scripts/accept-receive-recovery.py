@@ -659,7 +659,11 @@ Do not repeat the checkpoint tool.
                       and event.get('item', {}).get('type') == 'agent_message']
             marked = [next((index for index, text in enumerate(spoken) if text.startswith(marker)), None)
                       for marker in ['RECOVERY_INITIAL_DONE', 'RECOVERY_FOLLOWUP_DONE']]
-            assert None not in marked and marked[0] < marked[1], (marked, spoken)
+            # A turn that receives the follow-up before its end has one final response, the
+            # follow-up's. Two launches end with one marked response each.
+            assert marked[1] is not None, (marked, spoken)
+            if course == 'next-launch':
+                assert marked[0] is not None and marked[0] < marked[1], (marked, spoken)
             received = {event['message']['id']: event for event in receipts}
             assert set(received) == {row['id'] for row in reports}
             assert all(received[row['id']]['message']['body'] == row['body'] for row in reports)
@@ -676,7 +680,9 @@ Do not repeat the checkpoint tool.
             commits = command(['git', '-C', repo, 'rev-list', '--reverse', f'{base}..HEAD']).splitlines()
             assert len(commits) == 2, commits
             assert command(['git', '-C', repo, 'diff', '--name-only', base, 'HEAD']) == DOCUMENT
-            for commit, index in zip(commits, marked):
+            cited = list(zip(commits, marked)) if course == 'next-launch' else [
+                (commit, marked[1]) for commit in commits]
+            for commit, index in cited:
                 assert commit in spoken[index] or commit[:7] in spoken[index], (commit, spoken[index])
             assert sum(log['size_bytes'] for log in logs) > loss['native_log_bytes_before']
             save(out / 'evidence.json', {
