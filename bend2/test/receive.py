@@ -2317,8 +2317,6 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(started['native'], missing)
         self.assertIn('[id: original-task]', started['prompt'])
         self.assertIn(task, started['prompt'])
-        self.assertIn('fresh conversation', started['prompt'])
-        self.assertIn(' M seed.txt', started['prompt'])
         self.assertEqual(journal.read_text(), partial)
         launches_path = self.directory / 'native-launches.jsonl'
         launches = [json.loads(line) for line in launches_path.read_text().splitlines()]
@@ -2349,6 +2347,11 @@ class Receive(unittest.TestCase):
 
         diagnostic = self.eventually(recovery_reports, 'missing conversation produced no recovery report')[0]
         self.assertIn('conversation', diagnostic['body'])
+        recovery_input = diagnostic['id'].removesuffix(':recovery') + ':recovery-input'
+        self.assertIn(f'[id: {recovery_input}]', started['prompt'])
+        recovery_body = self.coord('delivery', recovery_input)['body']
+        self.assertIn('fresh conversation', recovery_body)
+        self.assertIn(' M seed.txt', recovery_body)
         log = self.output_log('parent')
         for loss in range(observer_losses):
             if loss == 0:
@@ -2776,6 +2779,7 @@ class Receive(unittest.TestCase):
             'native': [str(self.fixture), '--mode', 'rpc', '--model', 'parent',
                        '--session-dir', str(self.db) + '.sessions'],
             'initial': '\n'.join(json.dumps(value) for value in [
+                {'type': 'set_interrupt_mode', 'id': 'baton:interrupt-mode', 'mode': 'wait'},
                 {'type': 'set_event_filter'}, {'type': 'get_state', 'id': 'baton:session'},
                 {'type': 'prompt', 'message': prompt}]) + '\n',
         })
@@ -3199,13 +3203,15 @@ class Receive(unittest.TestCase):
                 self.assertEqual(current_owner['command'], selected_owner['command'])
             self.assertEqual(resumed['native'], native_id)
             self.assertIn('[id: second]', resumed['prompt'])
-            self.assertIn('Retain this queued input.', resumed['prompt'])
+            self.assertEqual(self.coord('delivery', 'second')['body'], 'Retain this queued input.')
             self.assertNotIn('[id: first]', resumed['prompt'])
-            self.action(continuation, body='Pending input completed in the original conversation.')
+            self.action(continuation, body='Pending input completed in the original conversation.',
+                        read=['second'])
             self.assertEqual(continuation.readline(), b'')
             print('WAIT: recovery reports and acknowledgment after native continuation', file=sys.stderr, flush=True)
             self.finish(recovery)
             self.assertEqual(self.coord('inbox', 'parent'), [])
+            self.assertTrue(read_recorded(self.db, 'second', 'parent'))
         turns = self.coord('turns', 'parent')
         self.assertEqual(sum(row['reportBody'] == body for row in turns), 1)
         if original_report is not None:
