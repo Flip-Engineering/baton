@@ -4119,11 +4119,15 @@ class Receive(unittest.TestCase):
         self.assert_no_start()
         notice = self.coord('delivery', 'self-share:promotion-notice')
         self.assertFalse(read_recorded(self.db, notice['id']))
-        self.action(control)
-        second, started = self.accept('parent')
+        # A confirmed completion closes the assignment, and a closed assignment starts no turn for
+        # later input (#1257). The first turn ends with its assignment open.
+        self.action(control, complete_task=False)
+        second, started = self.accept_detached('parent', 'No turn started for the promotion notice.')
         self.assertEqual(started['native'], original['native'])
-        self.assertIn('[id: self-share:promotion-notice]', started['prompt'])
-        self.assertIn(notice['body'], started['prompt'])
+        # A notice reaches a native prompt as a reference by ID and size; the native reads the body.
+        self.assertIn('Message (question) from parent [id: self-share:promotion-notice] retained %d bytes; '
+                      'read the complete body with baton read self-share:promotion-notice.'
+                      % len(notice['body'].encode()), started['prompt'])
         self.action(second)
         self.finish(first)
         self.shutdown_idle_database_owner('Self-promotion continuation did not settle.',
