@@ -820,6 +820,15 @@ class Receive(unittest.TestCase):
                 for process in process_table(names=self.process_names())
                 if str(self.directory) in process['command'] and not process['status'].startswith('Z')]
 
+    def database_owner(self, process):
+        """True for the instance owner of this fixture's database. Linux starts the owner
+        through /proc/self/exe, so the owner is recognised by its argument and database path."""
+        return process['command'].endswith(f' --instance-owner {self.db.resolve()}')
+
+    def producers(self):
+        """The fixture's processes other than its idle database owner."""
+        return [process for process in self.owned_processes() if not self.database_owner(process)]
+
     def eventually(self, observation, description):
         while True:
             result = observation()
@@ -945,6 +954,17 @@ class Receive(unittest.TestCase):
                           recipient, 'guidance', body)
 
     def accept_any(self):
+        # A native is connected by a live process of this fixture. The processes are sampled
+        # before each look at the listener; when two successive samples hold the idle database
+        # owner only, no connection can follow.
+        quiet = 0
+        while True:
+            producers = self.producers()
+            if select.select([self.server], [], [], .01)[0]:
+                break
+            quiet = quiet + 1 if not producers else 0
+            if quiet >= 2:
+                self.fail('No native connected and the fixture has no process left that could connect one.')
         connection, _ = self.server.accept()
         stream = connection.makefile('rwb', buffering=0)
         self.controls.append((stream, connection))
@@ -967,19 +987,15 @@ class Receive(unittest.TestCase):
         return self.accept_detached(session, stdout + stderr)
 
     def accept_detached(self, session, diagnostic):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
         while True:
             if select.select([self.server], [], [], 0)[0]:
                 return self.accept(session)
-            producers = [process for process in self.owned_processes()
-                         if process['command'] != owner]
-            if not producers:
+            if not self.producers():
                 self.fail(f'{session} native did not connect after admission; '
                           f'execution={self.execution(session)!r}; {diagnostic}')
             time.sleep(.01)
 
     def accept_recovered_direct(self, session):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
         while True:
             if select.select([self.server], [], [], 0)[0]:
                 return self.accept(session)
@@ -988,9 +1004,7 @@ class Receive(unittest.TestCase):
                 directory = pathlib.Path(execution[2])
                 terminal = all((directory / name).is_file()
                                for name in ['acknowledged', 'released', 'status'])
-                producers = [process for process in self.owned_processes()
-                             if process['command'] != owner]
-                if terminal and not producers:
+                if terminal and not self.producers():
                     self.fail('Recovered direct attempt settled before the next native connected; '
                               f'execution={execution!r}; '
                               f'wait_status={(directory / "status").read_text()!r}; '
@@ -2837,8 +2851,7 @@ class Receive(unittest.TestCase):
         continuation, resumed = self.accept('parent')
         self.assertIsNone(self.selected_process(started['pid']))
         self.assertNotEqual(resumed['ppid'], keeper.pid)
-        owner_command = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        self.assertTrue(any(process['pid'] == resumed['ppid'] and process['command'] == owner_command
+        self.assertTrue(any(process['pid'] == resumed['ppid'] and self.database_owner(process)
                             for process in self.owned_processes()))
         self.assertEqual(resumed['native'], started['native'])
         self.assertIn('[id: legacy-second]', resumed['prompt'])
@@ -2915,15 +2928,13 @@ class Receive(unittest.TestCase):
         self.assertEqual(native_id, started['native'])
         self.coord('message', 'second', 'root', 'parent', 'report', 'The exact queued input.')
         self.assertFalse(self.session_guard_available('parent'))
-        owner_command = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        owners = [process for process in self.owned_processes()
-                  if process['command'] == owner_command]
+        owners = [process for process in self.owned_processes() if self.database_owner(process)]
         self.assertEqual(len(owners), 1, f'Expected this fixture DB owner: {owners}')
         selected = {name: self.selected_process(pid) for name, pid in
                     [('observer', observer.pid), ('owner', owners[0]['pid']), ('native', started['pid'])]}
         self.assertTrue(all(selected.values()))
         self.assertEqual(selected['observer']['ppid'], os.getpid())
-        self.assertEqual(selected['owner']['command'], owner_command)
+        self.assertTrue(self.database_owner(selected['owner']), selected['owner'])
         self.assertEqual(selected['native']['ppid'], selected['owner']['pid'])
         self.assertIn(str(self.db), selected['observer']['command'])
         self.assertIn(str(self.fixture), selected['native']['command'])
@@ -3077,9 +3088,7 @@ class Receive(unittest.TestCase):
                         'The original observer did not record its checkpoint.')
         if not released:
             self.coord('message', 'second', 'root', 'parent', 'task', 'Retain this queued input.')
-        owner_command = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        owner = [process for process in self.owned_processes()
-                 if process['command'] == owner_command]
+        owner = [process for process in self.owned_processes() if self.database_owner(process)]
         self.assertEqual(len(owner), 1)
         selected_observer = self.selected_process(observer.pid)
         selected_owner = self.selected_process(owner[0]['pid'])
@@ -5829,9 +5838,7 @@ class Receive(unittest.TestCase):
             launch = next((row for row in map(json.loads, lines) if row['message'] == ident), None)
             if launch:
                 return launch
-            owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-            producers = [process for process in self.owned_processes() if process['command'] != owner]
-            if child.poll() is not None and not producers:
+            if child.poll() is not None and not self.producers():
                 stdout, stderr = self.child_communication(child)
                 self.fail(f'Explicit endpoint exited before launch: {child.returncode}; {stdout}{stderr}')
             return None
