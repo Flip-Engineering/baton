@@ -657,6 +657,32 @@ while True:
         result=subprocess.run([config['exe'],config['db'],'promote',*action['promote']],capture_output=True,text=True)
         reply({'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr})
         continue
+    if action.get('close_omp_input'):
+        assert omp
+        os.close(sys.stdin.fileno())
+        reply({'input_closed':True})
+        continue
+    if 'omp_stop' in action:
+        assert omp
+        extension=args[args.index('--extension')+1]
+        subscriber="""
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+const { registerCompletionRequestTool } = await import(pathToFileURL(process.argv[1]));
+let stop;
+const field = { describe() { return this; } };
+registerCompletionRequestTool({
+  on(name, handler) { if (name === 'session_stop') stop = handler; },
+  registerTool() {},
+  zod: { object: value => value, string: () => field },
+});
+const decision = await stop({ last_assistant_message: JSON.parse(readFileSync(0, 'utf8')) });
+process.stdout.write(JSON.stringify(decision));
+"""
+        result=subprocess.run(['node','--input-type=module','-e',subscriber,extension],
+                              input=json.dumps(action['omp_stop']),capture_output=True,text=True)
+        reply({'code':result.returncode,'decision':result.stdout,'stderr':result.stderr})
+        continue
     # A native reads the stored body of every input its prompt names by pointer.
     reference_inputs=re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: ([^\]]+)\] retained [0-9]+ bytes; read the complete body with baton read \1\.$',prompt,re.M)
     read_inputs=action.get('read',reference_inputs)
@@ -4372,6 +4398,83 @@ class Receive(unittest.TestCase):
         """A failed OMP HTTP 429 terminal resumes the accepted task in the same conversation."""
         cause = '429 Rate limit reached for requests\nRate limit reached for requests (type=1302)'
         self.receive_transient('omp', cause, 429)
+
+    def test_omp_entitlement_denial_stops_before_the_unread_input_nudge(self):
+        registry = self.directory / 'series.json'
+        registry.write_text(json.dumps({'models': {'root': 'kimi'}, 'series': {'kimi': str(self.directory)}}))
+        registry.chmod(0o600)
+        identity = self.directory / 'identity-series.json'
+        identity.write_text(json.dumps({
+            'seriesKey': 'kimi', 'displaySeries': 'Kimi',
+            'github': {'appId': 1, 'clientId': 'fixture-client', 'slug': 'fixture-kimi',
+                       'botLogin': 'fixture-kimi[bot]', 'botId': 2,
+                       'commitEmail': '2+fixture-kimi[bot]@users.noreply.github.com',
+                       'permissions': {'contents': 'write', 'pull_requests': 'write', 'metadata': 'read'}},
+        }))
+        identity.chmod(0o600)
+        self.environment = dict(os.environ, BATON2_GIT_REGISTRY=str(registry))
+        self.coord('attach', 'root', 'omp', '', '')
+        self.prepare_input('entitlement-seed', 'root', 'Begin the review.', kind='task')
+        task = 'entitlement-task'
+        body = 'Review this change after subscription access is available.'
+        observer = self.spawn(*self.receive_args('root'))
+        stream, started = self.accept_child(observer, 'root')
+        self.connect('root')
+        self.action(stream, close_omp_input=True)
+        self.assertEqual(json.loads(stream.readline()), {'input_closed': True})
+        self.coord('message', task, 'operator', 'root', 'task', body)
+        self.assertFalse(read_recorded(self.db, task))
+        assistant = json.loads((ROOT / 'bend2/test/fixtures/kimi-code-entitlement-denial.json').read_text())
+        diagnostic = json.loads(assistant['errorMessage'][4:])
+        cause = diagnostic['error']['message']
+
+        def stop_hook(message):
+            self.action(stream, omp_stop=message)
+            result = json.loads(stream.readline())
+            self.assertEqual(result['code'], 0, result['stderr'])
+            return json.loads(result['decision'])
+
+        quota = dict(assistant, errorMessage='403 ' + json.dumps({
+            'error': {'type': 'permission_error', 'message': "You've reached your 5-hour usage limit."},
+            'type': 'error',
+        }))
+        rate = dict(assistant, errorStatus=429, errorMessage='429 Rate limit reached for requests')
+        rate_decision = stop_hook(rate)
+        self.assertEqual(rate_decision['decision'], 'block')
+        self.assertIn('unread inputs', rate_decision['reason'])
+        self.assertEqual(stop_hook(quota)['decision'], 'block')
+        self.assertEqual(stop_hook(assistant), {'continue': True})
+        with sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True) as database:
+            self.assertEqual(database.execute('SELECT body FROM messages WHERE id=?', (task,)).fetchone(), (body,))
+        self.assertFalse(read_recorded(self.db, task))
+        self.assertEqual(self.coord('session', 'root')['wake'], {'pending': 0, 'claim': ''})
+
+        terminal = {'type': 'agent_end', 'isTerminal': True, 'messages': [assistant]}
+        self.action(stream, native_request=terminal)
+        self.assertEqual(json.loads(stream.readline()), {'request_written': terminal})
+        self.action(stream, exit_fixture=True)
+        self.finish_without_start(observer, ok=False)
+        state = self.coord('session', 'root')
+        self.assertEqual(state['blockedCause'], 'terminal-stop')
+        self.assertEqual(state['stop']['status'], 'stopped')
+        self.assertIsNone(state['stop'].get('submittedSignal'))
+        report = self.coord('delivery', state['stop']['reportId'])
+        self.assertEqual(report['recipient'], 'operator')
+        reason = json.loads(report['body'])['reason']
+        self.assertIn(cause, reason)
+        self.assertIn('resume root --lift-stop', reason)
+        self.assertEqual(len(self.coord('turns', 'root')), 1)
+
+        retry = self.spawn(*self.receive_args('root'))
+        self.finish_without_start(retry, ok=False)
+        resumed = self.spawn('resume', 'root', '--lift-stop')
+        stream, started_again = self.accept_child(resumed, 'root')
+        self.assertEqual(started_again['native'], started['native'])
+        self.assertIn('[id: ' + task + ']', started_again['prompt'])
+        self.action(stream, body='Entitlement restored. Review complete.')
+        self.finish_without_start(resumed)
+        self.assertTrue(read_recorded(self.db, task))
+        self.assertEqual(len(self.coord('turns', 'root')), 2)
 
     def test_omp_socket_closure_continues_the_accepted_task(self):
         cause = 'The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()'

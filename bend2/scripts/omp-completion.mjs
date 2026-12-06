@@ -10,9 +10,14 @@ export function registerCompletionRequestTool(pi, env = process.env) {
     throw new Error('Baton stop hook executable is unavailable in the OMP session.');
   }
 
-  pi.on('session_stop', () => {
+  pi.on('session_stop', ({ last_assistant_message: assistant }) => {
+    const providerError = assistant?.stopReason === 'error' ? {
+      provider: assistant.provider,
+      status: assistant.errorStatus,
+      message: assistant.errorMessage,
+    } : undefined;
     const result = spawnSync(stopHook, ['--stop-hook'], {
-      input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: true }),
+      input: JSON.stringify({ hook_event_name: 'Stop', stop_hook_active: true, omp_provider_error: providerError }),
       encoding: 'utf8',
       maxBuffer: Infinity,
       env,
