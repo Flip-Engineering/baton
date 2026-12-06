@@ -3354,6 +3354,8 @@ class Receive(unittest.TestCase):
     def test_omp_recovery_after_input_closes_defers_guidance_until_native_exit(self):
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
         self.player(harness='omp')
+        # The next turn of a session starts its registered receiver (the fixture).
+        self.connect('parent')
         self.prepare_input('original', 'parent', 'Original work.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         original, started = self.accept('parent')
@@ -4087,6 +4089,7 @@ class Receive(unittest.TestCase):
     def test_distinct_sessions_start_before_either_finishes(self):
         for name in ['left', 'right']:
             self.player(name)
+            self.connect(name)
             self.prepare_input(name + '-input', name)
         left = self.spawn(*self.receive_args('left'))
         left_control, _ = self.accept('left')
