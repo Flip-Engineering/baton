@@ -5,8 +5,9 @@ The first native tool call contacts this driver's loopback checkpoint. The drive
 kills the active Bend receive observer, queues a second task and verifies a normal
 receive retry returns queued before allowing the tool call to return. Codex then
 edits and commits a usage example. The queued follow-up edits it in the same native
-conversation after the first native process exits. A local parent endpoint records
-and reads the complete reports. This command starts real model sessions.
+conversation after the first native process exits and requests completion of the
+assignment. A local parent endpoint records and reads the complete reports and
+confirms the completion request. This command starts real model sessions.
 
 All coordinator state, cloned source, process records and logs remain below
 --output. --coordinator and --build-log identify an already built executable; this
@@ -192,15 +193,27 @@ elif kind=='parent':
     with sqlite3.connect('file:'+config['db']+'?mode=ro',uri=True) as connection:
         connection.row_factory=sqlite3.Row
         row=dict(connection.execute('SELECT * FROM messages WHERE id=?',(ident,)).fetchone())
-    assert row['kind']=='report' and row['recipient']=='root',row
-    receipt='parent received complete report '+ident
+    assert row['recipient']=='root' and row['kind'] in ('report','completion-request'),row
     subprocess.run([config['exe'],config['db'],'as','root','read',ident],
                    check=True,stdout=subprocess.DEVNULL)
-    event={'kind':'parent-report','pid':os.getpid(),'unix':time.time(),
-           'message':row,'receipt':receipt}
-    append('parent-receipts.jsonl',event)
-    notify(event)
-    print(json.dumps({'received':ident}))
+    if row['kind']=='completion-request':
+        # The parent confirms the worker's request; the confirmation ends the assignment.
+        assert row['sender']=='worker',row
+        confirmation=ident+':confirmed'
+        subprocess.run([config['exe'],config['db'],'message',confirmation,'root','worker',
+                        'completion-confirmed',ident],check=True,stdout=subprocess.DEVNULL)
+        event={'kind':'parent-completion','pid':os.getpid(),'unix':time.time(),
+               'message':row,'confirmation':confirmation}
+        append('parent-completions.jsonl',event)
+        notify(event)
+        print(json.dumps({'confirmed':ident}))
+    else:
+        receipt='parent received complete report '+ident
+        event={'kind':'parent-report','pid':os.getpid(),'unix':time.time(),
+               'message':row,'receipt':receipt}
+        append('parent-receipts.jsonl',event)
+        notify(event)
+        print(json.dumps({'received':ident}))
 else:
     raise SystemExit('Unknown control operation')
 '''
@@ -364,14 +377,17 @@ current parser. Commit this one document with a clear commit message, read
 the assigned input completely, then return a final response beginning RECOVERY_INITIAL_DONE with the
 commit hash, the commands checked, and any limitation. Leave any later incoming
 message for the next native turn; this turn handles the initial assignment.
+Do not send a completion request in this turn: a later task continues this work.
 '''
     followup_task = common + f'''
 Continue your existing conversation and inspect your previous committed example.
 Extend {DOCUMENT} with a brief contributor note explaining what a busy receive
 returns and how an observer recovery uses the retained attempt. Cite the relevant
 source paths, and state the implemented recovery scope precisely. Verify the
-claims against the runtime source, then commit the document update and return
-a final response beginning RECOVERY_FOLLOWUP_DONE with
+claims against the runtime source, then commit the document update. This task
+ends your assignment: after the commit, send one completion request with the
+coordinator CLI, completion-request --text SUMMARY, where SUMMARY is one line.
+Then return a final response beginning RECOVERY_FOLLOWUP_DONE with
 both your previous commit hash and the new one. Do not repeat the checkpoint tool.
 '''
     receive = ['receive', 'worker', str(wrapper), args.model, args.effort,
@@ -379,6 +395,7 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
     first_pid = None
     first_native = None
     loss = None
+    completions = []
     try:
         if args.resume:
             assert not json_lines(out / 'launches.jsonl')
@@ -487,7 +504,7 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                 notify({'kind': 'observer-exit', 'code': code})
 
             threading.Thread(target=observe_exit, daemon=True).start()
-            while len(receipts) < 2:
+            while len(receipts) < 2 or not completions:
                 connection, _ = server.accept()
                 with connection, connection.makefile('rb') as stream:
                     event = json.loads(stream.readline())
@@ -542,6 +559,12 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                             assert loss is not None, event
                             receipts.append(event)
                             record('parent-report', event=event)
+                        elif kind == 'parent-completion':
+                            # The request belongs to the follow-up turn: a confirmation ends the
+                            # assignment, and input queued before it stays undelivered.
+                            assert len(receipts) == 1 and not completions, event
+                            completions.append(event)
+                            record('parent-completion', event=event)
                         else:
                             raise AssertionError(event)
                     finally:
@@ -549,9 +572,11 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                             connection.sendall(b'{"continue":true}\n')
                         except BrokenPipeError:
                             pass
-            # Both reports have reached their parent. A coordinator command starts an instance
-            # owner, so the inboxes are read while this run's owner still runs.
-            inboxes = {name: json.loads(call('inbox', name)) for name in ['worker', 'root']}
+            # Both reports and the completion request have reached their parent. A coordinator
+            # command starts an instance owner, so the inboxes are read while this run's owner
+            # still runs. The index lists owed input and records no read.
+            inboxes = {name: json.loads(call('inbox', name, '--index')) for name in ['worker', 'root']}
+            completion = json.loads(call('session', 'worker'))['taskCompletion']
             # Request the run's owner to finish after ordinary attempt settlement, then observe all exits.
             # The owner's first argument is the executable path that started it (/proc/PID/exe on Linux).
             owner_arguments = f' --instance-owner {db.resolve()}'
@@ -622,7 +647,14 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
             assert set(received) == {row['id'] for row in reports}
             assert all(received[row['id']]['message']['body'] == row['body'] for row in reports)
             assert next(row['native'] for row in final['sessions'] if row['id'] == 'worker') == first_native
-            assert inboxes == {'worker': [], 'root': []}, inboxes
+            # The confirmation ended the assignment, and an ended assignment starts no turn: the
+            # confirmation stays in the worker's inbox, unread.
+            assert inboxes['root'] == [], inboxes
+            assert [(row['id'], row['kind']) for row in inboxes['worker']] == [
+                (completions[0]['confirmation'], 'completion-confirmed')], inboxes
+            request = completions[0]['message']
+            assert (completion['assignmentId'], completion['requestId'], completion['confirmed'],
+                    completion['open']) == (FOLLOWUP, request['id'], True, False), completion
             assert not command(['git', '-C', repo, 'status', '--porcelain'])
             commits = command(['git', '-C', repo, 'rev-list', '--reverse', f'{base}..HEAD']).splitlines()
             assert len(commits) == 2, commits
@@ -635,7 +667,8 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                 'observer_exit': observer.returncode, 'original_native_pid': first_pid,
                 'native_session': first_native, 'launches': launches, 'native_thread_ids': native_ids,
                 'native_terminal_frames': terminal, 'native_logs': logs,
-                'state': final, 'parent_receipts': receipts, 'timeline': timeline,
+                'state': final, 'parent_receipts': receipts, 'parent_completions': completions,
+                'task_completion': completion, 'timeline': timeline,
                 'repository_commits': commits, 'document_sha256': digest(repo / DOCUMENT),
                 'owner_shutdown': shutdown, 'owner_exit_observations': owner_exits,
                 'process_exit_observations': ended_processes,
@@ -647,12 +680,14 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                     'Exactly two native launches occurred; follow-up began after original process exit.',
                     'The follow-up resumed the original native conversation.',
                     'Native output after observer loss produced complete matching parent reports.',
-                    'Both task messages and both parent reports have receipts; both inboxes are empty.',
+                    'Both task messages and both parent reports have receipts; the inbox of root is empty.',
+                    'The follow-up turn requested completion; the parent confirmed it and the assignment ended.',
+                    'The inbox of the worker holds the confirmation, unread: an ended assignment starts no turn.',
                     'Codex made two document commits in the isolated clone and all run processes exited.',
                 ],
                 'limitations': [
                     'One receive observer was killed while its keeper and native Codex process survived.',
-                    'The parent endpoint records and reads reports; it is a local deterministic process.',
+                    'The parent endpoint records and reads reports and confirms the completion request; it is a local deterministic process.',
                     'No keeper loss, host restart, direct-turn loss, landing or remote publication is exercised.',
                 ],
             })
