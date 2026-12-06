@@ -2259,7 +2259,14 @@ class Receive(unittest.TestCase):
         self.assertIn(task, original['guidance'])
         self.assertNotIn('\0', started['prompt'])
         self.assertIn('Use baton inbox to read complete input', original['guidance'])
-        self.assertNotIn(str(self.db), original['guidance'])
+        prefix = 'Coordinator executable/database argv: '
+        coordinator_argvs = []
+        for line in original['guidance'].splitlines():
+            if line.startswith(prefix):
+                coordinator_argvs.append(json.loads(line[len(prefix):]))
+            else:
+                self.assertNotIn(str(self.db), line)
+        self.assertEqual(coordinator_argvs, [[str(EXE), str(self.db)]])
         self.assertNotIn('Use acknowledge', original['guidance'])
         self.assertEqual(self.coord('delivery', 'initial-task')['body'], task)
         guidance = '\ufeffUse semantic actions and retain all evidence. caféλ🙂\n'
