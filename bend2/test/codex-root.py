@@ -482,11 +482,17 @@ class CodexRootAdapter(unittest.TestCase):
         temp = pathlib.Path(self.temp.name)
         calls = temp / 'calls.jsonl'
         native = temp / 'root.py'
-        native.write_text('#!' + sys.executable + '\nimport sys,pathlib,json,subprocess\n' +
+        native.write_text('#!' + sys.executable + '\nimport sys,pathlib,json,subprocess,os,sqlite3,time\n' +
             'body=sys.stdin.read()\n' +
             f'with pathlib.Path({str(calls)!r}).open("a") as f:f.write(json.dumps({{"argv":sys.argv[1:],"prompt":body}})+"\\n")\n' +
             'ident="first" if "[id: first]" in body else ("during-turn" if "[id: during-turn]" in body else "second")\n' +
             'print(\'{"type": "thread.started", "thread_id": "native-root"}\',flush=True)\n' +
+            # An owned read needs this attempt's running execution and this native recorded for the session (#1412).
+            'attempt=os.environ.get("BATON_ATTEMPT_DIRECTORY")\n' +
+            'while True:\n' +
+            f' with sqlite3.connect({self.db.resolve().as_uri() + "?mode=ro"!r},uri=True) as database:\n' +
+            '  if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=\'root\' AND s.native=\'native-root\' AND (? IS NULL OR e.directory=?) AND e.phase=\'running\'",(attempt,attempt)).fetchone(): break\n' +
+            ' time.sleep(0.01)\n' +
             f'subprocess.run({[str(EXE), str(self.db), "as", "root", "read"]!r}+[ident],check=True,stdout=subprocess.DEVNULL)\n' +
             'if ident=="first":\n' +
             f' subprocess.run({[str(EXE), str(self.db), "report", "during-turn", "sender", "Later report during the live turn."]!r},check=True,stdout=subprocess.DEVNULL)\n' +
@@ -507,7 +513,9 @@ class CodexRootAdapter(unittest.TestCase):
             self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-root')
         observed = [json.loads(line) for line in calls.read_text().splitlines()]
         self.assertEqual(len(observed), 3)
-        self.assertIn('Later report during the live turn.', observed[1]['prompt'])
+        # A report reaches a native prompt as a reference by ID and size; the native reads the body.
+        self.assertIn('Message (report) from sender [id: during-turn] retained 34 bytes; '
+                      'read the complete body with baton read during-turn.', observed[1]['prompt'])
         self.assertGreater(self.read_count('during-turn'), 0)
         self.assertEqual(json.loads(self.coord('inbox', 'root')), [])
         for call in observed[1:]:

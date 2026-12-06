@@ -36,7 +36,7 @@ def shutdown_fixture_owner(case):
     case.assertEqual(result.returncode, 0, result.stderr)
 
 
-FIXTURE = r'''import json,os,pathlib,re,socket,sqlite3,subprocess,sys
+FIXTURE = r'''import json,os,pathlib,re,socket,sqlite3,subprocess,sys,time
 home=pathlib.Path(__file__).resolve().parent
 config=json.loads((home/'fixture.json').read_text())
 args=sys.argv[1:]
@@ -118,10 +118,22 @@ def fixture_completion(body):
     assert sent['code']==0,sent
     read=command('delivery',confirmation)
     assert read['code']==0,read
+def owned_read(ident):
+    # An owned read needs this attempt's running execution and this native recorded for the session (#1412).
+    attempt=os.environ.get('BATON_ATTEMPT_DIRECTORY')
+    while True:
+        with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
+            if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                                "WHERE s.id=? AND s.native=? AND (? IS NULL OR e.directory=?) "
+                                "AND e.phase='running'",
+                                (session,native,attempt,attempt)).fetchone(): break
+        time.sleep(.01)
+    read=command('read',ident)
+    assert read['code']==0,read
+    return read
 def read_prompt_inputs():
     for ident in re.findall(r'^Message \([^\n]*\) from [^\n]* \[id: (.*?)\]:$',prompt,re.M):
-        read=command('read',ident)
-        assert read['code']==0,read
+        owned_read(ident)
 reply({'pid':os.getpid(),'ppid':os.getppid(),'pgid':os.getpgrp(),'session':session,
        'native':native,'resume':resume,'args':args,'prompt':prompt,'cwd':os.getcwd(),
        'apiKeyVariablesPresent':[key for key in ('OPENAI_API_KEY','CODEX_API_KEY') if key in os.environ]})
@@ -136,8 +148,7 @@ while True:
         continue
     if action.get('read_message'):
         ident=action['read_message']
-        read=command('read',ident)
-        assert read['code']==0,read
+        read=owned_read(ident)
         reply({'read':ident})
         continue
     if action.get('public_report'):
