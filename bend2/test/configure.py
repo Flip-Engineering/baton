@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import unittest
 from contextlib import closing
@@ -27,7 +28,7 @@ class Configure(unittest.TestCase):
     read_count = identity.ControlIdentity.read_count
     git = identity.ControlIdentity.git
     call = identity.ControlIdentity.call
-    root = identity.ControlIdentity.root
+    initialize_empty_accounts = identity.controls.Control.initialize_empty_accounts
     dispatch = identity.ControlIdentity.dispatch
     accept = identity.ControlIdentity.accept
     accept_any = identity.ControlIdentity.accept_any
@@ -43,6 +44,11 @@ class Configure(unittest.TestCase):
 
     def setUp(self):
         identity.ControlIdentity.setUp(self)
+        # Native receivers resolve these assets from the installed package.
+        for name in ('dsh-worker.mjs', 'omp-completion.mjs'):
+            shutil.copy2(ROOT / 'bend2/scripts' / name, self.helper.parent / name)
+        shutil.copy2(ROOT / 'bend2/harness/native-history.mjs',
+                     self.helper.parent / 'native-history.mjs')
         # The fixture resolves the session it serves from the model it was launched with, so
         # both routes this file configures name the same Player.
         config = self.directory / 'fixture.json'
@@ -50,13 +56,18 @@ class Configure(unittest.TestCase):
         settings['sessions'] = {'kimi-code/k3': 'leaf', 'gpt-6-astra': 'leaf'}
         config.write_text(json.dumps(settings))
 
+    def root(self):
+        identity.ControlIdentity.root(self)
+        self.initialize_empty_accounts()
+
     def recruit(self, session, harness='omp', model='kimi-code/k3', effort='low'):
         return self.call('recruit', session, 'root', harness, model, effort, self.repo,
                          session + '-branch', self.checkouts / session, self.base)
 
     def receiver_endpoint(self, session, model, log):
         return ['node', str(self.helper.resolve()), 'launch', '--registry', str(self.registry.resolve()),
-                '--model-key', model, '--', str(self.binary.resolve()), str(self.db.resolve()),
+                '--model-key', model, '--repository', 'Flip-Engineering/baton',
+                '--', str(self.binary.resolve()), str(self.db.resolve()),
                 'receive', session, str(self.fixture.resolve()), '', '', '', str(log.resolve())]
 
     def route(self, session, harness, model, effort, expected, log=None, ok=True):
@@ -88,6 +99,14 @@ class Configure(unittest.TestCase):
         self.addCleanup(lambda: (fcntl.flock(held, fcntl.LOCK_UN), os.close(held)))
         return held
 
+    def receiver_released(self, session):
+        with self.session_lock_path(session).open('rb') as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
+
     def test_route_change_rebuilds_the_endpoint_and_preserves_the_assignment(self):
         self.root()
         self.recruit('leaf')
@@ -116,6 +135,25 @@ class Configure(unittest.TestCase):
         self.finish(stream)
         self.exited('leaf')
         self.assertGreater(self.read_count('retained-task'), 0)
+
+    def test_connect_preserves_the_latest_native_across_multiple_route_changes(self):
+        self.root()
+        self.recruit('leaf')
+        self.call('connect', 'leaf', 'first-native', '')
+        changed = self.route('leaf', 'omp', 'gpt-6-astra', 'low',
+                             ('omp', 'kimi-code/k3', 'low'))
+        self.assertEqual(changed['native'], '')
+        self.call('connect', 'leaf', 'second-native', changed['endpoint'])
+        changed = self.route('leaf', 'omp', 'kimi-code/k3', 'low',
+                             ('omp', 'gpt-6-astra', 'low'))
+        self.assertEqual(changed['native'], '')
+        for retired in ('first-native', 'second-native'):
+            self.assertEqual(self.call('connect', 'leaf', retired, changed['endpoint'])['native'], '')
+        self.call('connect', 'leaf', 'current-native', changed['endpoint'])
+        for retired in ('first-native', 'second-native'):
+            self.assertEqual(self.call('connect', 'leaf', retired, changed['endpoint'])['native'],
+                             'current-native')
+        self.assertEqual(self.call('connect', 'leaf', '', '')['native'], '')
 
     def test_same_route_command_and_log_rebinds_the_endpoint(self):
         self.root()
@@ -452,10 +490,21 @@ class Configure(unittest.TestCase):
                 message = harness + '-configured-task'
                 self.dispatch('dispatch-file', message, 'root', 'leaf', 'task', self.task)
                 stream, native = self.accept('leaf')
-                self.assertIn('[id: ' + message + ']', native['prompt'])
+                if harness == 'claude-code':
+                    intro = next(line for line in native['prompt'].splitlines()
+                                 if line.startswith('Continue your Baton assignment from the history file '))
+                    history = pathlib.Path(intro.split('history file ', 1)[1].split('. Open the file', 1)[0])
+                    snapshot = json.loads(history.read_text())
+                    self.assertEqual(snapshot['brief'], message)
+                    self.assertEqual(snapshot['previous']['harness'], 'muse')
+                    self.assertNotIn(self.task.read_text(), native['prompt'])
+                    self.call('as', 'leaf', 'read', message)
+                else:
+                    self.assertIn('[id: ' + message + ']', native['prompt'])
                 self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
                 self.finish(stream)
                 self.exited('leaf')
+                self.eventually(lambda: self.receiver_released('leaf'))
                 self.assertGreater(self.read_count(message), 0)
                 expected = (harness, 'gpt-6-astra', 'high')
 
