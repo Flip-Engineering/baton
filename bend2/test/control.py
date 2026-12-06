@@ -328,12 +328,12 @@ class Control(unittest.TestCase):
     producers = receive_fixture.Receive.producers
     accept_any = receive_fixture.Receive.accept_any
 
-    def accept(self, session, child=None):
+    def accept(self, session, child=None, description='project resume'):
         if child is None:
             stream, start = self.accept_any()
         else:
             stream, start = receive_fixture.Receive.accept_or_child_exit(
-                self, child, f'{session} project resume did not start its native fixture')
+                self, child, f'{session} {description} did not start its native fixture')
         self.assertEqual(start['session'], session)
         with (self.directory / 'native-starts.jsonl').open('a') as output:
             output.write(json.dumps(start) + '\n')
@@ -1159,7 +1159,7 @@ class Control(unittest.TestCase):
             stderr = self.dispatch_log(name + '-task', '.stderr')
             self.assertTrue(stat.S_ISREG(stdout.stat().st_mode))
             self.assertTrue(stat.S_ISREG(stderr.stat().st_mode))
-            self.eventually(lambda: self.report_logged(body))
+            self.eventually(lambda: self.report_delivered(name, body))
         frames = [json.loads(line) for line in self.output_log('omp-leaf').read_text().splitlines()]
         self.assertIn(text, [frame.get('text') for frame in frames])
 
@@ -1175,20 +1175,13 @@ class Control(unittest.TestCase):
         self.assertTrue(logs)
         self.assertTrue(all(len(path.name) <= 255 for path in logs), logs)
 
-    def report_logged(self, body):
+    def report_delivered(self, sender, body):
+        """The report is stored complete for root, and root's endpoint ran: the delivery log
+        holds the endpoint's exit line. The endpoint receives the message ID as its last argument."""
+        stored = self.rows("SELECT 1 FROM messages WHERE sender=? AND recipient='root' AND kind='report' "
+                           "AND body=?", (sender, body))
         log = pathlib.Path(str(self.db) + '.root.log')
-        if not log.exists():
-            return False
-        for line in log.read_bytes().split(b'\n')[:-1]:
-            if not line.startswith(b'{'):
-                continue
-            try:
-                saved = json.loads(line)
-            except json.JSONDecodeError:
-                return False
-            if saved.get('body') == body:
-                return True
-        return False
+        return bool(stored) and log.exists() and b'exit 0\n' in log.read_bytes()
 
     def test_dispatch_stream_refuses_symlink_and_fifo_and_retains_committed_input(self):
         self.root()
@@ -1514,7 +1507,7 @@ else:
                             session, 'low', assignment['workspace'], str(self.task), str(log), native],
                             env=self.environment, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
-                    stream, start = self.accept(session)
+                    stream, start = self.accept(session, child, 'direct turn')
                     self.assertEqual(start['resume'], native)
                     endpoint = self.call('session', session)['endpointArgv']
                     if harness == 'codex':
@@ -1525,17 +1518,35 @@ else:
                                                    'low', assignment['workspace'], str(log.resolve())])
                     messages = [(session + '-pending-first', 'Finish the first pending task λ.'),
                                 (session + '-pending-second', 'Finish the second pending task 🙂.')]
+                    # A live OMP native receives each owed input as a steer, which records its
+                    # read. The other harnesses keep input that arrives during the turn queued.
+                    steered = harness == 'omp'
                     for message, body in messages:
                         self.call('message', message, 'root', session, 'task', body)
-                        self.assert_unread(message, session)
+                        if steered:
+                            self.eventually(lambda: self.read_count(message, session) > 0)
+                        else:
+                            self.assert_unread(message, session)
                     self.finish(stream, 'The initial direct turn ended.', complete_task=False)
                     continued, resumed = self.accept(session)
                     self.assertEqual(resumed['native'], native)
                     self.assertEqual(resumed['cwd'], assignment['workspace'])
                     for message, body in messages:
+                        if steered:
+                            # The steered tasks were handled with the first turn; the open
+                            # assignment continues.
+                            self.assertNotIn('[id: ' + message + ']', resumed['prompt'])
+                            continue
                         self.assertIn('[id: ' + message + ']', resumed['prompt'])
                         self.assertIn(body, resumed['prompt'])
-                        self.assert_unread(message, session)
+                        if harness == 'muse':
+                            # The muse witness evidences the read once its complete marker is recorded.
+                            self.assert_unread(message, session)
+                        else:
+                            # A prompt-carried read is recorded once the input is written to the native.
+                            self.eventually(lambda: self.read_count(message, session) > 0)
+                    if steered:
+                        self.assertIn('[id: ' + ident + ':task-continuation]', resumed['prompt'])
                     self.finish(continued, 'Both pending tasks were handled.')
                     self.exited(session)
                     for message, _ in messages:
