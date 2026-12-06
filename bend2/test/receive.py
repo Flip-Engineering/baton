@@ -4399,7 +4399,7 @@ class Receive(unittest.TestCase):
         cause = '429 Rate limit reached for requests\nRate limit reached for requests (type=1302)'
         self.receive_transient('omp', cause, 429)
 
-    def test_omp_entitlement_denial_stops_before_the_unread_input_nudge(self):
+    def start_omp_with_unread_task(self, task, body):
         registry = self.directory / 'series.json'
         registry.write_text(json.dumps({'models': {'root': 'kimi'}, 'series': {'kimi': str(self.directory)}}))
         registry.chmod(0o600)
@@ -4414,9 +4414,7 @@ class Receive(unittest.TestCase):
         identity.chmod(0o600)
         self.environment = dict(os.environ, BATON2_GIT_REGISTRY=str(registry))
         self.coord('attach', 'root', 'omp', '', '')
-        self.prepare_input('entitlement-seed', 'root', 'Begin the review.', kind='task')
-        task = 'entitlement-task'
-        body = 'Review this change after subscription access is available.'
+        self.prepare_input('omp-seed', 'root', 'Begin the review.', kind='task')
         observer = self.spawn(*self.receive_args('root'))
         stream, started = self.accept_child(observer, 'root')
         self.connect('root')
@@ -4424,26 +4422,55 @@ class Receive(unittest.TestCase):
         self.assertEqual(json.loads(stream.readline()), {'input_closed': True})
         self.coord('message', task, 'operator', 'root', 'task', body)
         self.assertFalse(read_recorded(self.db, task))
+        return observer, stream, started
+
+    def omp_stop(self, stream, assistant):
+        self.action(stream, omp_stop=assistant)
+        result = json.loads(stream.readline())
+        self.assertEqual(result['code'], 0, result['stderr'])
+        return json.loads(result['decision'])
+
+    def test_omp_generic_refusal_settles_with_unread_input(self):
+        task = 'refusal-task'
+        observer, stream, _ = self.start_omp_with_unread_task(task, 'Review the queued change.')
+        normal = {'role': 'assistant', 'stopReason': 'stop'}
+        decision = self.omp_stop(stream, normal)
+        self.assertEqual(decision['decision'], 'block')
+        self.assertIn('unread inputs', decision['reason'])
+
+        cause = '401 Unauthorized'
+        refusal = dict(normal, stopReason='error', errorStatus=401, errorMessage=cause, content=[])
+        self.assertEqual(self.omp_stop(stream, refusal), {'continue': True})
+        terminal = {'type': 'agent_end', 'isTerminal': True, 'messages': [refusal]}
+        self.action(stream, native_request=terminal)
+        self.assertEqual(json.loads(stream.readline()), {'request_written': terminal})
+        self.action(stream, exit_fixture=True)
+        self.finish_without_start(observer, ok=False)
+        state = self.coord('session', 'root')
+        self.assertEqual(state['blockedCause'], 'provider-failure')
+        self.assertNotIn('stop', state)
+        self.assertFalse(read_recorded(self.db, task))
+        turns = self.coord('turns', 'root')
+        self.assertEqual(len(turns), 1)
+        self.assertIn(cause, turns[0]['reportBody'])
+
+    def test_omp_entitlement_denial_stops_before_the_unread_input_nudge(self):
+        task = 'entitlement-task'
+        body = 'Review this change after subscription access is available.'
+        observer, stream, started = self.start_omp_with_unread_task(task, body)
         assistant = json.loads((ROOT / 'bend2/test/fixtures/kimi-code-entitlement-denial.json').read_text())
         diagnostic = json.loads(assistant['errorMessage'][4:])
         cause = diagnostic['error']['message']
-
-        def stop_hook(message):
-            self.action(stream, omp_stop=message)
-            result = json.loads(stream.readline())
-            self.assertEqual(result['code'], 0, result['stderr'])
-            return json.loads(result['decision'])
 
         quota = dict(assistant, errorMessage='403 ' + json.dumps({
             'error': {'type': 'permission_error', 'message': "You've reached your 5-hour usage limit."},
             'type': 'error',
         }))
         rate = dict(assistant, errorStatus=429, errorMessage='429 Rate limit reached for requests')
-        rate_decision = stop_hook(rate)
-        self.assertEqual(rate_decision['decision'], 'block')
-        self.assertIn('unread inputs', rate_decision['reason'])
-        self.assertEqual(stop_hook(quota)['decision'], 'block')
-        self.assertEqual(stop_hook(assistant), {'continue': True})
+        for error in (rate, quota):
+            self.assertEqual(self.omp_stop(stream, error), {'continue': True})
+            self.assertNotIn('stop', self.coord('session', 'root'))
+        self.assertEqual(self.omp_stop(stream, assistant), {'continue': True})
         with sqlite3.connect(self.db.as_uri() + '?mode=ro', uri=True) as database:
             self.assertEqual(database.execute('SELECT body FROM messages WHERE id=?', (task,)).fetchone(), (body,))
         self.assertFalse(read_recorded(self.db, task))

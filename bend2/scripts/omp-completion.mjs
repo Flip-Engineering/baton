@@ -10,7 +10,8 @@ export function registerCompletionRequestTool(pi, env = process.env) {
     throw new Error('Baton stop hook executable is unavailable in the OMP session.');
   }
 
-  pi.on('session_stop', ({ last_assistant_message: assistant }) => {
+  pi.on('session_stop', (event) => {
+    const assistant = event?.last_assistant_message;
     const providerError = assistant?.stopReason === 'error' ? {
       provider: assistant.provider,
       status: assistant.errorStatus,
@@ -22,6 +23,9 @@ export function registerCompletionRequestTool(pi, env = process.env) {
       maxBuffer: Infinity,
       env,
     });
+    // The hook can record an entitlement stop. A failed assistant turn must
+    // then settle so OMP emits the provider failure to the receiver (#1661).
+    if (providerError) return { continue: true };
     if (result.error) {
       return { decision: 'block', reason: `Baton completion gate failed: ${result.error.message}` };
     }
