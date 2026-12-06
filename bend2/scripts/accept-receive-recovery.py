@@ -174,10 +174,12 @@ kind=sys.argv[1]
 if kind=='launch':
     args=sys.argv[2:]
     native_args=args[2:] if args[:2]==['-c','forced_login_method="chatgpt"'] else args
-    row={'kind':'launch','pid':os.getpid(),'ppid':os.getppid(),'unix':time.time(),
-         'argv':args,'resume':native_args[2] if native_args[:2]==['exec','resume'] else ''}
-    append('launches.jsonl',row)
-    notify(row)
+    # A receive also runs this command with app-server for its usage read. A launch row is a native turn.
+    if native_args[:1]==['exec']:
+        row={'kind':'launch','pid':os.getpid(),'ppid':os.getppid(),'unix':time.time(),
+             'argv':args,'resume':native_args[2] if native_args[:2]==['exec','resume'] else ''}
+        append('launches.jsonl',row)
+        notify(row)
     os.execv('/usr/bin/env',['env','-u','OPENAI_API_KEY','-u','CODEX_API_KEY',
              config['codex'],'-c','forced_login_method=chatgpt',*args])
 elif kind=='checkpoint':
@@ -277,6 +279,8 @@ def main():
         helper.write_text(HELPER)
         wrapper.write_text(wrapper_text)
         wrapper.chmod(0o700)
+    # The worker has no endpoint when its task is admitted. The usage read of that admission runs BATON_CODEX_BIN.
+    os.environ['BATON_CODEX_BIN'] = str(wrapper)
     pin = {
         'source': base, 'source_directory': str(source), 'started_unix': time.time(),
         'seed_repository': str(seed), 'seed_revision': base, 'seed_detached': True,
@@ -447,6 +451,10 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                 call('role', 'root', 'principal-conductor')
                 player = json.loads(call('recruit', 'worker', 'root', 'codex', args.model,
                                          args.effort, str(seed), branch, str(repo), base))
+                # The recruit records an endpoint that runs the codex command PATH resolves, and an
+                # admitted task starts a receive through it (#1598). This run's observer is the
+                # receive below, so the worker has no endpoint while its task is admitted.
+                call('connect', 'worker', '', '')
             for field, value in {'id': 'worker', 'parent': 'root', 'harness': 'codex',
                                  'model': args.model, 'effort': args.effort,
                                  'workspace': str(repo), 'branch': branch, 'base': base}.items():
@@ -541,10 +549,13 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                             connection.sendall(b'{"continue":true}\n')
                         except BrokenPipeError:
                             pass
-            # Both reports have reached their parent. Request the run's owner
-            # to finish after ordinary attempt settlement, then observe all exits.
-            owner_command = f'{binary.resolve()} --instance-owner {db.resolve()}'
-            owners = [row for row in owned() if row['command'] == owner_command]
+            # Both reports have reached their parent. A coordinator command starts an instance
+            # owner, so the inboxes are read while this run's owner still runs.
+            inboxes = {name: json.loads(call('inbox', name)) for name in ['worker', 'root']}
+            # Request the run's owner to finish after ordinary attempt settlement, then observe all exits.
+            # The owner's first argument is the executable path that started it (/proc/PID/exe on Linux).
+            owner_arguments = f' --instance-owner {db.resolve()}'
+            owners = [row for row in owned() if row['command'].endswith(owner_arguments)]
             assert len(owners) <= 1, owners
             watches = []
             owner_exits = []
@@ -553,7 +564,7 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                     watch = ExitWatch(owner['pid'])
                     watches.append((owner, watch))
                     current = alive(owner['pid'])
-                    assert current and current['command'] == owner_command and watch.handle is not None, current
+                    assert current and current['command'] == owner['command'] and watch.handle is not None, current
                     owner['started'] = command(['ps', '-p', owner['pid'], '-o', 'lstart='])
                     owner['exit_watch'] = {'backend': watch.backend,
                                            'registered_unix': watch.registered_unix}
@@ -611,7 +622,7 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
             assert set(received) == {row['id'] for row in reports}
             assert all(received[row['id']]['message']['body'] == row['body'] for row in reports)
             assert next(row['native'] for row in final['sessions'] if row['id'] == 'worker') == first_native
-            assert not json.loads(call('inbox', 'worker')) and not json.loads(call('inbox', 'root'))
+            assert inboxes == {'worker': [], 'root': []}, inboxes
             assert not command(['git', '-C', repo, 'status', '--porcelain'])
             commits = command(['git', '-C', repo, 'rev-list', '--reverse', f'{base}..HEAD']).splitlines()
             assert len(commits) == 2, commits

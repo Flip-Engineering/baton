@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -163,6 +164,15 @@ def _session_lock_path(db, session):
     return os.path.join('/tmp', 'baton2-%u' % os.geteuid(),
                         key + '.lock-' + session.encode().hex())
 
+def instance_owner(db, process):
+    """Whether a process row is the instance owner of the database.
+
+    The owner re-executes its loaded image, so its first argument reads /proc/self/exe on Linux
+    and the executable's path on macOS.
+    """
+    return process['command'].endswith(' --instance-owner ' + str(pathlib.Path(db).resolve()))
+
+
 def message_reads(db, ident, recipient=None):
     """Stored complete reads for one message, read-only from the fixture database."""
     with sqlite3.connect(f'{pathlib.Path(db).as_uri()}?mode=ro', uri=True) as database:
@@ -220,8 +230,16 @@ if '--profile' in args and config.get('dsh_public_read'):
     # with the launch's BATON_DATABASE/BATON_SESSION/BATON_ATTEMPT_DIRECTORY
     # context, so the coordinator records the complete read itself.
     session=os.environ.get('BATON_SESSION','')
-    print(json.dumps({'type':'session','sessionId':'dsh-native-'+str(os.getpid()),'cwd':os.getcwd()},separators=(',',':')),flush=True)
+    model=session
+''' + textwrap.indent(COMPLETION_EXCHANGE, '    ') + r'''    print(json.dumps({'type':'session','sessionId':'dsh-native-'+str(os.getpid()),'cwd':os.getcwd()},separators=(',',':')),flush=True)
     task=sys.stdin.read()
+    # An owned read needs the running execution and this native recorded for the session (#1412).
+    while True:
+        with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
+            if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                                "WHERE s.id=? AND s.native=? AND e.phase='running'",
+                                (session,'dsh-native-'+str(os.getpid()))).fetchone(): break
+        time.sleep(.01)
     identifiers=list(dict.fromkeys(re.findall(r'\[id: ([^\]]+)\]',task)))
     late=config.get('dsh_late_read','')
     if late:
@@ -254,6 +272,9 @@ if '--profile' in args and config.get('dsh_public_read'):
             recorded.write(json.dumps({'id':ident,'code':result.returncode,
                                        'stdout':result.stdout,'stderr':result.stderr})+'\n')
         if result.returncode: sys.exit(result.returncode)
+    # The assignment stays open until its coordinator confirms it, and receive continues an open
+    # assignment after each turn. The stub requests completion once its reads are logged.
+    confirm_finished_fixture_task('read recorded' if identifiers else 'no input')
     print(json.dumps({'type':'final','text':'read recorded' if identifiers else 'no input'},separators=(',',':')),flush=True)
     sys.exit(0)
 if args[:1]==['legacy_keeper']:
@@ -866,6 +887,12 @@ class Receive(unittest.TestCase):
 
     def player(self, name='parent', harness='codex'):
         """Recruit the session into a fixture repository of this run."""
+        # Recruitment resolves the harness command on PATH, and setUp puts this directory first on
+        # PATH. The fixture serves as the dsh command, so a DSH recruit runs without a DSH
+        # installation (#1645).
+        command = self.directory / harness
+        if harness == 'dsh' and not command.is_symlink():
+            command.symlink_to(self.fixture)
         return self.coord('recruit', name, 'root', harness, name, 'low', str(self.repo),
                           name + '-branch', str(self.checkouts / name), self.base)
 
@@ -967,19 +994,17 @@ class Receive(unittest.TestCase):
         return self.accept_detached(session, stdout + stderr)
 
     def accept_detached(self, session, diagnostic):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
         while True:
             if select.select([self.server], [], [], 0)[0]:
                 return self.accept(session)
             producers = [process for process in self.owned_processes()
-                         if process['command'] != owner]
+                         if not instance_owner(self.db, process)]
             if not producers:
                 self.fail(f'{session} native did not connect after admission; '
                           f'execution={self.execution(session)!r}; {diagnostic}')
             time.sleep(.01)
 
     def accept_recovered_direct(self, session):
-        owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
         while True:
             if select.select([self.server], [], [], 0)[0]:
                 return self.accept(session)
@@ -989,7 +1014,7 @@ class Receive(unittest.TestCase):
                 terminal = all((directory / name).is_file()
                                for name in ['acknowledged', 'released', 'status'])
                 producers = [process for process in self.owned_processes()
-                             if process['command'] != owner]
+                             if not instance_owner(self.db, process)]
                 if terminal and not producers:
                     self.fail('Recovered direct attempt settled before the next native connected; '
                               f'execution={execution!r}; '
@@ -2837,8 +2862,7 @@ class Receive(unittest.TestCase):
         continuation, resumed = self.accept('parent')
         self.assertIsNone(self.selected_process(started['pid']))
         self.assertNotEqual(resumed['ppid'], keeper.pid)
-        owner_command = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        self.assertTrue(any(process['pid'] == resumed['ppid'] and process['command'] == owner_command
+        self.assertTrue(any(process['pid'] == resumed['ppid'] and instance_owner(self.db, process)
                             for process in self.owned_processes()))
         self.assertEqual(resumed['native'], started['native'])
         self.assertIn('[id: legacy-second]', resumed['prompt'])
@@ -2915,15 +2939,13 @@ class Receive(unittest.TestCase):
         self.assertEqual(native_id, started['native'])
         self.coord('message', 'second', 'root', 'parent', 'report', 'The exact queued input.')
         self.assertFalse(self.session_guard_available('parent'))
-        owner_command = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        owners = [process for process in self.owned_processes()
-                  if process['command'] == owner_command]
+        owners = [process for process in self.owned_processes() if instance_owner(self.db, process)]
         self.assertEqual(len(owners), 1, f'Expected this fixture DB owner: {owners}')
         selected = {name: self.selected_process(pid) for name, pid in
                     [('observer', observer.pid), ('owner', owners[0]['pid']), ('native', started['pid'])]}
         self.assertTrue(all(selected.values()))
         self.assertEqual(selected['observer']['ppid'], os.getpid())
-        self.assertEqual(selected['owner']['command'], owner_command)
+        self.assertTrue(instance_owner(self.db, selected['owner']), selected['owner'])
         self.assertEqual(selected['native']['ppid'], selected['owner']['pid'])
         self.assertIn(str(self.db), selected['observer']['command'])
         self.assertIn(str(self.fixture), selected['native']['command'])
@@ -3077,9 +3099,7 @@ class Receive(unittest.TestCase):
                         'The original observer did not record its checkpoint.')
         if not released:
             self.coord('message', 'second', 'root', 'parent', 'task', 'Retain this queued input.')
-        owner_command = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        owner = [process for process in self.owned_processes()
-                 if process['command'] == owner_command]
+        owner = [process for process in self.owned_processes() if instance_owner(self.db, process)]
         self.assertEqual(len(owner), 1)
         selected_observer = self.selected_process(observer.pid)
         selected_owner = self.selected_process(owner[0]['pid'])
@@ -5825,8 +5845,7 @@ class Receive(unittest.TestCase):
             launch = next((row for row in map(json.loads, lines) if row['message'] == ident), None)
             if launch:
                 return launch
-            owner = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-            producers = [process for process in self.owned_processes() if process['command'] != owner]
+            producers = [process for process in self.owned_processes() if not instance_owner(self.db, process)]
             if child.poll() is not None and not producers:
                 stdout, stderr = self.child_communication(child)
                 self.fail(f'Explicit endpoint exited before launch: {child.returncode}; {stdout}{stderr}')
