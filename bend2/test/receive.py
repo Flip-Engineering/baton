@@ -2752,6 +2752,7 @@ class Receive(unittest.TestCase):
     def test_legacy_keeper_recovers_fourteen_arguments_and_closes_terminal_input(self):
         self.coord('connect', 'root', 'native-root', json.dumps([str(self.fixture), 'parent_endpoint']))
         self.player(harness='omp')
+        self.coord('connect', 'parent', '', '')
         self.prepare_input('legacy-original', 'parent', 'Finish the original legacy input.', kind='task')
         self.coord('connect', 'parent', 'native-parent', '')
         attempt = self.directory / 'legacy-attempt'
@@ -3079,7 +3080,7 @@ class Receive(unittest.TestCase):
         self.eventually(lambda: (attempt / 'checkpoint').exists(),
                         'The original observer did not record its checkpoint.')
         if not released:
-            self.coord('message', 'second', 'root', 'parent', 'task', 'Retain this queued input.')
+            self.inject('second', 'parent', 'report', 'Retain this queued input.')
         selected_observer = self.selected_process(observer.pid)
         selected_owner = self.selected_process(started['ppid'])
         self.assertIsNotNone(selected_owner)

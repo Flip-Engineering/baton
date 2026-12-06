@@ -66,10 +66,7 @@ class Stop(unittest.TestCase):
                        check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.repo), 'remote', 'add', 'origin', str(origin)],
                        check=True, capture_output=True)
-        # Recruitment resolves the harness command on PATH; the fixture serves as
-        # the OMP and DSH command so the test does not depend on installed CLIs.
-        for command in ('omp', 'dsh'):
-            (self.directory / command).symlink_to(self.fixture)
+        (self.directory / 'dsh').symlink_to(self.fixture)
         private_home = self.directory / 'home'
         private_home.mkdir()
         self.environment = dict(os.environ, HOME=str(private_home))
@@ -120,6 +117,7 @@ class Stop(unittest.TestCase):
     def begin(self, harness='omp', resist=False):
         self.configure()
         self.player(harness=harness)
+        self.coord('connect', 'parent', '', '')
         self.prepare_input('initial', 'parent', 'Make useful progress.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
@@ -130,6 +128,7 @@ class Stop(unittest.TestCase):
         self.assertEqual(json.loads(stream.readline()), {'progress_written': 'output before terminal stop'})
         self.eventually(lambda: self.coord('player', 'parent')['native'] == started['native'],
                         'native identity was not recorded')
+        self.connect('parent')
         if resist:
             self.action(stream, resist_term=True)
             self.assertEqual(json.loads(stream.readline()), {'resists_term': True})
