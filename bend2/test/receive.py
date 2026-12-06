@@ -4057,6 +4057,7 @@ class Receive(unittest.TestCase):
 
     def test_busy_direct_receive_drains_new_input_and_preserves_native_session(self):
         self.player()
+        self.connect('parent')
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
         control, started = self.accept('parent')
@@ -5750,6 +5751,7 @@ class Receive(unittest.TestCase):
         """Two arrivals against one live session are both carried by a single continuation
         turn, and no third turn or second native process appears."""
         self.player()
+        self.connect('parent')
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
         control, started = self.accept('parent')
@@ -5757,8 +5759,8 @@ class Receive(unittest.TestCase):
         self.message('third', 'parent')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
-        self.action(control)
-        control2, next_turn = self.accept('parent')
+        self.action(control, complete_task=False)
+        control2, next_turn = self.accept_child(first, 'parent')
         self.assertIn('[id: second]', next_turn['prompt'])
         self.assertIn('[id: third]', next_turn['prompt'])
         self.action(control2)
