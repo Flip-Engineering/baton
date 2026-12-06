@@ -678,7 +678,8 @@ Do not repeat the checkpoint tool.
                     completion['open']) == (FOLLOWUP, request['id'], True, False), completion
             assert not command(['git', '-C', repo, 'status', '--porcelain'])
             commits = command(['git', '-C', repo, 'rev-list', '--reverse', f'{base}..HEAD']).splitlines()
-            assert len(commits) == 2, commits
+            # Two launches commit once each. A turn that holds both tasks may commit them together.
+            assert len(commits) in ((2,) if course == 'next-launch' else (1, 2)), commits
             assert command(['git', '-C', repo, 'diff', '--name-only', base, 'HEAD']) == DOCUMENT
             cited = list(zip(commits, marked)) if course == 'next-launch' else [
                 (commit, marked[1]) for commit in commits]
@@ -707,7 +708,7 @@ Do not repeat the checkpoint tool.
                     'Both task messages and every parent report have receipts; the inbox of root is empty.',
                     'The follow-up requested completion; the parent confirmed it and the assignment ended.',
                     'The inbox of the worker is empty or holds the confirmation: an ended assignment starts no turn.',
-                    'Codex made two document commits in the isolated clone and all run processes exited.',
+                    f'Codex made {len(commits)} document commit(s) in the isolated clone and all run processes exited.',
                 ],
                 'limitations': [
                     'One receive observer was killed while its keeper and native Codex process survived.',
