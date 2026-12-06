@@ -4843,7 +4843,7 @@ class Receive(unittest.TestCase):
     def test_read_of_an_absent_id_records_nothing_and_preserves_the_claim(self):
         """An absent read writes nothing: the live claim row stays exactly as it was."""
         self.player()
-        self.prepare_input('owed', 'parent')
+        self.inject('owed', 'parent')
         self.claim('parent', 'claimed', 'owed', 4)
         self.coord('as', 'parent', 'read', 'no-such-message')
         self.assertFalse(read_recorded(self.db, 'no-such-message'))
@@ -4853,7 +4853,7 @@ class Receive(unittest.TestCase):
     def test_read_by_a_foreign_recipient_records_nothing_and_preserves_the_claim(self):
         self.player()
         self.player('other')
-        self.prepare_input('owed', 'parent')
+        self.inject('owed', 'parent')
         self.claim('parent', 'claimed', 'owed', 4)
         self.coord('as', 'other', 'read', 'owed')
         self.assertFalse(read_recorded(self.db, 'owed', 'other'))
@@ -5767,6 +5767,7 @@ class Receive(unittest.TestCase):
 
 
     def inject(self, ident, recipient, kind='guidance', body='Injected input.'):
+        """Stage owed input without starting a delivery process."""
         with sqlite3.connect(str(self.db)) as database:
             database.execute('INSERT INTO messages(id, sender, recipient, kind, body) VALUES (?, ?, ?, ?, ?)',
                              (ident, 'root', recipient, kind, body))
