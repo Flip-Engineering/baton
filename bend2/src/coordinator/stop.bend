@@ -217,6 +217,18 @@ def supported_sql(+session: String) -> String:
 def stop_claim_sql(+session: String, +id: String, +reason: String) -> String:
   "DELETE FROM wake_claims WHERE session=" ++ C.q(session) ++ " AND EXISTS(SELECT 1 FROM session_stops WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(id) ++ " AND reason=" ++ C.q(reason) ++ ");"
 
+# The native stop hook allows the current OMP turn to settle naturally. The
+# stop prevents another admission while ordinary exit settlement reports it.
+def provider_denied_sql(+session: String, +directory: String, +reason: String) -> String:
+  "BEGIN IMMEDIATE;INSERT OR IGNORE INTO session_stops(session,id,reason,attempt,directory,signal,outcome,report_id) SELECT e.session,e.id || ':entitlement-stop'," ++ C.q(reason) ++ ",e.id,e.directory,0,'requested',e.id || ':entitlement-stop:report' FROM executions e WHERE e.session=" ++ C.q(session) ++ " AND e.directory=" ++ C.q(directory) ++ " AND e.directory<>'' AND e.mode='retained' AND e.phase='running';"
+  ++ "DELETE FROM wake_claims WHERE session=" ++ C.q(session) ++ " AND changes()=1;COMMIT;"
+
+def provider_denied(+db: String, +session: String, +directory: String, +cause: String) -> IO(Unit):
+  do IO<Unit>:
+    +reason : String = "Kimi Code subscription entitlement denied: " ++ cause ++ "\nAfter entitlement changes, run resume " ++ session ++ " --lift-stop."
+    saved : String <- IO.try(String,Store.transact_sql(db,provider_denied_sql(session,directory,reason)))
+    IO.pure(Unit,Unit{})
+
 def request_sql(+session: String, +id: String, +reason: String) -> String:
   "BEGIN IMMEDIATE;" ++ C.schema()
   ++ "INSERT INTO session_stops(session,id,reason,attempt,directory,outcome,report_id) SELECT s.id," ++ C.q(id) ++ "," ++ C.q(reason) ++ ",CASE WHEN e.phase<>'exited' THEN e.id ELSE '' END,CASE WHEN e.phase<>'exited' THEN e.directory ELSE '' END,CASE WHEN e.phase<>'exited' THEN 'requested' ELSE 'stopped' END,CASE WHEN e.phase<>'exited' THEN 'stop-result:' || lower(hex(" ++ C.q(id) ++ ")) ELSE '' END FROM sessions s LEFT JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ " AND " ++ supported_sql(session) ++ " AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=s.id OR id=" ++ C.q(id) ++ ");"
