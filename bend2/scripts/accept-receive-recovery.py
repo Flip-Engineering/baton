@@ -4,8 +4,9 @@
 The first native tool call contacts this driver's loopback checkpoint. The driver
 kills the active Bend receive observer, queues a second task and verifies a normal
 receive retry returns queued before allowing the tool call to return. Codex then
-edits and commits a usage example. The queued follow-up edits it in the same native
-conversation after the first native process exits and requests completion of the
+edits and commits a usage example. The queued follow-up reaches the same native
+conversation, at a tool boundary of the surviving process or in a second launch
+after that process exits; it edits the example and requests completion of the
 assignment. A local parent endpoint records and reads the complete reports and
 confirms the completion request. This command starts real model sessions.
 
@@ -361,23 +362,23 @@ Read AGENTS.md. Change only {DOCUMENT}. Do not alter runtime source, run the
 full test suites, build, recruit agents, install tools, change authentication,
 change global configuration, or push. Use the existing Git identity.
 Do not send a report command: receive forwards your final assistant text.
-Read only the task assigned in this turn with the coordinator CLI
-provided in the receive prompt; Baton records the complete read internally.
-End the turn after your task and report.
+Read each task assigned to you with the coordinator CLI provided in the
+receive prompt; Baton records the complete read internally.
 '''
     initial_task = common + f'''
 Your first tool command must be exactly:
 {shell}
 This local tool completes the driver's observer-loss injection and returns.
 After it returns, inspect bend2/src/coordinator/receive.bend and main.bend.
-Create {DOCUMENT} as a short useful usage example covering a registered Codex
-Player's receive command, pending inbox inspection and internal read recording.
-Use shell placeholders for paths. Check every documented command against the
-current parser. Commit this one document with a clear commit message, read
-the assigned input completely, then return a final response beginning RECOVERY_INITIAL_DONE with the
-commit hash, the commands checked, and any limitation. Leave any later incoming
-message for the next native turn; this turn handles the initial assignment.
-Do not send a completion request in this turn: a later task continues this work.
+Replace the content of {DOCUMENT} (the file may exist) with a short useful usage
+example covering a registered Codex Player's receive command, pending inbox
+inspection and internal read recording. Use shell placeholders for paths. Check
+every documented command against the current parser. Commit this one document
+with a clear commit message, then write a response beginning RECOVERY_INITIAL_DONE
+with the commit hash, the commands checked, and any limitation.
+A follow-up task continues this work. It may reach you during this turn or in a
+later turn: finish and commit this first task before you start it, and send no
+completion request for this first task.
 '''
     followup_task = common + f'''
 Continue your existing conversation and inspect your previous committed example.
@@ -387,8 +388,10 @@ source paths, and state the implemented recovery scope precisely. Verify the
 claims against the runtime source, then commit the document update. This task
 ends your assignment: after the commit, send one completion request with the
 coordinator CLI, completion-request --text SUMMARY, where SUMMARY is one line.
-Then return a final response beginning RECOVERY_FOLLOWUP_DONE with
-both your previous commit hash and the new one. Do not repeat the checkpoint tool.
+Then write a response beginning RECOVERY_FOLLOWUP_DONE with both your previous
+commit hash and the new one. If the coordinator then shows you the confirmation
+of your request, read it and end the turn with no further change.
+Do not repeat the checkpoint tool.
 '''
     receive = ['receive', 'worker', str(wrapper), args.model, args.effort,
                str(repo), str(native_log)]
@@ -504,7 +507,11 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                 notify({'kind': 'observer-exit', 'code': code})
 
             threading.Thread(target=observe_exit, daemon=True).start()
-            while len(receipts) < 2 or not completions:
+            def settled():
+                # Every launch has reported to the parent and the request is confirmed.
+                return bool(completions) and len(receipts) == len(json_lines(out / 'launches.jsonl'))
+
+            while not settled():
                 connection, _ = server.accept()
                 with connection, connection.makefile('rb') as stream:
                     event = json.loads(stream.readline())
@@ -560,9 +567,9 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                             receipts.append(event)
                             record('parent-report', event=event)
                         elif kind == 'parent-completion':
-                            # The request belongs to the follow-up turn: a confirmation ends the
+                            # The request belongs to the follow-up task: a confirmation ends the
                             # assignment, and input queued before it stays undelivered.
-                            assert len(receipts) == 1 and not completions, event
+                            assert loss is not None and not completions, event
                             completions.append(event)
                             record('parent-completion', event=event)
                         else:
@@ -572,7 +579,7 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                             connection.sendall(b'{"continue":true}\n')
                         except BrokenPipeError:
                             pass
-            # Both reports and the completion request have reached their parent. A coordinator
+            # Every report and the completion request have reached their parent. A coordinator
             # command starts an instance owner, so the inboxes are read while this run's owner
             # still runs. The index lists owed input and records no read.
             inboxes = {name: json.loads(call('inbox', name, '--index')) for name in ['worker', 'root']}
@@ -635,23 +642,33 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                     texts.append(latest)
                     latest = None
             native_ids = [event['thread_id'] for event in events if event.get('type') == 'thread.started']
-            assert len(launches) == len(reports) == len(terminal) == len(texts) == 2
+            # The follow-up reaches a live Codex at its next tool boundary (one launch). A native
+            # without that delivery ends its turn first, and the follow-up starts a second launch.
+            assert len(launches) == len(reports) == len(terminal) == len(texts), (launches, reports, terminal)
+            assert len(launches) in (1, 2), launches
+            course = 'next-launch' if len(launches) == 2 else 'same-turn'
+            followup_reads = [row for row in final['message_reads']
+                              if row['message'] == FOLLOWUP and row['recipient'] == 'worker']
+            assert followup_reads and all(row['native'] == first_native for row in followup_reads), followup_reads
             assert all(frame['type'] == 'turn.completed' for frame in terminal), terminal
             assert native_ids and set(native_ids) == {first_native}, native_ids
             assert [row['body'] for row in reports] == texts
             read_ids = {row['message'] for row in final['message_reads']}
             assert {row['id'] for row in reports} <= read_ids, final
-            assert [row['body'].startswith(marker) for row, marker in zip(
-                reports, ['RECOVERY_INITIAL_DONE', 'RECOVERY_FOLLOWUP_DONE'])] == [True, True]
+            spoken = [event['item']['text'] for event in events if event.get('type') == 'item.completed'
+                      and event.get('item', {}).get('type') == 'agent_message']
+            marked = [next((index for index, text in enumerate(spoken) if text.startswith(marker)), None)
+                      for marker in ['RECOVERY_INITIAL_DONE', 'RECOVERY_FOLLOWUP_DONE']]
+            assert None not in marked and marked[0] < marked[1], (marked, spoken)
             received = {event['message']['id']: event for event in receipts}
             assert set(received) == {row['id'] for row in reports}
             assert all(received[row['id']]['message']['body'] == row['body'] for row in reports)
             assert next(row['native'] for row in final['sessions'] if row['id'] == 'worker') == first_native
-            # The confirmation ended the assignment, and an ended assignment starts no turn: the
-            # confirmation stays in the worker's inbox, unread.
+            # The confirmation ended the assignment, and an ended assignment starts no turn.
+            # A native that is shown the confirmation reads it; the other course leaves it unread.
             assert inboxes['root'] == [], inboxes
-            assert [(row['id'], row['kind']) for row in inboxes['worker']] == [
-                (completions[0]['confirmation'], 'completion-confirmed')], inboxes
+            assert [row['id'] for row in inboxes['worker']] in (
+                [], [completions[0]['confirmation']]), inboxes
             request = completions[0]['message']
             assert (completion['assignmentId'], completion['requestId'], completion['confirmed'],
                     completion['open']) == (FOLLOWUP, request['id'], True, False), completion
@@ -659,8 +676,8 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
             commits = command(['git', '-C', repo, 'rev-list', '--reverse', f'{base}..HEAD']).splitlines()
             assert len(commits) == 2, commits
             assert command(['git', '-C', repo, 'diff', '--name-only', base, 'HEAD']) == DOCUMENT
-            for commit, report in zip(commits, reports):
-                assert commit in report['body'] or commit[:7] in report['body'], (commit, report)
+            for commit, index in zip(commits, marked):
+                assert commit in spoken[index] or commit[:7] in spoken[index], (commit, spoken[index])
             assert sum(log['size_bytes'] for log in logs) > loss['native_log_bytes_before']
             save(out / 'evidence.json', {
                 **pin, 'ended_unix': time.time(), 'elapsed_seconds': time.time() - pin['started_unix'],
@@ -668,7 +685,7 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                 'native_session': first_native, 'launches': launches, 'native_thread_ids': native_ids,
                 'native_terminal_frames': terminal, 'native_logs': logs,
                 'state': final, 'parent_receipts': receipts, 'parent_completions': completions,
-                'task_completion': completion, 'timeline': timeline,
+                'task_completion': completion, 'followup_course': course, 'timeline': timeline,
                 'repository_commits': commits, 'document_sha256': digest(repo / DOCUMENT),
                 'owner_shutdown': shutdown, 'owner_exit_observations': owner_exits,
                 'process_exit_observations': ended_processes,
@@ -677,12 +694,13 @@ both your previous commit hash and the new one. Do not repeat the checkpoint too
                 'assertions': [
                     'The actual initial Bend receive observer exited from SIGKILL.',
                     'The original Codex process remained alive and normal retry returned queued.',
-                    'Exactly two native launches occurred; follow-up began after original process exit.',
-                    'The follow-up resumed the original native conversation.',
+                    {'same-turn': 'One native launch occurred; the follow-up reached the surviving native process.',
+                     'next-launch': 'Two native launches occurred; the follow-up began after the original process exit.'}[course],
+                    'The follow-up continued the original native conversation.',
                     'Native output after observer loss produced complete matching parent reports.',
-                    'Both task messages and both parent reports have receipts; the inbox of root is empty.',
-                    'The follow-up turn requested completion; the parent confirmed it and the assignment ended.',
-                    'The inbox of the worker holds the confirmation, unread: an ended assignment starts no turn.',
+                    'Both task messages and every parent report have receipts; the inbox of root is empty.',
+                    'The follow-up requested completion; the parent confirmed it and the assignment ended.',
+                    'The inbox of the worker is empty or holds the confirmation: an ended assignment starts no turn.',
                     'Codex made two document commits in the isolated clone and all run processes exited.',
                 ],
                 'limitations': [

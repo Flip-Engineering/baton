@@ -145,6 +145,8 @@ class ReceiveAcceptance(unittest.TestCase):
         self.assertEqual(recruitment['worktree']['dirty'], False)
         self.assertEqual(evidence['player_workspace'], str(repo))
         self.assertEqual(len(evidence['repository_commits']), 2)
+        # The controlled Codex runs no hooks, so its follow-up starts a second launch.
+        self.assertEqual(evidence['followup_course'], 'next-launch')
         self.assertEqual([(row['message']['id'], row['confirmation']) for row in evidence['parent_completions']],
                          [('controlled-completion', 'controlled-completion:confirmed')])
         self.assertEqual((evidence['task_completion']['confirmed'], evidence['task_completion']['open']),
