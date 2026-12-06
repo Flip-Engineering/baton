@@ -10,6 +10,8 @@ import tempfile
 import time
 import unittest
 
+from fixture_database import wait_for_fixture_database_writers
+
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
@@ -108,6 +110,7 @@ class HarnessUpdate(unittest.TestCase):
         exited = owner('--instance-wait')
         self.assertEqual(exited.returncode, 0, drained.stderr + exited.stderr)
         self.assertEqual(json.loads(exited.stdout)['state'], 'absent', drained.stderr)
+        wait_for_fixture_database_writers(EXE, self.db)
 
     def call(self, *args):
         result = subprocess.run([str(EXE), str(self.db), *map(str, args)],

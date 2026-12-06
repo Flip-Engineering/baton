@@ -173,5 +173,6 @@ def route_given(+paths: List<&2,String>, +home: String, +harness: String, +given
 def route(+home: String, +harness: String, +command: String, +paths: List<&2,String>) -> IO(Route):
   Choice.choose(IO(Route),Bool.or(String.starts_with(command,"/"),Bool.not(String.contains(command,"/"))), _select_unit => do IO<Route>:
     given : Result<&1,&1,U32 & String,String> <- Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.starts_with(command,"/"),Host.Control.output(command),Host.Control.command(command))
-    route_given(paths,home,harness,P.value_or(given,command),command),
+    resolved_home : Result<&1,&1,U32 & String,String> <- Host.Control.workspace(home)
+    route_given(paths,P.value_or(resolved_home,home),harness,P.value_or(given,command),command),
     _select_unit => IO.pure(Route,Route{"",command}))
