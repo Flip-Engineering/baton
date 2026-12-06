@@ -4063,8 +4063,10 @@ class Receive(unittest.TestCase):
         self.message('second', 'parent')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
-        self.action(control)
-        control2, next_turn = self.accept('parent')
+        # A confirmed completion closes the assignment, and a closed assignment starts no turn for
+        # later input (#1257). The first turn ends with its assignment open.
+        self.action(control, complete_task=False)
+        control2, next_turn = self.accept_child(first, 'parent')
         self.assertIn('[id: second]', next_turn['prompt'])
         self.assertEqual(next_turn['resume'], started['native'])
         self.action(control2)
