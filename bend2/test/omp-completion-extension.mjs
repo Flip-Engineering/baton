@@ -30,6 +30,11 @@ try {
   assert.equal(tool.name, 'baton_completion_request');
   assert.deepEqual(await onSessionStop({}),
     { decision: 'block', reason: 'Complete the assignment first.' });
+  assert.deepEqual(await onSessionStop({ last_assistant_message: { role: 'assistant', stopReason: 'stop' } }),
+    { decision: 'block', reason: 'Complete the assignment first.' });
+  assert.deepEqual(await onSessionStop({
+    last_assistant_message: { role: 'assistant', stopReason: 'error', errorMessage: 'You have no credits remaining.' },
+  }), { continue: true });
   writeFileSync(gate, '');
   assert.deepEqual(await onSessionStop({}), { continue: true });
 
