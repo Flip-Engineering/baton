@@ -113,6 +113,9 @@ def fixture_completion(body):
         assert sent['code']==0,sent
     read=command('delivery',request)
     assert read['code']==0,read
+    # delivery returns the stored request to any caller. The coordinator's read is its own action.
+    read=command('as',parent,'read',request)
+    assert read['code']==0,read
     confirmation=request+':confirmed'
     sent=command('message',confirmation,parent,session,'completion-confirmed',request)
     assert sent['code']==0,sent

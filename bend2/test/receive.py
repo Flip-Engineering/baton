@@ -204,6 +204,8 @@ def confirm_finished_fixture_task(body):
             assert reviewed==(session,parent,'completion-request',body),reviewed
     reviewed=coordinator('delivery',request)
     assert reviewed['sender']==session and reviewed['recipient']==parent,reviewed
+    # delivery returns the stored request to any caller. The coordinator's read is its own action.
+    coordinator('as',parent,'read',request)
     confirmation=request+':confirmed'
     coordinator('message',confirmation,parent,session,'completion-confirmed',request)
     reviewed=coordinator('delivery',confirmation)
@@ -4316,11 +4318,14 @@ class Receive(unittest.TestCase):
             if report not in reports:
                 self.coord('as', 'operator', 'read', report['id'])
         for report in reports:
-            # delivery prints the complete body and records that read (e317ba2b3).
+            # delivery prints the complete body to a caller that is not the recipient and
+            # records no read (#1587). The operator's read is the operator's own action.
             self.assertFalse(read_recorded(self.db, report['id']))
             delivered = self.coord('delivery', report['id'])
             self.assertEqual((delivered['sender'], delivered['recipient'], delivered['kind']),
                              ('root', 'operator', 'report'))
+            self.assertFalse(read_recorded(self.db, report['id']))
+            self.coord('as', 'operator', 'read', report['id'])
             self.assertTrue(read_recorded(self.db, report['id']))
         self.assertEqual(self.coord('inbox', 'operator'), [])
         self.assertTrue(all(read_recorded(self.db, turn['id']) for turn in self.coord('turns', 'root')))
