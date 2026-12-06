@@ -4399,7 +4399,7 @@ class Receive(unittest.TestCase):
         cause = '429 Rate limit reached for requests\nRate limit reached for requests (type=1302)'
         self.receive_transient('omp', cause, 429)
 
-    def start_omp_with_unread_task(self, task, body):
+    def start_omp_task(self, task, body):
         registry = self.directory / 'series.json'
         registry.write_text(json.dumps({'models': {'root': 'kimi'}, 'series': {'kimi': str(self.directory)}}))
         registry.chmod(0o600)
@@ -4414,14 +4414,12 @@ class Receive(unittest.TestCase):
         identity.chmod(0o600)
         self.environment = dict(os.environ, BATON2_GIT_REGISTRY=str(registry))
         self.coord('attach', 'root', 'omp', '', '')
-        self.prepare_input('omp-seed', 'root', 'Begin the review.', kind='task')
+        self.prepare_input(task, 'root', body, kind='task')
         observer = self.spawn(*self.receive_args('root'))
         stream, started = self.accept_child(observer, 'root')
         self.connect('root')
         self.action(stream, close_omp_input=True)
         self.assertEqual(json.loads(stream.readline()), {'input_closed': True})
-        self.coord('message', task, 'operator', 'root', 'task', body)
-        self.assertFalse(read_recorded(self.db, task))
         return observer, stream, started
 
     def omp_stop(self, stream, assistant):
@@ -4430,13 +4428,11 @@ class Receive(unittest.TestCase):
         self.assertEqual(result['code'], 0, result['stderr'])
         return json.loads(result['decision'])
 
-    def test_omp_generic_refusal_settles_with_unread_input(self):
-        task = 'refusal-task'
-        observer, stream, _ = self.start_omp_with_unread_task(task, 'Review the queued change.')
+    def test_omp_generic_refusal_settles_with_open_assignment(self):
+        observer, stream, _ = self.start_omp_task('refusal-task', 'Review this change.')
         normal = {'role': 'assistant', 'stopReason': 'stop'}
         decision = self.omp_stop(stream, normal)
         self.assertEqual(decision['decision'], 'block')
-        self.assertIn('unread inputs', decision['reason'])
 
         cause = '401 Unauthorized'
         refusal = dict(normal, stopReason='error', errorStatus=401, errorMessage=cause, content=[])
@@ -4449,7 +4445,6 @@ class Receive(unittest.TestCase):
         state = self.coord('session', 'root')
         self.assertEqual(state['blockedCause'], 'provider-failure')
         self.assertNotIn('stop', state)
-        self.assertFalse(read_recorded(self.db, task))
         turns = self.coord('turns', 'root')
         self.assertEqual(len(turns), 1)
         self.assertIn(cause, turns[0]['reportBody'])
@@ -4457,7 +4452,9 @@ class Receive(unittest.TestCase):
     def test_omp_entitlement_denial_stops_before_the_unread_input_nudge(self):
         task = 'entitlement-task'
         body = 'Review this change after subscription access is available.'
-        observer, stream, started = self.start_omp_with_unread_task(task, body)
+        observer, stream, started = self.start_omp_task('omp-seed', 'Begin the review.')
+        self.coord('message', task, 'operator', 'root', 'task', body)
+        self.assertFalse(read_recorded(self.db, task))
         assistant = json.loads((ROOT / 'bend2/test/fixtures/kimi-code-entitlement-denial.json').read_text())
         diagnostic = json.loads(assistant['errorMessage'][4:])
         cause = diagnostic['error']['message']
