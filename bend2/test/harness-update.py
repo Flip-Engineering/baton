@@ -108,6 +108,16 @@ class HarnessUpdate(unittest.TestCase):
         exited = owner('--instance-wait')
         self.assertEqual(exited.returncode, 0, drained.stderr + exited.stderr)
         self.assertEqual(json.loads(exited.stdout)['state'], 'absent', drained.stderr)
+        # The exiting owner starts a detached drain sweep of this database (#1399). The sweep opens the
+        # database, so the directory is removed after the sweep has ended (#1631).
+        while self.drain_sweeps():
+            time.sleep(.01)
+
+    def drain_sweeps(self):
+        rows = subprocess.run(['ps', '-axo', 'stat=,command='], check=True,
+                              capture_output=True, text=True).stdout.splitlines()
+        return [row for row in rows if not row.lstrip().startswith('Z')
+                and '--drain-sweep' in row and str(self.db) in row]
 
     def call(self, *args):
         result = subprocess.run([str(EXE), str(self.db), *map(str, args)],
