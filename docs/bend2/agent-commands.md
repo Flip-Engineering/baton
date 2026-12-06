@@ -947,6 +947,38 @@ for an explicit message identity.
 
 ## Workspaces and publication
 
+### New Flip operator seats
+
+Refresh the approved bare mirror from the operator account that already has
+GitHub read access. Use the mirror's resulting full `main` commit as the seat
+base.
+
+```sh
+BASE=$(git -C "$MIRROR" fetch --prune origin >&2 &&
+  git -C "$MIRROR" rev-parse --verify 'refs/heads/main^{commit}')
+```
+
+Pass that base and the approved HTTPS origin to the seat account. On atari-homelab
+the seat account is `batonci`. From a maintained Baton source checkout, run
+the following as that account with `WORKSPACE` set to the new, absolute seat
+checkout path and its parent directory already created.
+
+```sh
+ORIGIN=https://github.com/flip-engineer/flip.git
+node bend2/scripts/create-flip-seat.mjs "$MIRROR" "$BASE" "$ORIGIN" "$BRANCH" "$WORKSPACE"
+```
+
+The new checkout has its own Git directory, refs, configuration, stash and
+objects. It keeps the approved HTTPS origin for fetch and push. Each new Flip
+seat uses its own checkout. Register the workspace with `baton join` and the
+desired model and harness. Baton binds the session's Git-series identity to
+the repository named by its origin. For direct Git commands from an operator
+shell, use the existing [Git-series launch](git-series-identities.md#direct-command-selection)
+with `--repository flip-engineer/flip`. Use `baton push` with the registered
+workspace and `origin` for publication.
+
+### Workspace commands
+
 ```sh
 baton recruit --session worker --harness codex --model model-key --effort high \
   --repo /path/to/repo --branch worker-change --path /path/to/worktree --base COMMIT
