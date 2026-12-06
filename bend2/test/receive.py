@@ -3080,7 +3080,7 @@ class Receive(unittest.TestCase):
         self.eventually(lambda: (attempt / 'checkpoint').exists(),
                         'The original observer did not record its checkpoint.')
         if not released:
-            self.inject('second', 'parent', 'report', 'Retain this queued input.')
+            self.inject('second', 'parent', 'guidance', 'Retain this queued input.')
         selected_observer = self.selected_process(observer.pid)
         selected_owner = self.selected_process(started['ppid'])
         self.assertIsNotNone(selected_owner)
@@ -3089,7 +3089,7 @@ class Receive(unittest.TestCase):
             self.suspend_observer_without_database_reader(selected_observer)
         body = ('Original result after native exit.\nComplete Unicode result caféλ🙂.'
                 if released else 'Original result after native exit.')
-        self.action(original, body=body, exit_after_terminal=True)
+        self.action(original, body=body, exit_after_terminal=True, complete_task=released)
         print('WAIT: original native exit and retained status', file=sys.stderr, flush=True)
         self.assertEqual(original.readline(), b'')
         self.eventually(lambda: (attempt / 'status').exists(),
