@@ -880,6 +880,15 @@ class Receive(unittest.TestCase):
                 return result
             time.sleep(.01)
 
+    def confirmed_terminal(self, stream, started):
+        """Read the terminal answer of a live OMP native that ended its assignment. The coordinator's
+        confirmation of the native's completion request reaches the native as a steer, and it is the
+        native's only input after the prompt."""
+        terminal = json.loads(stream.readline())
+        self.assertTrue(terminal['terminal_written'])
+        self.assertEqual([json.loads(line)['id'] for line in terminal['input_after_prompt'].splitlines()],
+                         ['fixture-completion-%d:confirmed' % started['pid']])
+
     def shutdown_idle_database_owner(self, description, reject_start=False):
         database = str(self.db.resolve())
         def idle_processes():
@@ -1795,8 +1804,7 @@ class Receive(unittest.TestCase):
         self.assertTrue(any(process['pid'] == started['pid'] for process in self.owned_processes()))
         body = 'The parentless conductor completed after the operator replied.'
         self.action(stream, body=body, hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(stream.readline()),
-                         {'terminal_written': True, 'input_after_prompt': ''})
+        self.confirmed_terminal(stream, started)
         self.action(stream, exit_fixture=True)
         self.finish(observer)
         self.shutdown_idle_database_owner('parentless conductor question did not exit naturally')
@@ -1921,8 +1929,7 @@ class Receive(unittest.TestCase):
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
         body = 'The original native completed after both successor replies.'
         self.action(stream, body=body, hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(stream.readline()),
-                         {'terminal_written': True, 'input_after_prompt': ''})
+        self.confirmed_terminal(stream, started)
         self.action(stream, exit_fixture=True)
         self.finish(observer)
         self.shutdown_idle_database_owner('native question succession fixture did not exit naturally')
@@ -1982,7 +1989,7 @@ class Receive(unittest.TestCase):
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
         body = 'The original native completed after the selected reply.'
         self.action(stream, body=body, hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(stream.readline()), {'terminal_written': True, 'input_after_prompt': ''})
+        self.confirmed_terminal(stream, started)
         self.action(stream, exit_fixture=True)
         self.shutdown_idle_database_owner('recovered question worker did not exit naturally')
         self.assertEqual(self.coord('inbox', 'root'), [])
@@ -2017,8 +2024,7 @@ class Receive(unittest.TestCase):
         self.assertTrue(any(p['pid'] == started['pid'] for p in self.owned_processes()))
         self.action(stream, body='The original native continued with its original answer.',
                     hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(stream.readline()),
-                         {'terminal_written': True, 'input_after_prompt': ''})
+        self.confirmed_terminal(stream, started)
         self.action(stream, exit_fixture=True)
         output, error = self.finish(observer, ok=False)
         self.assertNotIn('NOT NULL constraint failed', output + error)
@@ -2088,7 +2094,7 @@ class Receive(unittest.TestCase):
         self.assert_no_start()
         body = 'The same native continued with its durable pending answer.'
         self.action(stream, body=body, hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(stream.readline()), {'terminal_written': True, 'input_after_prompt': ''})
+        self.confirmed_terminal(stream, started)
         self.action(stream, exit_fixture=True)
         self.shutdown_idle_database_owner('recovered reply processes did not exit naturally')
         self.assertEqual(self.coord('inbox', 'root'), [])
@@ -2120,7 +2126,7 @@ class Receive(unittest.TestCase):
                                             'method': 'input', 'title': 'Input closes before this answer'})
         self.assertTrue(any(p['pid'] == started['pid'] for p in self.owned_processes()))
         self.action(stream, body='Native cancellations and confirmations completed.', hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(stream.readline()), {'terminal_written': True, 'input_after_prompt': ''})
+        self.confirmed_terminal(stream, started)
         refused = self.coord('native-reply', 'root', late['id'], '{"value":"after input closed"}', ok=False)
         self.assertNotEqual(refused.returncode, 0)
         self.assertEqual(next(row for row in self.native_requests() if row['id'] == late['id'])['written'], 0)
@@ -2763,7 +2769,8 @@ class Receive(unittest.TestCase):
                     checkpoint = (attempt / 'checkpoint').read_bytes()
                     self.assertFalse(json.loads(checkpoint[checkpoint.index(b'{"schema":1,'):])['output_done'])
                 else:
-                    self.eventually(lambda: ident in reports(), 'the turn was not reported to the coordinator')
+                    self.eventually(lambda: {ident, ident + ':observation'} <= reports().keys(),
+                                    'the turn and its observation failure were not reported to the coordinator')
                     self.assertIn('Native output observation failed: ' + cause, reports()[ident + ':observation'])
                     self.assertIn('Player process ended without a native result (exit 0).', reports()[ident])
                     self.assertTrue((attempt / 'released').exists())

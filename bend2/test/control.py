@@ -340,7 +340,6 @@ class Control(unittest.TestCase):
     # idle database owner is left to connect one.
     owned_processes = receive_fixture.Receive.owned_processes
     process_names = receive_fixture.Receive.process_names
-    database_owner = receive_fixture.Receive.database_owner
     producers = receive_fixture.Receive.producers
     accept_any = receive_fixture.Receive.accept_any
 
