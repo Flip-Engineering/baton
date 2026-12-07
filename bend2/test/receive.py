@@ -2829,7 +2829,11 @@ class Receive(unittest.TestCase):
     def test_legacy_keeper_recovers_fourteen_arguments_and_closes_terminal_input(self):
         self.coord('connect', 'root', 'native-root', json.dumps([str(self.fixture), 'parent_endpoint']))
         self.player(harness='omp')
-        self.prepare_input('legacy-original', 'parent', 'Finish the original legacy input.', kind='task')
+        # The message command dispatches a stored task at once. The retained input of a legacy
+        # attempt is staged as its row, like the attempt's execution row below.
+        with sqlite3.connect(self.db) as database:
+            database.execute('INSERT INTO messages(id,sender,recipient,kind,body) VALUES(?,?,?,?,?)',
+                             ('legacy-original', 'root', 'parent', 'task', 'Finish the original legacy input.'))
         self.coord('connect', 'parent', 'native-parent', '')
         attempt = self.directory / 'legacy-attempt'
         attempt.mkdir()
@@ -2852,7 +2856,8 @@ class Receive(unittest.TestCase):
             'native': [str(self.fixture), '--mode', 'rpc', '--model', 'parent',
                        '--session-dir', str(self.db) + '.sessions'],
             'initial': '\n'.join(json.dumps(value) for value in [
-                {'type': 'set_event_filter'}, {'type': 'get_state', 'id': 'baton:session'},
+                {'type': 'set_interrupt_mode'}, {'type': 'set_event_filter'},
+                {'type': 'get_state', 'id': 'baton:session'},
                 {'type': 'prompt', 'message': prompt}]) + '\n',
         })
         config_path.write_text(json.dumps(config))
@@ -2892,7 +2897,6 @@ class Receive(unittest.TestCase):
         self.assertIn(os.strerror(errno.EBUSY), duplicate.stderr)
         observer.kill()
         observer.wait()
-        self.coord('message', 'legacy-second', 'root', 'parent', 'report', 'Queued after legacy observer loss.')
         marker = 'original native output after legacy observer loss'
         self.action(native, progress=marker)
         self.assertEqual(json.loads(native.readline()), {'progress_written': marker})
@@ -2905,8 +2909,14 @@ class Receive(unittest.TestCase):
         self.assertFalse(self.session_guard_available('parent'))
         self.assert_no_start()
         body = 'Original legacy work completed through the same native process.'
-        self.action(native, body=body, hold_exit=True, report_input=True)
-        self.assertEqual(json.loads(native.readline()), {'terminal_written': True, 'input_after_prompt': ''})
+        # The recovered observer forwards the owed task to the live native. The assignment stays
+        # open, so the report queued after the terminal starts the continuation.
+        self.action(native, body=body, hold_exit=True, report_input=True, complete_task=False)
+        terminal = json.loads(native.readline())
+        self.assertTrue(terminal['terminal_written'])
+        self.assertEqual([json.loads(line)['id'] for line in terminal['input_after_prompt'].splitlines()],
+                         ['legacy-original'])
+        self.coord('message', 'legacy-second', 'root', 'parent', 'report', 'Queued after the legacy terminal.')
         self.assertFalse((attempt / 'status').exists())
         self.assertIsNotNone(self.selected_process(started['pid']))
         self.assertFalse(self.session_guard_available('parent'))
@@ -2919,7 +2929,14 @@ class Receive(unittest.TestCase):
                             for process in self.owned_processes()))
         self.assertEqual(resumed['native'], started['native'])
         self.assertIn('[id: legacy-second]', resumed['prompt'])
-        self.assertNotIn('[id: legacy-original]', resumed['prompt'])
+        # A prompt-carried read is recorded from the keeper's input observation. When the
+        # coordinator reports that observation as failed, the task stays owed and the
+        # continuation names it.
+        with sqlite3.connect(f'{self.db.as_uri()}?mode=ro', uri=True) as database:
+            unobserved = database.execute(
+                "SELECT count(*) FROM messages WHERE id=? AND sender='parent' AND kind='report'",
+                (identity + ':input-status-error',)).fetchone()[0]
+        self.assertEqual('[id: legacy-original]' in resumed['prompt'], bool(unobserved))
         self.action(continuation, body='Queued input completed under the current database owner.')
         self.assertEqual(continuation.readline(), b'')
         self.finish(keeper)
@@ -5811,15 +5828,16 @@ class Receive(unittest.TestCase):
         self.assertIn('durable-output-cursor', durable_state['last_message'])
         durable_output = int(durable_state['output'])
 
-        self.action(control, emit_delta_batch={'id': 'uncommitted', 'count': 3, 'bytes': 128})
-        self.assertEqual(json.loads(control.readline()),
-                         {'delta_frames_written': 3, 'batch': 'uncommitted'})
-        expected_lines = 3
-        def output_batch_written():
-            if not log.exists():
-                return False
+        uncommitted = ['uncommitted output %d' % index for index in range(3)]
+        for progress in uncommitted:
+            self.action(control, progress=progress)
+            self.assertEqual(json.loads(control.readline()), {'progress_written': progress})
+        def progress_lines():
             with log.open() as stream:
-                return sum(json.loads(line).get('type') == 'message_update' for line in stream) >= expected_lines
+                return [frame['marker'] for frame in map(json.loads, stream)
+                        if frame.get('type') == 'fixture_progress']
+        def output_batch_written():
+            return log.exists() and progress_lines() == uncommitted
         self.eventually(output_batch_written, 'The output-only frames were not written before interruption.')
         self.assertEqual(checkpoint.read_bytes(), durable_checkpoint,
                          'Output-only changes advanced the durable checkpoint.')
@@ -5850,12 +5868,7 @@ class Receive(unittest.TestCase):
         self.assertGreaterEqual(int(replay_state['output']), log.stat().st_size,
                                 'The recovered checkpoint cursor does not cover replayed output.')
         self.assert_no_start()
-        with log.open() as stream:
-            updates = [json.loads(line) for line in stream
-                       if json.loads(line).get('type') == 'message_update']
-        self.assertEqual(sum(update.get('assistantMessageEvent', {}).get('delta') == 'x' * 128
-                             for update in updates), 3,
-                         'Replay duplicated or lost output-only frames.')
+        self.assertEqual(progress_lines(), uncommitted, 'Replay duplicated or lost output-only frames.')
         self.assertEqual(self.coord('player', 'parent')['native'], native_id)
         self.action(control, body='Output replay completed.', hold_exit=True)
         self.assertEqual(json.loads(control.readline()), {'terminal_written': True})
