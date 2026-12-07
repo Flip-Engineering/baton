@@ -2722,24 +2722,42 @@ class Receive(unittest.TestCase):
         self.assertEqual(original.readline(), b'')
         self.finish(observer, ok=False)
 
-        if refuse_replay_write:
+        if remove_parent or refuse_replay_write:
+            # A failed log write is an observation failure (cbb3a742): the coordinator receives the
+            # cause, no turn is stored and the native's output stays in the attempt's spool.
+            def reports():
+                return {row['id']: row['body'] for row in self.coord('inbox', 'root') if row['kind'] == 'report'}
+            code = '13' if refuse_replay_write else '2'
+            cause = code + ': Log ' + str(generation) + ': Could not write the retained log batch.'
             try:
-                failure_log = attempt / 'observer.log'
-                permission_cause = '13: Log ' + str(generation) + ': Could not write file at output position.'
-                self.eventually(lambda: failure_log.exists() and permission_cause in failure_log.read_text(),
-                                'the reconstruction write did not retain its filesystem refusal')
-                checkpoint = (attempt / 'checkpoint').read_bytes()
-                state_at = checkpoint.index(b'{"schema":1,')
-                reset = json.loads(checkpoint[state_at:])
-                self.assertEqual(reset['output'], '0')
-                self.assertFalse(reset['output_done'])
+                if refuse_replay_write:
+                    failure_log = attempt / 'observer.log'
+                    self.eventually(lambda: failure_log.exists() and cause in failure_log.read_text(),
+                                    'the recovery did not retain its filesystem refusal')
+                    self.eventually(lambda: ident + ':recovery-failure' in reports(),
+                                    'the failed recovery was not reported to the coordinator')
+                    checkpoint = (attempt / 'checkpoint').read_bytes()
+                    self.assertFalse(json.loads(checkpoint[checkpoint.index(b'{"schema":1,'):])['output_done'])
+                else:
+                    self.eventually(lambda: ident in reports(), 'the turn was not reported to the coordinator')
+                    self.assertIn('Native output observation failed: ' + cause, reports()[ident + ':observation'])
+                    self.assertIn('Player process ended without a native result (exit 0).', reports()[ident])
+                    self.assertTrue((attempt / 'released').exists())
             finally:
-                output_directory.chmod(0o755)
+                if refuse_replay_write:
+                    output_directory.chmod(0o755)
+            self.assertEqual(self.coord('turns', 'parent'), [])
+            self.assertFalse((attempt / 'acknowledged').exists())
+            self.assertIn('Original native result after projection loss', (attempt / 'stdout').read_text())
+            self.assertFalse(generation.exists())
+            launches = (self.directory / 'native-launches.jsonl').read_text().splitlines()
+            self.assertEqual(len(launches), 1, launches)
+            self.shutdown_idle_database_owner('the failed output attempt did not retire')
+            return
 
         def recovered():
             error = attempt / 'observer-error'
-            if not refuse_replay_write:
-                self.assertFalse(error.exists(), error.read_text() if error.exists() else '')
+            self.assertFalse(error.exists(), error.read_text() if error.exists() else '')
             return (attempt / 'acknowledged').exists()
 
         self.eventually(recovered, 'same retained attempt did not reconstruct its output')
@@ -2762,13 +2780,13 @@ class Receive(unittest.TestCase):
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
         self.assertEqual(len(self.codex_calls.read_text().splitlines()), 1)
 
-    def test_missing_output_directory_reconstructs_original_native_projection(self):
+    def test_missing_output_directory_reports_the_write_failure_and_keeps_the_spool(self):
         self.exercise_missing_output_generation(remove_parent=True)
 
     def test_missing_output_file_reconstructs_original_native_projection(self):
         self.exercise_missing_output_generation(remove_parent=False)
 
-    def test_missing_output_recovery_commits_reset_before_projection_failure(self):
+    def test_refused_output_write_in_recovery_is_reported_and_keeps_the_spool(self):
         self.exercise_missing_output_generation(remove_parent=False, refuse_replay_write=True)
 
     def test_observer_loss_after_terminal_keeps_lock_until_native_exit(self):
