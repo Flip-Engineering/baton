@@ -145,6 +145,17 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
     def generation(self,turn_id):
         return self.cwd / (self.log.name + '.attempt-' + turn_id)
 
+    def record_fixture_wakes(self, session):
+        receiver = self.cwd / 'fixture-wake.py'
+        receiver.write_text(
+            'import pathlib, sys\n'
+            'output, message = sys.argv[1:]\n'
+            'with pathlib.Path(output).open("a") as stream:\n'
+            '    print(message, file=stream)\n')
+        wakes = self.cwd / (session + '-wakes.txt')
+        self.call('connect', session, '', json.dumps([sys.executable, str(receiver), str(wakes)]))
+        return wakes
+
     def run_turn(self,cmd=None,turn_id='turn-1'):
         return self.call('turn','worker',turn_id,str(cmd or self.player),'model','high',str(self.cwd),str(self.task),str(self.log),'')
 
@@ -208,6 +219,7 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         self.assertEqual(json.loads(self.call('inbox','root'))[0]['body'],str(len(delivered.read_text())))
 
     def test_start_failure_reports_to_parent(self):
+        wakes = self.record_fixture_wakes('worker')
         missing=self.cwd/'missing-program'
         self.run_turn(missing)
         inbox=json.loads(self.call('inbox','root'))
@@ -219,6 +231,7 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         diagnostic=(pathlib.Path(directory)/'native.stderr').read_text()
         self.assertIn(str(missing),diagnostic)
         self.assertIn(os.strerror(errno.ENOENT),diagnostic)
+        self.assertEqual(wakes.read_text().splitlines(), ['turn-1:task-input'])
 
     def test_exit_without_result_reports_failure_and_keeps_logs(self):
         self.player.write_text('#!'+sys.executable+'\nimport sys;sys.stdin.read();print("unframed startup failure");sys.stderr.write("diagnosis");raise SystemExit(7)\n')
@@ -394,9 +407,13 @@ assert sys.stdin.read()==''
 
     def test_omp_guidance_receipt_follows_native_steer_acceptance(self):
         self.register('omp-worker','root','omp','requested-model','low',str(self.cwd),'omp-branch','base')
+        self.record_fixture_wakes('omp-worker')
         body='Change focus now: report the guidance label indigo λ.'
-        self.call('message','guidance-1','root','omp-worker','guidance',body)
-        self.player.write_text('#!'+sys.executable+'\n'+'''import json,sys,pathlib,sqlite3,subprocess
+        complete = 'Message (guidance) from root [id: guidance-1]:\n' + body
+        # Stage the guidance for the explicit native turn to carry.
+        RECEIVE.Receive.inject(self, 'guidance-1', 'omp-worker', body=body)
+        self.assertEqual(self.read_count('guidance-1', 'omp-worker'), 0)
+        self.player.write_text('#!'+sys.executable+'\n'+'''import json,sys,pathlib,sqlite3
 mode=json.loads(sys.stdin.readline())
 assert mode['type']=='set_interrupt_mode' and mode['mode']=='wait',mode
 json.loads(sys.stdin.readline())
@@ -413,15 +430,21 @@ with sqlite3.connect(db) as conn:
 pathlib.Path('guidance.json').write_text(json.dumps(guide))
 response={'type':'response','command':'steer','success':True,'id':guide['id']}
 print(json.dumps(response),flush=True)
-subprocess.run([BATON_EXE,db,'as','omp-worker','read',guide['id']],check=True,stdout=subprocess.DEVNULL)
 print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':guide['message']}]}]}),flush=True)
 assert sys.stdin.read()==''
-'''.replace('BATON_EXE',repr(str(EXE))))
+''')
         self.call('turn','omp-worker','guided-turn',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'')
-        self.assertEqual(json.loads((self.cwd/'guidance.json').read_text())['message'],body)
-        self.assertIsNone(json.loads(self.call('delivery','guidance-1'))['receipt'])
-        self.assertGreater(self.read_count('guidance-1','omp-worker'),0)
-        self.assertEqual(json.loads(self.call('delivery','guided-turn'))['body'],body)
+        steer = json.loads((self.cwd/'guidance.json').read_text())
+        self.assertEqual((steer['id'], steer['message']), ('guidance-1', complete))
+        with sqlite3.connect(self.db) as connection:
+            stored = connection.execute('SELECT body, receipt FROM messages WHERE id=?',
+                                        ('guidance-1',)).fetchone()
+            reads = connection.execute(
+                'SELECT recipient, native FROM message_reads WHERE message=? AND attempt=?',
+                ('guidance-1', 'guided-turn')).fetchall()
+        self.assertEqual(stored, (body, None))
+        self.assertEqual(reads, [('omp-worker', 'omp-guided')])
+        self.assertEqual(json.loads(self.call('delivery','guided-turn'))['body'], complete)
         self.assertEqual(json.loads(self.call('inbox','omp-worker')),[])
 
     def test_omp_delta_filter_echo_activates_the_projection(self):
