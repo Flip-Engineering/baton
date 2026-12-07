@@ -58,7 +58,7 @@ def print_result(+result: String) -> IO(Unit):
 # answers. Refused admissions never reach the driver: Store.apply fails first.
 def run(+db: String, +command: C.Command) -> IO(Unit):
   do IO<Unit>:
-    +result : String <- IO.try(String, Store.apply(db,command))
+    +result : String <- IO.try(String, Store.apply_cli(db,command))
     answer : String <- IO.try(String,Wake.command_result(db,command,Done{result}))
     print_result(answer)
 

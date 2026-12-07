@@ -112,31 +112,40 @@ def read_high_water(db: String) -> IO(Result<&1,&1,U32 & String,String>):
 def publish_water(db: String, water: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,Unit>):
   match water:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
-    case Done{+cursor}: do IO<Result<&1,&1,U32 & String,Unit>>:
-      noticed : Result<&1,&1,U32 & String,Unit> <- Custody.Instance.publish_commit(db,Tx.trim_nl(cursor))
-      IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+    case Done{+cursor}: Custody.Instance.publish_commit_mode(db,Tx.trim_nl(cursor),1)
 
-def publish_committed(+db: String, +saved: String) -> IO(Result<&1,&1,U32 & String,String>):
+def publish_result(saved: String, published: Result<&1,&1,U32 & String,Unit>) -> Result<&1,&1,U32 & String,String>:
+  match published:
+    case Fail{error}: Fail{error}
+    case Done{unit}: Done{saved}
+
+def publish_committed(+db: String, +saved: String, report_startup: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     water : Result<&1,&1,U32 & String,String> <- read_high_water(db)
     published : Result<&1,&1,U32 & String,Unit> <- publish_water(db,water)
-    IO.pure(Result<&1,&1,U32 & String,String>,Done{saved})
+    IO.pure(Result<&1,&1,U32 & String,String>,Bool.pick(Result<&1,&1,U32 & String,String>,report_startup,publish_result(saved,published),Done{saved}))
 
-def publish_after_commit(db: String, committed: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+def publish_after_commit_mode(db: String, committed: Result<&1,&1,U32 & String,String>, report_startup: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   match committed:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
-    case Done{+saved}: publish_committed(db,saved)
+    case Done{+saved}: publish_committed(db,saved,report_startup)
+
+def publish_after_commit(db: String, committed: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+  publish_after_commit_mode(db,committed,False{})
 
 # Preflight installation takes BEGIN IMMEDIATE when the projection is stale, so
 # it can meet a held write lock too. Its failure reaches the caller's result,
 # where a busy answer goes through the same retry as the command (#1054 review,
 # item 2).
-def transact_ensured(+db: String, sql: String, ensured: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+def transact_ensured_mode(+db: String, sql: String, ensured: Result<&1,&1,U32 & String,String>, report_startup: Bool) -> IO(Result<&1,&1,U32 & String,String>):
   match ensured:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{error})
     case Done{installed}: do IO<Result<&1,&1,U32 & String,String>>:
       committed : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,sql)
-      publish_after_commit(db,committed)
+      publish_after_commit_mode(db,committed,report_startup)
+
+def transact_ensured(+db: String, sql: String, ensured: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
+  transact_ensured_mode(db,sql,ensured,False{})
 
 def transact_sql(+db: String, sql: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
@@ -204,6 +213,14 @@ def read(+db: String, +command: C.Command) -> IO(Result<&1, &1, U32 & String, St
 def apply(db: String, command: C.Command) -> IO(Result<&1, &1, U32 & String, String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     result : Result<&1,&1,U32 & String,String> <- commit(db,command)
+    committed(result)
+
+# The command has committed when the owner is started for publication. Its
+# startup failure reaches this CLI result directly, outside the SQL busy retry.
+def apply_cli(+db: String, command: C.Command) -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
+    ensured : Result<&1,&1,U32 & String,String> <- DB.Sql.ensure_projection(db,C.schema())
+    result : Result<&1,&1,U32 & String,String> <- transact_ensured_mode(db,commit_sql(command),ensured,True{})
     committed(result)
 
 # SQLITE_BUSY (5) and SQLITE_LOCKED (6) mean the connection's busy handler gave
