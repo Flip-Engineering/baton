@@ -5780,15 +5780,16 @@ class Receive(unittest.TestCase):
         self.assertIn('durable-output-cursor', durable_state['last_message'])
         durable_output = int(durable_state['output'])
 
-        self.action(control, emit_delta_batch={'id': 'uncommitted', 'count': 3, 'bytes': 128})
-        self.assertEqual(json.loads(control.readline()),
-                         {'delta_frames_written': 3, 'batch': 'uncommitted'})
-        expected_lines = 3
-        def output_batch_written():
-            if not log.exists():
-                return False
+        uncommitted = ['uncommitted output %d' % index for index in range(3)]
+        for progress in uncommitted:
+            self.action(control, progress=progress)
+            self.assertEqual(json.loads(control.readline()), {'progress_written': progress})
+        def progress_lines():
             with log.open() as stream:
-                return sum(json.loads(line).get('type') == 'message_update' for line in stream) >= expected_lines
+                return [frame['marker'] for frame in map(json.loads, stream)
+                        if frame.get('type') == 'fixture_progress']
+        def output_batch_written():
+            return log.exists() and progress_lines() == uncommitted
         self.eventually(output_batch_written, 'The output-only frames were not written before interruption.')
         self.assertEqual(checkpoint.read_bytes(), durable_checkpoint,
                          'Output-only changes advanced the durable checkpoint.')
@@ -5819,12 +5820,7 @@ class Receive(unittest.TestCase):
         self.assertGreaterEqual(int(replay_state['output']), log.stat().st_size,
                                 'The recovered checkpoint cursor does not cover replayed output.')
         self.assert_no_start()
-        with log.open() as stream:
-            updates = [json.loads(line) for line in stream
-                       if json.loads(line).get('type') == 'message_update']
-        self.assertEqual(sum(update.get('assistantMessageEvent', {}).get('delta') == 'x' * 128
-                             for update in updates), 3,
-                         'Replay duplicated or lost output-only frames.')
+        self.assertEqual(progress_lines(), uncommitted, 'Replay duplicated or lost output-only frames.')
         self.assertEqual(self.coord('player', 'parent')['native'], native_id)
         self.action(control, body='Output replay completed.', hold_exit=True)
         self.assertEqual(json.loads(control.readline()), {'terminal_written': True})
