@@ -48,6 +48,10 @@ class ControlIdentity(unittest.TestCase):
         original_helper = controls.ROOT / 'bend2/harness/git-series.mjs'
         shutil.copy2(previous, self.binary)
         shutil.copy2(original_helper, self.helper)
+        # An OMP launch finds the agent helper directory by its dsh-worker.mjs and takes
+        # omp-completion.mjs from it. A package installs both beside the identity helper.
+        for name in ('dsh-worker.mjs', 'omp-completion.mjs'):
+            shutil.copy2(controls.ROOT / 'bend2/scripts' / name, self.helper.parent / name)
         self.pins = []
         for source, copy in ((previous, self.binary), (original_helper, self.helper)):
             digest = hashlib.sha256(source.read_bytes()).hexdigest()

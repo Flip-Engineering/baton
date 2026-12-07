@@ -51,12 +51,20 @@ class Configure(unittest.TestCase):
         config.write_text(json.dumps(settings))
 
     def recruit(self, session, harness='omp', model='kimi-code/k3', effort='low'):
-        return self.call('recruit', session, 'root', harness, model, effort, self.repo,
-                         session + '-branch', self.checkouts / session, self.base)
+        """Recruit a Player and disconnect the default receiver of its recruitment.
+
+        recruit registers a receiver that runs the harness command found on PATH, which is an
+        installed client on a runner. These cases record their receiver with configure or
+        receiver, so input sent before that step stays pending.
+        """
+        self.call('recruit', session, 'root', harness, model, effort, self.repo,
+                  session + '-branch', self.checkouts / session, self.base)
+        return self.call('connect', session, '', '')
 
     def receiver_endpoint(self, session, model, log):
         return ['node', str(self.helper.resolve()), 'launch', '--registry', str(self.registry.resolve()),
-                '--model-key', model, '--', str(self.binary.resolve()), str(self.db.resolve()),
+                '--model-key', model, '--repository', 'Flip-Engineering/baton',
+                '--', str(self.binary.resolve()), str(self.db.resolve()),
                 'receive', session, str(self.fixture.resolve()), '', '', '', str(log.resolve())]
 
     def route(self, session, harness, model, effort, expected, log=None, ok=True):
@@ -69,10 +77,37 @@ class Configure(unittest.TestCase):
         return {key: row[key] for key in ('id', 'parent', 'harness', 'model', 'effort', 'native',
                                           'endpoint', 'endpointArgv', 'workspace', 'branch', 'base')}
 
+    def native_recorded(self, session, native):
+        """Wait until the session records the started native's identity.
+
+        The fixture reads its prompt's input with `read`, and a read by a native whose identity
+        the session does not record yet is refused (#1412).
+        """
+        self.eventually(lambda: self.call('session', session)['native'] == native['native'])
+
+    def input_index(self, session):
+        """The session's input of every state by sequence, ID, sender and kind.
+
+        The index records no read. inbox with bodies records the session's reads, and the
+        native that the new route starts would then find no task.
+        """
+        return [(row['seq'], row['id'], row['sender'], row['kind'])
+                for row in self.call('inbox', session, '--index', '--state', 'all')]
+
     def messages(self):
         with closing(sqlite3.connect(self.db)) as db:
             return db.execute('SELECT id, sender, recipient, kind, body, receipt '
                               'FROM messages ORDER BY seq').fetchall()
+
+    def ended(self, pid):
+        """Wait for the end of a process that is not a child of this test."""
+        def absent():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+        self.eventually(absent)
 
     def session_lock_path(self, session):
         info = os.stat(self.db)
@@ -94,7 +129,7 @@ class Configure(unittest.TestCase):
         self.call('message', 'retained-task', 'root', 'leaf', 'task', self.task.read_text())
         log = self.directory / 'leaf.jsonl'
         before = self.assignment('leaf')
-        inbox = self.call('inbox', 'leaf')
+        inbox = self.input_index('leaf')
         messages = self.messages()
         changed = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
                              ('omp', 'kimi-code/k3', 'low'), log=log)
@@ -105,13 +140,13 @@ class Configure(unittest.TestCase):
         self.assertNotIn('kimi-code/k3', changed['endpoint'])
         for field in ('id', 'parent', 'native', 'workspace', 'branch', 'base'):
             self.assertEqual(changed[field], before[field], field)
-        self.assertEqual(self.call('inbox', 'leaf'), inbox)
+        self.assertEqual(self.input_index('leaf'), inbox)
         self.assertEqual(self.messages(), messages)
-        self.assertEqual(self.call('delivery', 'retained-task')['body'], self.task.read_text())
         stream, native = self.accept('leaf')
         self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
         self.assertEqual(native['cwd'], before['workspace'])
         self.assertIn('[id: retained-task]', native['prompt'])
+        self.native_recorded('leaf', native)
         self.assertIsNone(self.call('delivery', 'retained-task')['receipt'])
         self.finish(stream)
         self.exited('leaf')
@@ -170,8 +205,8 @@ class Configure(unittest.TestCase):
         self.assertIn('configure-refused', active['stderr'])
         self.assertEqual(self.assignment('leaf'), before)
         execution = self.rows("SELECT * FROM executions WHERE session='leaf'")
-        changed = self.route('leaf', 'omp', 'kimi-code/k3', 'max',
-                             ('omp', 'kimi-code/k3', 'low'))
+        changed = self.call('configure', 'leaf', 'omp', 'kimi-code/k3', 'max', '',
+                            self.directory / 'unused-log.jsonl', 'omp', 'kimi-code/k3', 'low')
         self.assertEqual(changed['effort'], 'max')
         self.assertEqual(self.assignment('leaf'), dict(before, effort='max'))
         self.assertEqual(self.rows("SELECT * FROM executions WHERE session='leaf'"), execution)
@@ -190,22 +225,26 @@ class Configure(unittest.TestCase):
         self.assertEqual(missing['code'], 2)
         self.assertIn('not registered', missing['stderr'])
 
-    def test_route_change_retires_a_starting_attempt_without_its_recorded_directory(self):
+    def test_route_change_keeps_a_starting_attempt_without_its_recorded_directory(self):
+        """A missing directory is no evidence that the attempt's native is absent."""
         self.root()
         self.recruit('leaf')
+        before = self.assignment('leaf')
         missing = self.directory / 'missing-attempt'
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("INSERT INTO executions(session,id,mode,directory,phase,status) "
                        "VALUES('leaf','attempt-missing','retained',?,'starting','')",
                        (str(missing),))
             db.commit()
-        changed = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
-                             ('omp', 'kimi-code/k3', 'low'))
-        self.assertEqual(changed['model'], 'gpt-6-astra')
+        refused = self.route('leaf', 'omp', 'gpt-6-astra', 'high',
+                             ('omp', 'kimi-code/k3', 'low'), ok=False)
+        self.assertEqual(refused['code'], 2)
+        self.assertIn('configure-refused', refused['stderr'])
+        self.assertEqual(self.assignment('leaf'), before)
         self.assertFalse(missing.exists())
         execution = self.rows("SELECT * FROM executions WHERE session='leaf'")
         self.assertEqual([(row['id'], row['phase'], row['status']) for row in execution],
-                         [('attempt-missing', 'exited', 'start failed')])
+                         [('attempt-missing', 'starting', '')])
 
     def test_route_change_retires_a_held_starting_attempt_without_a_launch(self):
         self.root()
@@ -432,7 +471,8 @@ class Configure(unittest.TestCase):
         self.assertEqual(self.assignment('leaf'), before)
         empty = self.route('leaf', 'omp', '', 'high', ('omp', 'kimi-code/k3', 'low'), ok=False)
         self.assertEqual(empty['code'], 2)
-        self.assertIn('identity check failed for recorded model :', empty['stderr'])
+        self.assertIn('identity check failed for recorded model  for repository Flip-Engineering/baton:',
+                      empty['stderr'])
         self.assertEqual(self.assignment('leaf'), before)
 
     def test_route_change_to_muse_and_claude_keeps_delivery_available(self):
@@ -450,13 +490,17 @@ class Configure(unittest.TestCase):
                 self.assertEqual(changed['parent'], 'root')
                 self.assertEqual(changed['branch'], 'leaf-branch')
                 message = harness + '-configured-task'
-                self.dispatch('dispatch-file', message, 'root', 'leaf', 'task', self.task)
+                delivery = self.dispatch('dispatch-file', message, 'root', 'leaf', 'task', self.task)
                 stream, native = self.accept('leaf')
                 self.assertIn('[id: ' + message + ']', native['prompt'])
                 self.assertEqual(native['args'][native['args'].index('--model') + 1], 'gpt-6-astra')
+                self.native_recorded('leaf', native)
                 self.finish(stream)
                 self.exited('leaf')
                 self.assertGreater(self.read_count(message), 0)
+                # The delivery process holds the session lock until it ends, and a route change is
+                # refused while the lock is held.
+                self.ended(delivery['deliveryPid'])
                 expected = (harness, 'gpt-6-astra', 'high')
 
     def test_the_configured_route_launches_its_next_receive_with_the_new_model(self):
@@ -472,6 +516,7 @@ class Configure(unittest.TestCase):
         self.assertEqual(native['args'][native['args'].index('--thinking') + 1], 'high')
         self.assertEqual(native['cwd'], changed['workspace'])
         self.assertIn('retained-task', native['prompt'])
+        self.native_recorded('leaf', native)
         self.assertEqual(self.action(stream, read_prompt=True), {'read': True})
         body = 'The selected provider executed the retained input.'
         self.finish(stream, body)

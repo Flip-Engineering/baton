@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import select
 import signal
 import socket
@@ -636,7 +637,10 @@ class Control(unittest.TestCase):
         stream, _ = self.accept('root')
         self.finish(stream)
         self.exited('root')
-        before = self.call('player', 'root')
+        # The wake claim of root's finished turn is live state. The row is compared once it has
+        # settled, so a difference below comes from a refused start.
+        before = self.eventually(lambda: next(
+            (row for row in [self.call('player', 'root')] if not row['wake']['claim']), None))
         for harness, model, effort, cwd in (('omp', 'root', 'high', self.repo),
                                            ('codex', 'other-model', 'high', self.repo),
                                            ('codex', 'root', 'low', self.repo),
@@ -848,9 +852,18 @@ class Control(unittest.TestCase):
                         else:
                             self.assertEqual(start['resume'], first['native'])
                         self.assertEqual(start['cwd'], assignment['workspace'])
-                        self.assertIn(failed['id'], start['prompt'])
-                        self.assertIn('Continue unfinished work', start['prompt'])
-                        self.assertIn('The latest accepted task is ' + task_id + '.', start['prompt'])
+                        # The resume instruction reaches the prompt as a reference to its stored body.
+                        references = re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: (resume:[^\]]+)\] retained',
+                                                start['prompt'], re.M)
+                        self.assertEqual(len(references), 1, start['prompt'])
+                        instruction = self.rows('SELECT body FROM messages WHERE id=?', (references[0],))[0]['body']
+                        self.assertIn(failed['id'], instruction)
+                        self.assertIn('Continue unfinished work', instruction)
+                        self.assertIn('The latest read task is ' + task_id + '.', instruction)
+                        # The native reads the instruction its prompt refers to; an OMP native
+                        # already has it as a steer frame.
+                        self.assertEqual(self.action(continued, read_message=references[0]),
+                                         {'read': references[0]})
                         self.assertGreater(self.read_count(task_id, session), 0)
                         self.assertEqual(self.call('turns', session), original_turns)
                     finally:
@@ -1663,8 +1676,11 @@ else:
         self.assertEqual((retained['sender'], retained['recipient'], retained['kind'], retained['body']),
                          ('leaf', 'root', 'report', body))
         self.assertEqual(self.call('session', 'root')['endpointArgv'], ['/usr/bin/true'])
+        # inbox with its bodies records root's reads, so a second call lists nothing. The index of
+        # every state is the inbox read that two calls answer alike.
         for args in (('status',), ('players',), ('orchestra',), ('pending',), ('player', 'leaf'),
-                     ('session', 'leaf'), ('inbox', 'root'), ('delivery', 'review-report'), ('turns', 'leaf')):
+                     ('session', 'leaf'), ('inbox', 'root', '--index', '--state', 'all'),
+                     ('delivery', 'review-report'), ('turns', 'leaf')):
             with self.subTest(args=args):
                 ordinary = self.call(*args, raw=True)
                 readable = self.call(*args, '--pretty', raw=True)

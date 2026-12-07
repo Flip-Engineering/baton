@@ -9,12 +9,14 @@ import sys
 import tempfile
 import unittest
 
+import receive
+
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 DRIVER = ROOT / 'bend2/scripts/accept-receive-recovery.py'
 OBSERVATIONS = []
 
-CODEX = r'''import json,os,pathlib,subprocess,sys
+CODEX = r'''import json,os,pathlib,subprocess,sys,time
 home=pathlib.Path(__file__).resolve().parent
 config=json.loads((home/'fixture.json').read_text())
 args=sys.argv[1:]
@@ -23,6 +25,18 @@ assert 'OPENAI_API_KEY' not in os.environ and 'CODEX_API_KEY' not in os.environ
 args=args[2:]
 if args==['login','status']:
     print('Logged in using ChatGPT')
+    raise SystemExit(0)
+if args[:1]==['app-server']:
+    # The usage read of a receive: account/rateLimits/read with usage allowed.
+    for line in sys.stdin:
+        try: request=json.loads(line)
+        except ValueError: continue
+        if request.get('id') is None: continue
+        result={}
+        if request.get('method')=='account/rateLimits/read':
+            result={'ordinaryUsageAllowed':True,'rateLimits':{'primary':{
+                'usedPercent':15,'windowDurationMins':300,'resetsAt':int(time.time())+3600}}}
+        print(json.dumps({'id':request['id'],'result':result}),flush=True)
     raise SystemExit(0)
 if args[:2]==['-c','forced_login_method="chatgpt"']:
     args=args[2:]
@@ -67,6 +81,11 @@ git('commit','-q','-m',ident)
 commit=git('rev-parse','HEAD')
 read_result=subprocess.run([str(out/'baton2'),str(out/'state.db'),'as','worker','read',ident],
                     check=True,text=True,capture_output=True)
+config.update(exe=str(out/'baton2'),db=str(out/'state.db'))
+model='worker'
+''' + receive.COMPLETION_EXCHANGE + r'''# A confirmation ends the assignment, and input queued before it stays undelivered.
+# The follow-up turn is the last one, so it requests the completion.
+if resume: confirm_finished_fixture_task(marker)
 text=marker+' '+previous+' '+commit+'; controlled native protocol, no model or login store.'
 emit({'type':'item.completed','item':{'id':'answer','type':'agent_message','text':text}})
 emit({'type':'turn.completed','usage':{'input_tokens':0,'output_tokens':0}})
