@@ -2716,7 +2716,9 @@ class Receive(unittest.TestCase):
             self.signal_selected(selected, signal.SIGKILL)
             observer.wait()
         body = 'Original native result after projection loss: café Ω 🙂'
-        self.action(original, body=body, ack=False, complete_task=False)
+        # The native ends its assignment with the fixture's completion exchange, so the
+        # recovered turn queues no continuation.
+        self.action(original, body=body, ack=False)
         self.assertEqual(original.readline(), b'')
         self.finish(observer, ok=False)
 
@@ -2753,7 +2755,8 @@ class Receive(unittest.TestCase):
                                        [content['text'] for message in frame['messages']
                                         for content in message['content']])],
                          [body])
-        self.assertEqual(self.coord('delivery', 'missing-output-task')['receipt'], 'native-turn:' + ident)
+        self.assertEqual([read['attempt'] for read in message_reads(self.db, 'missing-output-task', 'parent')],
+                         [ident])
         launches = [json.loads(line) for line in (self.directory / 'native-launches.jsonl').read_text().splitlines()]
         self.assertEqual(len(launches), 1, launches)
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
