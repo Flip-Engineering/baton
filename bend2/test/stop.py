@@ -420,8 +420,11 @@ class Stop(unittest.TestCase):
     def test_legacy_direct_turn_refuses_stop_without_mutating_input(self):
         self.configure()
         self.player(harness='codex')
-        self.prepare_input('owed', 'parent', 'Retain this input.')
+        # The owed input and the legacy turn are stored as rows. A message command would also wake
+        # the session, and that wake replaces a direct execution that has no process.
         with sqlite3.connect(self.db) as database:
+            database.execute("INSERT INTO messages(id,sender,recipient,kind,body) "
+                             "VALUES ('owed','root','parent','guidance','Retain this input.')")
             database.execute("INSERT INTO executions(session,id,mode,directory,phase,status) "
                              "VALUES ('parent','legacy-direct','direct','','running','')")
         original = self.rows("SELECT * FROM messages WHERE recipient='parent'")
