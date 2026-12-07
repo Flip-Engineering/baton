@@ -335,12 +335,13 @@ class Control(unittest.TestCase):
         self.dispatches.append(result['deliveryPid'])
         return result
 
-    def accept_any(self):
-        connection, _ = self.server.accept()
-        stream = connection.makefile('rwb', buffering=0)
-        self.controls.append((stream, connection))
-        start = json.loads(stream.readline())
-        return stream, start
+    # The receive fixture's wait for a native: it fails when no process of this fixture but the
+    # idle database owner is left to connect one.
+    owned_processes = receive_fixture.Receive.owned_processes
+    process_names = receive_fixture.Receive.process_names
+    database_owner = receive_fixture.Receive.database_owner
+    producers = receive_fixture.Receive.producers
+    accept_any = receive_fixture.Receive.accept_any
 
     def accept(self, session, child=None):
         if child is None:
