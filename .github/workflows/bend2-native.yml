@@ -743,6 +743,20 @@ jobs:
                           'bend2/test/prompt-status-entry.bend', str(prompt_fixture)])
           if status == 0:
               check_environment['BATON2_PROMPT_STATUS_FIXTURE'] = str(prompt_fixture)
+          # Three selected files take a built program from the environment, as check-native.sh gives it to them.
+          # root-inbox-delivery.py runs the target's coordinator.
+          check_environment['BATON_ROOT_TEST_BINARY'] = str(target / '.scratch/bend2/baton2')
+          account_fixture = target / '.scratch/bend2/account-order-entry-target'
+          status = record('target-account-order-build', ['sh', 'bend2/scripts/build-native.sh',
+                          'bend2/test/account-order-entry.bend', str(account_fixture)])
+          if status == 0:
+              check_environment['BATON2_ACCOUNT_PROVIDER_FIXTURE'] = str(account_fixture)
+          # launch-store-retained.py skips one test when the api-key-exec helper is absent.
+          key_helper = target / '.scratch/bend2/api-key-exec-target'
+          status = record('target-api-key-exec-build', ['sh', 'bend2/scripts/build-native.sh',
+                          'bend2/harness/api-key-exec.bend', str(key_helper)])
+          if status == 0:
+              check_environment['BATON2_API_KEY_EXEC'] = str(key_helper)
           for name in selected:
               record('target-' + name, ['python3', 'bend2/test/' + name, '-v'])
           outcomes = {name: json.loads((evidence / 'selected' / (name + '.json')).read_text()) for name in selected}
