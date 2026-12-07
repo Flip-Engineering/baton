@@ -869,6 +869,10 @@ class Receive(unittest.TestCase):
                 for process in process_table(names=self.process_names())
                 if str(self.directory) in process['command'] and not process['status'].startswith('Z')]
 
+    def producers(self):
+        """The fixture's processes other than its idle database owner."""
+        return [process for process in self.owned_processes() if not instance_owner(self.db, process)]
+
     def eventually(self, observation, description):
         while True:
             result = observation()
@@ -1000,6 +1004,17 @@ class Receive(unittest.TestCase):
                           recipient, 'guidance', body)
 
     def accept_any(self):
+        # A native is connected by a live process of this fixture. The processes are sampled
+        # before each look at the listener; when two successive samples hold the idle database
+        # owner only, no connection can follow.
+        quiet = 0
+        while True:
+            producers = self.producers()
+            if select.select([self.server], [], [], .01)[0]:
+                break
+            quiet = quiet + 1 if not producers else 0
+            if quiet >= 2:
+                self.fail('No native connected and the fixture has no process left that could connect one.')
         connection, _ = self.server.accept()
         stream = connection.makefile('rwb', buffering=0)
         self.controls.append((stream, connection))
@@ -1025,9 +1040,7 @@ class Receive(unittest.TestCase):
         while True:
             if select.select([self.server], [], [], 0)[0]:
                 return self.accept(session)
-            producers = [process for process in self.owned_processes()
-                         if not instance_owner(self.db, process)]
-            if not producers:
+            if not self.producers():
                 self.fail(f'{session} native did not connect after admission; '
                           f'execution={self.execution(session)!r}; {diagnostic}')
             time.sleep(.01)
@@ -1041,9 +1054,7 @@ class Receive(unittest.TestCase):
                 directory = pathlib.Path(execution[2])
                 terminal = all((directory / name).is_file()
                                for name in ['acknowledged', 'released', 'status'])
-                producers = [process for process in self.owned_processes()
-                             if not instance_owner(self.db, process)]
-                if terminal and not producers:
+                if terminal and not self.producers():
                     self.fail('Recovered direct attempt settled before the next native connected; '
                               f'execution={execution!r}; '
                               f'wait_status={(directory / "status").read_text()!r}; '
@@ -3393,6 +3404,8 @@ class Receive(unittest.TestCase):
     def test_omp_recovery_after_input_closes_defers_guidance_until_native_exit(self):
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
         self.player(harness='omp')
+        # The next turn of a session starts its registered receiver (the fixture).
+        self.connect('parent')
         self.prepare_input('original', 'parent', 'Original work.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         original, started = self.accept('parent')
@@ -4126,6 +4139,7 @@ class Receive(unittest.TestCase):
     def test_distinct_sessions_start_before_either_finishes(self):
         for name in ['left', 'right']:
             self.player(name)
+            self.connect(name)
             self.prepare_input(name + '-input', name)
         left = self.spawn(*self.receive_args('left'))
         left_control, _ = self.accept('left')
