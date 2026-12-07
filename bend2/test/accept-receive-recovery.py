@@ -9,8 +9,6 @@ import sys
 import tempfile
 import unittest
 
-import receive
-
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 DRIVER = ROOT / 'bend2/scripts/accept-receive-recovery.py'
@@ -81,11 +79,18 @@ git('commit','-q','-m',ident)
 commit=git('rev-parse','HEAD')
 read_result=subprocess.run([str(out/'baton2'),str(out/'state.db'),'as','worker','read',ident],
                     check=True,text=True,capture_output=True)
-config.update(exe=str(out/'baton2'),db=str(out/'state.db'))
-model='worker'
-''' + receive.COMPLETION_EXCHANGE + r'''# A confirmation ends the assignment, and input queued before it stays undelivered.
-# The follow-up turn is the last one, so it requests the completion.
-if resume: confirm_finished_fixture_task(marker)
+# A confirmation ends the assignment, and input queued before it stays undelivered.
+# The follow-up turn is the last one, so it requests the completion. The driver's parent
+# endpoint reads the request and confirms it.
+if resume:
+    subprocess.run([str(out/'baton2'),str(out/'state.db'),'message','controlled-completion',
+                    'worker','root','completion-request',marker],check=True,text=True,capture_output=True)
+    confirmed=False
+    while not confirmed:
+        state=json.loads(subprocess.run([str(out/'baton2'),str(out/'state.db'),'session','worker'],
+                         check=True,text=True,capture_output=True).stdout)
+        confirmed=state['taskCompletion']['confirmed']
+        if not confirmed: time.sleep(.05)
 text=marker+' '+previous+' '+commit+'; controlled native protocol, no model or login store.'
 emit({'type':'item.completed','item':{'id':'answer','type':'agent_message','text':text}})
 emit({'type':'turn.completed','usage':{'input_tokens':0,'output_tokens':0}})
@@ -140,6 +145,12 @@ class ReceiveAcceptance(unittest.TestCase):
         self.assertEqual(recruitment['worktree']['dirty'], False)
         self.assertEqual(evidence['player_workspace'], str(repo))
         self.assertEqual(len(evidence['repository_commits']), 2)
+        # The controlled Codex runs no hooks, so its follow-up starts a second launch.
+        self.assertEqual(evidence['followup_course'], 'next-launch')
+        self.assertEqual([(row['message']['id'], row['confirmation']) for row in evidence['parent_completions']],
+                         [('controlled-completion', 'controlled-completion:confirmed')])
+        self.assertEqual((evidence['task_completion']['confirmed'], evidence['task_completion']['open']),
+                         (True, False))
         self.assertEqual(evidence['remaining_processes'], [])
         self.assertEqual(git(repo, 'status', '--porcelain'), '')
         self.assertEqual(git(repo, 'diff', '--name-only', evidence['source'], 'HEAD'),
@@ -152,7 +163,9 @@ class ReceiveAcceptance(unittest.TestCase):
         self.assertEqual([row['resume'] for row in native], ['', 'controlled-receive-thread'])
         self.assertTrue(all(row['cwd'] == str(repo) and row['api_keys_absent'] for row in native))
         read_ids = {row['message'] for row in evidence['state']['message_reads']}
-        self.assertTrue(all(row['id'] in read_ids for row in evidence['state']['messages']))
+        # Every message was read by its recipient except the confirmation that ended the assignment.
+        self.assertEqual([row['id'] for row in evidence['state']['messages'] if row['id'] not in read_ids],
+                         ['controlled-completion:confirmed'])
         observation['evidence_sha256'] = hashlib.sha256((out / 'evidence.json').read_bytes()).hexdigest()
 
 
