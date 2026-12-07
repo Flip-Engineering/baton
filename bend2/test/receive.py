@@ -2755,8 +2755,11 @@ class Receive(unittest.TestCase):
         if remove_parent or refuse_replay_write:
             # A failed log write is an observation failure (cbb3a742): the coordinator receives the
             # cause, no turn is stored and the native's output stays in the attempt's spool.
+            # The reports are collected over the calls: an inbox read can record them as read.
+            seen = {}
             def reports():
-                return {row['id']: row['body'] for row in self.coord('inbox', 'root') if row['kind'] == 'report'}
+                seen.update({row['id']: row['body'] for row in self.coord('inbox', 'root') if row['kind'] == 'report'})
+                return seen
             code = '13' if refuse_replay_write else '2'
             cause = code + ': Log ' + str(generation) + ': Could not write the retained log batch.'
             try:
@@ -2783,6 +2786,7 @@ class Receive(unittest.TestCase):
             self.assertFalse(generation.exists())
             launches = (self.directory / 'native-launches.jsonl').read_text().splitlines()
             self.assertEqual(len(launches), 1, launches)
+            # The released attempt leaves the owner's custody, so the owner drains (#1685).
             self.shutdown_idle_database_owner('the failed output attempt did not retire')
             return
 
