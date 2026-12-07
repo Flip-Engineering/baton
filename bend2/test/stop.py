@@ -124,12 +124,14 @@ class Stop(unittest.TestCase):
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
                                             'Stop observer exited before native startup')
+        self.eventually(lambda: self.rows(
+            "SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+            "WHERE s.id='parent' AND s.native=? AND e.phase='running'", [started['native']]),
+            'The fixture native and its running execution were not recorded.')
         self.action(stream, read_only=True)
         self.assertEqual(json.loads(stream.readline()), {'read': True})
         self.action(stream, progress='output before terminal stop')
         self.assertEqual(json.loads(stream.readline()), {'progress_written': 'output before terminal stop'})
-        self.eventually(lambda: self.coord('player', 'parent')['native'] == started['native'],
-                        'native identity was not recorded')
         if resist:
             self.action(stream, resist_term=True)
             self.assertEqual(json.loads(stream.readline()), {'resists_term': True})
