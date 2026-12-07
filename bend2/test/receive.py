@@ -2281,11 +2281,14 @@ class Receive(unittest.TestCase):
                 "SELECT id FROM executions WHERE session='parent'").fetchone()[0]
         self.assertTrue(active)
         self.assertNotEqual(queued['attempt'], active)
+        # A live OMP native receives each input queued during its turn as a steer.
+        self.action(control, read_steer=True)
+        steered = json.loads(control.readline())['steer_received']
+        self.assertEqual((steered['id'], steered['message']),
+                         ('second', 'Message (task) from root [id: second]:\nComplete the second task.'))
         self.action(control)
-        continuation, resumed = self.accept('parent')
-        self.assertIn('[id: second]', resumed['prompt'])
-        self.action(continuation)
         self.finish(first)
+        self.assertEqual(self.coord('inbox', 'parent', '--index'), [])
 
     def initial_inputs(self, session):
         with sqlite3.connect(f'{self.db.as_uri()}?mode=ro', uri=True) as database:
@@ -2566,6 +2569,8 @@ class Receive(unittest.TestCase):
                          'terminalBeforeObserverLoss': terminal_before_loss})
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
         self.player(harness=harness)
+        # The next turn of a session starts its registered receiver (the fixture).
+        self.connect('parent')
         self.prepare_input('first', 'parent', 'The original input must be sent once.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         original, started = self.accept('parent')
@@ -2575,14 +2580,20 @@ class Receive(unittest.TestCase):
                                  'original native identity was not recorded')
         self.assertEqual(native, started['native'])
         evidence['recordedNativeId'] = native
-        # Reports remain queued while OMP is active; guidance may be steered live.
+        # A live OMP native receives each owed input as a steer while its input is open.
+        # Codex input stays queued for the next turn.
+        def steered(terminal):
+            self.assertTrue(terminal['terminal_written'])
+            return list(dict.fromkeys(json.loads(line)['id']
+                                      for line in terminal['input_after_prompt'].splitlines()))
         self.coord('message', 'second', 'root', 'parent', 'report', 'Queued before observer loss.')
         original_body = 'Original completion retained through observer loss: ' + harness
         log = self.output_log('parent')
         if terminal_before_loss:
-            self.action(original, body=original_body, hold_exit=True, report_input=True)
-            self.assertEqual(json.loads(original.readline()),
-                             {'terminal_written': True, 'input_after_prompt': ''})
+            self.action(original, body=original_body, hold_exit=True, report_input=True,
+                        complete_task=False)
+            forwarded = steered(json.loads(original.readline()))
+            self.assertEqual(forwarded, ['second'] if harness == 'omp' else [])
             self.eventually(lambda: log.exists() and original_body in log.read_text(),
                             'terminal event was not observed before killing the observer')
             evidence['turnsBeforeLoss'] = self.coord('turns', 'parent')
@@ -2603,9 +2614,10 @@ class Receive(unittest.TestCase):
                         'automatic recovery did not retain output from the original native')
         evidence['postLossOutputRetained'] = True
         if not terminal_before_loss:
-            self.action(original, body=original_body, hold_exit=True, report_input=True)
-            self.assertEqual(json.loads(original.readline()),
-                             {'terminal_written': True, 'input_after_prompt': ''})
+            self.action(original, body=original_body, hold_exit=True, report_input=True,
+                        complete_task=False)
+            forwarded = steered(json.loads(original.readline()))
+            self.assertEqual(forwarded, ['second', 'third'] if harness == 'omp' else [])
         evidence['originalPromptRepeated'] = False
         self.eventually(lambda: original_body in log.read_text(), 'original terminal output was lost')
         evidence['duplicateNativeSession'] = bool(select.select([self.server], [], [], 0)[0])
@@ -2616,8 +2628,10 @@ class Receive(unittest.TestCase):
             evidence['retryAfterTerminalReceive'] = after_terminal['receive']
             self.assertEqual(after_terminal['receive'], 'none')
             self.assert_no_start()
-        evidence['pendingBeforeNativeExit'] = self.coord('inbox', 'parent')
-        self.assertEqual([m['id'] for m in evidence['pendingBeforeNativeExit']], ['second', 'third'])
+        pending = [ident for ident in ('second', 'third') if ident not in forwarded]
+        # The index lists owed input and records no read.
+        evidence['pendingBeforeNativeExit'] = self.coord('inbox', 'parent', '--index')
+        self.assertEqual([m['id'] for m in evidence['pendingBeforeNativeExit']], pending)
         self.action(original)
         self.assertEqual(original.readline(), b'')
 
@@ -2636,8 +2650,8 @@ class Receive(unittest.TestCase):
         self.assertTrue(evidence['originalExitedBeforeContinuation'])
         self.assertEqual(resumed['native'], native)
         self.assertNotEqual(resumed['pid'], started['pid'])
-        self.assertIn('[id: second]', resumed['prompt'])
-        self.assertIn('[id: third]', resumed['prompt'])
+        for ident in ('second', 'third'):
+            (self.assertIn if ident in pending else self.assertNotIn)(f'[id: {ident}]', resumed['prompt'])
         self.assertNotIn('[id: first]', resumed['prompt'])
         self.assertNotIn(original_body, notified['prompt'])
         self.assertIn('baton read', notified['prompt'])
@@ -4832,8 +4846,6 @@ class Receive(unittest.TestCase):
 
     def test_turn_and_receive_share_ownership_and_omp_session_file(self):
         self.player(harness='omp')
-        self.prepare_input('preexisting', 'parent', 'Already pending before turn.', kind='report')
-        self.connect('parent')
         task = self.directory / 'initial task'
         task.write_text('Initial work without an inbox batch.')
         alias = self.directory / 'database alias.db'
@@ -4844,12 +4856,24 @@ class Receive(unittest.TestCase):
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.children.append(child)
         control, initial = self.accept('parent')
+        self.eventually(lambda: self.coord('player', 'parent')['native'] == initial['native'],
+                        'The direct turn did not record its native identity.')
+        # The next turn of a session starts its registered receiver (the fixture).
+        self.connect('parent')
+        self.coord('message', 'queued-report', 'root', 'parent', 'report', 'Queued during the direct turn.')
         self.message('follow-up', 'parent')
         self.assert_no_start()
+        # The live OMP native receives both inputs as steers. Its turn ends with the assignment
+        # open, and the continuation runs in the same native session.
+        self.action(control, hold_exit=True, report_input=True, complete_task=False)
+        terminal = json.loads(control.readline())
+        self.assertEqual([json.loads(line)['id'] for line in terminal['input_after_prompt'].splitlines()],
+                         ['queued-report', 'follow-up'])
         self.action(control)
         follow_up, started = self.accept('parent')
-        self.assertIn('[id: preexisting]', started['prompt'])
-        self.assertIn('[id: follow-up]', started['prompt'])
+        self.assertIn('[id: initial-turn:task-continuation]', started['prompt'])
+        self.assertNotIn('[id: queued-report]', started['prompt'])
+        self.assertNotIn('[id: follow-up]', started['prompt'])
         self.assertEqual(started['native'], initial['native'])
         self.assertEqual(pathlib.Path(started['resume']).parent, pathlib.Path(str(self.db) + '.sessions'))
         self.action(follow_up)
