@@ -22,6 +22,7 @@ from receive import install_public_queue_codex
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
+REPORT_ENDPOINT = [sys.executable, '-c', 'import sys; print("delivered " + sys.argv[-1])']
 
 
 def shutdown_fixture_owner(case):
@@ -254,8 +255,8 @@ class Control(unittest.TestCase):
             self.assertNotEqual(child.returncode, 0, stdout)
         return record if raw or not ok else json.loads(stdout)
 
-    def root(self):
-        self.call('attach', 'root', 'codex', 'saved-root', json.dumps(['/usr/bin/true']))
+    def root(self, endpoint=None):
+        self.call('attach', 'root', 'codex', 'saved-root', json.dumps(endpoint or ['/usr/bin/true']))
         self.call('role', 'root', 'principal-conductor')
         self.call('attach', 'operator', 'operator', '', '')
         self.call('role', 'operator', 'operator')
@@ -1136,7 +1137,7 @@ class Control(unittest.TestCase):
         self.assertFalse(self.dispatch_log('wrong-route').exists())
 
     def test_independent_players_overlap_and_large_output_uses_regular_dispatch_streams(self):
-        self.root()
+        self.root(REPORT_ENDPOINT)
         self.initialize_empty_accounts()
         streams = []
         for name, harness in (('omp-leaf', 'omp'), ('codex-leaf', 'codex')):
@@ -1154,12 +1155,13 @@ class Control(unittest.TestCase):
             body = text if name == 'omp-leaf' else 'Concurrent Codex task completed.'
             self.finish(stream, body)
             self.exited(name)
-            self.assertEqual(self.call('turns', name)[0]['reportBody'], body)
+            report = self.call('turns', name)[0]
+            self.assertEqual(report['reportBody'], body)
             stdout = self.dispatch_log(name + '-task')
             stderr = self.dispatch_log(name + '-task', '.stderr')
             self.assertTrue(stat.S_ISREG(stdout.stat().st_mode))
             self.assertTrue(stat.S_ISREG(stderr.stat().st_mode))
-            self.eventually(lambda: self.report_delivered(name, body))
+            self.eventually(lambda: self.report_delivered(report['id'], name, body))
         frames = [json.loads(line) for line in self.output_log('omp-leaf').read_text().splitlines()]
         self.assertIn(text, [frame.get('text') for frame in frames])
 
@@ -1175,13 +1177,28 @@ class Control(unittest.TestCase):
         self.assertTrue(logs)
         self.assertTrue(all(len(path.name) <= 255 for path in logs), logs)
 
-    def report_delivered(self, sender, body):
-        """The report is stored complete for root, and root's endpoint ran: the delivery log
-        holds the endpoint's exit line. The endpoint receives the message ID as its last argument."""
-        stored = self.rows("SELECT 1 FROM messages WHERE sender=? AND recipient='root' AND kind='report' "
-                           "AND body=?", (sender, body))
+    def report_delivered(self, ident, sender, body):
+        """Match the complete stored report to the endpoint's receipt of that message ID."""
+        stored = self.rows("SELECT 1 FROM messages WHERE id=? AND sender=? AND recipient='root' "
+                           "AND kind='report' AND body=?", (ident, sender, body))
         log = pathlib.Path(str(self.db) + '.root.log')
-        return bool(stored) and log.exists() and b'exit 0\n' in log.read_bytes()
+        return bool(stored) and log.exists() and 'delivered ' + ident in log.read_text().splitlines()
+
+    def test_report_delivery_requires_the_current_report_id(self):
+        self.root(REPORT_ENDPOINT)
+        body = 'Consecutive report.'
+        self.call('message', 'first-report', 'operator', 'root', 'report', body)
+        self.eventually(lambda: self.report_delivered('first-report', 'operator', body))
+        self.call('as', 'root', 'read', 'first-report')
+
+        rejecting_endpoint = [sys.executable, '-c',
+                              'import sys; print("rejected " + sys.argv[-1]); sys.exit(1)']
+        self.call('connect', 'root', 'saved-root', json.dumps(rejecting_endpoint))
+        self.call('message', 'second-report', 'operator', 'root', 'report', body)
+        log = pathlib.Path(str(self.db) + '.root.log')
+        self.eventually(lambda: 'rejected second-report' in log.read_text().splitlines())
+        self.assertEqual(self.rows("SELECT body FROM messages WHERE id='second-report'"), [{'body': body}])
+        self.assertFalse(self.report_delivered('second-report', 'operator', body))
 
     def test_dispatch_stream_refuses_symlink_and_fifo_and_retains_committed_input(self):
         self.root()
