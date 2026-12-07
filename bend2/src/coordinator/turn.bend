@@ -1328,7 +1328,10 @@ def consume_frame(+db: String, +player: String, +id: String, +log: String, +poli
         checkpoint_notice : Unit <- checkpoint_failure_notice(db,player,id,attempt,checkpoint_enabled,unshared_result(Unit,checkpointed))
         +next_error : String <- IO.pure(String,append_write_error(append_write_error(append_store_error(append_write_error(append_error(append_error(append_error(first_error,decode_error),question_frame_error(question_result)),question_text),unshared_result(Unit,written)),unshared_result(String,observed)),unshared_result(Unit,closed_input)),unshared_result(Unit,checkpointed)))
         +next_incomplete : Bool <- IO.pure(Bool,Bool.or(invalid,Bool.or(incomplete_observation,Bool.or(request_incomplete,Bool.or(question_frame_failed(question_result),Bool.or(observation_store_failed(unshared_result(String,observed)),Bool.or(checkpoint_write_failed(unshared_result(Unit,closed_input)),Bool.or(checkpoint_write_failed(unshared_result(Unit,checkpointed)),failed))))))))
-        +stopping : Bool <- IO.pure(Bool,Bool.or(invalid,Bool.not(String.is_empty(next_error))))
+        # A refused native request record is a diagnosis: its text is in next_error and the observation
+        # stays complete, so the native's later output and its reply are still read. Every other error
+        # of this step makes the observation incomplete and ends the span reads.
+        +stopping : Bool <- IO.pure(Bool,next_incomplete)
         next : Result<&1,&1,U32 & String,WakeRead> <- Bool.pick(IO(Result<&1,&1,U32 & String,WakeRead>),stopping,IO.pure(Result<&1,&1,U32 & String,WakeRead>,Fail{(0,"stopping before the next span read after a failure")}),next_wake(spool,handle,wake_sub,alive,spanned))
         IO.pure(WakeRead,Again{policy,Observer.held_after_checkpoint(checkpoint_enabled,Observer.held(next_checkpoint_state),next_held,unshared_result(Unit,checkpointed)),failed,next_cursor,message,next_primary,next_current,ended,next_filter,codex_state,next_error,next_checkpoint_state,next_incomplete,alive,wakes,next})))
 
@@ -1360,7 +1363,7 @@ def consume(+db: String, +player: String, +id: String, +log: String, +policy: Lo
       continuation : (List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>)) <- IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>),Bool.pick(List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>),String.is_empty(notice),
         pending => consume_exhausted(db,player,id,log,spool,held,log_failed,handle,harness,codex_log,terminal,filter,requested,first_error,sender,attempt,checkpoint_state,incomplete_observation,monitor,pending,wake_sub,alive),
         pending => do IO<Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>>:
-          +wake_safe : Bool <- IO.pure(Bool,Bool.and(String.is_empty(first_error),Bool.and(Bool.not(incomplete_observation),Bool.not(log_failed))))
+          +wake_safe : Bool <- IO.pure(Bool,Bool.and(Bool.not(incomplete_observation),Bool.not(log_failed)))
           next : Result<&1,&1,U32 & String,WakeRead> <- Bool.pick(IO(Result<&1,&1,U32 & String,WakeRead>),wake_safe,next_wake(spool,handle,wake_sub,alive,spanned),IO.pure(Result<&1,&1,U32 & String,WakeRead>,Fail{(0,"stopping after an earlier observation or durable write failure")}))
           consume(db,player,id,log,policy,held,log_failed,handle,harness,spool,spanned,drained,last_message,primary,current,terminal,filter,requested,codex_log,first_error,sender,attempt,checkpoint_state,incomplete_observation,monitor,wake_sub,alive,pending,next)))
       continuation(deliveries)
