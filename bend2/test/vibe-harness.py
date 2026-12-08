@@ -48,6 +48,10 @@ def fake_server():
             result = {}
         elif method in ('session/start', 'session/resume'):
             assert params['agentConfig']['cwd'] == os.getcwd()
+            if 'EXPECTED_MCP_COMMAND' in os.environ:
+                server = params['agentConfig']['mcpServers'][0]
+                assert server['command'] == os.environ['EXPECTED_MCP_COMMAND']
+                assert server['args'] == []
             if method == 'session/resume':
                 assert params['sessionId'] == session['id']
             else:
@@ -144,6 +148,16 @@ class Vibe(unittest.TestCase):
                     env['BATON_ATTEMPT_DIRECTORY'] = ''
                 _, answer = self.invoke('node', CLIENT, 'turn', self.command, MODEL, 'high', stdin='ready', env=env)
                 self.assertEqual(answer['result'], 'ready')
+
+    def test_sibling_mcp_launcher_keeps_the_subscription_account_separate(self):
+        launcher = self.root / 'baton-mcp'
+        launcher.write_text('#!/bin/sh\nexit 99\n')
+        launcher.chmod(0o755)
+        context = {key: 'fixture' for key in
+                   ('BATON_DATABASE', 'BATON_SESSION', 'BATON_ATTEMPT_DIRECTORY', 'BATON_COORDINATOR')}
+        _, answer = self.invoke('node', CLIENT, 'turn', self.command, MODEL, 'high',
+                                stdin='ready', env=context | {'EXPECTED_MCP_COMMAND': str(launcher)})
+        self.assertEqual(answer['result'], 'ready')
 
     @unittest.skipUnless(os.getenv('BATON2_USAGE_READ'), 'native usage reader supplied by the build')
     def test_native_reader_selects_profile(self):

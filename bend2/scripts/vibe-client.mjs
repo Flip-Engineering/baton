@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,14 @@ const [operation, command = 'vibe', first = '', effort = '', resume = ''] = proc
 const emit = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 const actorContext = ['BATON_DATABASE', 'BATON_SESSION', 'BATON_ATTEMPT_DIRECTORY', 'BATON_COORDINATOR'];
 const hasWorker = operation === 'turn' && actorContext.every(key => process.env[key]);
+// A wrapper installation can provide a sibling bridge that returns the Baton
+// MCP process to the coordinator account while the Vibe app server itself runs
+// under the OS account that owns the subscription keyring.
+const siblingMcp = command.includes('/') ? join(dirname(command), 'baton-mcp') : '';
+const mcpCommand = siblingMcp && existsSync(siblingMcp) ? siblingMcp : process.execPath;
+const mcpArgs = mcpCommand === process.execPath
+  ? [fileURLToPath(new URL('./dsh-worker.mjs', import.meta.url))]
+  : [];
 const usage = {
   schema: 'baton2-usage-read-v1', provider: 'mistral', source: 'Vibe account/read',
   observedAt: first ? Number(first) : Date.now(),
@@ -82,8 +90,8 @@ async function request(method, params) {
 async function run() {
   const agentConfig = { cwd: process.cwd(), headless: true };
   if (hasWorker) {
-    agentConfig.mcpServers = [{ name: 'baton', transport: 'stdio', command: process.execPath,
-      args: [fileURLToPath(new URL('./dsh-worker.mjs', import.meta.url))],
+    agentConfig.mcpServers = [{ name: 'baton', transport: 'stdio', command: mcpCommand,
+      args: mcpArgs,
       env: Object.fromEntries(actorContext.map(key => [key, process.env[key]])) }];
   }
   await request('initialize', { clientInfo: { name: 'baton', version: '1' },
