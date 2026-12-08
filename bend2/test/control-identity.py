@@ -22,6 +22,9 @@ class ControlIdentity(unittest.TestCase):
     root = controls.Control.root
     dispatch = controls.Control.dispatch
     accept = controls.Control.accept
+    owned_processes = controls.Control.owned_processes
+    process_names = controls.Control.process_names
+    producers = controls.Control.producers
     accept_any = controls.Control.accept_any
     capture_child_output = controls.Control.capture_child_output
     child_communication = controls.Control.child_communication

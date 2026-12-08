@@ -30,6 +30,9 @@ class Configure(unittest.TestCase):
     root = identity.ControlIdentity.root
     dispatch = identity.ControlIdentity.dispatch
     accept = identity.ControlIdentity.accept
+    owned_processes = identity.ControlIdentity.owned_processes
+    process_names = identity.ControlIdentity.process_names
+    producers = identity.ControlIdentity.producers
     accept_any = identity.ControlIdentity.accept_any
     capture_child_output = identity.ControlIdentity.capture_child_output
     child_communication = identity.ControlIdentity.child_communication

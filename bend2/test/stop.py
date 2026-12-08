@@ -78,6 +78,7 @@ class Stop(unittest.TestCase):
     close_children = receive.Receive.close_children
     owned_processes = receive.Receive.owned_processes
     process_names = receive.Receive.process_names
+    producers = receive.Receive.producers
     eventually = receive.Receive.eventually
     coord = receive.Receive.coord
     spawn = receive.Receive.spawn
