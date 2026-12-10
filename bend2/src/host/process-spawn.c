@@ -428,6 +428,7 @@ typedef struct {
 } BrWatcher;
 typedef struct BrKeeper {
   struct BrKeeper *next;
+  struct BrOwner *owner;
   uint32_t id;
   uint64_t identity;
   int listener,client,input,lock,watch,wake[2],spool,native_life,finishing,change_queued;
@@ -565,8 +566,8 @@ static int br_lifecycle_ready(const char *directory);
 static int br_lifecycle_expectation(const char *directory,const unsigned char *expected_digest);
 static int br_lifecycle_prepare_check(const char *directory);
 static int br_manifest_store(const char *directory,const char *manifest_path,BrManifestHeader *header,char **fields,size_t *lengths,int count);
-typedef struct {
-  int listener,lock,finishing,single,database_fd,bound;
+typedef struct BrOwner {
+  int listener,lock,finishing,single,database_fd,bound,database_displaced;
   uint64_t token,epoch,device,inode,birth,parent_device,parent_inode;
   uint64_t cursor;
   char *database,*ipc,*key,*socket_path,*record_path,*generation_path,*cursor_path;
@@ -575,6 +576,8 @@ typedef struct {
   BrOwnerControl *controls;
   uint32_t next_id;
 } BrOwner;
+static int br_owner_database_check(const BrOwner *owner);
+static void br_owner_check_lifetime(BrOwner *owner);
 static int br_owner_recover(BrOwner *owner,const char *directory,const char *bootstrap,
                             const char *witness,BrKeeper **keeper_out);
 static int br_owner_witness_parse(const char *text,uint64_t *token,uint64_t *epoch);
@@ -2119,6 +2122,10 @@ static void br_finish_released(BrKeeper *keeper) {
 static void br_recover(BrKeeper *keeper) {
   if(keeper->recovery_attempted)return;
   if(br_attempt_retired(keeper))return;
+  if(keeper->owner) {
+    br_owner_check_lifetime(keeper->owner);
+    if(keeper->owner->database_displaced)return;
+  }
   keeper->recovery_attempted=1;
   /* A recovery that recorded a typed blocked cause retains the attempt for an
      explicit retry. Relaunching it from the keeper would repeat the same
@@ -3242,6 +3249,22 @@ static uint64_t br_owner_attempts(BrOwner *owner) {
   for(BrKeeper *keeper=owner->attempts;keeper;keeper=keeper->next)count++;
   return count;
 }
+static int br_owner_database_check(const BrOwner *owner) {
+  struct stat info;
+  if(stat(owner->database,&info))return errno;
+  if((uint64_t)info.st_dev!=owner->device || (uint64_t)info.st_ino!=owner->inode)return ESTALE;
+  return 0;
+}
+/* The open descriptor keeps the elected identity alive while the pathname is
+   checked. Only a missing or changed pathname retires the owner. */
+static void br_owner_check_lifetime(BrOwner *owner) {
+  if(!owner->bound || owner->database_displaced)return;
+  int error=br_owner_database_check(owner);
+  if(error==ENOENT || error==ENOTDIR || error==ESTALE) {
+    owner->database_displaced=1;
+    owner->finishing=1;
+  }
+}
 /* Starts custody of the attempt whose manifest the caller already wrote. The
    bound database identity is rechecked against the held descriptor and against
    the pathname, so a replaced file is never adopted; the attempt directory must
@@ -3303,7 +3326,7 @@ static int br_owner_admit(BrOwner *owner,const char *directory,int lock,
     BrKeeper *keeper=calloc(1,sizeof(*keeper));
     if(!keeper)error=ENOMEM;
     else {
-      *keeper=(BrKeeper){.listener=-1,.client=-1,.input=-1,.lock=lock,.watch=-1,
+      *keeper=(BrKeeper){.owner=owner,.listener=-1,.client=-1,.input=-1,.lock=lock,.watch=-1,
         .wake={-1,-1},.spool=-1,.native_life=-1,.generation=1,.id=++owner->next_id};
       keeper->directory=resolved;resolved=NULL;
       if(!error)error=start_now?br_keeper_start(keeper,&owner->watcher,directory,lock):br_keeper_prepare(keeper,&owner->watcher,directory,lock);
@@ -3457,13 +3480,16 @@ static int br_owner_command(BrOwner *owner,BrOwnerControl *control,BrInstanceFra
   }
   if(frame.op==BI_RESUME) {
     if(frame.length)return br_owner_reply(control,(BrInstanceFrame){.op=BI_REPLY,.error=EPROTO},NULL);
+    br_owner_check_lifetime(owner);
+    if(owner->database_displaced)return br_owner_reply(control,(BrInstanceFrame){.op=BI_REPLY,
+      .owner=owner->token,.epoch=owner->epoch,.error=ESHUTDOWN},NULL);
     char *marker=br_drain_marker_for(owner->ipc,owner->key,owner->token,owner->epoch);
     int error=marker?0:ENOMEM;
     if(!error && unlink(marker) && errno!=ENOENT)error=errno;
     free(marker);
     if(!error) {
       owner->finishing=0;
-      br_owner_sweep(owner->database);
+      if(!br_owner_database_check(owner))br_owner_sweep(owner->database);
     }
     return br_owner_reply(control,(BrInstanceFrame){.op=BI_REPLY,.owner=owner->token,
       .epoch=owner->epoch,.error=error},NULL);
@@ -3500,8 +3526,10 @@ static int br_owner_command(BrOwner *owner,BrOwnerControl *control,BrInstanceFra
     if(!error && (!keeper->prepared || !keeper->ready ||
        (keeper->cancelled && frame.op!=BI_CANCEL)))error=EPERM;
     if(!error && frame.op==BI_START) {
+      br_owner_check_lifetime(owner);
       const unsigned char *decision=(const unsigned char *)payload+path_length+1;
-      error=br_keeper_spawn(keeper,decision,decision+32);
+      error=owner->database_displaced && !keeper->native_pid?ESHUTDOWN:
+        br_keeper_spawn(keeper,decision,decision+32);
     } else if(!error) {
       const unsigned char *decision=(const unsigned char *)payload+path_length+1;
       error=br_lifecycle_cancel(resolved,decision,decision+32);
@@ -3654,6 +3682,7 @@ static int br_owner_control_read(BrOwner *owner,BrOwnerControl *control) {
    leaves its siblings running; only an owner-scope error stops the process. */
 static int br_owner_loop(BrOwner *owner) {
   for(;;) {
+    br_owner_check_lifetime(owner);
     int error=0;
     size_t slots=0,attempt_controls=0,owner_controls=0;
     for(BrOwnerControl **link=&owner->controls;*link;) {
@@ -3670,6 +3699,14 @@ static int br_owner_loop(BrOwner *owner) {
         br_note(keeper,"observer-error",error);error=0;
       }
       br_finish_released(keeper);
+      /* A disconnected attempt on a displaced database has no coordinator to
+         acknowledge its exit. Retain live custody and reap any pending status. */
+      if(owner->database_displaced && keeper->client<0) {
+        if(keeper->native_waiting && (error=br_record_native_exit(keeper))) {
+          br_note(keeper,"native-exit-error",error);error=0;
+        }
+        if(!keeper->native_pid || keeper->exited)keeper->finishing=1;
+      }
       if(keeper->finishing && !keeper->outgoing && !keeper->recovery_pending) {
         *link=keeper->next;
         if(owner->single)owner->finishing=1;
@@ -3724,7 +3761,8 @@ static int br_owner_loop(BrOwner *owner) {
         clients[bound++]=control,fds[index]=(struct pollfd){control->socket,POLLIN|(control->answered?POLLOUT:0),0};
     }
     apart[slots]=bound;
-    int poll_timeout=-1;
+    /* An idle owner otherwise receives no event when its database disappears. */
+    int poll_timeout=owner->bound && !owner->database_displaced?1000:-1;
     for(BrKeeper *keeper=owner->attempts;keeper;keeper=keeper->next)
       if(keeper->unwatched_recovery) {poll_timeout=100;break;}
     int ready;do {ready=poll(fds,(nfds_t)total,poll_timeout);} while(ready<0 && errno==EINTR);
@@ -3862,7 +3900,7 @@ static int br_owner_serve(const char *database) {
   int error=br_owner_bind(&owner,database);
   /* The elected owner resumes publications retained for this database birth. */
   if(!error)br_owner_cursor_load(&owner);
-  if(!error)br_owner_sweep(owner.database);
+  if(!error && !br_owner_database_check(&owner))br_owner_sweep(owner.database);
   if(!error)error=br_owner_loop(&owner);
   if(owner.listener>=0)close(owner.listener);
   /* A failed election must not remove the elected owner's socket or record;
@@ -3875,7 +3913,6 @@ static int br_owner_serve(const char *database) {
       if(marker){unlink(marker);free(marker);}
     }
   }
-  if(owner.database_fd>=0)close(owner.database_fd);
   free(owner.ipc);free(owner.key);free(owner.record_path);free(owner.generation_path);
   while(owner.attempts){BrKeeper *keeper=owner.attempts;owner.attempts=keeper->next;br_keeper_stop(keeper);}
   if(owner.watcher.fd>=0)close(owner.watcher.fd);
@@ -3885,9 +3922,10 @@ static int br_owner_serve(const char *database) {
     br_owner_control_close(control);free(control->incoming);free(control->reply);free(control);
   }
   if(owner.lock>=0){close(owner.lock);owner.lock=-1;}
-  /* A drained owner has released the election and its socket: the sweep may
-     start the successor. */
-  if(owner.bound && owner.finishing && owner.database)br_owner_sweep(owner.database);
+  /* A drained owner can start a successor for the database it served. */
+  if(owner.bound && owner.finishing && !owner.database_displaced &&
+     !br_owner_database_check(&owner))br_owner_sweep(owner.database);
+  if(owner.database_fd>=0)close(owner.database_fd);
   free(owner.database);free(owner.socket_path);
   return error;
 }
@@ -4494,7 +4532,7 @@ static int br_owner_recover(BrOwner *owner,const char *directory,const char *boo
     BrKeeper *keeper=calloc(1,sizeof(*keeper));
     if(!keeper)error=ENOMEM;
     else {
-      *keeper=(BrKeeper){.listener=-1,.client=-1,.input=-1,.lock=-1,.watch=-1,
+      *keeper=(BrKeeper){.owner=owner,.listener=-1,.client=-1,.input=-1,.lock=-1,.watch=-1,
         .wake={-1,-1},.spool=-1,.native_life=life,.generation=1,
         .id=++owner->next_id,.native_pid=saved.pid,.exited=terminal,
         .status=terminal_status,.input_closed=1,.ready=1,.prepared=1,
