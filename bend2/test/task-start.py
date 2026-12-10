@@ -28,6 +28,9 @@ class TaskStart(unittest.TestCase):
     call = identity.ControlIdentity.call
     read_count = identity.ControlIdentity.read_count
     root = identity.ControlIdentity.root
+    owned_processes = identity.ControlIdentity.owned_processes
+    process_names = identity.ControlIdentity.process_names
+    producers = identity.ControlIdentity.producers
     accept_any = identity.ControlIdentity.accept_any
     capture_child_output = identity.ControlIdentity.capture_child_output
     child_communication = identity.ControlIdentity.child_communication
@@ -91,7 +94,15 @@ class TaskStart(unittest.TestCase):
         if value.get('requestId') and not value.get('inputRecordError') and not value.get('resultRecordError'):
             saved = self.call('task-input-read', value['requestId'])
             self.assertEqual(saved['id'], value['requestId'])
-            self.assertEqual(saved['result'], value)
+            # The printed result is the head of the stored record; the record is complete.
+            self.assertEqual(value['read']['record'][-2:], ['task-input-read', value['requestId']])
+            for key, shown in value.items():
+                if key == 'route':
+                    self.assertEqual(shown, {field: saved['result']['route'][field]
+                                             for field in ('harness', 'model', 'effort', 'name')})
+                elif key != 'read':
+                    self.assertEqual(shown, saved['result'][key])
+            value = saved['result']
         self.assertNotIn('inputPath', value)
         self.assertNotIn('resultPath', value)
         self.assertFalse(pathlib.Path(str(value.get('database', self.db)) + '.tasks').exists())
@@ -334,6 +345,49 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(next_native['native'], native['native'])
         self.assert_native_input(next_stream, next_native, guided['task'], 'Use the new plan.')
         self.finish(next_stream, 'Applied the new plan.')
+
+    def test_the_dispatch_result_starts_with_the_session_route_and_verbatim_share(self):
+        # The sender's source: its assignment, which it has read before the dispatch.
+        source = 'Keep the exact limit of 40 requests.\nName the branch player-parse.\n'
+        self.call('message', 'root-task', 'operator', 'root', 'task', source)
+        self.call('as', 'root', 'read', 'root-task')
+        session = 'share-child'
+        self.route(session)
+        detail = ''.join(f'Detail line {index} of the complete task.\n' for index in range(2000))
+        body = 'Your part:\nKeep the exact limit of 40 requests.\n' + detail
+        argv = [str(self.binary), 'dispatch', '--session', session, '--harness', 'codex',
+                '--model', 'gpt-6-astra', '--effort', 'low', '--command', str(self.fixture), '--text', body]
+        completed = subprocess.run(argv, cwd=self.repo, env={**self.environment, 'BATON_SESSION': 'root'},
+                                   capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        printed = json.loads(completed.stdout)
+        self.assertEqual(list(printed)[:4], ['session', 'route', 'verbatim', 'turnEnd'])
+        self.assertEqual(printed['session'], session)
+        self.assertEqual(printed['route'], {'harness': 'codex', 'model': 'gpt-6-astra', 'effort': 'low', 'name': None})
+        self.assertEqual(printed['verbatim'], {'share': 0.5, 'sourceLines': 2, 'carriedLines': 1})
+        self.assertEqual(printed['turnEnd'],
+                         'This session can end its turn now. While share-child holds this task, its next message'
+                         ' to this session (a completion request, a blocked report, a question or the report of a'
+                         " failed turn) starts this session's next turn.")
+        self.assertEqual((printed['status'], printed['kind']), ('admitted', 'task'))
+        # What the caller supplied and the setup outputs stay in the stored record only.
+        self.assertNotIn('Detail line', completed.stdout)
+        for key in ('steps', 'admission', 'input', 'currentSession', 'projectResolution', 'workspaceResolution'):
+            self.assertNotIn(key, printed)
+        stored = self.call('task-input-read', printed['requestId'])
+        self.assertEqual(printed['read']['record'], [str(self.binary.resolve()), stored['result']['database'],
+                                                     'task-input-read', printed['requestId']])
+        self.assertEqual(stored['result']['verbatim'], printed['verbatim'])
+        self.assertEqual(stored['result']['input']['body'], body)
+        self.assertTrue(any(step['argv'][2] == 'join' for step in stored['result']['steps']))
+        self.assertLess(len(completed.stdout.encode()), len(json.dumps(stored['result']).encode()))
+        self.assertLess(len(completed.stdout.encode()), len(body.encode()))
+        handoff = subprocess.run(printed['read']['handoff'], env=self.environment, capture_output=True, text=True)
+        self.assertEqual(handoff.returncode, 0, handoff.stderr)
+        read = json.loads(handoff.stdout)
+        self.assertEqual((read['assignment']['id'], read['missingLines']),
+                         (printed['task'], ['Name the branch player-parse.']))
+        self.finish(self.accept(session)[0], 'Share task done.')
 
     def test_an_unknown_harness_name_is_refused_with_the_harness_names(self):
         before = self.rows('SELECT * FROM messages ORDER BY seq')
@@ -1079,8 +1133,10 @@ class TaskStart(unittest.TestCase):
                 self.assertEqual((root['harness'], root['native']), ('claude-code', 'saved-root'))
                 self.assertIn(str(script), json.loads(root['endpoint']))
                 before = owned_reads()
-                result = invoke(tool, arguments)
-                self.assertEqual(result['status'], 'admitted', result)
+                printed = invoke(tool, arguments)
+                self.assertEqual(printed['status'], 'admitted', printed)
+                self.assertEqual(list(printed)[:2], ['session', 'route'])
+                result = self.call('task-input-read', printed['requestId'])['result']
                 self.assert_retained_input(result, body)
                 self.assertEqual(self.call('delivery', result['task'])['sender'], 'root')
                 self.assertEqual(self.call('session', session)['parent'], 'root')
