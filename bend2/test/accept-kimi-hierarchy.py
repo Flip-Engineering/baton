@@ -477,6 +477,31 @@ class GeneratedCheck(unittest.TestCase):
         self.assertEqual(DRIVER.checked_landing_compiler({'compiler': recorded}), {
             **recorded, 'role': 'checked_landings_only', 'origin': 'coordinator_build'})
 
+    def test_supplied_coordinator_in_a_clone_stages_the_source_tree_helpers(self):
+        """Git ignores .scratch, so a clone has no helper binaries of its own."""
+        helper_spec = importlib.util.spec_from_file_location(
+            'clone_hierarchy_native_acceptance', ROOT / 'bend2/scripts/accept-native-receive.py')
+        helper = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(helper)
+        built = ROOT / '.scratch/bend2'
+        names = ('claude-credit-observe', 'api-key-exec', 'usage-read')
+        if not all((built / name).is_file() for name in names):
+            self.skipTest(f'The native helpers are not built in {built}')
+        clone = self.fixture / 'clone'
+        subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', str(ROOT), str(clone)], check=True)
+        subprocess.run(['git', '-C', str(clone), 'checkout', '-q', '--detach', 'HEAD'], check=True)
+        self.assertFalse((clone / '.scratch').exists())
+        supplied = self.fixture / 'supplied-native'
+        supplied.write_bytes(b'qualified coordinator fixture\n')
+        out = self.fixture / 'run'
+        out.mkdir()
+        binary, provenance = helper.prepare_coordinator(ROOT, clone, out, supplied)
+        self.assertEqual(binary.read_bytes(), supplied.read_bytes())
+        for name in names:
+            self.assertEqual((out / 'libexec/baton2' / name).read_bytes(), (built / name).read_bytes())
+        self.assertEqual(provenance['native_assets']['helper_binaries'],
+                         {name: str(built / name) for name in names})
+
     def test_generated_check_runs_the_selected_test_body(self):
         self.install_adapter()
         selected = self.select('selected/executed.py', PASSING)

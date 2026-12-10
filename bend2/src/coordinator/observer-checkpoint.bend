@@ -247,11 +247,6 @@ def reset_nonmonitor(db: String, +handle: U32) -> IO(State):
     committed : Unit <- IO.try(Unit,commit(db,handle,empty(),True{},False{}))
     IO.pure(State,empty())
 
-def empty_checkpoint_outcome(db: String, +handle: U32, monitor: Bool) -> IO(RestoreOutcome):
-  match monitor:
-    case True{}: IO.pure(RestoreOutcome,Rejected{"Native observer checkpoint state is empty or invalid at its retained cursor."})
-    case False{}: IO.pure(RestoreOutcome,Restored{empty()})
-
 def decode_valid_outcome(+db: String, +value: String) -> IO(RestoreOutcome):
   do IO<RestoreOutcome>:
     state : State <- decode_valid(db,value)
@@ -271,7 +266,7 @@ def decode_nonempty(+db: String, handle: U32, +value: String, monitor: Bool) -> 
 
 def decode_nonempty_choice(db: String, handle: U32, +value: String, monitor: Bool, empty_value: Bool) -> IO(RestoreOutcome):
   match empty_value:
-    case True{}: empty_checkpoint_outcome(db,handle,monitor)
+    case True{}: IO.pure(RestoreOutcome,Restored{empty()})
     case False{}: decode_nonempty(db,handle,value,monitor)
 
 def decode(db: String, handle: U32, +value: String, monitor: Bool) -> IO(RestoreOutcome):

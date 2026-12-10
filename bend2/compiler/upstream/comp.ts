@@ -3749,6 +3749,16 @@ function emit_body(fl: File, tm0: HTerm, ty0: HTerm | null,
           continue;
         }
         const cargs = emit_args(fl, ck, true);
+        // A binding lent inside an argument and not used again dies before the
+        // jump, as bind_dead ends it before a flat call returns. A word the
+        // jump passes on stays with the callee.
+        const passed = new Set(cargs);
+        for (const [p, b] of [...fl.uses]) {
+          if (!b.val.ws.some((w) => passed.has(w))) {
+            fl.uses.delete(p);
+            val_sink(fl, b.val);
+          }
+        }
         spare_flush(fl);
         emit_jump(fl, cargs, ck.k, ck.bang);
         done();

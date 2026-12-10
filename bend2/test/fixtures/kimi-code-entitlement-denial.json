@@ -1,0 +1,11 @@
+{
+  "role": "assistant",
+  "api": "anthropic-messages",
+  "provider": "kimi-code",
+  "model": "k3.1-pro",
+  "stopReason": "error",
+  "errorStatus": 403,
+  "errorMessage": "403 {\"error\":{\"type\":\"permission_error\",\"message\":\"Your current subscription does not have access to Kimi Code right now. Upgrade your plan to keep coding with Kimi Code: https://www.kimi.com/code/#pricing\"},\"type\":\"error\"}",
+  "usage": {"totalTokens": 0},
+  "content": []
+}
