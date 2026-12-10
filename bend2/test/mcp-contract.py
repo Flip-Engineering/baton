@@ -27,8 +27,9 @@ import pathlib
 import subprocess
 import sqlite3
 import tempfile
-import time
 import unittest
+
+from fixture_database import shutdown_fixture_database
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
@@ -42,7 +43,7 @@ class McpContract(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.db = pathlib.Path(self.temp.name) / 'state.db'
-        self.addCleanup(self.shutdown_instance_owner)
+        self.addCleanup(shutdown_fixture_database, EXE, self.db)
         repo = pathlib.Path(self.temp.name) / 'repository'
         repo.mkdir()
         for argv in (['init', '-q', '-b', 'main'], ['config', 'user.email', 'fixture@example.invalid'],
@@ -54,30 +55,12 @@ class McpContract(unittest.TestCase):
                        check=True, capture_output=True)
         base = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'],
                               check=True, capture_output=True, text=True).stdout.strip()
+        (pathlib.Path(self.temp.name) / 'worktrees').mkdir()
         self.coord('attach', 'root', 'claude-code', 'native-root', '')
         self.coord('recruit', 'w1', 'root', 'omp', 'model', 'low',
                    str(repo), 'w1-branch', str(pathlib.Path(self.temp.name) / 'worktrees' / 'w1'), base)
         self.body = 'surface-开始 λ\n' + 'coordinator output λ\n' * 4000 + 'surface-完成 λ'
         self.coord('report', 'turn-1', 'w1', self.body)
-
-    def instance_owner_pids(self):
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        owners = set()
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] == expected and not fields[2].startswith('Z'):
-                owners.add(int(fields[0]))
-        return owners
-
-    def shutdown_instance_owner(self):
-        owners = self.instance_owner_pids()
-        stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                 capture_output=True, text=True)
-        self.assertEqual(stopped.returncode, 0, stopped.stderr)
-        while owners & self.instance_owner_pids():
-            time.sleep(.01)
 
     def coord(self, *args, ok=True, input=None):
         p = subprocess.run([str(EXE), str(self.db), *args],
