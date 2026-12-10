@@ -1271,6 +1271,22 @@ class Receive(unittest.TestCase):
         self.assertEqual(json.loads((self.directory / 'parent-report-delivered').read_text())['body'], body)
         self.assertTrue((self.directory / 'parent-question-complete').exists())
 
+    def test_retained_launch_guides_completion_against_the_assignment(self):
+        self.coord('join', 'parent', 'root', 'codex', 'parent', 'low', self.repo)
+        self.prepare_input('steering-assignment', 'parent', 'Finish the assigned work.', kind='task')
+        observer = self.spawn(*self.receive_args('parent'))
+        native, started = self.accept_child(observer, 'parent')
+        self.action(native, body='Assigned work complete.')
+        self.finish(observer)
+        prompt = started['prompt']
+        self.assertIn('use the established evidence to decide whether the assignment is met', prompt)
+        self.assertIn('Use guide --to PLAYER --text TEXT to name the unfinished work.', prompt)
+        self.assertIn('Revisit established results when changes, gaps, or the assignment warrant further checks.',
+                      prompt)
+        self.assertIn('Reuse existing findings and record new ones with their supporting evidence and its limits.',
+                      prompt)
+        self.assertIn('Direct operator instructions and explicit stops remain effective.', prompt)
+
     def test_large_pending_reports_are_referenced_not_expanded(self):
         config_path = self.directory / 'fixture.json'
         config = json.loads(config_path.read_text())

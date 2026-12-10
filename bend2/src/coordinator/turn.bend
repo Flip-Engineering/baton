@@ -221,10 +221,10 @@ def direct_gate_refusal(gate: UW.Gate) -> String:
     case other: "Provider usage window held; the direct task remains retained."
 
 def task_instructions() -> String:
-  "Carry out the coordinator-authorized assignment. Keep unfinished work and outstanding qualification in your reports and project state. Direct operator instructions and explicit stops remain effective.\n"
+  "Carry out the coordinator-authorized assignment. Report completed work, unfinished work, and any qualification the assignment still requires. Revisit established results when changes, gaps, or the assignment warrant further checks. Direct operator instructions and explicit stops remain effective.\n"
 
 def knowledge_instructions() -> String:
-  "Use baton knowledge to record and read scoped findings and evidence. Preserve uncertainty and complete evidence; baton help knowledge describes the actions.\n"
+  "Use baton knowledge to read and record scoped findings. Reuse existing findings and record new ones with their supporting evidence and its limits. Use baton help knowledge for available actions.\n"
 
 # The DSH bash tool runs in a workspace sandbox that blocks coordinator writes and
 # shared Git metadata, so DSH seats reach Baton through the baton-worker tools.
