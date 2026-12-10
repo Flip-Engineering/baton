@@ -48,6 +48,20 @@ def fake_server():
             result = {}
         elif method in ('session/start', 'session/resume'):
             assert params['agentConfig']['cwd'] == os.getcwd()
+            failure = os.environ.get('START_FAILURE')
+            if failure == 'transport':
+                return
+            if failure:
+                detail = {'provider': 'mistral', 'env_key': 'MISTRAL_API_KEY'}
+                if failure == 'other-provider':
+                    detail['provider'] = 'fixture-provider'
+                if failure == 'conflict':
+                    detail = {'kind': 'configuration', 'env_key': 'MISTRAL_API_KEY'}
+                write({'id': frame['id'], 'error': {
+                    'code': 'invalid_params' if failure == 'conflict' else 'unauthorized',
+                    'message': 'Missing MISTRAL_API_KEY',
+                    'data': detail if failure != 'bare-unauthorized' else None}})
+                continue
             if method == 'session/resume':
                 assert params['sessionId'] == session['id']
             else:
@@ -57,7 +71,9 @@ def fake_server():
             result = {'state': {'session': session}}
         elif method == 'account/read':
             assert params['sessionId'] == session['id']
-            account = {'plan': {'title': 'Pro'}, 'apiKey': {'key': 'private-fixture-key'}}
+            account = {'status': os.environ.get('ACCOUNT_STATUS', 'ready'),
+                       'plan': {'kind': os.environ.get('PLAN_KIND', 'chat'), 'title': 'Pro'},
+                       'apiKey': {'preview': 'private-fixture-key'}}
             if os.environ.get('MONTHLY') != 'missing':
                 account['budget'] = {'usagePercentage': float(os.environ.get('MONTHLY', 0)),
                                      'resetAt': '2027-01-01T00:00:00Z',
@@ -128,11 +144,40 @@ class Vibe(unittest.TestCase):
             quota, = self.invoke('node', CLIENT, 'quota', self.command, '1796238000000',
                                  env={'MONTHLY': percentage, 'OVERAGE': payg})
             self.assertEqual(quota['state'], 'read')
+            self.assertEqual(quota['funding'], 'subscription')
+            self.assertNotIn('apiKey', quota['rawResponse'])
             self.assertEqual(quota['windows'], [{'window': 'monthly', 'usedPercent': float(percentage),
                                                  'resetsAt': 1798761600000, 'exhausted': exhausted}])
         missing, = self.invoke('node', CLIENT, 'quota', self.command, '100', env={'MONTHLY': 'missing'})
         self.assertEqual(missing['state'], 'unreadable')
+        self.assertEqual(missing['funding'], 'subscription')
         self.assertNotIn('windows', missing)
+
+    def test_only_typed_mistral_setup_refusal_is_reported(self):
+        for failure in ('setup', 'other-provider', 'bare-unauthorized', 'conflict', 'transport'):
+            with self.subTest(failure=failure):
+                quota, = self.invoke('node', CLIENT, 'quota', self.command,
+                                     env={'START_FAILURE': failure})
+                self.assertEqual(quota['state'], 'unreadable')
+                self.assertEqual(quota.get('cause'), 'credentialSetupRequired' if failure == 'setup' else None)
+                self.assertNotIn('funding', quota)
+                self.assertNotIn('windows', quota)
+
+    def test_only_a_ready_chat_plan_reports_a_subscription_allowance(self):
+        for kind, state, cause, funding in [
+            ('api', 'ready', 'noSubscriptionAllowance', 'api'),
+            ('mistral_code', 'ready', None, None),
+            ('chat', 'unavailable', None, None),
+            ('chat', 'unauthorized', None, None),
+            ('chat', 'missing_key', 'credentialSetupRequired', None),
+        ]:
+            with self.subTest(kind=kind, state=state):
+                quota, = self.invoke('node', CLIENT, 'quota', self.command,
+                                     env={'PLAN_KIND': kind, 'ACCOUNT_STATUS': state})
+                self.assertEqual(quota['state'], 'unreadable')
+                self.assertEqual(quota.get('cause'), cause)
+                self.assertEqual(quota.get('funding'), funding)
+                self.assertNotIn('windows', quota)
 
     def test_only_the_bound_worker_can_approve_its_own_callbacks(self):
         context = {key: 'fixture' for key in
