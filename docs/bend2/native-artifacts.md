@@ -2,6 +2,165 @@
 
 `bend2/scripts/package-native.py` builds the production receiver layout and packages a Darwin arm64 development or release archive. The layout contains the full CLI and receiver router at `bin/baton`, compatibility aliases at `bin/baton2` and `bin/baton-full`, the focused receiver at `bin/baton-focused`, and the recovery helper at `bin/baton-recovery`, together with harness adapters, Git helper, Orchestra UI, required Bend2 REPL compiler and Bun runtime, selected context providers, notices, and a manifest. The manifest records the overall source identity, each binary's path, SHA256, entry, build mode and source commit with tree or source manifest hash, the retained full C hash when available, the full wrapper source pin, the target platform, selected module identities, required REPL dependency hashes, system prerequisites, build commands and log paths, and compiler archive used for license notices. `SHA256SUMS` records the archive checksum and the payload records executable checksums, the manifest and the install receipt.
 
+## Package command options
+
+These are the options accepted by `bend2/scripts/package-native.py`. The build procedure below gives values for a Darwin arm64 archive.
+
+<!-- [[[cog
+import os
+import subprocess
+
+command = ["uv", "run", "--no-project", "--python", "3.12", "--", "python",
+           "bend2/scripts/package-native.py", "--help"]
+env = dict(os.environ, LC_ALL="C", COLUMNS="80", PYTHON_COLORS="0")
+help_text = subprocess.check_output(command, env=env, text=True)
+cog.outl("```text")
+cog.out(help_text)
+cog.outl("```")
+]]] -->
+```text
+usage: package-native.py [-h] --output OUTPUT [--stage-only] --bend BEND
+                         --compiler-archive COMPILER_ARCHIVE
+                         [--generated-c GENERATED_C]
+                         [--target-system TARGET_SYSTEM]
+                         [--target-machine TARGET_MACHINE]
+                         [--darwin-llvm-root DARWIN_LLVM_ROOT]
+                         [--darwin-sdkroot DARWIN_SDKROOT]
+                         [--darwin-sdk-resolver DARWIN_SDK_RESOLVER]
+                         [--focused-binary FOCUSED_BINARY]
+                         [--focused-source-commit FOCUSED_SOURCE_COMMIT]
+                         [--focused-source-tree FOCUSED_SOURCE_TREE]
+                         [--focused-source-status FOCUSED_SOURCE_STATUS]
+                         [--focused-source-directory FOCUSED_SOURCE_DIRECTORY]
+                         [--focused-source-manifest-sha256 FOCUSED_SOURCE_MANIFEST_SHA256]
+                         [--full-binary FULL_BINARY]
+                         [--full-source-commit FULL_SOURCE_COMMIT]
+                         [--full-source-tree FULL_SOURCE_TREE]
+                         [--full-source-status FULL_SOURCE_STATUS]
+                         [--full-source-directory FULL_SOURCE_DIRECTORY]
+                         [--full-source-manifest-sha256 FULL_SOURCE_MANIFEST_SHA256]
+                         [--recovery-binary RECOVERY_BINARY]
+                         [--recovery-source-commit RECOVERY_SOURCE_COMMIT]
+                         [--recovery-source-tree RECOVERY_SOURCE_TREE]
+                         [--recovery-source-status RECOVERY_SOURCE_STATUS]
+                         [--recovery-source-directory RECOVERY_SOURCE_DIRECTORY]
+                         [--recovery-source-manifest-sha256 RECOVERY_SOURCE_MANIFEST_SHA256]
+                         [--claude-credit-observe-binary CLAUDE_CREDIT_OBSERVE_BINARY]
+                         [--api-key-exec-binary API_KEY_EXEC_BINARY]
+                         [--usage-read-binary USAGE_READ_BINARY]
+                         [--focused-source-closure FOCUSED_SOURCE_CLOSURE]
+                         [--full-source-closure FULL_SOURCE_CLOSURE]
+                         [--recovery-source-closure RECOVERY_SOURCE_CLOSURE]
+                         [--full-wrapper-source-closure FULL_WRAPPER_SOURCE_CLOSURE]
+                         [--full-c-sha256 FULL_C_SHA256]
+                         [--full-wrapper-source-directory FULL_WRAPPER_SOURCE_DIRECTORY]
+                         [--full-wrapper-source-commit FULL_WRAPPER_SOURCE_COMMIT]
+                         [--full-wrapper-source-tree FULL_WRAPPER_SOURCE_TREE]
+                         [--full-wrapper-source-status FULL_WRAPPER_SOURCE_STATUS]
+                         [--full-wrapper-source-manifest-sha256 FULL_WRAPPER_SOURCE_MANIFEST_SHA256]
+                         [--context-clang-package CONTEXT_CLANG_PACKAGE]
+                         [--context-typescript-package CONTEXT_TYPESCRIPT_PACKAGE]
+                         [--release-version RELEASE_VERSION]
+                         [--repl-compiler-source REPL_COMPILER_SOURCE]
+                         --repl-runtime REPL_RUNTIME --repl-runtime-sha256
+                         REPL_RUNTIME_SHA256 --repl-runtime-notices
+                         REPL_RUNTIME_NOTICES
+
+Build and package the Darwin arm64 receiver-layout native artifact.
+
+options:
+  -h, --help            show this help message and exit
+  --output OUTPUT       new output directory, retained on failure
+  --stage-only          stage the payload and manifest for workflow provenance
+                        and archive creation
+  --bend BEND           installed Bend compiler
+  --compiler-archive COMPILER_ARCHIVE
+                        verified official Bend 2.0.25 archive used for license
+                        notices
+  --generated-c GENERATED_C
+                        compile a generated production C file on the package
+                        host
+  --target-system TARGET_SYSTEM
+                        artifact operating system; defaults to the package
+                        host
+  --target-machine TARGET_MACHINE
+                        artifact CPU architecture; defaults to the package
+                        host
+  --darwin-llvm-root DARWIN_LLVM_ROOT
+                        staged homelab LLVM directory for a queued Darwin
+                        arm64 cross-build
+  --darwin-sdkroot DARWIN_SDKROOT
+                        macOS SDK resolved for this build
+  --darwin-sdk-resolver DARWIN_SDK_RESOLVER
+                        built Bend2 SDK resolver used to verify the selected
+                        SDK
+  --focused-binary FOCUSED_BINARY
+                        prebuilt focused binary; otherwise build from source
+  --focused-source-commit FOCUSED_SOURCE_COMMIT
+  --focused-source-tree FOCUSED_SOURCE_TREE
+  --focused-source-status FOCUSED_SOURCE_STATUS
+  --focused-source-directory FOCUSED_SOURCE_DIRECTORY
+  --focused-source-manifest-sha256 FOCUSED_SOURCE_MANIFEST_SHA256
+  --full-binary FULL_BINARY
+                        prebuilt full binary; otherwise build from source
+  --full-source-commit FULL_SOURCE_COMMIT
+  --full-source-tree FULL_SOURCE_TREE
+  --full-source-status FULL_SOURCE_STATUS
+  --full-source-directory FULL_SOURCE_DIRECTORY
+  --full-source-manifest-sha256 FULL_SOURCE_MANIFEST_SHA256
+  --recovery-binary RECOVERY_BINARY
+                        prebuilt recovery binary; otherwise build from source
+  --recovery-source-commit RECOVERY_SOURCE_COMMIT
+  --recovery-source-tree RECOVERY_SOURCE_TREE
+  --recovery-source-status RECOVERY_SOURCE_STATUS
+  --recovery-source-directory RECOVERY_SOURCE_DIRECTORY
+  --recovery-source-manifest-sha256 RECOVERY_SOURCE_MANIFEST_SHA256
+  --claude-credit-observe-binary CLAUDE_CREDIT_OBSERVE_BINARY
+                        prebuilt Darwin helper binary; otherwise build through
+                        the shared queue
+  --api-key-exec-binary API_KEY_EXEC_BINARY
+                        prebuilt Darwin helper binary; otherwise build through
+                        the shared queue
+  --usage-read-binary USAGE_READ_BINARY
+                        prebuilt Darwin helper binary; otherwise build through
+                        the shared queue
+  --focused-source-closure FOCUSED_SOURCE_CLOSURE
+  --full-source-closure FULL_SOURCE_CLOSURE
+  --recovery-source-closure RECOVERY_SOURCE_CLOSURE
+  --full-wrapper-source-closure FULL_WRAPPER_SOURCE_CLOSURE
+  --full-c-sha256 FULL_C_SHA256
+                        retained full generated-C SHA256
+  --full-wrapper-source-directory FULL_WRAPPER_SOURCE_DIRECTORY
+  --full-wrapper-source-commit FULL_WRAPPER_SOURCE_COMMIT
+  --full-wrapper-source-tree FULL_WRAPPER_SOURCE_TREE
+  --full-wrapper-source-status FULL_WRAPPER_SOURCE_STATUS
+  --full-wrapper-source-manifest-sha256 FULL_WRAPPER_SOURCE_MANIFEST_SHA256
+  --context-clang-package CONTEXT_CLANG_PACKAGE
+                        already-built context-clang-20 runtime package,
+                        including the executable and linked libraries
+  --context-typescript-package CONTEXT_TYPESCRIPT_PACKAGE
+                        installed TypeScript package to copy into the selected
+                        TypeScript module
+  --release-version RELEASE_VERSION
+                        version identifier for a release archive; requires the
+                        project root LICENSE
+  --repl-compiler-source REPL_COMPILER_SOURCE
+                        exact pinned compiler source; defaults to the required
+                        checked-in closure
+  --repl-runtime REPL_RUNTIME
+                        required platform Bun executable for the bundled REPL
+                        compiler
+  --repl-runtime-sha256 REPL_RUNTIME_SHA256
+                        verified SHA256 of the required platform Bun
+                        executable
+  --repl-runtime-notices REPL_RUNTIME_NOTICES
+                        complete distribution notices for the required Bun
+                        runtime
+```
+<!-- [[[end]]] -->
+
+On a remote validation runner, run `uv run --no-project docs/source_docs.py` to refresh the reference. Add `--check` to inspect the difference. CI discovers [Cog blocks](https://cog.readthedocs.io/en/latest/) in Markdown and attaches an applicable patch when source changes affect a guide.
+
 ## Build and package
 
 Build dependencies are Python 3, Git, clang, SQLite development files, and Bend 2.0.25. Install Bend with the versioned [toolchain installer](reference/toolchain/install-2.0.25.sh). The installer verifies the official compiler archive. Compilation and checks execute on remote validation hosts.

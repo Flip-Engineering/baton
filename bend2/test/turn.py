@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import fixture_teardown
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
@@ -109,7 +111,9 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         return self.call('recruit', name, parent, harness, model, effort, str(self.repo),
                           branch or (name + '-branch'), str(self.checkouts / name), self.base)
 
-    def tearDown(self): self.temp.cleanup()
+    def tearDown(self):
+        fixture_teardown.shut_down(EXE, self.db, self.cwd)
+        self.temp.cleanup()
 
     def read_count(self, ident, recipient=None):
         with sqlite3.connect(self.db) as database:
@@ -158,6 +162,23 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         self.assertFalse(json.loads(self.call('session','worker'))['taskCompletion']['open'])
         self.assertEqual(json.loads(self.call('player','worker'))['native'],'native-fixture')
         self.assertEqual(len(self.generation('turn-1').read_text().splitlines()),3)
+
+    def test_direct_launch_guides_work_and_evidence_against_the_assignment(self):
+        try:
+            self.run_turn()
+        finally:
+            shutdown = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
+                                      capture_output=True, text=True)
+            self.assertEqual(shutdown.returncode, 0, shutdown.stderr)
+        delivered = (self.cwd / 'received.txt').read_text()
+        self.assertIn('Message (task-assignment) from worker [id: turn-1:task-input]:', delivered)
+        self.assertTrue(delivered.endswith(self.task.read_text()))
+        self.assertIn('Report completed work, unfinished work, and any qualification the assignment still requires.',
+                      delivered)
+        self.assertIn('Revisit established results when changes, gaps, or the assignment warrant further checks.',
+                      delivered)
+        self.assertIn('Reuse existing findings and record new ones with their supporting evidence and its limits.',
+                      delivered)
 
     def test_completed_turn_retry_does_not_start_another_process(self):
         self.run_turn()

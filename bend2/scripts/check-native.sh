@@ -26,10 +26,22 @@ BATON2_STOP_HOOK_FIXTURE="$root/.scratch/bend2/stop-hook-entry" \
 BATON2_PROMPT_STATUS_FIXTURE="$root/.scratch/bend2/prompt-status-entry" \
   "$PYTHON3" bend2/test/stop-hook-entry.py
 sh bend2/scripts/build-native.sh
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/model-discovery-cli.py
 sh bend2/scripts/build-native.sh bend2/src/host/compile-queue.bend .scratch/bend2/compile-queue-test
 BATON_ROOT_TEST_BINARY="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/root-inbox-delivery.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/harness-update.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seat-activity.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/measure.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/range.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/handoff.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/claims.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/review.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/sealed.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/conductor-rest.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/structure.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/experiment.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/propose.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/urgent.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seats.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/mcp-seat-home.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/blocked-report.py
@@ -49,6 +61,7 @@ fi
 "$PYTHON3" bend2/test/record-native-checks.py
 sh bend2/test/bend-launch-guard.sh
 sh bend2/scripts/build-native.sh bend2/test/process.bend .scratch/bend2/process-test
+sh bend2/scripts/build-native.sh bend2/test/codex-proxy.bend .scratch/bend2/codex-proxy-test
 "$PYTHON3" bend2/test/custody-adopt.py
 "$PYTHON3" bend2/test/start-gate.py
 "$PYTHON3" bend2/test/observer-monitor.py
@@ -110,12 +123,17 @@ BATON2_CREDIT_OBSERVE="$root/.scratch/bend2/claude-credit-observe" "$PYTHON3" be
 sh bend2/scripts/build-native.sh bend2/harness/usage-read.bend .scratch/bend2/usage-read
 "$PYTHON3" bend2/test/usage-read-codex.py "$root/.scratch/bend2/usage-read"
 "$PYTHON3" bend2/test/usage-read-muse.py "$root/.scratch/bend2/usage-read"
+BATON2_USAGE_READ="$root/.scratch/bend2/usage-read" "$PYTHON3" bend2/test/vibe-harness.py
 "$PYTHON3" bend2/test/usage-read-omp.py "$root/.scratch/bend2/usage-read"
 BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" BATON2_CREDIT_OBSERVE="$root/.scratch/bend2/claude-credit-observe" BATON2_USAGE_READ="$root/.scratch/bend2/usage-read" "$PYTHON3" bend2/test/native-helper-install.py
 sh bend2/scripts/build-native.sh bend2/test/zai-quota.bend .scratch/bend2/zai-quota-test
 .scratch/bend2/zai-quota-test
 sh bend2/scripts/build-native.sh bend2/test/codex-rate-limits.bend .scratch/bend2/codex-rate-limits-test
 .scratch/bend2/codex-rate-limits-test
+sh bend2/scripts/build-native.sh bend2/test/model-allowance.bend .scratch/bend2/model-allowance-test
+.scratch/bend2/model-allowance-test
+sh bend2/scripts/build-native.sh bend2/test/model-discovery.bend .scratch/bend2/model-discovery-test
+.scratch/bend2/model-discovery-test
 sh bend2/scripts/build-native.sh bend2/test/deepseek-usage.bend .scratch/bend2/deepseek-usage-test
 rm -f .scratch/bend2/deepseek-usage.db
 .scratch/bend2/deepseek-usage-test .scratch/bend2/deepseek-usage.db

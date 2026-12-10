@@ -10,8 +10,10 @@ import tempfile
 import threading
 import unittest
 
+import fixture_teardown
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 MCP_SCRIPT = ROOT / 'bend2/scripts/mcp-conductor.mjs'
 
 
@@ -75,15 +77,12 @@ class McpRoot(unittest.TestCase):
         shutil.rmtree(self.temp)
 
     def shutdown_instance(self):
-        result = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                capture_output=True, text=True)
-        if result.returncode:
+        try:
+            fixture_teardown.shut_down(EXE, self.db, self.temp)
+        except AssertionError as error:
             self.keep_temp = True
-            raise AssertionError(
-                f'instance shutdown failed for {self.db}: exit {result.returncode}; '
-                f'stdout={result.stdout!r}; stderr={result.stderr!r}; '
-                f'MCP output={self.mcp_output!r}; '
-                f'fixture state preserved at {self.temp}')
+            raise AssertionError(f'{error}; MCP output={self.mcp_output!r}; '
+                                 f'fixture state preserved at {self.temp}') from error
 
     def register(self, name, parent, harness, model, effort, workspace=None, branch=None, base=None):
         """Recruit the session into this suite's fixture repository."""
@@ -99,7 +98,7 @@ class McpRoot(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout.strip()
 
-    def start_mcp(self, session='root', script=MCP_SCRIPT):
+    def start_mcp(self, session='root', script=MCP_SCRIPT, inherited_attempt=None):
         selected = None
         if self.db.exists():
             with sqlite3.connect(self.db) as database:
@@ -109,6 +108,8 @@ class McpRoot(unittest.TestCase):
         env = dict(os.environ)
         for name in ('BATON_ATTEMPT_DIRECTORY', 'BATON_MCP_INPUT', 'CODEX_THREAD_ID'):
             env.pop(name, None)
+        if inherited_attempt is not None:
+            env['BATON_ATTEMPT_DIRECTORY'] = str(inherited_attempt)
         proc = subprocess.Popen(
             ['node', str(script), str(self.db), str(EXE), '--session', session],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -165,6 +166,14 @@ class McpRoot(unittest.TestCase):
         else:
             return result['result']
         return json.loads(result['result']['content'][0]['text'])
+
+    def without_usage_announcements(self, rows):
+        """Rows without the usage-read announcements (#1025). Admission of the
+        root reads its provider account's usage, and on a host whose account
+        cannot be read the root reports that, as receive.py also allows."""
+        kept = [row for row in rows if not row['id'].startswith('usage-read:')]
+        self.assertTrue(all(row['body'].startswith('usage read ') for row in rows if row not in kept), rows)
+        return kept
 
     def native_reads(self):
         with sqlite3.connect(self.db) as connection:
@@ -249,7 +258,9 @@ class McpRoot(unittest.TestCase):
         proc = self.connected_claude()
         self.assertEqual(self.native_reads(), [])
         self.tool(proc, 'baton2_inbox', {'index': True})
-        self.tool(proc, 'baton2_delivery', {'id': 'connected-foreign'})
+        refused = self.tool(proc, 'baton2_delivery', {'id': 'connected-foreign'}, ok=False)
+        self.assertTrue(refused.get('isError'), refused)
+        self.assertIn('was not returned by this active root channel', refused['content'][0]['text'])
         self.assertEqual(self.native_reads(), [])
         inbox = self.tool(proc, 'baton2_inbox')
         self.assertEqual([(row['id'], row['body']) for row in inbox],
@@ -300,6 +311,91 @@ class McpRoot(unittest.TestCase):
                          'recorded')
         self.assertIsNone(json.loads(self.coord('delivery', 'connected-foreign'))['receipt'])
 
+    def test_history_from_another_connection_preserves_the_delivered_wake(self):
+        body = 'Verify the original recipient.\nλ🙂  '
+        self.coord('attach', 'root', 'claude-code', 'history-native', '')
+        self.coord('role', 'root', 'principal-conductor')
+        self.coord('attach', 'operator', 'terminal', '', '')
+        self.coord('role', 'operator', 'operator')
+        self.coord('message', 'history-wake', 'operator', 'root', 'guidance', body)
+        receiver = self.start_mcp()
+        self.initialize(receiver)
+        self.activate(receiver)
+        notice = read_mcp(receiver)
+        self.assertEqual(notice['method'], 'notifications/claude/channel')
+        self.assertIn(body, notice['params']['content'])
+
+        observer = self.start_mcp()
+        self.initialize(observer)
+        selection = {'id': 'history-wake'}
+        refused = self.tool(observer, 'baton2_delivery', selection, ok=False)
+        self.assertTrue(refused['isError'])
+        for connection in (observer, receiver):
+            history = self.tool(connection, 'baton2_input', selection)
+            self.assertEqual(history['message']['body'], body)
+            self.assertEqual(history['attemptRelation']['status'], 'unrecorded')
+        self.assertEqual(self.tool(observer, 'baton2_inbox')[0]['body'], body)
+        self.assertEqual(self.native_reads(), [])
+
+        delivery = self.tool(receiver, 'baton2_delivery', selection)
+        self.assertEqual(delivery['body'], body)
+        receipt, = self.native_reads()
+        self.assertEqual((receipt['recipient'], receipt['native']), ('root', 'history-native'))
+        self.assertTrue(receipt['attempt'].startswith('root-channel:'))
+        self.assertEqual(receipt['identity'], receipt['attempt'] + ':history-wake')
+        history = self.tool(observer, 'baton2_input', selection)
+        self.assertEqual(history['message']['body'], body)
+        self.assertEqual(history['attemptRelation']['status'], 'recorded')
+        self.assertEqual(self.native_reads(), [receipt])
+
+    def test_received_wake_uses_the_relay_when_its_launcher_carried_an_attempt_directory(self):
+        self.coord('attach', 'root', 'claude-code', 'relay-native', '')
+        self.coord('role', 'root', 'principal-conductor')
+        self.coord('attach', 'operator', 'terminal', '', '')
+        self.coord('role', 'operator', 'operator')
+        self.coord('message', 'owned-wake', 'operator', 'root', 'guidance', 'Continue the review.')
+        receiver = self.start_mcp(inherited_attempt=self.temp / 'earlier-launch')
+        self.initialize(receiver)
+        self.activate(receiver)
+        self.assertEqual(read_mcp(receiver)['method'], 'notifications/claude/channel')
+        self.assertEqual(self.tool(receiver, 'baton2_delivery', {'id': 'owned-wake'})['body'],
+                         'Continue the review.')
+        receipt, = self.native_reads()
+        self.assertEqual((receipt['recipient'], receipt['native']), ('root', 'relay-native'))
+        self.assertTrue(receipt['attempt'].startswith('root-channel:'))
+        self.assertEqual(receipt['identity'], receipt['attempt'] + ':owned-wake')
+
+    def test_replacement_channel_handles_a_pending_wake_after_an_overlap(self):
+        self.coord('attach', 'root', 'claude-code', 'resumed-native', '')
+        self.coord('role', 'root', 'principal-conductor')
+        self.coord('attach', 'operator', 'terminal', '', '')
+        self.coord('role', 'operator', 'operator')
+        self.coord('message', 'overlap-wake', 'operator', 'root', 'guidance', 'Resume this assignment.')
+        first = self.start_mcp()
+        self.initialize(first)
+        self.activate(first)
+        self.assertEqual(read_mcp(first)['method'], 'notifications/claude/channel')
+        replacement = self.start_mcp()
+        self.initialize(replacement)
+        self.activate(replacement)
+        self.assertEqual(read_mcp(replacement)['method'], 'notifications/claude/channel')
+
+        selection = {'id': 'overlap-wake'}
+        history = self.tool(first, 'baton2_input', selection)
+        self.assertEqual(history['message']['body'], 'Resume this assignment.')
+        self.assertTrue(self.tool(first, 'baton2_delivery', selection, ok=False)['isError'])
+        self.assertEqual(self.native_reads(), [])
+        self.assertEqual(self.tool(replacement, 'baton2_delivery', selection)['id'], 'overlap-wake')
+        receipt, = self.native_reads()
+        self.assertEqual((receipt['native'], receipt['identity']),
+                         ('resumed-native', receipt['attempt'] + ':overlap-wake'))
+
+        self.coord('message', 'cli-wake', 'operator', 'root', 'guidance', 'Read this at the terminal.')
+        self.coord('as', 'root', 'read', 'cli-wake')
+        terminal, = (row for row in self.native_reads() if row['message'] == 'cli-wake')
+        self.assertEqual((terminal['recipient'], terminal['attempt'], terminal['identity']),
+                         ('root', 'cli', 'cli'))
+
     def test_restarted_claude_connection_rereads_before_the_read_state_applies(self):
         first = self.connected_claude()
         self.tool(first, 'baton2_inbox')
@@ -312,8 +408,10 @@ class McpRoot(unittest.TestCase):
         self.activate(second)
         self.assertNotEqual(json.loads(self.coord('session', 'root'))['endpoint'], original_endpoint)
         self.assertIsNone(json.loads(self.coord('delivery', 'connected-owned'))['receipt'])
-        pending = self.tool(second, 'baton2_pending', {'pretty': True})
-        self.assertEqual({row['id'] for row in pending}, {'connected-foreign'})
+        pending = self.without_usage_announcements(self.tool(second, 'baton2_pending', {'pretty': True}))
+        # connected-owned was committed while root had no endpoint, so root's
+        # report of that to the operator is pending too.
+        self.assertEqual({row['id'] for row in pending}, {'connected-foreign', 'endpointless:root:1'})
         # Activation re-reads the owed input under the new attempt; the earlier
         # attempt's read row is preserved unchanged.
         reads = self.native_reads()
@@ -373,7 +471,7 @@ class McpRoot(unittest.TestCase):
         self.assertEqual({row['id'] for row in self.tool(proc, 'baton2_players')},
                          {'principal', 'player-id'})
         created = self.tool(proc, 'baton2_ensemble', {'ensemble': 'team', 'owner': 'principal'})
-        self.assertEqual(created['coupling'], 'loose')
+        self.assertEqual(created['coupling'], 'tight')
         self.tool(proc, 'baton2_ensemble_member',
                   {'ensemble': 'team', 'player': 'player-id', 'action': 'add'})
         self.assertEqual(self.tool(proc, 'baton2_ensemble',
@@ -425,10 +523,9 @@ class McpRoot(unittest.TestCase):
         notification = read_mcp(proc)
         self.assertEqual(notification['params']['meta']['recipient'], associate)
         self.assertEqual(json.loads(notification['params']['meta']['messageIds']), ['associate-report'])
-        read = self.coord('as', associate, 'read', 'associate-report')
-        self.assertEqual(read.returncode, 0, read.stderr)
+        self.coord('as', associate, 'read', 'associate-report')
         self.assertEqual(json.loads(self.coord('inbox', associate)), [])
-        self.assertEqual(json.loads(self.coord('inbox', '')), [])
+        self.assertEqual(self.without_usage_announcements(json.loads(self.coord('inbox', ''))), [])
         self.tool(proc, 'baton2_guide',
                   {'id': 'selected-guide', 'player': 'child', 'body': 'Selected guidance.'})
         guidance = json.loads(self.coord('inbox', 'child'))
@@ -450,7 +547,7 @@ class McpRoot(unittest.TestCase):
         notification = read_mcp(proc)
         self.assertEqual(notification['method'], 'notifications/claude/channel')
         self.assertIn('baton2_delivery', notification['params']['content'])
-        self.assertNotIn('Worker completed the task.', notification['params']['content'])
+        self.assertIn('Worker completed the task.', notification['params']['content'])
         self.assertEqual(json.loads(notification['params']['meta']['messageIds']), ['turn-1'])
         self.assertTrue(all(isinstance(value, str) for value in notification['params']['meta'].values()))
 
@@ -463,14 +560,14 @@ class McpRoot(unittest.TestCase):
         self.activate(proc)
         self.assertIn('before', read_mcp(proc)['params']['meta']['messageIds'])
         self.coord('report', 'after', 'w1', 'After attachment.')
-        pending = json.loads(self.coord('inbox', 'root'))
+        pending = self.without_usage_announcements(json.loads(self.coord('inbox', 'root')))
         self.assertEqual([row['id'] for row in pending], ['before', 'after'])
         for row in pending:
             self.assertIsNone(json.loads(self.coord('delivery', row['id']))['receipt'])
         note = read_mcp(proc)
         self.assertEqual(json.loads(note['params']['meta']['messageIds']), ['after'])
         self.assertIn('baton2_delivery', note['params']['content'])
-        self.assertNotIn('After attachment.', note['params']['content'])
+        self.assertIn('After attachment.', note['params']['content'])
 
     def test_tool_status_returns_sessions(self):
         self.coord('attach', 'root', 'claude-code', 'root-session', 'root-endpoint')
@@ -503,10 +600,9 @@ class McpRoot(unittest.TestCase):
 
         # The recipient reads the complete body through the public CLI; the
         # read event records itself.
-        read = self.coord('as', 'root', 'read', 'turn-1')
-        self.assertEqual(read.returncode, 0, read.stderr)
+        self.coord('as', 'root', 'read', 'turn-1')
 
-        # Inbox should be empty.
+        # Inbox should hold no input other than usage-read announcements.
         send_mcp(proc, {
             'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
             'params': {'name': 'baton2_inbox', 'arguments': {}},
@@ -514,7 +610,7 @@ class McpRoot(unittest.TestCase):
         resp = read_mcp(proc)
         while 'method' in resp:
             resp = read_mcp(proc)
-        self.assertEqual(json.loads(resp['result']['content'][0]['text']), [])
+        self.assertEqual(self.without_usage_announcements(json.loads(resp['result']['content'][0]['text'])), [])
 
     def test_guide_sends_message_to_player_inbox(self):
         # Set up root and worker sessions

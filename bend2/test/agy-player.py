@@ -137,7 +137,9 @@ class AgyPlayer(unittest.TestCase):
         self.assertEqual(self.values(self.out('kind', line), 'kind'), ['result'])
         self.assertEqual(self.event(line), {
             'type': 'result', 'is_error': 1,
-            'result': 'authentication failed or timed out'})
+            'result': 'authentication failed or timed out',
+            'next': ('Run agy interactively as the account that runs Baton to verify '
+                     'sign-in, then resume the seat with Baton.')})
 
     def test_step_frames_stay_as_received(self):
         for line in fixture_lines('success-1.3.5.jsonl')[1:4]:
