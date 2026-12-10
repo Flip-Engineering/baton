@@ -1275,7 +1275,8 @@ def current_account(+db: String, +session: String, +harness: String) -> IO(Maybe
 # handoff it already had.
 def bound_account(+db: String, +session: String, +harness: String) -> IO(Maybe<&2,AccountRecord>):
   do IO<Maybe<&2,AccountRecord>>:
-    ready : Unit <- ensure(db)
+    present : Bool <- accounts_present(db)
+    migrated : Unit <- Bool.pick(IO(Unit),present,ensure(db),IO.pure(Unit,Unit{}))
     +sidecar : String <- account_sidecar(db,session)
     +labelled : String <- file_text(Tx.trim_nl(sidecar))
     +label : String <- IO.pure(String,Tx.trim_nl(Subs.last_line(Tx.split_lines(labelled))))
