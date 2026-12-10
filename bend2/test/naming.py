@@ -187,7 +187,7 @@ class Naming(unittest.TestCase):
         self.assertEqual(updated['sections'], original['sections'])
 
     def test_sections_preserve_existing_message_and_knowledge_rules(self):
-        self.call('ensemble', 'team', self.principal)
+        self.call('ensemble', 'team', self.principal, 'loose')
         self.call('section', 'team', 'review', self.principal, 'review')
         for ident in [self.player, 'peer']:
             self.call('ensemble-member', 'team', self.principal, ident, 'add')
@@ -311,11 +311,25 @@ class Naming(unittest.TestCase):
         self.assertEqual((report['sender'], report['recipient'], report['kind'],
                           report['body'], report['receipt']),
                          (child, '', 'report', 'Child report body λ\n', None))
-        self.assertEqual([(row['id'], row['sender'], row['body'])
-                          for row in self.call('inbox', '')],
-                         [('empty-parent-report', child, 'Child report body λ\n')])
-        self.call('as', '', 'read', 'empty-parent-report')
-        self.assertGreater(self.read_count('empty-parent-report'), 0)
+        # The task was committed while the child had no recorded endpoint, so the
+        # parent's inbox holds the report of that input before the child's report.
+        inbox = self.call('inbox', '')
+        self.assertEqual([(row['sender'], row['kind']) for row in inbox],
+                         [(child, 'report'), (child, 'report')])
+        unrouted, sent = inbox
+        self.assertTrue(unrouted['id'].startswith(f'endpointless:{child}:'), unrouted['id'])
+        self.assertIn('empty-parent-task', unrouted['body'])
+        self.assertEqual((sent['id'], sent['body']),
+                         ('empty-parent-report', 'Child report body λ\n'))
+        # inbox records the read of each message it prints. as takes a non-empty
+        # SESSION, so the session whose identity is the empty string reads through
+        # inbox and an as call for it is refused.
+        self.assertGreater(self.read_count(unrouted['id'], ''), 0)
+        self.assertGreater(self.read_count('empty-parent-report', ''), 0)
+        refused = subprocess.run([str(EXE), str(self.db), 'as', '', 'read', 'empty-parent-report'],
+                                 cwd=self.directory, text=True, capture_output=True)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn('as requires SESSION', refused.stderr)
         delivered = self.call('delivery', 'empty-parent-report')
         self.assertEqual(delivered['body'], 'Child report body λ\n')
         self.assertIsNone(delivered['receipt'])

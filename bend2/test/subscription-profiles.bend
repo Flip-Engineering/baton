@@ -177,6 +177,8 @@ def record_checks() -> IO(Unit):
     slash_line : Unit <- check("record-line-marks-slash-label",String.eq(slash_serialized," codex team/a /fixture/store"))
     slash_roundtrip : Unit <- check("slash-label-roundtrip",Bool.and(String.eq(Subs.record_label(slash_serialized),"team/a"),Bool.and(String.eq(Subs.record_store(slash_serialized),"/fixture/store"),String.eq(Subs.record_harness(slash_serialized),"codex"))))
     legacy : Unit <- check("legacy-record-carries-no-harness",Bool.and(String.eq(Subs.record_label("codex-alt /fixture/b c"),"codex-alt"),Bool.and(String.eq(Subs.record_store("codex-alt /fixture/b c"),"/fixture/b c"),String.eq(Subs.record_harness("codex-alt /fixture/b c"),""))))
+    vibe_label : Unit <- check("vibe-profile-keeps-label",String.eq(Subs.record_current("vibe"," vibe fixture-vibe /fixture/vibe store"),"fixture-vibe"))
+    vibe_store : Unit <- check("vibe-profile-keeps-store",String.eq(Subs.record_source("vibe"," vibe fixture-vibe /fixture/vibe store"),"/fixture/vibe store"))
     harness_label : Unit <- check("legacy-harness-named-label-keeps-store",Bool.and(String.eq(Subs.record_label("codex /fixture/store with spaces"),"codex"),Bool.and(String.eq(Subs.record_store("codex /fixture/store with spaces"),"/fixture/store with spaces"),String.eq(Subs.record_harness("codex /fixture/store with spaces"),""))))
     harness_label_current : Unit <- check("legacy-harness-named-label-stays-current",String.eq(Subs.record_current("codex","codex /fixture/store with spaces"),"codex"))
     harness_label_source : Unit <- check("legacy-harness-named-label-keeps-source",String.eq(Subs.record_source("codex","codex /fixture/store with spaces"),"/fixture/store with spaces"))

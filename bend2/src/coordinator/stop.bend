@@ -2,6 +2,7 @@ import Base
 import ../coordinator/commands.bend as C
 import ./delivery.bend as Delivery
 import ./store.bend as Store
+import ./urgent-climb.bend as UrgentClimb
 import ../host/files.bend as F
 import ../host/session-lock.bend as Lock
 import ../host/sqlite.bend as DB
@@ -206,7 +207,7 @@ def result_sql(+session: String) -> String:
 
 # Legacy direct attempts have no keeper directory. Refusal preserves their rows.
 def supported_sql(+session: String) -> String:
-  "EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(session) ++ " AND harness IN ('omp','codex','muse','claude-code','dsh','antigravity')) AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='direct' AND phase<>'exited' AND directory='')"
+  "EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(session) ++ " AND harness IN ('omp','codex','muse','claude-code','dsh','antigravity','vibe')) AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='direct' AND phase<>'exited' AND directory='')"
 
 # The operator resolution of a stopped session's wake obligation: the admitted
 # stop clears the claim, so no driver hands the retained input on, and the input
@@ -216,11 +217,24 @@ def supported_sql(+session: String) -> String:
 def stop_claim_sql(+session: String, +id: String, +reason: String) -> String:
   "DELETE FROM wake_claims WHERE session=" ++ C.q(session) ++ " AND EXISTS(SELECT 1 FROM session_stops WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(id) ++ " AND reason=" ++ C.q(reason) ++ ");"
 
+# The native stop hook allows the current OMP turn to settle naturally. The
+# stop prevents another admission while ordinary exit settlement reports it.
+def provider_denied_sql(+session: String, +directory: String, +reason: String) -> String:
+  "BEGIN IMMEDIATE;INSERT OR IGNORE INTO session_stops(session,id,reason,attempt,directory,signal,outcome,report_id) SELECT e.session,e.id || ':entitlement-stop'," ++ C.q(reason) ++ ",e.id,e.directory,0,'requested',e.id || ':entitlement-stop:report' FROM executions e WHERE e.session=" ++ C.q(session) ++ " AND e.directory=" ++ C.q(directory) ++ " AND e.directory<>'' AND e.mode='retained' AND e.phase='running';"
+  ++ "DELETE FROM wake_claims WHERE session=" ++ C.q(session) ++ " AND changes()=1;COMMIT;"
+
+def provider_denied(+db: String, +session: String, +directory: String, +cause: String) -> IO(Unit):
+  do IO<Unit>:
+    +reason : String = "Kimi Code subscription entitlement denied: " ++ cause ++ "\nAfter entitlement changes, run resume " ++ session ++ " --lift-stop."
+    saved : String <- IO.try(String,Store.transact_sql(db,provider_denied_sql(session,directory,reason)))
+    IO.pure(Unit,Unit{})
+
 def request_sql(+session: String, +id: String, +reason: String) -> String:
   "BEGIN IMMEDIATE;" ++ C.schema()
   ++ "INSERT INTO session_stops(session,id,reason,attempt,directory,outcome,report_id) SELECT s.id," ++ C.q(id) ++ "," ++ C.q(reason) ++ ",CASE WHEN e.phase<>'exited' THEN e.id ELSE '' END,CASE WHEN e.phase<>'exited' THEN e.directory ELSE '' END,CASE WHEN e.phase<>'exited' THEN 'requested' ELSE 'stopped' END,CASE WHEN e.phase<>'exited' THEN 'stop-result:' || lower(hex(" ++ C.q(id) ++ ")) ELSE '' END FROM sessions s LEFT JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session) ++ " AND " ++ supported_sql(session) ++ " AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=s.id OR id=" ++ C.q(id) ++ ");"
   ++ stop_claim_sql(session,id,reason)
   ++ C.ended_report_sql(session,id,"stop")
+  ++ C.rest_end_sql(session,id)
   ++ "SELECT CASE WHEN EXISTS(SELECT 1 FROM session_stops WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(id) ++ " AND reason=" ++ C.q(reason) ++ ") THEN '' WHEN NOT EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(session) ++ ") THEN 'Session is not registered; inspect status.' WHEN NOT (" ++ supported_sql(session) ++ ") THEN 'Stop supports retained OMP, Codex, Muse, Claude Code, DSH and Antigravity sessions; a legacy direct turn without a keeper directory was left unchanged.' WHEN NOT EXISTS(SELECT 1 FROM session_stops WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(id) ++ " AND reason=" ++ C.q(reason) ++ ") THEN 'Stop identity differs from the recorded operation; read the session and retry its exact stop ID and reason.' ELSE '' END;COMMIT;"
 
 def force_sql(+session: String, +id: String) -> String:
@@ -262,9 +276,12 @@ def exited_sql(+session: String, +attempt: String, +status: String, +event: Stri
   ++ "UPDATE session_stops SET outcome='stopped',native_status=" ++ C.q(status) ++ " WHERE session=" ++ C.q(session) ++ " AND attempt=" ++ C.q(attempt) ++ ";"
   ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT st.report_id,s.id," ++ C.report_recipient("s.id") ++ ",'report',json_object('type','session-stopped','session',s.id,'stopId',st.id,'reason',st.reason,'attempt',st.attempt,'requestedSignal',st.signal,'nativeStatus',st.native_status,'nativeEvent',CASE WHEN " ++ C.q(event) ++ "='' THEN NULL WHEN json_valid(" ++ C.q(event) ++ ") THEN json(" ++ C.q(event) ++ ") ELSE " ++ C.q(event) ++ " END,'observationError',nullif(" ++ C.q(error) ++ ",''),'output'," ++ C.q(log) ++ ",'workspace',s.workspace,'branch',s.branch,'native',s.native) FROM session_stops st JOIN sessions s ON s.id=st.session WHERE st.session=" ++ C.q(session) ++ " AND st.attempt=" ++ C.q(attempt) ++ " AND st.report_id<>'' AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL" ++ C.message_upsert() ++ "COMMIT;"
 
+# An exit is a turn end of its session. It can pass an urgent message that the
+# session holds to the next level (urgent-climb.bend).
 def exited(+db: String, +session: String, +attempt: String, +status: String, +event: String, +error: String, +log: String) -> IO(Unit):
   do IO<Unit>:
     saved : String <- IO.try(String,DB.Sql.query(db,exited_sql(session,attempt,status,event,error,log)))
+    climbed : Unit <- UrgentClimb.climb(db)
     IO.pure(Unit,Unit{})
 
 def deliver(+db: String, +session: String, +attempt: String) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -425,8 +442,12 @@ def observing_result(+db: String, +session: String, +attempt: String, +directory
     saved : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"UPDATE executions SET phase='running',status='' WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(attempt) ++ " AND directory=" ++ C.q(directory) ++ ";")
     observing_after_query(db,session,saved)
 
+# The stop request reads refusal_recoveries when it queues the coordinator's
+# continuation, so the table exists before the transaction begins.
 def request(+db: String, +session: String, +id: String, +reason: String, force: Bool) -> IO(Result<&1,&1,U32 & String,String>):
-  Store.transact_sql(db,Bool.pick(String,force,force_sql(session,id),request_sql(session,id,reason)))
+  do IO<Result<&1,&1,U32 & String,String>>:
+    ensured : Unit <- Store.ensure_before_begin(db)
+    Store.transact_sql(db,Bool.pick(String,force,force_sql(session,id),request_sql(session,id,reason)))
 
 # A stop of a session with live children or unresolved input reports them to the
 # session's current coordinator inside the stop transaction. The report wakes
@@ -456,6 +477,7 @@ def run(+db: String, +session: String, +id: String, +reason: String, +force: Boo
     released : Unit <- release_starting(db,session)
     reconciled : Unit <- reconcile_request(db,session)
     announced : Unit <- announce_ended(db,id,force)
+    climbed : Unit <- UrgentClimb.climb(db)
     runtime_stopped : Unit <- ContextRuntime.runtime_stop_owner(db,session)
     result : String <- IO.try(String,DB.Sql.query(db,result_sql(session)))
     IO.write(result)

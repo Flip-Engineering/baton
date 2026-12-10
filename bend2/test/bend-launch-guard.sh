@@ -8,7 +8,8 @@ unset BATON2_NATIVE_QUEUE_DRIVER BATON2_NATIVE_QUEUE
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 guard="$here/../scripts/bend-launch-guard.sh"
-temp=$(mktemp -d)
+mkdir -p "$here/../../.scratch/bend2"
+temp=$(mktemp -d "$here/../../.scratch/bend2/launch-guard.XXXXXXXX")
 trap 'rm -rf "$temp"' EXIT HUP INT TERM
 
 mkdir -p "$temp/bin" "$temp/bend2"
@@ -72,6 +73,7 @@ if [ "${BEND_HOLD:-0}" = 1 ]; then
   printf '%s\n' "$TMPDIR" > "$TMPDIR_RECEIPT"
   exec sleep 2
 fi
+entry=$1
 out=
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2;; *) shift;; esac; done
 [ -n "$out" ] || exit 2
@@ -96,7 +98,7 @@ if [ "${BEND_EMIT_SHARD_FIXTURE:-0}" = 1 ]; then
 int main(void) { return 0; }
 C
 else
-  printf '/* stub */\n' > "$out"
+  printf '/* %s */\n' "$entry" > "$out"
 fi
 BEND
 cat > "$temp/tmp-cc" <<'CC'
@@ -124,10 +126,15 @@ BEND_EMIT_SHARD_FIXTURE=1 BEND="$temp/tmp-bend" CC="$temp/tmp-cc" \
 [ -f "$temp/main-native-build.c" ] || { echo "FAIL Main build-native generated C missing"; exit 1; }
 [ -f "$temp/main-native-build" ] || { echo "FAIL Main build-native binary missing"; exit 1; }
 echo "PASS build_native_Main_runs_without_memory_admission"
+# Each scratch probe needs its own compiler invocation and generated C.
+# Repo test entries use sharded compilation, which wraps the compiler exit.
+for scenario in isolated configured file-configured empty failure held; do
+  printf "def main() -> U32:\n  0\n" > "$temp/$scenario.bend"
+done
 : > "$temp/tmp-backing/unrelated-keep"
 status=0
 TMPDIR="$temp/tmp-alias" BEND="$temp/tmp-bend" CC="$temp/tmp-cc" \
-  sh "$here/../scripts/build-native.sh" bend2/tests/land.bend "$temp/tmp-build" \
+  sh "$here/../scripts/build-native.sh" "$temp/isolated.bend" "$temp/tmp-build" \
   >"$temp/tmp-build.out" 2>"$temp/tmp-build.err" || status=$?
 [ "$status" = 0 ] || { echo "FAIL isolated scratch build status=$status"; cat "$temp/tmp-build.err"; exit 1; }
 [ -f "$temp/tmp-build" ] || { echo "FAIL isolated scratch build output"; exit 1; }
@@ -137,7 +144,7 @@ echo "PASS build_scratch_is_private_and_cleans_only_owned_directory"
 status=0
 (unset TMPDIR; BATON2_SCRATCH_ROOT="$temp/tmp-alias" EXPECT_TMP_BASE="$temp/tmp-alias" \
   BEND="$temp/tmp-bend" CC="$temp/tmp-cc" \
-  sh "$here/../scripts/build-native.sh" bend2/tests/land.bend "$temp/tmp-configured-build") \
+  sh "$here/../scripts/build-native.sh" "$temp/configured.bend" "$temp/tmp-configured-build") \
   >"$temp/tmp-configured-build.out" 2>"$temp/tmp-configured-build.err" || status=$?
 [ "$status" = 0 ] || { echo "FAIL configured scratch build status=$status"; cat "$temp/tmp-configured-build.err"; exit 1; }
 [ -f "$temp/tmp-configured-build" ] || { echo "FAIL configured scratch build output"; exit 1; }
@@ -147,7 +154,7 @@ printf '%s' "$temp/tmp-alias" > "$temp/scratch-root.conf"
 status=0
 (unset TMPDIR BATON2_SCRATCH_ROOT; BATON2_SCRATCH_CONFIG="$temp/scratch-root.conf" \
   EXPECT_TMP_BASE="$temp/tmp-alias" BEND="$temp/tmp-bend" CC="$temp/tmp-cc" \
-  sh "$here/../scripts/build-native.sh" bend2/tests/land.bend "$temp/tmp-file-configured-build") \
+  sh "$here/../scripts/build-native.sh" "$temp/file-configured.bend" "$temp/tmp-file-configured-build") \
   >"$temp/tmp-file-configured-build.out" 2>"$temp/tmp-file-configured-build.err" || status=$?
 [ "$status" = 0 ] || { echo "FAIL file-configured scratch build status=$status"; cat "$temp/tmp-file-configured-build.err"; exit 1; }
 [ -f "$temp/tmp-file-configured-build" ] || { echo "FAIL file-configured scratch build output"; exit 1; }
@@ -157,7 +164,7 @@ echo "PASS host_scratch_root_config_used_without_newline"
 status=0
 (unset TMPDIR BATON2_SCRATCH_ROOT; BATON2_SCRATCH_CONFIG="$temp/empty-scratch-root.conf" \
   EXPECT_TMP_BASE=/tmp BEND="$temp/tmp-bend" CC="$temp/tmp-cc" \
-  sh "$here/../scripts/build-native.sh" bend2/tests/land.bend "$temp/tmp-empty-config-build") \
+  sh "$here/../scripts/build-native.sh" "$temp/empty.bend" "$temp/tmp-empty-config-build") \
   >"$temp/tmp-empty-config-build.out" 2>"$temp/tmp-empty-config-build.err" || status=$?
 [ "$status" = 0 ] || { echo "FAIL empty config fallback status=$status"; cat "$temp/tmp-empty-config-build.err"; exit 1; }
 [ -f "$temp/tmp-empty-config-build" ] || { echo "FAIL empty config fallback output"; exit 1; }
@@ -165,7 +172,7 @@ echo "PASS empty_host_scratch_config_falls_back_to_tmp"
 status=0
 TMPDIR="$temp/tmp-alias" TMPDIR_RECEIPT="$temp/failed-scratch.path" CC_FAIL=1 \
   BEND="$temp/tmp-bend" CC="$temp/tmp-cc" \
-  sh "$here/../scripts/build-native.sh" bend2/tests/land.bend "$temp/tmp-build-failed" \
+  sh "$here/../scripts/build-native.sh" "$temp/failure.bend" "$temp/tmp-build-failed" \
   >"$temp/tmp-build-failed.out" 2>"$temp/tmp-build-failed.err" || status=$?
 [ "$status" = 19 ] || { echo "FAIL scratch failure status=$status"; cat "$temp/tmp-build-failed.err"; exit 1; }
 failed_scratch=$(cat "$temp/failed-scratch.path")
@@ -175,10 +182,10 @@ echo "PASS failed_build_scratch_preserved_for_cleanup_review"
 status=0
 TMPDIR="$temp/tmp-alias" BEND_HOLD=1 BEND_CHILD_PID="$temp/hold-child.pid" \
   TMPDIR_RECEIPT="$temp/hold-scratch.path" BEND="$temp/tmp-bend" CC="$temp/tmp-cc" \
-  sh "$here/../scripts/build-native.sh" bend2/tests/land.bend "$temp/tmp-build-held" \
+  sh "$here/../scripts/build-native.sh" "$temp/held.bend" "$temp/tmp-build-held" \
   >"$temp/tmp-build-held.out" 2>"$temp/tmp-build-held.err" &
 wrapper_pid=$!
-for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+while kill -0 "$wrapper_pid" 2>/dev/null; do
   [ -s "$temp/hold-child.pid" ] && [ -s "$temp/hold-scratch.path" ] && break
   sleep 0.1
 done

@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -13,7 +14,7 @@ import receive as receive_fixture
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 # A focused executable built from bend2/test/confirm-focused.bend runs the
 # contextual actions; the full executable prepares the database.
 FOCUSED = pathlib.Path(os.environ['BATON2_FOCUSED_BINARY']) if 'BATON2_FOCUSED_BINARY' in os.environ else EXE
@@ -59,20 +60,37 @@ class AgentActions(unittest.TestCase):
     # The shared process table reads the run's process names from the receive fixture.
     process_names = receive_fixture.Receive.process_names
 
+    @staticmethod
+    def instance_owner(process, database=None):
+        """Whether a process is the coordinator's instance owner, of DATABASE when given.
+
+        On Linux native custody can start the owner through /proc/self/exe, so
+        its command names /proc/PID/exe in place of the coordinator's path."""
+        program, separator, owned = process['command'].rpartition(' --instance-owner ')
+        if not separator or (database is not None and owned != str(database.resolve())):
+            return False
+        if program == str(EXE.resolve()):
+            return True
+        if not re.fullmatch(r'/proc/(?:self|[0-9]+)/exe', program):
+            return False
+        try:
+            return pathlib.Path(f"/proc/{process['pid']}/exe").samefile(EXE)
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
     def shutdown_private_owner(self, database=None):
         database = self.db if database is None else database
         if not database.exists():
             return
-        owner = f'{EXE.resolve()} --instance-owner '
         receive_fixture.Receive.eventually(self, lambda: all(
-            process['command'].startswith(owner)
+            self.instance_owner(process)
             for process in receive_fixture.Receive.owned_processes(self)),
             'Asynchronous fixture work did not finish before owner shutdown.')
         result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         receive_fixture.Receive.eventually(self, lambda: not any(
-            process['command'] == owner + str(database.resolve())
+            self.instance_owner(process, database)
             for process in receive_fixture.Receive.owned_processes(self)),
             'The fixture database owner did not exit after shutdown.')
 
@@ -103,9 +121,8 @@ class AgentActions(unittest.TestCase):
                               'FROM messages ORDER BY seq').fetchall()
 
     def endpoint_output(self):
-        owner = f'{EXE.resolve()} --instance-owner '
         receive_fixture.Receive.eventually(self, lambda: all(
-            process['command'].startswith(owner)
+            self.instance_owner(process)
             for process in receive_fixture.Receive.owned_processes(self)),
             'The fixture endpoint did not finish its detached delivery.')
         return self.deliveries.read_bytes() if self.deliveries.exists() else b''
@@ -1366,8 +1383,11 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(retained, [('retained-report', 'child-a', 'cond-a', 'report')])
         self.stop_session('cond-a', 'stop-cond-a')
         self.invoke(self.db, 'as', 'cond-b', 'succeed', '--from', 'cond-a')
+        # The stop's detached delivery work commits its notices before the replay.
+        self.endpoint_output()
         before = self.stored_messages()
         self.legacy('report', 'retained-report', 'child-a', 'First body.')
+        self.endpoint_output()
         self.assertEqual(self.stored_messages(), before)
         self.legacy('report', 'retained-report', 'child-a', 'Changed body.', success=False)
         self.assertEqual(self.stored_messages(), before)
@@ -1830,6 +1850,43 @@ class AgentActions(unittest.TestCase):
         self.assertEqual([(row['id'], row['body']) for row in inbox],
                          [('pointer-report', 'Retained after pointer errors.')])
         self.assertEqual(self.legacy('inbox', 'root'), [])
+
+    def test_inbox_index_lists_pending_input_and_records_no_read(self):
+        # A session that counts its pending input must not use the messages up
+        # before it reads them (#1582).
+        expected = []
+        for name in ('worker-a', 'worker-b'):
+            self.legacy('message', name + '-report', name, 'root', 'report',
+                        f'Complete report of {name}.\nSecond line λ.\n')
+            expected.append((name + '-report', name, 'root', 'report'))
+        self.legacy('message', 'guidance-for-a', 'root', 'worker-a', 'guidance', 'Input for worker-a.')
+        self.legacy('project', self.repo)
+        nested = self.repo / 'nested'
+        nested.mkdir()
+        env = {'BATON_DATABASE': str(self.db), 'BATON_SESSION': 'root'}
+        routes = (
+            ('implicit', ('inbox', '--index'), self.directory, env),
+            ('current', ('as', 'root', 'inbox', '--index'), self.directory, {'BATON_DATABASE': str(self.db)}),
+            ('database', (self.db, 'inbox', '--index'), self.directory, {'BATON_SESSION': 'root'}),
+            ('named', (self.db, 'as', 'root', 'inbox', '--index'), None, None),
+            ('project', ('--project', nested, 'inbox', '--index'), self.directory, {'BATON_SESSION': 'root'}),
+        )
+        for label, args, cwd, environment in routes:
+            with self.subTest(route=label):
+                rows = self.invoke(*args, cwd=cwd, environment=environment)
+                self.assertEqual([(row['id'], row['sender'], row['recipient'], row['kind']) for row in rows],
+                                 expected)
+                self.assertFalse(any('body' in row for row in rows), rows)
+        for identity, _, _, _ in expected:
+            self.assertFalse(receive_fixture.read_recorded(self.db, identity))
+        inbox = self.invoke('inbox', cwd=self.directory, environment=env)
+        self.assertEqual([(row['id'], row['body']) for row in inbox],
+                         [(name + '-report', f'Complete report of {name}.\nSecond line λ.\n')
+                          for name in ('worker-a', 'worker-b')])
+        for identity, _, _, _ in expected:
+            self.assertTrue(receive_fixture.read_recorded(self.db, identity, 'root'))
+        self.assertEqual(self.invoke('inbox', '--index', cwd=self.directory, environment=env), [])
+        self.assertEqual([row['id'] for row in self.action('worker-a', 'inbox', '--index')], ['guidance-for-a'])
 
     def test_named_domain_help_precedes_project_and_session_resolution(self):
         cases = [('attempt', '--help'), ('configure', '--help'),

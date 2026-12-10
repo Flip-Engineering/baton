@@ -370,6 +370,25 @@ class McpCommand(unittest.TestCase):
         self.assertIn('current assignment', description)
         self.assertIn('ambiguous', description)
 
+    def test_a_stated_probability_or_unknown_uses_native_context(self):
+        arguments = {'id': 'stated-finding', 'kind': 'finding', 'claim': 'The cache is warm.',
+                     'evidence': 'run:cache', 'limits': 'One host.', 'probability': 0.8}
+        self.command(tool='baton2_knowledge_record', arguments=arguments, session='attached-λ',
+                     expected_context=['knowledge', 'record', '--kind', 'finding',
+                                       '--claim', 'The cache is warm.', '--evidence', 'run:cache',
+                                       '--limits', 'One host.', '--id', 'stated-finding',
+                                       '--probability', '0.8'])
+        arguments = {'id': 'unknown-finding', 'kind': 'finding', 'claim': 'The queue drains.',
+                     'evidence': 'run:queue', 'limits': 'One host.',
+                     'unknown': 'The drain rate under load.'}
+        self.command(tool='baton2_knowledge_record', arguments=arguments, session='attached-λ',
+                     expected_context=['knowledge', 'record', '--kind', 'finding',
+                                       '--claim', 'The queue drains.', '--evidence', 'run:queue',
+                                       '--limits', 'One host.', '--id', 'unknown-finding',
+                                       '--unknown', 'The drain rate under load.'])
+        schema = self.tools['baton2_knowledge_record']['inputSchema']['properties']
+        self.assertEqual((schema['probability']['minimum'], schema['probability']['maximum']), (0, 1))
+
     def test_generated_linked_knowledge_keeps_explicit_record_and_full_relationship(self):
         links = [{'source': 'message:retained-input', 'relation': 'Supports',
                   'target': 'finding:explicit-record'}]
@@ -706,7 +725,7 @@ class McpCommand(unittest.TestCase):
                             'baton2_knowledge_search': {'scope', 'subject', 'pretty'},
                             'baton2_knowledge_traverse': {'scope', 'subject', 'direction',
                                                         'relation', 'recursive', 'pretty'},
-                            'baton2_knowledge_record': {'kind', 'links'},
+                            'baton2_knowledge_record': {'kind', 'links', 'probability', 'unknown'},
                             'baton2_knowledge_promote': {'sourceKind', 'destinationKind'}}.get(tool, set())
                 expected_properties = set(arguments) | optional
                 self.assertEqual(set(schema['properties']), expected_properties)

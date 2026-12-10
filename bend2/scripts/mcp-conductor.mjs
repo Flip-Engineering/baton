@@ -476,7 +476,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_action',
-    description: 'Run any contextual CLI action as the attached session, including inbox, read, send, report, ask, guide, finish, confirm, dispatch, players, assignment, status, knowledge, role, ensemble, section, branch and repl. One call supplies one top-level action; its named arguments can include and or --and batch clauses. Compact positional forms, branch subcommands and REPL source use their own grammar. Use action help with [] for discovery or ["ACTION"] for usage, including ["branch"]. Branch compares alternatives on the selected Ensemble, evaluates evidence, selects a Player and continues that conversation. Complete argument strings travel through JSON standard input. Each batch clause retains its actual result and failure cause.',
+    description: 'Run any contextual CLI action as the attached session, including inbox, read, send, report, ask, guide, finish, confirm, dispatch, models, players, assignment, status, orchestra, handoff, measure, range, urgent, knowledge, verify, inspection, review, structure, propose, experiment, role, ensemble, phase, section, branch and repl. The models action lists exact dispatch routes and the allowance of configured subscriptions. One call supplies one top-level action; its named arguments can include and or --and batch clauses. Compact positional forms, branch subcommands and REPL source use their own grammar. Use action help with [] for discovery or ["ACTION"] for usage, including ["branch"]. Branch compares alternatives on the selected Ensemble, evaluates evidence, selects a Player and continues that conversation. Complete argument strings travel through JSON standard input. Each batch clause retains its actual result and failure cause.',
     inputSchema: { type: 'object', properties: {
       action: { type: 'string' }, arguments: { type: 'array', items: { type: 'string' } },
     }, required: ['action'], additionalProperties: false },
@@ -600,6 +600,8 @@ const TOOLS = [
       kind: { type: 'string', description: 'Authored item type; omitted means finding. Types are free-form.' },
       evidence: { type: 'string', description: 'Use report for the unique authored report to the current coordinator after this actor\'s current assignment. Missing or ambiguous reports refuse. Explicit references, such as message:MESSAGE_ID, preserve deliberate selections.' },
       limits: { type: 'string' },
+      probability: { type: 'number', minimum: 0, maximum: 1, description: 'Probability that the claim holds.' },
+      unknown: { type: 'string', description: 'For a claim recorded as unknown: the fact that would settle it.' },
       links: { type: 'array', description: 'Authored relationships committed with this record', items: {
         type: 'object', properties: {
           id: { type: 'string' }, source: { type: 'string' },
@@ -718,7 +720,7 @@ const TOOLS = [
     description: 'Organize agents as a team with a recorded owner and coupling, or inspect that configuration. The owner manages membership. Choose coupling when configuring the Ensemble. Branching compares alternative solutions on a team with either coupling; use baton2_action with action help and arguments ["branch"] for start, evaluate, select and continue.',
     inputSchema: { type: 'object', properties: {
       ensemble: { type: 'string' }, owner: { type: 'string' },
-      coupling: { type: 'string', enum: ['loose', 'tight'], description: 'Loose teams use parent-child and Conductor-descendant routes. Tight additionally permits non-operator peers sharing this Ensemble to exchange messages, including peers with different parents; peers have no ancestor relationship. Operators use the top-level Conductor route. Omission preserves existing coupling; new teams default to loose.' },
+      coupling: { type: 'string', enum: ['loose', 'tight', 'sealed'], description: 'Sessions with the same current coordinator exchange messages directly. Tight additionally permits non-operator peers sharing this Ensemble to exchange messages, including peers with different parents; peers have no ancestor relationship. Loose removes the same-coordinator route between sessions sharing this Ensemble; parent-child and Conductor-descendant routes remain. Sealed removes both peer routes between sessions sharing this Ensemble until every member has sent its completion request; each member then receives the other members\' requests and findings. Operators use the top-level Conductor route. Omission preserves existing coupling; new teams default to tight.' },
     }, required: ['ensemble'], additionalProperties: false },
   },
   {
@@ -1526,11 +1528,14 @@ function handleToolCall(msg) {
         break;
       }
       case 'baton2_knowledge_record':
-        if (args.evidence === 'report' || args.id === undefined || args.links?.some(link => link.id === undefined)) {
+        if (args.evidence === 'report' || args.id === undefined || args.links?.some(link => link.id === undefined)
+            || args.probability !== undefined || args.unknown !== undefined) {
           result = contextualAction('knowledge', ['record', '--kind', args.kind ?? 'finding',
             '--claim', args.claim, '--evidence', args.evidence, '--limits', args.limits,
             ...(args.id === undefined ? [] : ['--id', args.id]),
-            ...(args.links === undefined ? [] : ['--links', JSON.stringify(args.links)])]);
+            ...(args.links === undefined ? [] : ['--links', JSON.stringify(args.links)]),
+            ...(args.probability === undefined ? [] : ['--probability', String(args.probability)]),
+            ...(args.unknown === undefined ? [] : ['--unknown', args.unknown])]);
           break;
         }
         result = args.links !== undefined
