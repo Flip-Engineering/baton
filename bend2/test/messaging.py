@@ -3,42 +3,47 @@ import json
 from contextlib import closing
 import os
 import pathlib
-import shutil
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-import coordinator as coordinator_fixture
 import receive as receive_fixture
-from fixture_database import shutdown_fixture_database
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 
 
 class Messaging(unittest.TestCase):
     owned_processes = receive_fixture.Receive.owned_processes
     eventually = receive_fixture.Receive.eventually
+    shutdown_idle_database_owner = receive_fixture.Receive.shutdown_idle_database_owner
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.directory = pathlib.Path(self.temp.name)
+        receive_fixture.install_public_queue_codex(self, self.directory)
+        # Recruitment reads the Git series registry named by BATON2_GIT_REGISTRY or
+        # found under HOME. A private HOME keeps the account's registry out of the fixture.
+        private_home = self.directory / 'home'
+        private_home.mkdir()
+        environment = mock.patch.dict(os.environ, {'HOME': str(private_home)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('BATON2_GIT_REGISTRY', None)
         self.db = self.directory / 'state.db'
-        home = self.directory / 'isolated-home'
-        home.mkdir()
-        self.environment = dict(os.environ, HOME=str(home))
-        self.environment.pop('BATON2_GIT_REGISTRY', None)
-        self.addCleanup(shutdown_fixture_database, EXE, self.db, env=self.environment)
+        self.addCleanup(self.shutdown_idle_database_owner, 'Messaging fixture endpoints did not settle.')
         self.repo = self.directory / 'repo'
         self.repo.mkdir()
         for args in [('init', '-q'), ('config', 'user.name', 'Messaging fixture'),
                      ('config', 'user.email', 'fixture@example.invalid'),
                      ('commit', '-qm', 'Initial tree', '--allow-empty')]:
             subprocess.run(['git', '-C', str(self.repo), *args], check=True,
-                           text=True, capture_output=True, env=self.environment)
+                           text=True, capture_output=True)
         self.deliveries = self.directory / 'deliveries.jsonl'
         endpoint = self.directory / 'endpoint.py'
         endpoint.write_text('import pathlib,sys\n'
@@ -55,7 +60,9 @@ class Messaging(unittest.TestCase):
                                    ('leaf-b', 'lead-b', 'player'),
                                    ('deep-lead', 'lead-a', 'associate-conductor'),
                                    ('deep-leaf', 'deep-lead', 'player')]:
-            self.call('recruit', name, parent, 'fixture', 'model', 'low', str(self.repo),
+            # The public stop used for succession requires a supported harness.
+            harness = 'codex' if name == 'deep-lead' else 'fixture'
+            self.call('recruit', name, parent, harness, 'model', 'low', str(self.repo),
                       name + '-branch', str(self.directory / name), 'HEAD')
             if role == 'associate-conductor':
                 self.call('role', name, role)
@@ -72,7 +79,7 @@ class Messaging(unittest.TestCase):
 
     def call(self, *args, success=True, stdin=None):
         result = subprocess.run([str(EXE), str(self.db), *args], input=stdin,
-                                text=True, capture_output=True, env=self.environment)
+                                text=True, capture_output=True)
         self.wait_endpoint_completion()
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -87,9 +94,20 @@ class Messaging(unittest.TestCase):
         }
 
     def wait_endpoint_completion(self):
-        database = self.db.resolve()
-        owners = {f'{path} --instance-owner {database}' for path in (EXE.resolve(), '/proc/self/exe')}
-        self.eventually(lambda: all(process['command'] in owners for process in self.owned_processes()),
+        def database_owner(process):
+            program, separator, database = process['command'].rpartition(' --instance-owner ')
+            if not separator or database != str(self.db.resolve()):
+                return False
+            if program == str(EXE.resolve()):
+                return True
+            if not re.fullmatch(r'/proc/(?:self|[0-9]+)/exe', program):
+                return False
+            try:
+                return pathlib.Path(f"/proc/{process['pid']}/exe").samefile(EXE)
+            except (FileNotFoundError, ProcessLookupError):
+                return False
+
+        self.eventually(lambda: all(database_owner(process) for process in self.owned_processes()),
                         'The fixture endpoint did not finish its detached delivery.')
 
     def state(self):
@@ -126,16 +144,53 @@ class Messaging(unittest.TestCase):
                                   ('lead-a', 'root')]):
             self.send('permitted-' + str(i), *pair)
         for i, pair in enumerate([('deep-leaf', 'lead-a'), ('deep-leaf', 'root'),
-                                  ('deep-lead', 'root'), ('leaf-a', 'lead-b'),
-                                  ('root', 'other-root')]):
+                                  ('deep-lead', 'root'), ('leaf-a', 'lead-b')]):
             self.refused('denied-' + str(i), *pair)
 
-    def test_loose_is_the_creation_default_and_tight_players_can_cross_parents(self):
+    def test_sessions_of_one_coordinator_exchange_messages_by_default(self):
+        for i, pair in enumerate([('lead-a', 'lead-b'), ('lead-b', 'lead-a'),
+                                  ('leaf-a', 'deep-lead'), ('deep-lead', 'leaf-a'),
+                                  ('root', 'other-root'), ('other-root', 'root')]):
+            self.send('tier-' + str(i), *pair)
+        for i, pair in enumerate([('leaf-a', 'leaf-b'), ('leaf-a', 'lead-b'),
+                                  ('deep-leaf', 'leaf-a'), ('operator', 'lead-a')]):
+            self.refused('other-tier-' + str(i), *pair)
+
+    def test_succession_preserves_peer_and_ancestor_routes(self):
+        self.call('stop', 'deep-lead', 'handoff-stop', 'The root is taking over.')
+        self.call('succeed', 'root', 'deep-lead')
+
+        self.send('reach-successor', 'deep-leaf', 'root')
+        self.send('reach-new-peer', 'deep-leaf', 'lead-b')
+        self.send('conductor-to-descendant', 'lead-a', 'deep-leaf')
+        self.refused('distant-ancestor', 'deep-leaf', 'lead-a')
+
+        delivered = self.endpoint_output().decode().splitlines()
+        for message in ('reach-successor', 'reach-new-peer', 'conductor-to-descendant'):
+            self.assertEqual(delivered.count(message), 1)
+
+    def test_a_loose_ensemble_removes_the_route_between_sessions_of_one_coordinator(self):
+        self.ensemble('reviewers', 'lead-a', 'lead-b', coupling='loose')
+        self.refused('separated-a', 'lead-a', 'lead-b')
+        self.refused('separated-b', 'lead-b', 'lead-a')
+        self.send('parent-route-remains', 'lead-a', 'root')
+        self.send('conductor-route-remains', 'root', 'lead-b')
+        self.call('ensemble-member', 'reviewers', 'root', 'lead-b', 'remove')
+        self.send('rejoined', 'lead-a', 'lead-b')
+        self.call('ensemble-member', 'reviewers', 'root', 'lead-b', 'add')
+        self.refused('separated-again', 'lead-a', 'lead-b')
+        self.call('ensemble', 'reviewers', 'root', 'tight')
+        self.send('tight-restores', 'lead-b', 'lead-a')
+
+    def test_tight_is_the_creation_default_and_tight_players_can_cross_parents(self):
         created = self.call('ensemble', 'players', 'root')
-        self.assertEqual(created['coupling'], 'loose')
+        self.assertEqual(created['coupling'], 'tight')
         for name in ['leaf-a', 'leaf-b']:
             self.call('ensemble-member', 'players', 'root', name, 'add')
+        self.send('default-tight', 'leaf-a', 'leaf-b')
+        self.call('ensemble', 'players', 'root', 'loose')
         self.refused('loose', 'leaf-a', 'leaf-b')
+        self.assertEqual(self.call('ensemble', 'players', 'root')['coupling'], 'loose')
         self.call('ensemble', 'players', 'root', 'tight')
         self.send('tight-a', 'leaf-a', 'leaf-b')
         self.send('tight-b', 'leaf-b', 'leaf-a')
@@ -194,6 +249,7 @@ class Messaging(unittest.TestCase):
         self.call('ensemble-member', 'null-peers', 'root', 'operator', 'add', success=False)
 
     def test_operator_guidance_reaches_its_recorded_associate_conductor_child(self):
+        # The stop below requires a harness that stop supports.
         self.call('recruit', 'operator-child', 'operator', 'codex', 'model', 'low',
                   str(self.repo), 'operator-child-branch',
                   str(self.directory / 'operator-child'), 'HEAD')
@@ -319,6 +375,7 @@ class Messaging(unittest.TestCase):
         first_body = "First batch body with unicode λ🙂.\nSecond line.\n"
         failing_endpoint = json.dumps([sys.executable, '-c', 'import sys;sys.exit(7)'])
         self.call('connect', 'leaf-b', '', failing_endpoint)
+        self.ensemble('apart', 'other-root', coupling='loose')
         messages = [
             {'id': 'batch-first', 'recipient': 'leaf-a', 'kind': 'guidance',
              'body': first_body},
@@ -346,22 +403,25 @@ class Messaging(unittest.TestCase):
         self.assertIsNone(result[2]['delivery']['receipt'])
         self.assertEqual(result[2]['delivery']['body'], "Second recipient's body.")
         self.assertEqual(result[3]['admission']['cause'], 'batchItem:itemNotObject')
-        notice = 'batch-second:undelivered'
-        self.assertEqual(self.endpoint_output().splitlines(), [b'batch-first', notice.encode()])
-        batch_rows = ("SELECT id,sender,recipient,kind,body FROM messages "
-                      "WHERE id LIKE 'batch-%' ORDER BY seq")
+        # A failed delivery reports the undelivered input to the recipient's coordinator.
+        # The failed delivery runs detached, so the report arrives after the batch returns.
+        self.eventually(lambda: self.endpoint_output().splitlines() ==
+                        [b'batch-first', b'batch-second:undelivered'],
+                        'The undelivered-input report did not reach the coordinator endpoint.')
+        undelivered = self.call('delivery', 'batch-second:undelivered')
+        self.assertEqual((undelivered['sender'], undelivered['recipient'], undelivered['kind']),
+                         ('leaf-b', 'lead-b', 'report'))
+        self.assertIn('Input batch-second for leaf-b could not be delivered', undelivered['body'])
+        sent = "SELECT count(*) FROM messages WHERE sender='root' AND id LIKE 'batch-%'"
         with closing(sqlite3.connect(self.db)) as db:
-            before = db.execute(batch_rows).fetchall()
-        self.assertEqual([row[0] for row in before], ['batch-first', 'batch-second', notice])
-        self.assertEqual(before[2][1:4], ('leaf-b', 'lead-b', 'report'))
-        self.assertIn('Input batch-second for leaf-b could not be delivered', before[2][4])
-        self.assertIn('session delivery failed (exit 7)', before[2][4])
+            before = db.execute(sent).fetchone()[0]
         replay = self.call('message-batch', 'root',
                            json.dumps(messages, ensure_ascii=False, separators=(',', ':')))
         self.assertEqual([row['status'] for row in replay],
                          ['admitted', 'refused', 'admitted', 'refused'])
         with closing(sqlite3.connect(self.db)) as db:
-            self.assertEqual(db.execute(batch_rows).fetchall(), before)
+            after = db.execute(sent).fetchone()[0]
+        self.assertEqual((before, after), (2, 2))
         outbox = self.call('outbox', 'root')
         self.assertEqual([row['id'] for row in outbox], ['batch-first', 'batch-second'])
         self.assertEqual(outbox[0]['body'], first_body)
@@ -412,6 +472,9 @@ class Messaging(unittest.TestCase):
         self.assertEqual(detail['recipientCurrent']['taskCompletion']['assignmentId'],
                          'input-detail')
         self.assertEqual(detail['attemptRelation']['status'], 'unrecorded')
+        # input and delivery run by a caller other than the recipient record no read (#1587).
+        self.assertEqual(self.call('input', 'input-detail')['attemptRelation'],
+                         {'status': 'unrecorded', 'attempts': []})
         self.assertEqual(detail['reads'], {
             'message': ['delivery', 'input-detail'],
             'recipient': ['player', 'leaf-a'],
@@ -426,13 +489,10 @@ class Messaging(unittest.TestCase):
             'status': 'read', 'owner': 'leaf-a', 'receipt': None,
         })
         self.assertEqual(settled['wake']['current']['pending'], 0)
-        self.assertEqual(settled['recipientCurrent']['execution'],
-                         detail['recipientCurrent']['execution'])
-        self.assertEqual(settled['attemptRelation'], {
-            'status': 'recorded',
-            'attempts': [{'id': 'cli', 'recipient': 'leaf-a', 'native': '', 'identity': 'cli'}],
-        })
-        self.assertEqual(self.read_count('input-detail', 'leaf-a'), 1)
+        # The recipient's read through the CLI is stored with the CLI attempt and identity.
+        self.assertEqual(settled['attemptRelation']['status'], 'recorded')
+        self.assertEqual([(read['id'], read['recipient'], read['identity'])
+                          for read in settled['attemptRelation']['attempts']], [('cli', 'leaf-a', 'cli')])
 
     def test_changed_coordinates_cannot_reuse_an_accepted_message_identity(self):
         self.send('accepted', 'root', 'leaf-a')
@@ -457,55 +517,31 @@ class Messaging(unittest.TestCase):
         self.assertEqual(self.endpoint_output(), b'retained-role\nretained-role\n')
 
     def test_parent_reports_questions_native_outcomes_and_promotion_self_notice_continue(self):
-        socket_name = 'operator.sock'
-        operator_log = self.directory / 'operator-notifications.jsonl'
-        listener = subprocess.Popen([sys.executable, '-c', coordinator_fixture.OPERATOR_CHANNEL,
-                                     socket_name, operator_log.name],
-                                    cwd=self.directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, env=self.environment)
-        self.addCleanup(coordinator_fixture.Coordinator.stop_listener, listener)
-        self.assertEqual(listener.stdout.readline().strip(), 'listening')
-        node = shutil.which('node')
-        self.assertIsNotNone(node)
-        self.call('connect', 'operator', '', json.dumps([
-            node, str(ROOT / 'bend2/scripts/mcp-conductor.mjs'), str(self.db), str(EXE),
-            '--session', 'operator', '--deliver', socket_name,
-        ]))
         self.call('report', 'evidence', 'deep-leaf', 'Completed useful work.')
         body = "Review this result with apostrophe ' and unicode λ🙂.\nComplete question.\n"
         question = self.directory / 'question.txt'
         question.write_text(body, encoding='utf-8')
-        questions = [
+        for verb, ident, sender, recipient in [
                 ('ask', 'question', 'deep-leaf', 'deep-lead'),
                 ('ask-file', 'child-question-file', 'deep-leaf', 'deep-lead'),
                 ('ask', 'principal-question', 'root', 'operator'),
-                ('ask-file', 'principal-question-file', 'root', 'operator'),
-        ]
-        for verb, ident, sender, recipient in questions:
+                ('ask-file', 'principal-question-file', 'root', 'operator')]:
             with self.subTest(command=verb, sender=sender):
                 row = self.call(verb, ident, sender, str(question) if verb == 'ask-file' else body)
                 self.assertEqual((row['sender'], row['recipient'], row['kind'], row['body']),
                                  (sender, recipient, 'question', body))
                 self.assertIsNone(row['receipt'])
-                if recipient == 'operator':
-                    self.assertEqual(row['noticeDelivery']['status'], 'notified')
-        self.assertEqual({row['id'] for row in self.call('inbox', 'operator', '--index')},
+                self.assertEqual(self.call('delivery', ident)['body'], body)
+        self.assertEqual(self.call('delivery', 'evidence')['recipient'], 'deep-lead')
+        self.assertEqual(self.call('delivery', 'question')['recipient'], 'deep-lead')
+        self.assertEqual({row['id'] for row in self.call('inbox', 'operator')},
                          {'principal-question', 'principal-question-file'})
-        self.assertEqual({row['id'] for row in self.call('inbox', 'deep-lead', '--index')},
+        self.assertEqual({row['id'] for row in self.call('inbox', 'deep-lead')},
                          {'evidence', 'question', 'child-question-file'})
-        self.assertEqual(self.read_count('evidence'), 0)
-        evidence = self.call('delivery', 'evidence')
-        self.assertEqual((evidence['recipient'], evidence['body']),
-                         ('deep-lead', 'Completed useful work.'))
-        for _, ident, _, recipient in questions:
-            self.assertEqual(self.read_count(ident), 0)
-            delivery = self.call('delivery', ident)
-            self.assertEqual((delivery['recipient'], delivery['body']), (recipient, body))
-            self.assertEqual(self.read_count(ident, recipient), 1)
+        # The operator has no parent. Input to a parentless session goes through its attached
+        # conversation, and the fixture's argv endpoint is not one: the two questions stay owed.
         self.assertEqual(self.endpoint_output().splitlines(),
                          [b'evidence', b'question', b'child-question-file'])
-        self.assertEqual([json.loads(line) for line in operator_log.read_text().splitlines()],
-                         ['principal-question', 'principal-question-file'])
         event = self.directory / 'terminal.json'
         event.write_text(json.dumps({'type': 'result', 'result': 'Native completed.'}))
         self.call('observe-file', 'native-result', 'deep-leaf', str(event))

@@ -745,6 +745,20 @@ jobs:
                           'bend2/test/prompt-status-entry.bend', str(prompt_fixture)])
           if status == 0:
               check_environment['BATON2_PROMPT_STATUS_FIXTURE'] = str(prompt_fixture)
+          # Three selected files take a built program from the environment, as check-native.sh gives it to them.
+          # root-inbox-delivery.py runs the target's coordinator.
+          check_environment['BATON_ROOT_TEST_BINARY'] = str(target / '.scratch/bend2/baton2')
+          account_fixture = target / '.scratch/bend2/account-order-entry-target'
+          status = record('target-account-order-build', ['sh', 'bend2/scripts/build-native.sh',
+                          'bend2/test/account-order-entry.bend', str(account_fixture)])
+          if status == 0:
+              check_environment['BATON2_ACCOUNT_PROVIDER_FIXTURE'] = str(account_fixture)
+          # launch-store-retained.py skips one test when the api-key-exec helper is absent.
+          key_helper = target / '.scratch/bend2/api-key-exec-target'
+          status = record('target-api-key-exec-build', ['sh', 'bend2/scripts/build-native.sh',
+                          'bend2/harness/api-key-exec.bend', str(key_helper)])
+          if status == 0:
+              check_environment['BATON2_API_KEY_EXEC'] = str(key_helper)
           for name in selected:
               record('target-' + name, ['python3', 'bend2/test/' + name, '-v'])
           outcomes = {name: json.loads((evidence / 'selected' / (name + '.json')).read_text()) for name in selected}
@@ -1080,11 +1094,17 @@ jobs:
           if [[ -n "$BATON2_RELEASE_VERSION" ]]; then
             package_args+=(--release-version "$BATON2_RELEASE_VERSION")
           fi
-          python3 "$BATON2_NATIVE_RUN/build-source/bend2/scripts/package-native.py" "${package_args[@]}" \
+          packager="$source/bend2/scripts/package-native.py"
+          # A dispatch can select a source commit with an older packager.
+          if grep -q -- --stage-only "$packager"; then
+            package_args+=(--stage-only)
+          fi
+          python3 "$packager" "${package_args[@]}" \
             > "$BATON2_NATIVE_RUN/package-command.stdout" \
             2> "$BATON2_NATIVE_RUN/package-command.stderr"
 
       - name: Bind producer evidence and finalize the package
+        id: finalize-package
         shell: bash
         run: |
           set -euo pipefail
@@ -1127,14 +1147,14 @@ jobs:
           finalize = finalizer.finalize(payload)
           assert finalize['files'] > 0
           result = json.loads((package / 'result.json').read_text())
-          archive = package / result['archive']['path']
+          archive = package / (manifest['archive_root'] + '-' + manifest['source']['commit'] + '.tar.gz')
           replacement = package / (archive.name + '.new')
           with tarfile.open(replacement, 'x:gz') as output:
               output.add(payload, arcname=manifest['archive_root'])
           replacement.replace(archive)
           digest = hashlib.sha256(archive.read_bytes()).hexdigest()
           (package / 'SHA256SUMS').write_text(digest + '  ' + archive.name + '\n')
-          result['archive']['sha256'] = digest
+          result.update(status='packaged', archive={'path': archive.name, 'sha256': digest})
           (package / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
           PY
 
@@ -1144,8 +1164,10 @@ jobs:
         with:
           name: baton2-${{ github.event_name == 'workflow_dispatch' && inputs.release_version || 'development' }}-darwin-arm64-${{ env.BATON2_SOURCE_SHA }}-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version != '' && env.BATON2_ARTIFACT_RELEASE_AND_TARGET_DAYS || env.BATON2_ARTIFACT_DEV_PACKAGE_DAYS }}
+          # The finalized archive contains the staged payload and its provenance.
           path: |
             ${{ env.BATON2_NATIVE_RUN }}/package/
+            ${{ steps.finalize-package.outcome == 'success' && format('!{0}/package/baton2-*-darwin-arm64/**', env.BATON2_NATIVE_RUN) || '' }}
             ${{ env.BATON2_NATIVE_RUN }}/compiler-selection/
             ${{ env.BATON2_NATIVE_RUN }}/compile-queue/
             ${{ env.BATON2_NATIVE_RUN }}/build-settings/

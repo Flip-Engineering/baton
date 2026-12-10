@@ -8,6 +8,7 @@ import ./native-initial-input.bend as NativeInitialInput
 import ./recruit.bend as Recruit
 import ./land.bend as Land
 import ./knowledge.bend as Knowledge
+import ./claims.bend as Claims
 import ./project.bend as Project
 import ./ui-subscription.bend as UISubscription
 import ./instance.bend as Instance
@@ -23,6 +24,7 @@ import ./ui-view.bend as UiView
 import ./control.bend as Control
 import ./stop-hook.bend as StopHook
 import ./wake.bend as Wake
+import ./phase.bend as Phase
 import ./drain-sweep.bend as DrainSweep
 import ./root-channel.bend as RootChannel
 import ./message-batch.bend as MessageBatch
@@ -245,11 +247,13 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
     case C.StorageCollect{session}: StoragePolicy.run_collect(db,session)
     case C.Worktree{id}: Recruit.inspect(db,id)
     case C.KnowledgeRecord{id,author,claim,evidence,limits}:
-      Knowledge.record(db,id,author,claim,evidence,limits)
+      Claims.record_plain(db,id,author,claim,evidence,limits)
     case C.KnowledgeRecordTyped{id,author,kind,claim,evidence,limits}:
-      Knowledge.record_typed(db,id,author,kind,claim,evidence,limits)
+      Claims.record_typed(db,id,author,kind,claim,evidence,limits)
     case C.KnowledgeRecordLinked{id,author,kind,claim,evidence,limits,links}:
-      Knowledge.record_linked(db,id,author,kind,claim,evidence,limits,links)
+      Claims.record_linked(db,id,author,kind,claim,evidence,limits,links)
+    case C.KnowledgeRecordClaim{id,author,kind,claim,evidence,limits,links,probability,unknown}:
+      Claims.record_claim(db,id,author,kind,claim,evidence,limits,links,probability,unknown)
     case C.KnowledgeSearch{reader,scope,subject,query}:
       Knowledge.graph_read(db,reader,scope,subject,query,True{},"both","",False{})
     case C.KnowledgeTraverse{reader,scope,subject,reference,direction,relation,recursive}:
@@ -335,6 +339,10 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
         run(db,C.Message{id,sender,recipient,kind,body})
     case C.MessageBatch{sender,input}: MessageBatch.send_text(db,sender,input)
     case C.MessageBatchFile{sender,path}: MessageBatch.send_file(db,sender,path)
+    case C.Ensemble{id,owner,coupling}:
+      do IO<Unit>:
+        migrated : Unit <- Phase.ensure_sealed_coupling(db)
+        run(db,C.Ensemble{id,owner,coupling})
     case valid: run(db,valid)
 
 def keeper(directory: String, lock: Maybe<&2,U32>) -> IO(Unit):

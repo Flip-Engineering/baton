@@ -11,7 +11,7 @@ describes session, message and Git operations.
 | --- | --- | --- |
 | Principal Conductor | The main orchestrator. | `role ID principal-conductor` for a parentless agent. |
 | Associate Conductor | A suborchestrator. | `role ID associate-conductor` for an agent with a parent. |
-| Ensemble | A coordinated team. | `ensemble ID OWNER [loose\|tight]` and `ensemble-member`. |
+| Ensemble | A coordinated team. | `ensemble ID OWNER [loose\|tight\|sealed]`, `ensemble-member` and `phase`. |
 | Section | A capability-specific subgroup of an Ensemble. | `section ENSEMBLE SECTION OWNER CAPABILITY` and `section-member`. |
 | Player | An individual agent, including an agent with a Conductor responsibility. | `players` and `player ID`. |
 | Orchestra | The whole coordinated system represented by a coordination database. | `orchestra`. |
@@ -46,14 +46,18 @@ roster for existing callers; first-party help and tools use `players`.
 
 ## Ensembles and Sections
 
-An Ensemble records its owner ID, loose or tight coupling and member Players.
-The recorded owner manages membership. New Ensembles use loose coupling.
+An Ensemble records its owner ID, loose, tight or sealed coupling and member Players.
+The recorded owner manages membership. New Ensembles use tight coupling.
 A Player can belong to several Ensembles. [Messaging](messaging.md) defines
 hierarchy routes and peer routes through explicit tight Ensemble membership.
 Loose coupling uses parent-child and Conductor-descendant routes. Tight coupling
 also permits messages between non-operator peers sharing that Ensemble, including
 peers with different parents. Peers have no ancestor relationship. Operators use
-the top-level Conductor route.
+the top-level Conductor route. Sealed coupling refuses the peer routes between
+the sessions the Ensemble holds and hides other members' new findings and relations until every
+member has sent its completion request; Baton then sends each member the other
+members' requests and findings. A phase is one coupling of an Ensemble; `phase`
+states the schedule of phases and records when each phase began.
 
 [Branching](branching-ensembles.md) adds parallel alternatives to an Ensemble with
 either coupling. It snapshots a settled agent's workspace, starts fresh
