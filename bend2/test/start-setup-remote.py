@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_database import shutdown_fixture_database
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
@@ -34,8 +36,7 @@ class StartSetupRemote(unittest.TestCase):
 
     def shutdown(self):
         if self.db.exists():
-            subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                           capture_output=True, text=True, env=self.environment)
+            shutdown_fixture_database(EXE, self.db, self.environment)
 
     def repository(self, name, *remote):
         path = self.directory / name

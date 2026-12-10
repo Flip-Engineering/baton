@@ -1,8 +1,9 @@
 """Production worker context and generated overlay under real native custody.
 
-Set BATON2_DSH_WORKER_NATIVE_EXE to the focused fixture binary and
-BATON_DSH_MODULES to an installed DSH node_modules directory. The controlled
-native process owns the admitted birth; no model provider or live worker runs.
+Set BATON2_DSH_WORKER_NATIVE_EXE to a build of bend2/test/dsh-worker-native.bend
+and BATON_DSH_MODULES to an installed DSH node_modules directory. The test is
+skipped when either is unset. The controlled native process owns the admitted
+birth; no model provider or live worker runs.
 """
 import importlib.util
 import json
@@ -18,6 +19,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('worker_fixture', ROOT / 'bend2/test/dsh-worker.py')
 WORKER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(WORKER)
+BINARY = os.environ.get('BATON2_DSH_WORKER_NATIVE_EXE')
+MODULES = os.environ.get('BATON_DSH_MODULES')
 
 NATIVE = r'''import json,os,pathlib,socket,subprocess,sys
 args=sys.argv[1:]
@@ -91,10 +94,13 @@ try {
 '''
 
 
+@unittest.skipUnless(BINARY and MODULES,
+                     'set BATON2_DSH_WORKER_NATIVE_EXE to a build of bend2/test/dsh-worker-native.bend '
+                     'and BATON_DSH_MODULES to an installed DSH node_modules directory')
 class NativeWorker(unittest.TestCase):
     def setUp(self):
-        self.binary = pathlib.Path(os.environ['BATON2_DSH_WORKER_NATIVE_EXE']).resolve()
-        self.modules = pathlib.Path(os.environ['BATON_DSH_MODULES']).resolve()
+        self.binary = pathlib.Path(BINARY).resolve()
+        self.modules = pathlib.Path(MODULES).resolve()
         self.fixture = WORKER.DshWorker('test_report_and_completion_forward_complete_text_with_recorded_actor')
         self.fixture._testMethodName = self._testMethodName
         self.fixture.setUp()
