@@ -396,7 +396,7 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(result['error']['reason'], 'taskHarnessUnsupported')
         detail = result['error']['detail']
         self.assertIn('The harness "claude" is not a Baton harness name.', detail)
-        self.assertIn('Harness names: codex, omp, muse, claude-code, dsh, antigravity.', detail)
+        self.assertIn('Harness names: codex, omp, muse, claude-code, dsh, antigravity, vibe.', detail)
         self.assertIn('Use --harness claude-code.', detail)
         self.assertEqual(self.rows('SELECT * FROM messages ORDER BY seq'), before)
 
