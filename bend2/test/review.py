@@ -33,6 +33,9 @@ class ReviewRounds(unittest.TestCase):
     root = control.Control.root
     recruit = control.Control.recruit
     receiver = control.Control.receiver
+    owned_processes = control.Control.owned_processes
+    process_names = control.Control.process_names
+    producers = control.Control.producers
     accept_any = control.Control.accept_any
     accept = control.Control.accept
     action = control.Control.action

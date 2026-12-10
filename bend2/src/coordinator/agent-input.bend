@@ -332,14 +332,8 @@ def command_owned_output(+db: String, +session: String, +saved: String, +observe
     written : Result<&1,&1,U32 & String,Unit> <- Text.Text.control_output(saved)
     after_output(db,session,directory,observed,read,written)
 
-def command_message_output(+db: String, +saved: String, detail: Bool) -> IO(Unit):
-  do IO<Unit>:
-    +message : String <- IO.pure(String,Bool.pick(String,detail,"json_extract(" ++ C.q(saved) ++ ",'$.message')",C.q(saved)))
-    recipient_hex : String <- IO.try(String,DB.Sql.read(db,"SELECT hex(json_extract(" ++ message ++ ",'$.recipient'));"))
-    recipient : String <- field(recipient_hex)
-    observed : String <- IO.try(String,DB.Sql.read(db,"SELECT json_array(json_object('status','found','delivery',json(" ++ message ++ ")));"))
-    command_owned_output(db,recipient,saved,observed,True{})
-
+# The session that runs a command: the session of the launch context, or the
+# Codex session of the calling thread.
 def batch_session(+db: String) -> IO(String):
   do IO<String>:
     +selected : String <- environment("BATON_SESSION")
@@ -350,6 +344,17 @@ def batch_session(+db: String) -> IO(String):
     +codex : String <- field(selected_hex)
     fallback : String = Bool.pick(String,String.is_empty(codex),selected,codex)
     IO.pure(String,Bool.pick(String,Bool.and(String.is_empty(directory),String.is_empty(connection)),fallback,selected))
+
+# delivery and input return a stored message to any caller. The read is recorded
+# when the caller is the message's recipient (#1587).
+def command_message_output(+db: String, +saved: String, detail: Bool) -> IO(Unit):
+  do IO<Unit>:
+    +message : String <- IO.pure(String,Bool.pick(String,detail,"json_extract(" ++ C.q(saved) ++ ",'$.message')",C.q(saved)))
+    recipient_hex : String <- IO.try(String,DB.Sql.read(db,"SELECT hex(json_extract(" ++ message ++ ",'$.recipient'));"))
+    +recipient : String <- field(recipient_hex)
+    observed : String <- IO.try(String,DB.Sql.read(db,"SELECT json_array(json_object('status','found','delivery',json(" ++ message ++ ")));"))
+    caller : String <- batch_session(db)
+    command_owned_output(db,recipient,saved,observed,String.eq(caller,recipient))
 
 def command_pending_output(+db: String, +saved: String) -> IO(Unit):
   do IO<Unit>:

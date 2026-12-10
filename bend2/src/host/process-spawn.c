@@ -2109,6 +2109,15 @@ static int br_attempt_retired(BrKeeper *keeper) {
   return br_marker_recorded(keeper->directory,"released","released\n",9) ||
     br_marker_recorded(keeper->directory,"acknowledged","acknowledged\n",13);
 }
+/* A released attempt has no later consumer in this owner: recovery stops at the
+   marker and acknowledgment needs an attached observer. When the native has
+   exited, no observer is attached and no recovery is running, the keeper ends.
+   The owner's attempt count then returns to zero and a requested drain
+   completes. The spool stays in the attempt directory (#1685). */
+static void br_finish_released(BrKeeper *keeper) {
+  if(keeper->finishing || keeper->client>=0 || !keeper->exited || keeper->recovery_pending)return;
+  if(br_marker_recorded(keeper->directory,"released","released\n",9))keeper->finishing=1;
+}
 static void br_recover(BrKeeper *keeper) {
   if(keeper->recovery_attempted)return;
   if(br_attempt_retired(keeper))return;
@@ -3688,6 +3697,7 @@ static int br_owner_loop(BrOwner *owner) {
       if(keeper->unwatched_recovery && (error=br_recovery_reap_unwatched(keeper))) {
         br_note(keeper,"observer-error",error);error=0;
       }
+      br_finish_released(keeper);
       /* A disconnected attempt on a displaced database has no coordinator to
          acknowledge its exit. Retain live custody and reap any pending status. */
       if(owner->database_displaced && keeper->client<0) {
