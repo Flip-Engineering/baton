@@ -50,6 +50,7 @@ class TaskStart(unittest.TestCase):
         for directory, name in (('harness', 'task-start.mjs'),
                                 ('harness', 'project-settings.mjs'),
                                 ('scripts', 'mcp-conductor.mjs'),
+                                ('scripts', 'child-roster.mjs'),
                                 ('scripts', 'dsh-worker.mjs'),
                                 ('scripts', 'omp-completion.mjs')):
             source = controls.ROOT / 'bend2' / directory / name
