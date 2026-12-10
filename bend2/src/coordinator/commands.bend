@@ -98,6 +98,7 @@ type Command is Data:
   KnowledgeRecord{id: String, author: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordTyped{id: String, author: String, kind: String, claim: String, evidence: String, limits: String}
   KnowledgeRecordLinked{id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String}
+  KnowledgeRecordClaim{id: String, author: String, kind: String, claim: String, evidence: String, limits: String, links: String, probability: String, unknown: String}
   KnowledgeSearch{reader: String, scope: String, subject: String, query: String}
   KnowledgeTraverse{reader: String, scope: String, subject: String, reference: String, direction: String, relation: String, recursive: Bool}
   KnowledgeRelate{id: String, author: String, source: String, relation: String, target: String}
@@ -142,11 +143,33 @@ def section_schema() -> String:
   "CREATE TABLE IF NOT EXISTS sections (ensemble TEXT NOT NULL REFERENCES ensembles(id),id TEXT NOT NULL,capability TEXT NOT NULL CHECK(length(capability)>0),PRIMARY KEY(ensemble,id));"
   ++ "CREATE TABLE IF NOT EXISTS section_members (ensemble TEXT NOT NULL,section TEXT NOT NULL,session TEXT NOT NULL,PRIMARY KEY(ensemble,section,session),FOREIGN KEY(ensemble,section) REFERENCES sections(ensemble,id),FOREIGN KEY(ensemble,session) REFERENCES ensemble_members(ensemble,session) ON DELETE CASCADE);"
 
+# The findings table. A phase records the last finding row when it begins, so
+# phase changes create the table on a database that has no finding yet.
+def knowledge_table_schema() -> String:
+  "CREATE TABLE IF NOT EXISTS knowledge (id TEXT UNIQUE NOT NULL, author TEXT NOT NULL, claim TEXT NOT NULL, evidence TEXT NOT NULL, limits TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'finding');"
+
+# The relations table. A phase also records the last relation row when it begins.
+def knowledge_relations_table_schema() -> String:
+  "CREATE TABLE IF NOT EXISTS knowledge_relations (id TEXT UNIQUE NOT NULL, author TEXT NOT NULL, source TEXT NOT NULL, relation TEXT NOT NULL, target TEXT NOT NULL);"
+
+def phase_knowledge_schema() -> String:
+  knowledge_table_schema() ++ knowledge_relations_table_schema()
+
+# The coupling schedule of an Ensemble. Each statement of a schedule takes the
+# next schedule number; its phases are numbered from 1 in the stated order. A
+# phase has a begin time once it is the Ensemble's coupling. The marks are the
+# last message sequence, the last finding row and the last relation row when the
+# phase began: a sealed phase counts completion requests, findings and relations
+# recorded after them.
+def ensemble_phase_schema() -> String:
+  "CREATE TABLE IF NOT EXISTS ensemble_phases (ensemble TEXT NOT NULL REFERENCES ensembles(id),schedule INTEGER NOT NULL,position INTEGER NOT NULL,policy TEXT NOT NULL CHECK(policy IN ('loose','tight','sealed')),began_at TEXT,message_mark INTEGER,finding_mark INTEGER,relation_mark INTEGER,PRIMARY KEY(ensemble,schedule,position));"
+
 def messaging_schema() -> String:
   "CREATE TABLE IF NOT EXISTS session_roles (session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),role TEXT NOT NULL CHECK(role IN ('player','conductor','operator')));"
-  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'loose' CHECK(coupling IN ('loose','tight')));"
+  ++ "CREATE TABLE IF NOT EXISTS ensembles (id TEXT PRIMARY KEY NOT NULL,owner TEXT NOT NULL REFERENCES sessions(id),coupling TEXT NOT NULL DEFAULT 'tight' CHECK(coupling IN ('loose','tight','sealed')));"
   ++ "CREATE TABLE IF NOT EXISTS ensemble_members (ensemble TEXT NOT NULL REFERENCES ensembles(id),session TEXT NOT NULL REFERENCES sessions(id),PRIMARY KEY(ensemble,session));"
   ++ section_schema()
+  ++ ensemble_phase_schema()
 
 def log_schema() -> String:
   LogSchema.tables()
@@ -246,7 +269,7 @@ def omp_terminal_error_sql_expr(+event: String) -> String:
 
 def blocked_cause_sql(+session: String) -> String:
   "CASE WHEN " ++ stopped_session_sql(session) ++ " THEN 'terminal-stop'"
-  ++ " WHEN (SELECT route.harness FROM sessions AS route WHERE route.id=" ++ session ++ ") NOT IN ('codex','omp','muse','claude-code','dsh','antigravity') THEN 'harness-unsupported'"
+  ++ " WHEN (SELECT route.harness FROM sessions AS route WHERE route.id=" ++ session ++ ") NOT IN ('codex','omp','muse','claude-code','dsh','antigravity','vibe') THEN 'harness-unsupported'"
   ++ " WHEN " ++ blocked_endpoint_absent_sql(session) ++ " AND NOT " ++ direct_app_route_sql(session) ++ " THEN 'endpoint-absent'"
   ++ " WHEN EXISTS(SELECT 1 FROM executions e WHERE e.session=" ++ session ++ " AND e.phase='exited' AND (e.status<>'exit 0' OR EXISTS(SELECT 1 FROM turns t WHERE t.id=e.id AND t.worker=e.session AND (CASE WHEN json_valid(t.event) THEN coalesce(json_extract(t.event,'$.is_error'),0)=1 OR " ++ omp_terminal_error_valid_sql_expr("t.event") ++ " OR (json_extract(t.event,'$.payload.kind')='run_terminal' AND json_extract(t.event,'$.payload.terminal')<>'completed') ELSE 0 END)))) THEN 'provider-failure'"
   ++ " ELSE '' END"
@@ -387,9 +410,13 @@ def child_roster_sql(+session: String, +only_open: Bool) -> String:
   ++ " children AS MATERIALIZED (SELECT child.id," ++ task_assignment_sql("child.id") ++ " AS assignment,CASE WHEN " ++ stopped_session_sql("child.id") ++ " THEN 'stopped' WHEN " ++ task_confirmed_sql("child.id") ++ " THEN 'confirmed' ELSE 'available' END AS status FROM sessions child WHERE child.id<>" ++ session ++ " AND " ++ scope ++ "),"
   ++ " entries AS (SELECT c.id,m.id AS assignmentId,CASE WHEN c.status='available' AND m.id IS NOT NULL THEN 'open' ELSE c.status END AS state,trim(substr(m.body,1,instr(m.body||char(10),char(10))-1)) AS subject FROM children c LEFT JOIN messages m ON m.seq=c.assignment)"
   ++ " SELECT json_group_array(json(item)) FROM (SELECT json_object('seat',id,'state',state,'assignment',assignmentId,'summary',CASE WHEN length(subject)>96 THEN substr(subject,1,95)||'…' ELSE subject END) AS item FROM entries" ++ filter ++ " ORDER BY id))"
+# The continuation of the session that the selector expression names. The cause
+# is text placed before the instruction; it is empty for a turn end.
+def continuation_row_sql(+selector: String, +id: String, +cause: String, +condition: String) -> String:
+  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id ++ ":task-continuation") ++ ",worker.id,worker.id,'task-continuation','Continue assignment ' || (SELECT id FROM messages WHERE seq=" ++ task_assignment_sql("worker.id") ++ ") || '. " ++ cause ++ "Review the complete stored assignment and current inbox, and carry out the coordinator-authorized work. Before ending this turn, use completion-request --text SUMMARY to request the conductor completion decision. Explicit operator stops remain effective.' FROM sessions worker WHERE worker.id=" ++ selector ++ " AND " ++ task_open_sql("worker.id") ++ " AND " ++ task_request_sql("worker.id") ++ " IS NULL AND NOT EXISTS(SELECT 1 FROM refusal_recoveries active_recovery WHERE active_recovery.source=worker.id AND active_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM refusal_attempts owned_attempt JOIN refusal_recoveries owned_recovery ON owned_recovery.id=owned_attempt.recovery WHERE owned_attempt.session=worker.id AND owned_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM messages owed WHERE owed.recipient=worker.id AND " ++ owed_sql("owed") ++ ")" ++ condition ++ ";"
 
 def continuation_insert_sql(+session: String, +id: String, +condition: String) -> String:
-  "INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id ++ ":task-continuation") ++ ",worker.id,worker.id,'task-continuation','Continue assignment ' || (SELECT id FROM messages WHERE seq=" ++ task_assignment_sql("worker.id") ++ ") || '. Review the complete stored assignment and current inbox, and carry out the coordinator-authorized work. Before ending this turn, use completion-request --text SUMMARY to request the conductor completion decision. Explicit operator stops remain effective.' FROM sessions worker WHERE worker.id=" ++ q(session) ++ " AND " ++ task_open_sql("worker.id") ++ " AND " ++ task_request_sql("worker.id") ++ " IS NULL AND NOT EXISTS(SELECT 1 FROM refusal_recoveries active_recovery WHERE active_recovery.source=worker.id AND active_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM refusal_attempts owned_attempt JOIN refusal_recoveries owned_recovery ON owned_recovery.id=owned_attempt.recovery WHERE owned_attempt.session=worker.id AND owned_recovery.status='active') AND NOT EXISTS(SELECT 1 FROM messages owed WHERE owed.recipient=worker.id AND " ++ owed_sql("owed") ++ ")" ++ condition ++ ";"
+  continuation_row_sql(q(session),id,"",condition)
 
 # A current completion request delivers the finished work to its coordinator.
 # Further input wakes the worker; a newer assignment can generate continuation.
@@ -398,10 +425,33 @@ def continuation_insert_sql(+session: String, +id: String, +condition: String) -
 def task_continuation_sql(+session: String, +id: String) -> String:
   continuation_insert_sql(session,id,"")
 
+# A worker holds live work for its current coordinator while its assignment is
+# open, it has sent no completion request, no blocked report of its holds and
+# it has no blocked cause (a stop, a missing route or a failed run). Baton keeps
+# such a worker going: its stop hook holds its turn and its turn end queues its
+# continuation. Its next completion request, blocked report or question goes to
+# that coordinator and wakes it. A seat with a live worker therefore waits on a
+# party that Baton wakes.
+def live_worker_sql(+session: String) -> String:
+  "EXISTS(SELECT 1 FROM sessions live_worker WHERE live_worker.id<>" ++ session ++ " AND " ++ current_coordinator_sql("live_worker.id") ++ "=" ++ session ++ " AND " ++ task_open_sql("live_worker.id") ++ " AND " ++ task_request_sql("live_worker.id") ++ " IS NULL AND " ++ task_blocked_sql("live_worker.id","blocked_report.seq") ++ " IS NULL AND " ++ blocked_cause_sql("live_worker.id") ++ "='')"
+
 # A turn end queues no continuation while the seat's blocked report holds; the
-# coordinator's answer or an explicit continue-task resumes the assignment.
+# coordinator's answer or an explicit continue-task resumes the assignment. It
+# queues none while one of the seat's own workers holds live work either: that
+# worker's next message to the seat resumes it.
 def turn_continuation_sql(+session: String, +id: String) -> String:
-  continuation_insert_sql(session,id," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL")
+  continuation_insert_sql(session,id," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id"))
+
+# A stop ends a worker's live work, and the stopped worker sends its coordinator
+# no message of its own. A coordinator that ended its turn while that worker
+# held live work has no queued continuation. The recorded stop of a worker with
+# an unconfirmed assignment, no completion request and no blocked report of its
+# holds queues its coordinator's continuation when no worker of that coordinator
+# holds live work any longer. The stop row itself closes the worker's task, so
+# the condition reads the assignment and its confirmation, which the stop
+# leaves as they were. A coordinator in a turn reads the continuation as input.
+def rest_end_sql(+worker: String, +id: String) -> String:
+  continuation_row_sql(current_coordinator_sql(q(worker)),"stop:" ++ id,"' || " ++ q(worker) ++ " || ' was stopped, and no worker of this session holds live work. "," AND " ++ task_blocked_sql("worker.id","blocked_report.seq") ++ " IS NULL AND NOT " ++ live_worker_sql("worker.id") ++ " AND EXISTS(SELECT 1 FROM session_stops recorded_stop WHERE recorded_stop.session=" ++ q(worker) ++ " AND recorded_stop.id=" ++ q(id) ++ ") AND " ++ task_assignment_sql(q(worker)) ++ " IS NOT NULL AND NOT " ++ task_confirmed_sql(q(worker)) ++ " AND " ++ task_request_sql(q(worker)) ++ " IS NULL AND " ++ task_blocked_sql(q(worker),"blocked_report.seq") ++ " IS NULL")
 
 # A provider refusal is the seat's latest turn when that turn ended with a provider
 # error: its attempt and the provider's own text. A later turn replaces it.
@@ -470,7 +520,7 @@ def configure_matches(session: String, harness: String, model: String, effort: S
   "EXISTS(SELECT 1 FROM sessions WHERE id=" ++ q(session) ++ " AND harness=" ++ q(harness) ++ " AND model=" ++ q(model) ++ " AND effort=" ++ q(effort) ++ ")"
 
 def configure_admitted(+session: String, +harness: String, +model: String, +endpoint: String, +expected_harness: String, +expected_model: String, expected_effort: String) -> String:
-  "(" ++ q(harness) ++ " IN ('codex','omp','muse','claude-code','dsh','antigravity') AND " ++ q(model) ++ "<>'' AND " ++ configure_matches(session,expected_harness,expected_model,expected_effort)
+  "(" ++ q(harness) ++ " IN ('codex','omp','muse','claude-code','dsh','antigravity','vibe') AND " ++ q(model) ++ "<>'' AND " ++ configure_matches(session,expected_harness,expected_model,expected_effort)
   ++ " AND (" ++ q(endpoint) ++ "='' OR " ++ endpoint_admitted(endpoint) ++ ")"
   ++ " AND ((" ++ q(harness) ++ "=" ++ q(expected_harness) ++ " AND " ++ q(model) ++ "=" ++ q(expected_model) ++ ") OR (NOT " ++ stopped_session_sql(q(session))
   ++ " AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ q(session) ++ " AND phase<>'exited')"
@@ -503,7 +553,7 @@ def configure_update_clearing_sql(+session: String, +harness: String, +model: St
 # caller observed absent. The same predicate guards its retirement, so the
 # attempt and the new route commit together or neither does.
 def configure_release_admitted(+session: String, +harness: String, +model: String, +endpoint: String, +expected_harness: String, +expected_model: String, expected_effort: String, +attempt: String, +directory: String) -> String:
-  "(" ++ q(harness) ++ " IN ('codex','omp','muse','claude-code','dsh','antigravity') AND " ++ q(model) ++ "<>'' AND " ++ configure_matches(session,expected_harness,expected_model,expected_effort)
+  "(" ++ q(harness) ++ " IN ('codex','omp','muse','claude-code','dsh','antigravity','vibe') AND " ++ q(model) ++ "<>'' AND " ++ configure_matches(session,expected_harness,expected_model,expected_effort)
   ++ " AND (" ++ q(endpoint) ++ "='' OR " ++ endpoint_admitted(endpoint) ++ ")"
   ++ " AND ((" ++ q(harness) ++ "=" ++ q(expected_harness) ++ " AND " ++ q(model) ++ "=" ++ q(expected_model) ++ ") OR (NOT " ++ stopped_session_sql(q(session))
   ++ " AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ q(session) ++ " AND phase<>'exited' AND NOT (id=" ++ q(attempt) ++ " AND phase='starting' AND directory=" ++ q(directory) ++ "))"
@@ -682,8 +732,57 @@ def descendant(+ancestor: String, session: String) -> String:
 def peers(+left: String, +right: String) -> String:
   "(" ++ left ++ "<>" ++ right ++ " AND NOT " ++ descendant(left,right) ++ " AND NOT " ++ descendant(right,left) ++ ")"
 
+# The current UTC time with milliseconds, as native_changes records it.
+def phase_time_sql() -> String:
+  "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+
+# A column of the Ensemble's current phase: the begun phase of its latest
+# schedule with the highest position. NULL when no phase has begun.
+def phase_current_sql(+ensemble: String, +column: String) -> String:
+  "(SELECT cp." ++ column ++ " FROM ensemble_phases cp WHERE cp.ensemble=" ++ ensemble ++ " AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1)"
+
+# A member has recorded in the current phase when it sent a completion request
+# after the phase began.
+def sealed_recorded_sql(+ensemble: String, +member: String) -> String:
+  "EXISTS(SELECT 1 FROM messages sealed_record WHERE sealed_record.sender=" ++ member ++ " AND sealed_record.kind='completion-request' AND sealed_record.seq>coalesce(" ++ phase_current_sql(ensemble,"message_mark") ++ ",0))"
+
+def sealed_unrecorded_sql(+ensemble: String) -> String:
+  "EXISTS(SELECT 1 FROM ensemble_members sealed_member WHERE sealed_member.ensemble=" ++ ensemble ++ " AND NOT " ++ sealed_recorded_sql(ensemble,"sealed_member.session") ++ ")"
+
+# Two sessions are sealed apart when a sealed Ensemble holds both of them (each
+# owns it or is one of its members) and at least one member of that Ensemble has
+# not recorded in the current phase.
+def sealed_apart(+left: String, +right: String) -> String:
+  "EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='sealed' AND (e.owner=" ++ left ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ left ++ ")) AND (e.owner=" ++ right ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ right ++ ")) AND " ++ sealed_unrecorded_sql("e.id") ++ ")"
+
+# A finding row is hidden from a reader while a sealed Ensemble that has an
+# unrecorded member holds both the reader and the finding's author as members,
+# the author is another session, and the finding was recorded after the current
+# phase began.
+def sealed_hidden_sql(+reader: String, +row: String) -> String:
+  "EXISTS(SELECT 1 FROM ensembles e JOIN ensemble_members hidden_reader ON hidden_reader.ensemble=e.id AND hidden_reader.session=" ++ reader ++ " JOIN ensemble_members hidden_author ON hidden_author.ensemble=e.id AND hidden_author.session=" ++ row ++ ".author WHERE e.coupling='sealed' AND " ++ row ++ ".author<>" ++ reader ++ " AND " ++ row ++ ".rowid>coalesce(" ++ phase_current_sql("e.id","finding_mark") ++ ",0) AND " ++ sealed_unrecorded_sql("e.id") ++ ")"
+
+# A relation row is hidden from a reader while a sealed Ensemble that has an
+# unrecorded member holds both the reader and the relation's author as members,
+# the author is another session, and the relation was recorded after the current
+# phase began. A relation whose source or target is a finding hidden from the
+# reader is hidden as well.
+def sealed_relation_hidden_sql(+reader: String, +row: String) -> String:
+  "(EXISTS(SELECT 1 FROM ensembles e JOIN ensemble_members hidden_reader ON hidden_reader.ensemble=e.id AND hidden_reader.session=" ++ reader ++ " JOIN ensemble_members hidden_author ON hidden_author.ensemble=e.id AND hidden_author.session=" ++ row ++ ".author WHERE e.coupling='sealed' AND " ++ row ++ ".author<>" ++ reader ++ " AND " ++ row ++ ".rowid>coalesce(" ++ phase_current_sql("e.id","relation_mark") ++ ",0) AND " ++ sealed_unrecorded_sql("e.id") ++ ") OR EXISTS(SELECT 1 FROM knowledge hk WHERE (" ++ row ++ ".source IN(hk.id,'finding:'||hk.id) OR " ++ row ++ ".target IN(hk.id,'finding:'||hk.id)) AND " ++ sealed_hidden_sql(reader,"hk") ++ "))"
+
 def tight_peers(+sender: String, +recipient: String) -> String:
-  "(" ++ peers(sender,recipient) ++ " AND " ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='tight' AND (e.owner=" ++ sender ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ sender ++ ")) AND (e.owner=" ++ recipient ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ recipient ++ "))))"
+  "(" ++ peers(sender,recipient) ++ " AND " ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='tight' AND (e.owner=" ++ sender ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ sender ++ ")) AND (e.owner=" ++ recipient ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ recipient ++ "))) AND NOT " ++ sealed_apart(sender,recipient) ++ ")"
+
+# Two sessions share a loose Ensemble when each owns it or is one of its members.
+def loose_together(+left: String, +right: String) -> String:
+  "EXISTS(SELECT 1 FROM ensembles e WHERE e.coupling='loose' AND (e.owner=" ++ left ++ " OR EXISTS(SELECT 1 FROM ensemble_members a WHERE a.ensemble=e.id AND a.session=" ++ left ++ ")) AND (e.owner=" ++ right ++ " OR EXISTS(SELECT 1 FROM ensemble_members b WHERE b.ensemble=e.id AND b.session=" ++ right ++ ")))"
+
+# Sessions with the same current coordinator form one tier: the Players of one
+# Conductor, the Associate Conductors of one Conductor, and the parentless
+# Conductors of one operator. They exchange messages directly unless a loose
+# Ensemble holds both of them or they are sealed apart.
+def tier_peers(+sender: String, +recipient: String) -> String:
+  "(" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND coalesce(" ++ current_coordinator_sql(sender) ++ "=" ++ current_coordinator_sql(recipient) ++ ",0) AND " ++ peers(sender,recipient) ++ " AND NOT " ++ loose_together(sender,recipient) ++ " AND NOT " ++ sealed_apart(sender,recipient) ++ ")"
 
 def operator_route(+sender: String, +recipient: String) -> String:
   "((" ++ assigned_role(sender) ++ "='operator' AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ " AND (parent=" ++ sender ++ " OR (parent IS NULL AND " ++ assigned_role(recipient) ++ "='conductor')))) OR (" ++ assigned_role(recipient) ++ "='operator' AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ " AND (parent=" ++ recipient ++ " OR (parent IS NULL AND " ++ assigned_role(sender) ++ "='conductor')))))"
@@ -695,7 +794,7 @@ def coordinated_route(+sender: String, +recipient: String) -> String:
   "(coalesce(" ++ recipient ++ "=" ++ current_coordinator_sql(sender) ++ ",0) OR coalesce(" ++ sender ++ "=" ++ current_coordinator_sql(recipient) ++ ",0))"
 
 def message_route(+sender: String, +recipient: String) -> String:
-  "(EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ ") AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ ") AND " ++ sender ++ "<>" ++ recipient ++ " AND ((" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND (coalesce((SELECT parent FROM sessions WHERE id=" ++ sender ++ ")=" ++ recipient ++ ",0) OR coalesce((SELECT parent FROM sessions WHERE id=" ++ recipient ++ ")=" ++ sender ++ ",0) OR (" ++ assigned_role(sender) ++ "='conductor' AND " ++ descendant(sender,recipient) ++ ") OR " ++ tight_peers(sender,recipient) ++ ")) OR " ++ operator_route(sender,recipient) ++ " OR " ++ coordinated_route(sender,recipient) ++ "))"
+  "(EXISTS(SELECT 1 FROM sessions WHERE id=" ++ sender ++ ") AND EXISTS(SELECT 1 FROM sessions WHERE id=" ++ recipient ++ ") AND " ++ sender ++ "<>" ++ recipient ++ " AND ((" ++ assigned_role(sender) ++ "<>'operator' AND " ++ assigned_role(recipient) ++ "<>'operator' AND (coalesce((SELECT parent FROM sessions WHERE id=" ++ sender ++ ")=" ++ recipient ++ ",0) OR coalesce((SELECT parent FROM sessions WHERE id=" ++ recipient ++ ")=" ++ sender ++ ",0) OR (" ++ assigned_role(sender) ++ "='conductor' AND " ++ descendant(sender,recipient) ++ ") OR " ++ tight_peers(sender,recipient) ++ " OR " ++ tier_peers(sender,recipient) ++ ")) OR " ++ operator_route(sender,recipient) ++ " OR " ++ coordinated_route(sender,recipient) ++ "))"
 
 def exact_message(+id: String, +sender: String, +recipient: String, +kind: String, +body: String) -> String:
   "EXISTS(SELECT 1 FROM messages WHERE id=" ++ q(id) ++ " AND sender=" ++ q(sender) ++ " AND recipient=" ++ q(recipient) ++ " AND kind=" ++ q(kind) ++ " AND body=" ++ q(body) ++ ")"
@@ -712,7 +811,7 @@ def matching_message_result_expr(+id: String, +sender: String, +recipient: Strin
 # message passes the insert's own conflict handling whatever the guard says.
 def message_guarded_sql(+id: String, +sender: String, +recipient: String, +kind: String, +body: String, +guard: String) -> String:
   "INSERT INTO messages(id,sender,recipient,kind,body) SELECT " ++ q(id) ++ "," ++ q(sender) ++ "," ++ q(recipient) ++ "," ++ q(kind) ++ "," ++ q(body) ++ " WHERE ((" ++ message_route(q(sender),q(recipient)) ++ " AND NOT (" ++ stopped_session_sql(q(recipient)) ++ " AND " ++ execution_input_sql(q(kind)) ++ ")) OR " ++ exact_message(id,sender,recipient,kind,body) ++ ") AND " ++ guard ++ message_upsert() ++ message_conflict_sql(q(id),q(sender),q(recipient),q(kind),q(body),"1")
-  ++ "SELECT json_object('error','message-route-denied','sender'," ++ q(sender) ++ ",'recipient'," ++ q(recipient) ++ ",'condition','Use an immediate parent, a conductor descendant route, an explicitly tight Ensemble peer, or the operator and top-level conductor route.','next','Inspect session roles and Ensemble membership; send through your immediate conductor when a direct route is unavailable.') WHERE NOT " ++ message_route(q(sender),q(recipient)) ++ " AND NOT " ++ exact_message(id,sender,recipient,kind,body) ++ ";"
+  ++ "SELECT json_object('error','message-route-denied','sender'," ++ q(sender) ++ ",'recipient'," ++ q(recipient) ++ ",'condition','Use an immediate parent, a conductor descendant route, a session with your current coordinator that shares no loose Ensemble with you, a tight Ensemble peer, or the operator and top-level conductor route. Members of a sealed Ensemble exchange no direct message until every member has sent its completion request.','next','Inspect session roles and Ensemble membership; send through your immediate conductor when a direct route is unavailable.') WHERE NOT " ++ message_route(q(sender),q(recipient)) ++ " AND NOT " ++ exact_message(id,sender,recipient,kind,body) ++ ";"
   ++ "SELECT json_object('error','session-stopped','session'," ++ q(recipient) ++ ") WHERE NOT " ++ exact_message(id,sender,recipient,kind,body) ++ " AND " ++ message_route(q(sender),q(recipient)) ++ " AND " ++ stopped_session_sql(q(recipient)) ++ " AND " ++ execution_input_sql(q(kind)) ++ ";" ++ matching_message_result(id,sender,recipient,kind,body)
 
 # The table of native requests. Statements that read unanswered native questions
@@ -747,11 +846,45 @@ def ended_report_sql(+session: String, +key: String, +reason: String) -> String:
 def reserved_kind_sql(+id: String, +sender: String, +recipient: String, +kind: String, +body: String) -> String:
   "SELECT json_object('error','message-route-denied','sender'," ++ q(sender) ++ ",'recipient'," ++ q(recipient) ++ ",'condition','The kind succession is recorded only by the succeed action.','next','Run succeed --from PREDECESSOR as the successor.') WHERE NOT " ++ exact_message(id,sender,recipient,kind,body) ++ ";" ++ matching_message_result(id,sender,recipient,kind,body)
 
+# Phase changes stage the phase each Ensemble leaves in this temporary table of
+# their own transaction: the Ensemble, its schedule and position, and the marks
+# of the phase it leaves.
+def phase_advance_table_sql() -> String:
+  phase_knowledge_schema() ++ "DROP TABLE IF EXISTS temp.baton_phase_advance;CREATE TEMP TABLE baton_phase_advance(ensemble TEXT NOT NULL,schedule INTEGER NOT NULL,position INTEGER NOT NULL,message_mark INTEGER NOT NULL,finding_mark INTEGER NOT NULL,relation_mark INTEGER NOT NULL);"
+
+def phase_marks_sql() -> String:
+  "coalesce((SELECT max(seq) FROM messages),0),coalesce((SELECT max(rowid) FROM knowledge),0),coalesce((SELECT max(rowid) FROM knowledge_relations),0)"
+
+# Each staged Ensemble begins the next phase of its schedule, or a tight phase
+# when the schedule states no next phase, and takes that phase's policy as its
+# coupling.
+def phase_advance_sql() -> String:
+  "UPDATE ensemble_phases SET began_at=" ++ phase_time_sql() ++ ",message_mark=coalesce((SELECT max(seq) FROM messages),0),finding_mark=coalesce((SELECT max(rowid) FROM knowledge),0),relation_mark=coalesce((SELECT max(rowid) FROM knowledge_relations),0) WHERE began_at IS NULL AND EXISTS(SELECT 1 FROM temp.baton_phase_advance pa WHERE pa.ensemble=ensemble_phases.ensemble AND pa.schedule=ensemble_phases.schedule AND pa.position+1=ensemble_phases.position);"
+  ++ "INSERT INTO ensemble_phases(ensemble,schedule,position,policy,began_at,message_mark,finding_mark,relation_mark) SELECT pa.ensemble,pa.schedule,pa.position+1,'tight'," ++ phase_time_sql() ++ "," ++ phase_marks_sql() ++ " FROM temp.baton_phase_advance pa WHERE NOT EXISTS(SELECT 1 FROM ensemble_phases np WHERE np.ensemble=pa.ensemble AND np.schedule=pa.schedule AND np.position=pa.position+1);"
+  ++ "UPDATE ensembles SET coupling=" ++ phase_current_sql("ensembles.id","policy") ++ " WHERE id IN (SELECT ensemble FROM temp.baton_phase_advance);"
+
+# The records a member receives when the sealed phase ends: every other member's
+# completion request of the phase and the findings it recorded in the phase.
+def sealed_records_body(+member: String) -> String:
+  "json_object('type','sealed-records','ensemble',pa.ensemble,'schedule',pa.schedule,'phase',pa.position,'records',json((SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('member',o.session,'request',r.id,'summary',r.body,'findings',json((SELECT coalesce(json_group_array(json(finding)),json('[]')) FROM (SELECT json_object('id',k.id,'claim',k.claim,'evidence',k.evidence,'limits',k.limits) AS finding FROM knowledge k WHERE k.author=o.session AND k.rowid>pa.finding_mark ORDER BY k.rowid)))) AS item FROM ensemble_members o JOIN messages r ON r.id=(SELECT lr.id FROM messages lr WHERE lr.sender=o.session AND lr.kind='completion-request' AND lr.seq>pa.message_mark ORDER BY lr.seq DESC LIMIT 1) WHERE o.ensemble=pa.ensemble AND o.session<>" ++ member ++ " ORDER BY o.session))),'next','Every member of Ensemble ' || pa.ensemble || ' recorded its judgment. Read phase ' || pa.ensemble || ' for the current coupling.')"
+
+# The completion request of the last unrecorded member of a sealed Ensemble ends
+# the sealed phase in its own transaction: each member receives one message with
+# the other members' records, from the Ensemble owner, and the Ensemble begins
+# its next phase.
+def sealed_release_sql(+sender: String) -> String:
+  phase_advance_table_sql()
+  ++ "INSERT INTO temp.baton_phase_advance(ensemble,schedule,position,message_mark,finding_mark,relation_mark) SELECT e.id,p.schedule,p.position,coalesce(p.message_mark,0),coalesce(p.finding_mark,0),coalesce(p.relation_mark,0) FROM ensembles e JOIN ensemble_phases p ON p.ensemble=e.id AND p.rowid=(SELECT cp.rowid FROM ensemble_phases cp WHERE cp.ensemble=e.id AND cp.began_at IS NOT NULL ORDER BY cp.schedule DESC,cp.position DESC LIMIT 1) WHERE e.coupling='sealed' AND EXISTS(SELECT 1 FROM ensemble_members sm WHERE sm.ensemble=e.id AND sm.session=" ++ q(sender) ++ ") AND NOT " ++ sealed_unrecorded_sql("e.id") ++ ";"
+  ++ "INSERT INTO messages(id,sender,recipient,kind,body) SELECT 'sealed:' || pa.ensemble || ':' || pa.schedule || ':' || pa.position || ':' || m.session,e.owner,m.session,'sealed-records'," ++ sealed_records_body("m.session") ++ " FROM temp.baton_phase_advance pa JOIN ensembles e ON e.id=pa.ensemble JOIN ensemble_members m ON m.ensemble=pa.ensemble WHERE 1 ORDER BY pa.ensemble,m.session ON CONFLICT(id) DO NOTHING;"
+  ++ phase_advance_sql()
+  ++ "DROP TABLE temp.baton_phase_advance;"
+
 # A confirmation that ends the Player reports its live children and unresolved
 # input to the Player's current coordinator, in the confirmation transaction.
 def message_sql(+id: String, +sender: String, +recipient: String, +kind: String, +body: String) -> String:
   Bool.pick(String,String.eq(kind,"succession"),reserved_kind_sql(id,sender,recipient,kind,body),
-    message_guarded_sql(id,sender,recipient,kind,body,"1") ++ Bool.pick(String,String.eq(kind,"completion-confirmed"),ended_report_sql(recipient,id,"completion"),""))
+    message_guarded_sql(id,sender,recipient,kind,body,"1") ++ Bool.pick(String,String.eq(kind,"completion-confirmed"),ended_report_sql(recipient,id,"completion"),"")
+    ++ Bool.pick(String,String.eq(kind,"completion-request"),sealed_release_sql(sender),""))
 
 # The decision that confirms a request and dispatches the next assignment is one
 # transaction. Both writes pass the ordinary route and stop admission, so a
@@ -835,13 +968,19 @@ def ensemble_row(+row: String) -> String:
 def ensemble_owner_refusal(+id: String, +owner: String) -> String:
   "SELECT json_object('error','ensemble-owner-conflict','ensemble',id,'existingOwner',owner,'requestedOwner'," ++ q(owner) ++ ",'condition','The Ensemble ID is already registered to another owner.','next','Read ensemble ID and retain its recorded owner. Use another Ensemble ID for the requested owner.') FROM ensembles WHERE id=" ++ q(id) ++ " AND owner<>" ++ q(owner) ++ ";"
 
+# A declared coupling that differs from the current phase states a schedule of
+# that one policy, which begins now.
+def coupling_phase_sql(+id: String, +owner: String, +coupling: String) -> String:
+  phase_knowledge_schema() ++ "INSERT INTO ensemble_phases(ensemble,schedule,position,policy,began_at,message_mark,finding_mark,relation_mark) SELECT e.id,coalesce((SELECT max(sp.schedule) FROM ensemble_phases sp WHERE sp.ensemble=e.id),0)+1,1,e.coupling," ++ phase_time_sql() ++ "," ++ phase_marks_sql() ++ " FROM ensembles e WHERE e.id=" ++ q(id) ++ " AND e.owner=" ++ q(owner) ++ " AND e.coupling=" ++ q(coupling) ++ " AND coalesce(" ++ phase_current_sql("e.id","policy") ++ ",'')<>e.coupling;"
+
 def ensemble_sql(+id: String, +owner: String, +coupling: String) -> String:
-  "INSERT INTO ensembles(id,owner,coupling) SELECT " ++ q(id) ++ "," ++ q(owner) ++ "," ++ q(coupling) ++ " WHERE " ++ q(coupling) ++ " IN ('loose','tight') ON CONFLICT(id) DO UPDATE SET coupling=excluded.coupling WHERE ensembles.owner=excluded.owner;"
+  "INSERT INTO ensembles(id,owner,coupling) SELECT " ++ q(id) ++ "," ++ q(owner) ++ "," ++ q(coupling) ++ " WHERE " ++ q(coupling) ++ " IN ('loose','tight','sealed') ON CONFLICT(id) DO UPDATE SET coupling=excluded.coupling WHERE ensembles.owner=excluded.owner;"
+  ++ coupling_phase_sql(id,owner,coupling)
   ++ ensemble_owner_refusal(id,owner)
   ++ "SELECT " ++ ensemble_row("ensembles") ++ " FROM ensembles WHERE id=" ++ q(id) ++ " AND owner=" ++ q(owner) ++ " AND coupling=" ++ q(coupling) ++ ";"
 
 def ensemble_ensure_sql(+id: String, +owner: String) -> String:
-  "INSERT INTO ensembles(id,owner,coupling) VALUES (" ++ q(id) ++ "," ++ q(owner) ++ ",'loose') ON CONFLICT(id) DO NOTHING;"
+  "INSERT INTO ensembles(id,owner,coupling) VALUES (" ++ q(id) ++ "," ++ q(owner) ++ ",'tight') ON CONFLICT(id) DO NOTHING;"
   ++ ensemble_owner_refusal(id,owner)
   ++ "SELECT " ++ ensemble_row("ensembles") ++ " FROM ensembles WHERE id=" ++ q(id) ++ " AND owner=" ++ q(owner) ++ ";"
 
@@ -902,8 +1041,33 @@ def orchestra_surface() -> String:
 def orchestra_role_array(condition: String) -> String:
   String.concat(["(SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT item FROM surface WHERE role", condition, " ORDER BY id))"])
 
+# Seconds since the message whose identity the expression names was committed.
+def message_age_sql(+id: String) -> String:
+  "round((julianday('now')-julianday((SELECT min(age_change.recorded_at) FROM native_changes age_change WHERE age_change.entity='message' AND age_change.operation='insert' AND age_change.entity_id=" ++ id ++ ")))*86400.0)"
+
+# The first non-blank line of a message body.
+def first_line_sql(+body: String) -> String:
+  "(SELECT rtrim(substr(head,1,instr(head||char(10),char(10))-1),' '||char(9)||char(13)) FROM (SELECT ltrim(" ++ body ++ ",' '||char(9)||char(10)||char(13)) AS head))"
+
+# A Conductor's model of one Player (principle 1 of the management program;
+# failed run F1, a lead whose reading was the limit): its current assignment,
+# whether a native attempt runs, its current completion request, the last
+# completion request a coordinator confirmed, and its questions and blocked
+# notices that no message from their recipient to the Player has followed,
+# with their ages. The rule for an answer is the rule of the measure read.
+def orchestra_state_item() -> String:
+  String.concat(["json_object('id',s.id,'coordinator',", current_coordinator_sql("s.id"),
+    ",'assignment',json((SELECT json_object('id',a.id,'sender',a.sender,'firstLine',", first_line_sql("a.body"), ") FROM messages a WHERE a.seq=", task_assignment_sql("s.id"), ")),",
+    "'running',json(CASE WHEN EXISTS(SELECT 1 FROM executions e WHERE e.session=s.id AND e.phase='running') THEN 'true' ELSE 'false' END),",
+    "'completionRequest',json((SELECT json_object('id',r.id,'ageSeconds',", message_age_sql("r.id"), ") FROM messages r WHERE r.id=", task_request_sql("s.id"), ")),",
+    "'confirmedResult',json((SELECT json_object('id',r.id,'body',r.body,'confirmation',c.id) FROM messages c JOIN messages r ON r.id=c.body WHERE c.recipient=s.id AND c.kind='completion-confirmed' AND r.sender=s.id AND r.kind='completion-request' AND c.seq>r.seq ORDER BY c.seq DESC LIMIT 1)),",
+    "'openRequests',json((SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_object('id',k.id,'kind',k.kind,'recipient',k.recipient,'body',k.body,'ageSeconds',", message_age_sql("k.id"), ") AS item FROM messages k WHERE k.sender=s.id AND k.kind IN ('question','blocked') AND NOT EXISTS(SELECT 1 FROM messages answer WHERE answer.sender=k.recipient AND answer.recipient=k.sender AND answer.seq>k.seq) ORDER BY k.seq))))"])
+
+def orchestra_state() -> String:
+  String.concat(["json((SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT ", orchestra_state_item(), " AS item FROM sessions s WHERE ", assigned_role("s.id"), "<>'operator' ORDER BY s.id)))"])
+
 def orchestra_sql() -> String:
-  String.concat(["WITH surface AS ", orchestra_surface(), " SELECT json_object('players',", orchestra_role_array("<>'operator'"), ",'operators',", orchestra_role_array("='operator'"), ",'ensembles',(SELECT json_group_array(json(item)) FROM (SELECT ", ensemble_row("e"), " AS item FROM ensembles e ORDER BY e.id)));"])
+  String.concat(["WITH surface AS ", orchestra_surface(), " SELECT json_object('players',", orchestra_role_array("<>'operator'"), ",'operators',", orchestra_role_array("='operator'"), ",'ensembles',(SELECT json_group_array(json(item)) FROM (SELECT ", ensemble_row("e"), " AS item FROM ensembles e ORDER BY e.id)),'state',", orchestra_state(), ");"])
 
 def sql(command: Command) -> String:
   match command:
@@ -947,7 +1111,7 @@ def sql(command: Command) -> String:
       "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT " ++ delivery_row() ++ " AS item FROM messages m JOIN sessions s ON s.id=m.recipient WHERE " ++ owed_sql("m") ++ " ORDER BY m.seq);"
     case PendingIndex{}: message_index_sql("messages m JOIN sessions s ON s.id=m.recipient","1",owed_sql("m"))
     case Inbox{id}:
-      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',id,'sender',sender,'recipient',recipient,'kind',kind,'body',body,'committedAt'," ++ committed_at_sql("messages") ++ ")," ++ input_state_sql("messages") ++ ") AS item FROM messages WHERE recipient=" ++ q(id) ++ " AND " ++ owed_sql("messages") ++ " ORDER BY seq);"
+      "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(json_object('id',id,'sender',sender,'recipient',recipient,'kind',kind,'body',body,'committedAt'," ++ committed_at_sql("messages") ++ ")," ++ input_state_sql("messages") ++ ") AS item FROM messages WHERE recipient=" ++ q(id) ++ " AND " ++ owed_sql("messages") ++ " ORDER BY kind='urgent' DESC,seq);"
     case InboxIndex{id}: message_index_sql("messages m","m.recipient=" ++ q(id),owed_sql("m"))
     case Outbox{id}:
       "SELECT coalesce(json_group_array(json(item)),json('[]')) FROM (SELECT json_patch(" ++ delivery_row() ++ ",json_object('detailRead',json_array('delivery',m.id))) AS item FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.sender=" ++ q(id) ++ " ORDER BY m.seq);"
@@ -1022,6 +1186,7 @@ def sql(command: Command) -> String:
     case KnowledgeRecord{id,author,claim,evidence,limits}: ""
     case KnowledgeRecordTyped{id,author,kind,claim,evidence,limits}: ""
     case KnowledgeRecordLinked{id,author,kind,claim,evidence,limits,links}: ""
+    case KnowledgeRecordClaim{id,author,kind,claim,evidence,limits,links,probability,unknown}: ""
     case KnowledgeSearch{reader,scope,subject,query}: ""
     case KnowledgeTraverse{reader,scope,subject,reference,direction,relation,recursive}: ""
     case KnowledgeRelate{id,author,source,relation,target}: ""
@@ -1256,6 +1421,7 @@ def parse_verb_nine_args(+verb: String, +player: String, +id: String, +cmd: Stri
     case "start": Start{player,id,cmd,model,effort,cwd,task,log,session}
     case "turn": RunTurn{player,id,cmd,model,effort,cwd,task,log,session}
     case "recruit": Recruit{player,id,cmd,model,effort,cwd,task,log,session}
+    case "record-claim": KnowledgeRecordClaim{player,id,cmd,model,effort,cwd,task,log,session}
     case _: Invalid{}
 
 def parse_basic_seven(+verb: String, +one: String, +two: String, +three: String, +four: String, +five: String, +six: String) -> Command:

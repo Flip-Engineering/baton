@@ -1,24 +1,39 @@
 #!/usr/bin/env python3
-"""Record completed unittest outcomes during the native suite and compare trees."""
+"""Record completed unittest outcomes during the native suite and compare trees.
+
+A test that gives no result within BATON2_TEST_SECONDS is interrupted and recorded with the
+failure type "timeout"; the tests after it run. A class or module fixture has
+BATON2_FIXTURE_SECONDS. Target jobs of runs 47483073212, 47483867743 and 47481358870 each held
+a Linux runner for 8 to 16 hours in one root-wake.py test that waits for a process that never
+exits. The longest test without a timeout in 146 recorded runs of the selected files on the
+Linux runner host took under 45 seconds, so the test limit defaults to 300 seconds. A class
+fixture may build a native fixture through the shared compile queue; one such build took 65
+minutes on that host, so the fixture limit defaults to 7200 seconds.
+"""
 import hashlib
 import json
 import os
 import pathlib
 import runpy
 import shlex
+import signal
 import sys
 import traceback
 import unittest
+import unittest.suite
 
 SELECTED = (
     'root-wake.py', 'coordinator.py', 'receive.py', 'turn.py',
     'receive-output.py', 'fixed-coordinator.py',
-    'agent-actions.py', 'agent-input.py', 'task-start.py', 'mcp-command.py',
+    'agent-actions.py', 'agent-input.py', 'measure.py', 'urgent.py', 'range.py', 'handoff.py',
+    'claims.py', 'review.py', 'sealed.py', 'conductor-rest.py', 'structure.py', 'experiment.py', 'propose.py',
+    'task-start.py', 'mcp-command.py',
     'mcp-contract.py', 'mcp-root.py', 'stop-hook-entry.py', 'completion-identity.py',
     'control.py', 'control-identity.py', 'configure.py', 'account-credits.py',
     'account-provider-reference.py',
     'omp-completion-extension.py', 'package-licenses.py', 'stop.py', 'stop-dsh.py',
     'root-channel.py', 'root-inbox-delivery.py', 'launch-store-retained.py', 'pending-guidance-replay.py',
+    'receive-notice-memory.py',
     'test_compile_queue_history_group.py', 'test_compile_queue_history_fallback.py',
 )
 
@@ -36,9 +51,59 @@ def shim(directory, output):
     executable.chmod(0o755)
 
 
+class TestTimeout(Exception):
+    """The test gave no result within the time the recorder allows one test."""
+
+
+def failure_type(text, default):
+    return 'timeout' if 'TestTimeout: no result within' in text else default
+
+
+def limit_tests():
+    """Interrupt a test or fixture that gives no result within its limit. Returns the undo."""
+    if not hasattr(signal, 'SIGALRM'):
+        return lambda: None
+    seconds = int(os.environ.get('BATON2_TEST_SECONDS', '300'))
+    fixture_seconds = int(os.environ.get('BATON2_FIXTURE_SECONDS', '7200'))
+    current = [seconds]
+
+    def on_alarm(signum, frame):
+        # Cleanup after the interrupted test gets the same time again.
+        signal.alarm(current[0])
+        raise TestTimeout('no result within %d seconds' % current[0])
+
+    def limited(original, allowed):
+        def run(*args, **kwargs):
+            before = current[0]
+            current[0] = allowed
+            # A test that runs another test inside its body keeps the time it had left.
+            remaining = signal.alarm(allowed)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                signal.alarm(remaining)
+                current[0] = before
+        return run
+
+    fixtures = ('_handleClassSetUp', '_tearDownPreviousClass', '_handleModuleFixture', '_handleModuleTearDown')
+    originals = [(unittest.TestCase, 'run', unittest.TestCase.run)]
+    originals.extend((unittest.suite.TestSuite, name, getattr(unittest.suite.TestSuite, name)) for name in fixtures)
+    handler = signal.signal(signal.SIGALRM, on_alarm)
+    unittest.TestCase.run = limited(unittest.TestCase.run, seconds)
+    for name in fixtures:
+        setattr(unittest.suite.TestSuite, name, limited(getattr(unittest.suite.TestSuite, name), fixture_seconds))
+
+    def undo():
+        signal.alarm(0)
+        for owner, name, original in originals:
+            setattr(owner, name, original)
+        signal.signal(signal.SIGALRM, handler)
+    return undo
+
+
 def run_row(result, expected):
-    failures = [(test.id(), 'assertion') for test, _ in result.failures]
-    failures.extend((test.id(), 'error') for test, _ in result.errors)
+    failures = [(test.id(), failure_type(text, 'assertion')) for test, text in result.failures]
+    failures.extend((test.id(), failure_type(text, 'error')) for test, text in result.errors)
     failures.extend((test.id(), 'unexpected-success') for test in result.unexpectedSuccesses)
     return {'expected_tests': expected, 'tests_run': result.testsRun, 'failures': failures,
             'skipped': [test.id() for test, _ in result.skipped],
@@ -64,6 +129,7 @@ def observe(output, argv):
         return result
 
     unittest.TextTestRunner.run = record
+    unlimited = limit_tests()
     sys.path[0] = str(path.parent)
     sys.argv = argv
     status = 0
@@ -75,6 +141,7 @@ def observe(output, argv):
         traceback.print_exc()
         status = 1
     finally:
+        unlimited()
         unittest.TextTestRunner.run = original
         failures = [failure for row in document['runs'] for failure in row['failures']]
         document['exit_code'] = status

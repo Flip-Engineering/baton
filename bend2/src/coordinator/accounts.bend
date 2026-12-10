@@ -216,7 +216,7 @@ def funding_route_ok(+harness: String, +funding: String) -> Bool:
   Bool.or(String.eq(funding,"subscription"),Bool.and(String.eq(funding,"api_key"),Bool.or(String.eq(harness,"claude-code"),String.eq(harness,"omp"))))
 
 def harness_launchable(+harness: String) -> Bool:
-  Bool.or(String.eq(harness,"codex"),Bool.or(String.eq(harness,"omp"),Bool.or(String.eq(harness,"muse"),String.eq(harness,"claude-code"))))
+  Bool.or(String.eq(harness,"codex"),Bool.or(String.eq(harness,"omp"),Bool.or(String.eq(harness,"muse"),Bool.or(String.eq(harness,"claude-code"),String.eq(harness,"vibe")))))
 
 # A label is one printable ASCII word, so it stays a single recorded field and a
 # single report word.
@@ -1132,7 +1132,7 @@ def account_insert_sql(+id: String, +provider: String, +harness: String, +fundin
 # observation that verified it.
 def record_admitted(+db: String, id: String, provider: String, harness: String, funding: String, secret_ref: String, present: Bool) -> IO(Unit):
   match present:
-    case False{}: IO.die(Unit,2,"Account recording requires a label without whitespace or control characters, a provider name, a launchable harness (codex, omp, muse or claude-code), a funding route of subscription or api_key (api_key launches on claude-code or omp), and a nonempty secret-store reference without control characters. No account was recorded.")
+    case False{}: IO.die(Unit,2,"Account recording requires a label without whitespace or control characters, a provider name, a launchable harness (codex, omp, muse, vibe or claude-code), a funding route of subscription or api_key (api_key launches on claude-code or omp), and a nonempty secret-store reference without control characters. No account was recorded.")
     case True{}: do IO<Unit>:
       saved : String <- IO.try(String,commit_read(db,account_insert_sql(id,provider,harness,funding,secret_ref)))
       IO.print(Tx.trim_nl(saved))
@@ -1724,8 +1724,9 @@ def order_move_with(+db: String, +session: String, +native: String, +cmd: String
   do IO<Bool>:
     +harness_text : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +harness : String <- IO.pure(String,Tx.trim_nl(harness_text))
-    +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
+    # Resolving the binding initializes and migrates the account tables.
     +label : String <- handoff_label_io(db,session)
+    +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
     +provider : String <- UW.seat_provider_io(db,session)
     +model : String <- UW.seat_model_io(db,session)
     +gate : UW.Gate <- Bool.pick(IO(UW.Gate),Bool.or(String.is_empty(provider),accounts_empty(ordered)),IO.pure(UW.Gate,UW.GateNone{}),UW.decide(db,provider,label,model))

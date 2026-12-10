@@ -27,8 +27,9 @@ import pathlib
 import subprocess
 import sqlite3
 import tempfile
-import time
 import unittest
+
+from fixture_database import shutdown_fixture_database
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
@@ -42,7 +43,7 @@ class McpContract(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.db = pathlib.Path(self.temp.name) / 'state.db'
-        self.addCleanup(self.shutdown_instance_owner)
+        self.addCleanup(shutdown_fixture_database, EXE, self.db)
         repo = pathlib.Path(self.temp.name) / 'repository'
         repo.mkdir()
         for argv in (['init', '-q', '-b', 'main'], ['config', 'user.email', 'fixture@example.invalid'],
@@ -60,27 +61,6 @@ class McpContract(unittest.TestCase):
                    str(repo), 'w1-branch', str(pathlib.Path(self.temp.name) / 'worktrees' / 'w1'), base)
         self.body = 'surface-开始 λ\n' + 'coordinator output λ\n' * 4000 + 'surface-完成 λ'
         self.coord('report', 'turn-1', 'w1', self.body)
-
-    def fixture_custody_pids(self):
-        expected = {f'{executable} {operation} {self.db.resolve()}'
-                    for executable in (EXE.resolve(), '/proc/self/exe')
-                    for operation in ('--instance-owner', '--drain-sweep')}
-        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        owners = set()
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] in expected and not fields[2].startswith('Z'):
-                owners.add(int(fields[0]))
-        return owners
-
-    def shutdown_instance_owner(self):
-        stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                 capture_output=True, text=True)
-        self.assertEqual(stopped.returncode, 0, stopped.stderr)
-        # A drained owner starts a final SQLite sweep before it exits.
-        while self.fixture_custody_pids():
-            time.sleep(.01)
 
     def coord(self, *args, ok=True, input=None):
         p = subprocess.run([str(EXE), str(self.db), *args],

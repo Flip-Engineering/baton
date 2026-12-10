@@ -285,6 +285,13 @@ def knowledge_record_args(linked: Bool, args: List<String>, links: String) -> Li
     case True{}: Con{"record-linked",J.cat_list(args,[links])}
     case False{}: Con{"record-typed",args}
 
+# A stated probability or an unknown records the claim through claims.bend; the
+# links are empty for a typed record.
+def knowledge_claim_args(claimed: Bool, +linked: Bool, args: List<String>, +links: String, probability: String, unknown: String) -> List<String>:
+  match claimed:
+    case True{}: Con{"record-claim",J.cat_list(args,[Bool.pick(String,linked,links,""),probability,unknown])}
+    case False{}: knowledge_record_args(linked,args,links)
+
 def contextual_args(+session: String, verb: String, +options: List<&2,D.Option>) -> List<String>:
   match verb:
     case "completion-request":
@@ -360,7 +367,7 @@ def legacy_args_selected(+session: String, verb: String, +options: List<&2,D.Opt
     case "knowledge-read": knowledge_args(session,options)
     case "knowledge-record":
       args : List<String> = [D.value(options,"--id",""),session,D.value(options,"--kind",""),D.value(options,"--claim",""),D.value(options,"--evidence",""),D.value(options,"--limits","")]
-      knowledge_record_args(D.present(options,"--links"),args,D.value(options,"--links",""))
+      knowledge_claim_args(Bool.or(D.present(options,"--probability"),D.present(options,"--unknown")),D.present(options,"--links"),args,D.value(options,"--links",""),D.value(options,"--probability",""),D.value(options,"--unknown",""))
     case "knowledge-relate": ["relate",D.value(options,"--id",""),session,D.value(options,"--source",""),D.value(options,"--relation",""),D.value(options,"--target","")]
     case "knowledge-promote": ["promote-scoped",D.value(options,"--id",""),session,D.value(options,"--source-kind","session"),D.value(options,"--from",session),D.value(options,"--destination-kind","session"),D.value(options,"--to",""),D.value(options,"--finding","")]
     case "knowledge-search": ["knowledge-search",session,D.value(options,"--scope","worker"),D.value(options,"--subject",session),D.value(options,"--query","")]
