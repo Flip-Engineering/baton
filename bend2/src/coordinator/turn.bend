@@ -32,6 +32,7 @@ import ../harness/muse-player.bend as Muse
 import ../harness/codex-player.bend as Codex
 import ../harness/dsh-player.bend as Dsh
 import ../harness/agy-player.bend as Agy
+import ./vibe-client.bend as Vibe
 import ../git/process.bend as GitProc
 import ../git/types.bend as G
 import ../storage/lifecycle.bend as Storage
@@ -326,7 +327,7 @@ def input(+handle: U32, +prompt: String, +harness: String, level: String) -> IO(
     Omp.input(handle,prompt,level),
   Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), String.eq(harness,"muse\n"),
     Muse.input(handle,prompt),
-  Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), String.eq(harness,"codex\n"),
+  Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), Bool.or(String.eq(harness,"codex\n"),String.eq(harness,"vibe\n")),
     Codex.input(handle,prompt),
   Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), String.eq(harness,"dsh\n"),
     Dsh.input(handle,prompt),
@@ -1705,6 +1706,22 @@ def retained_launch_arguments(omp: Bool, claude: Bool, muse: Bool, cmd: String, 
     case None{}: retained_launch_plain(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,account,credit_refusal)
 
 
+def vibe_bound_arguments(+prefix: String, args: List<String>, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> Result<&1,&1,U32 & String,String>:
+  (binding,reason)=launch_credit
+  match binding:
+    case Some{entries}: Done{prefix ++ P.argv(Con{"/usr/bin/env",List.append(&1,String,entries,args)})}
+    case None{}: Bool.pick(Result<&1,&1,U32 & String,String>,Accounts.account_present(account),Fail{(2,reason)},Done{prefix ++ P.argv(args)})
+
+def vibe_retained_arguments(prefix: String, cmd: String, model: String, effort: String, native: String, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> IO(String):
+  do IO<String>:
+    args : List<String> <- Vibe.arguments("turn",cmd,[model,effort,native],"")
+    IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,vibe_bound_arguments(prefix,args,account,launch_credit)))
+
+def retained_route_arguments(harness: String, omp: Bool, claude: Bool, muse: Bool, cmd: String, model: String, effort: String, sessions: String, prompt_file: String, native: String, prefix: String, extension: String, history: String, account: Maybe<&2,Accounts.AccountRecord>, credit: Maybe<List<String>> & String) -> IO(String):
+  match harness:
+    case "vibe": vibe_retained_arguments(prefix,cmd,model,effort,native,account,credit)
+    case other: IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,extension,history,other,account,credit)))
+
 def retained_identity_result(identity: Result<&1,&1,U32 & String,String & String>, next: String & String -> IO(Result<&1,&1,U32 & String,RetainedLaunch>)) -> IO(Result<&1,&1,U32 & String,RetainedLaunch>):
   match identity:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,RetainedLaunch>,Fail{error})
@@ -1747,7 +1764,7 @@ def retained_prepare_checked(+db: String, +player: String, +directory: String, +
         history : String <- current_history(db,player)
         launch_credit : Maybe<List<String>> & String <- Accounts.credit_launch_gate(db,player,directory,Tx.trim_nl(harness),account,identity_resolver(parts),store,Accounts.credit_guard_qualified())
         recorded : Unit <- Accounts.record_current_attempt(db,player,directory,predecessor,account)
-        +args : String <- IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,history,Tx.trim_nl(harness),account,launch_credit)))
+        +args : String <- retained_route_arguments(Tx.trim_nl(harness),omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,history,account,launch_credit)
         +runtime_args : String <- IO.pure(String,Bool.pick(String,muse,Muse.with_runtime_hooks(args,absolute_db,player,directory,executable),args))
         launch : Result<&1,&1,U32 & String,RetainedLaunch> <- retained_launch_checked(prepared,dsh,agy,prefix,home,cmd,model,effort,native,muse,runtime_args,initial,omp,claude,level,seal_prompt)
         IO.pure(Result<&1,&1,U32 & String,RetainedLaunch>,launch))
@@ -1893,6 +1910,12 @@ def dsh_launch(+db: String, +player: String, +log: String, +cmd: String, +model:
     prepared : Result<&1,&1,U32 & String,Dsh.Prepared> <- Dsh.prepare(directory,model,effort,"")
     dsh_launch_prepared(prepared,home,cmd,model,effort,cwd,stderr,session)
 
+def vibe_launch(+db: String, +player: String, cmd: String, model: String, effort: String, cwd: String, stderr: String, session: String) -> IO(Result<&1,&1,U32 & String,U32>):
+  do IO<Result<&1,&1,U32 & String,U32>>:
+    bound : Maybe<&2,Accounts.AccountRecord> <- Accounts.bound_account(db,player,"vibe")
+    store : String <- Accounts.store_in_force(db,player,"vibe",bound)
+    Vibe.launch(cmd,model,effort,session,cwd,stderr,store)
+
 def launch(+db: String, +player: String, sessions: String, +cmd: String, +model: String, +effort: String, +cwd: String, +stderr: String, +session: String, +harness: String, +log: String, task: String) -> IO(Result<&1,&1,U32 & String,U32>):
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"omp\n"),
     omp_launch_configured(db,player,sessions,cmd,model,effort,cwd,stderr,session),
@@ -1900,11 +1923,13 @@ def launch(+db: String, +player: String, sessions: String, +cmd: String, +model:
     muse_launch_configured(db,player,cmd,model,effort,cwd,stderr,session,task),
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"dsh\n"),
     dsh_launch(db,player,log,cmd,model,effort,cwd,stderr,session),
+  Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"vibe\n"),
+    vibe_launch(db,player,cmd,model,effort,cwd,stderr,session),
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"antigravity\n"),
     agy_launch(cmd,model,effort,cwd,stderr,session,String.is_empty(session)),
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"codex\n"),
     Codex.start_player(cmd,model,effort,cwd,stderr,session,String.is_empty(session)),
-    claude_launch_configured(db,player,cmd,model,effort,cwd,stderr,session,String.is_empty(session)))))))
+    claude_launch_configured(db,player,cmd,model,effort,cwd,stderr,session,String.is_empty(session))))))))
 
 # The state the workspace holds when a turn restarts: the work an interrupted
 # turn had already written.
@@ -2474,7 +2499,7 @@ def player_checked(+db: String, +player: String, +id: String, +cmd: String, +mod
     case True{}: IO.die(Unit,2,"Player is not registered; register it before starting a turn.")
     case False{}:
       do IO<Unit>:
-        supported : Unit <- supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),Bool.or(String.eq(harness,"muse\n"),Bool.or(String.eq(harness,"dsh\n"),String.eq(harness,"antigravity\n")))))))
+        supported : Unit <- supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),Bool.or(String.eq(harness,"muse\n"),Bool.or(String.eq(harness,"dsh\n"),Bool.or(String.eq(harness,"antigravity\n"),String.eq(harness,"vibe\n"))))))))
         foreign : String <- IO.try(String,DB.Sql.query(db,id_owner_sql(id,player)))
         identity : Unit <- matching_turn(String.eq(foreign,"0\n"))
         +prompt : String <- supplied_task(task,supplied)

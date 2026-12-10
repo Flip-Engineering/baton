@@ -394,12 +394,30 @@ read as the remote operand and answers `failed` with the read's own status.
 .scratch/bend2/baton2 state.db remote-tip /path/to/repo target-branch origin
 ```
 
-`models SESSION` queries the session's recorded harness in its recorded
-workspace. Codex and OMP return model catalogs; Muse returns the requested
-model's profile text with model existence recorded as unknown. The response
-retains the complete provider output, observation time and process errors.
+`baton models` lists the exact model IDs and efforts for dispatch through the
+project's configured subscriptions. Each subscription appears once with its
+remaining allowance and provider-reported UTC reset times.
+Use the listed harness, model ID and effort in `baton recruit` or `baton join`.
+When a Git identity registry is configured, `unmapped` lists catalog model IDs
+that need a series mapping before Baton can dispatch them.
 
-`observed-usage SESSION` also queries OMP account usage through the recorded
+A fresh reading comes from the provider during the command. A stale reading
+retains the last available observation and its timestamp. An unavailable
+reading has no current allowance value, and zero means a provider-reported
+balance of zero or a fully used window. A definitive login failure, such as a
+missing Claude Code login on Linux, makes the allowance unavailable. The
+affected routes show `loginRequired: true` and an empty dispatchable model list.
+A scoped window applies to the named
+model or model family. Percentage windows report the remaining share of their
+named allowance. Vibe reports Mistral's monthly allowance, including for
+DeepSeek models served through Vibe. Direct DeepSeek API balances use the
+currency returned by DeepSeek.
+
+`models --session SESSION` reads the recorded session's native catalog in its
+workspace. The positional form `baton DATABASE models SESSION` also selects
+this inspection.
+
+`observed-usage SESSION` also queries Mistral Vibe subscription usage or OMP account usage through the recorded
 harness command. `providerUsage` contains that provider answer beside the
 conversation totals.
 
