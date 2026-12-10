@@ -482,11 +482,17 @@ class CodexRootAdapter(unittest.TestCase):
         temp = pathlib.Path(self.temp.name)
         calls = temp / 'calls.jsonl'
         native = temp / 'root.py'
-        native.write_text('#!' + sys.executable + '\nimport sys,pathlib,json,subprocess\n' +
+        native.write_text('#!' + sys.executable + '\nimport sys,pathlib,json,subprocess,os,sqlite3,time\n' +
             'body=sys.stdin.read()\n' +
             f'with pathlib.Path({str(calls)!r}).open("a") as f:f.write(json.dumps({{"argv":sys.argv[1:],"prompt":body}})+"\\n")\n' +
             'ident="first" if "[id: first]" in body else ("during-turn" if "[id: during-turn]" in body else "second")\n' +
             'print(\'{"type": "thread.started", "thread_id": "native-root"}\',flush=True)\n' +
+            # An owned read needs this attempt's running execution and this native recorded for the session (#1412).
+            'attempt=os.environ.get("BATON_ATTEMPT_DIRECTORY")\n' +
+            'while True:\n' +
+            f' with sqlite3.connect({self.db.resolve().as_uri() + "?mode=ro"!r},uri=True) as database:\n' +
+            '  if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=\'root\' AND s.native=\'native-root\' AND (? IS NULL OR e.directory=?) AND e.phase=\'running\'",(attempt,attempt)).fetchone(): break\n' +
+            ' time.sleep(0.01)\n' +
             f'subprocess.run({[str(EXE), str(self.db), "as", "root", "read"]!r}+[ident],check=True,stdout=subprocess.DEVNULL)\n' +
             'if ident=="first":\n' +
             f' subprocess.run({[str(EXE), str(self.db), "report", "during-turn", "sender", "Later report during the live turn."]!r},check=True,stdout=subprocess.DEVNULL)\n' +
@@ -507,7 +513,9 @@ class CodexRootAdapter(unittest.TestCase):
             self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-root')
         observed = [json.loads(line) for line in calls.read_text().splitlines()]
         self.assertEqual(len(observed), 3)
-        self.assertIn('Later report during the live turn.', observed[1]['prompt'])
+        # A report reaches a native prompt as a reference by ID and size; the native reads the body.
+        self.assertIn('Message (report) from sender [id: during-turn] retained 34 bytes; '
+                      'read the complete body with baton read during-turn.', observed[1]['prompt'])
         self.assertGreater(self.read_count('during-turn'), 0)
         self.assertEqual(json.loads(self.coord('inbox', 'root')), [])
         for call in observed[1:]:
@@ -792,6 +800,42 @@ class CodexRootAdapter(unittest.TestCase):
         self.assertIn('Baton records delivery and complete reads internally.', stdin_content)
         self.assertNotIn('acknowledge', stdin_content)
         self.assertNotIn('ack ID', stdin_content)
+
+    def test_pending_report_is_delivered_when_the_database_is_locked_at_start(self):
+        """The adapter waits for a locked database; the lock does not read as an empty inbox (#1636)."""
+        self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
+        self.coord('report', 'r1', 'w1', 'done')
+        mock_codex = pathlib.Path(self.temp.name) / 'mock-codex.sh'
+        stdin_file = pathlib.Path(self.temp.name) / 'stdin.txt'
+        mock_codex.write_text(
+            '#!/bin/sh\n'
+            f'cat > {stdin_file}\n'
+            'echo \'{"type":"thread.started","thread_id":"mock"}\'\n'
+            'echo \'{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"ok"}}\'\n'
+            'echo \'{"type":"turn.completed"}\'\n'
+        )
+        mock_codex.chmod(0o755)
+        # In exclusive locking mode a connection keeps the exclusive lock of the database file after its
+        # write transaction. A connection that writes the log back at its close holds the same lock.
+        holder = sqlite3.connect(self.db, timeout=60, isolation_level=None)
+        try:
+            holder.execute('PRAGMA locking_mode=EXCLUSIVE')
+            holder.execute('BEGIN IMMEDIATE')
+            holder.execute('COMMIT')
+            conductor = subprocess.Popen(
+                ['node', str(CODEX_CONDUCTOR_SCRIPT), str(self.db), str(EXE), str(mock_codex), '--once'],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                conductor.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            holder.close()
+        stdout, stderr = conductor.communicate(timeout=120)
+        self.assertNotIn('no pending messages', stderr)
+        self.assertEqual(conductor.returncode, 0, stderr)
+        self.assertIn('baton inbox', stdin_file.read_text())
 
     def test_adapter_passes_json_and_exec_flags(self):
         """Codex is started with exec --json flags."""

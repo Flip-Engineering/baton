@@ -30,6 +30,17 @@ sh bend2/scripts/build-native.sh bend2/src/host/compile-queue.bend .scratch/bend
 BATON_ROOT_TEST_BINARY="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/root-inbox-delivery.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/harness-update.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seat-activity.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/measure.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/range.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/handoff.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/claims.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/review.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/sealed.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/conductor-rest.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/structure.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/experiment.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/propose.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/urgent.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seats.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/mcp-seat-home.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/blocked-report.py
@@ -49,6 +60,7 @@ fi
 "$PYTHON3" bend2/test/record-native-checks.py
 sh bend2/test/bend-launch-guard.sh
 sh bend2/scripts/build-native.sh bend2/test/process.bend .scratch/bend2/process-test
+sh bend2/scripts/build-native.sh bend2/test/codex-proxy.bend .scratch/bend2/codex-proxy-test
 "$PYTHON3" bend2/test/custody-adopt.py
 "$PYTHON3" bend2/test/start-gate.py
 "$PYTHON3" bend2/test/observer-monitor.py
@@ -202,6 +214,7 @@ rm -f .scratch/bend2/quota-exhaustion-reset.db
 .scratch/bend2/quota-exhaustion-reset-test .scratch/bend2/quota-exhaustion-reset.db
 sh bend2/scripts/build-native.sh bend2/test/stop-dsh.bend .scratch/bend2/stop-dsh-test
 BATON2_STOP_DSH_FIXTURE="$root/.scratch/bend2/stop-dsh-test" "$PYTHON3" bend2/test/stop-dsh.py
+sh bend2/scripts/build-native.sh bend2/test/codex-proxy.bend .scratch/bend2/codex-proxy-test
 BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" "$PYTHON3" bend2/scripts/check-native-parallel.py "$PYTHON3"
 sh bend2/scripts/build-native.sh bend2/test/omp-home-preflight.bend .scratch/bend2/omp-home-preflight-test
 BATON2_EXE="$root/.scratch/bend2/omp-home-preflight-test" "$PYTHON3" bend2/test/omp-home-preflight.py

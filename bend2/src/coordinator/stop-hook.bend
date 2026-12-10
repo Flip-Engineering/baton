@@ -8,6 +8,7 @@ import ../host/sqlite.bend as DB
 import ../git/text.bend as Tx
 import ./input-hook.bend as InputHook
 import ./agy-hook.bend as AgyHook
+import ./stop.bend as Stop
 import ./claude-input-evidence.bend as ClaudeInputEvidence
 
 def owed_sql() -> String:
@@ -22,11 +23,14 @@ def owed_lines_sql() -> String:
 def blocked_reported_sql(+session: String) -> String:
   "(" ++ C.task_blocked_sql(C.q(session),"blocked_report.seq") ++ " IS NOT NULL)"
 
-# The hook's answer: a JSON block decision, or empty to let the turn end.
+# The hook's answer: a JSON block decision, or empty to let the turn end. A seat
+# whose own worker holds live work may end its turn with its assignment open:
+# it has nothing to do until that worker's next message, which wakes it. The
+# hook holds it again once no worker of its holds live work.
 def decision_sql(+session: String) -> String:
   "WITH owed(value) AS (" ++ InputHook.selection_sql(session) ++ ") "
   ++ "SELECT CASE WHEN " ++ owed_sql() ++ ">0 THEN json_object('decision','block','reason','Baton holds ' || " ++ owed_sql() ++ " || ' unread inputs for ' || " ++ C.q(session) ++ " || '. Read the complete bodies and continue the work. When the assignment is ready, run completion-request --text SUMMARY:' || char(10) || " ++ owed_lines_sql() ++ ")"
-  ++ " WHEN " ++ C.task_open_sql(C.q(session)) ++ " AND " ++ C.task_request_sql(C.q(session)) ++ " IS NULL AND NOT " ++ blocked_reported_sql(session) ++ " THEN json_object('decision','block','reason','Assignment ' || (SELECT id FROM messages WHERE seq=" ++ C.task_assignment_sql(C.q(session)) ++ ") || ' is still open and you have sent no completion request. When the work is ready, run completion-request --text SUMMARY; when it cannot go on, run blocked --text WHAT_IT_NEEDS; otherwise continue the work.')"
+  ++ " WHEN " ++ C.task_open_sql(C.q(session)) ++ " AND " ++ C.task_request_sql(C.q(session)) ++ " IS NULL AND NOT " ++ blocked_reported_sql(session) ++ " AND NOT " ++ C.live_worker_sql(C.q(session)) ++ " THEN json_object('decision','block','reason','Assignment ' || (SELECT id FROM messages WHERE seq=" ++ C.task_assignment_sql(C.q(session)) ++ ") || ' is still open and you have sent no completion request. When the work is ready, run completion-request --text SUMMARY; when it cannot go on, run blocked --text WHAT_IT_NEEDS; otherwise continue the work.')"
   ++ " ELSE '' END;"
 
 def input_text(result: Result<&1,&1,U32 & String,String>) -> String:
@@ -58,12 +62,28 @@ def claude_routed(+db: String, +session: String, +event: String, +directory: Str
     evidence : Unit <- ClaudeInputEvidence.run(db,session,directory,event)
     Bool.pick(IO(Unit),tool,InputHook.run_claude(db,session),other_routed(db,session,False{}))
 
+# OMP's Kimi Code diagnostic contains the HTTP status and provider JSON.
+def kimi_denial_sql(+event: String) -> String:
+  "WITH failure(value) AS (SELECT json_extract(" ++ C.q(event) ++ ",'$.omp_provider_error')), diagnostic(message) AS (SELECT substr(json_extract(value,'$.message'),5) FROM failure WHERE json_extract(value,'$.provider')='kimi-code' AND json_extract(value,'$.status')=403 AND substr(json_extract(value,'$.message'),1,4)='403 ')"
+  ++ " SELECT coalesce((SELECT CASE WHEN json_valid(message) THEN CASE WHEN json_extract(message,'$.error.type')='permission_error' AND instr(json_extract(message,'$.error.message'),'Your current subscription does not have access to Kimi Code right now.')=1 THEN json_extract(message,'$.error.message') END END FROM diagnostic),'');"
+
+# Record the denial before the hook can ask OMP to continue unread work.
+def omp_routed(+db: String, +session: String, +event: String, +directory: String) -> IO(Unit):
+  do IO<Unit>:
+    diagnostic : String <- IO.try(String,DB.Sql.read(db,kimi_denial_sql(event)))
+    +cause : String = Tx.trim_nl(diagnostic)
+    stopped : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),Stop.provider_denied(db,session,directory,cause))
+    other_routed(db,session,False{})
+
 def routed(+db: String, +session: String, +event: String, +directory: String, +tool: Bool, result: Result<&1,&1,U32 & String,String>) -> IO(Unit):
   match result:
     case Fail{error}: IO.pure(Unit,Unit{})
-    case Done{+harness}:
-      Bool.pick(IO(Unit),String.eq(Tx.trim_nl(harness),"claude-code"),
-        claude_routed(db,session,event,directory,tool),other_routed(db,session,tool))
+    case Done{harness}:
+      +name = Tx.trim_nl(harness)
+      Bool.pick(IO(Unit),String.eq(name,"claude-code"),
+        claude_routed(db,session,event,directory,tool),
+        Bool.pick(IO(Unit),Bool.and(String.eq(name,"omp"),Bool.not(tool)),
+          omp_routed(db,session,event,directory),other_routed(db,session,tool)))
 
 def route(+db: String, +session: String, +event: String, tool: Bool) -> IO(Unit):
   do IO<Unit>:

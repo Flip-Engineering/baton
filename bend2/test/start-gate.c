@@ -31,10 +31,9 @@ static int legacy_owner_control(void) {
   char template[]="/tmp/baton-legacy-owner-XXXXXX";
   char *directory=mkdtemp(template);
   if(!directory)return 1;
-  char *runtime=br_path(directory,"baton2"),*database=br_path(directory,"owner.db");
+  char *runtime=NULL,*database=br_path(directory,"owner.db");
   char *socket_path=br_path(directory,"owner.sock");
-  if(!runtime || !database || !socket_path)return 1;
-  if(mkdir(runtime,0700) || setenv("XDG_RUNTIME_DIR",directory,1))return 1;
+  if(!database || !socket_path || br_ipc_directory(&runtime))return 1;
   int db=open(database,O_CREAT|O_WRONLY|O_CLOEXEC,0600);
   if(db<0)return 1;
   struct stat info;
@@ -53,7 +52,7 @@ static int legacy_owner_control(void) {
   char *key=br_owner_key((uint64_t)info.st_dev,(uint64_t)info.st_ino);
   char *record_path=key?br_ipc_path(runtime,key,".record"):NULL;
   if(!record_path)return 1;
-  int stored=open(record_path,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+  int stored=open(record_path,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
   if(stored<0)return 1;
   int error=br_write_all(stored,&record,sizeof(record));close(stored);
   if(error)return 1;
@@ -73,12 +72,13 @@ static int legacy_owner_control(void) {
   if(valid)br_write_all(peer,&(BrInstanceFrame){.op=BI_HELLO,.owner=7,.epoch=9},sizeof(BrInstanceFrame));
   if(peer>=0)close(peer);
   int status=0;while(waitpid(client,&status,0)<0 && errno==EINTR){}
-  close(listener);unlink(socket_path);unlink(record_path);unlink(database);rmdir(runtime);rmdir(directory);
+  close(listener);unlink(socket_path);unlink(record_path);unlink(database);rmdir(directory);
   free(runtime);free(database);free(socket_path);free(key);free(record_path);
   return valid && WIFEXITED(status) && WEXITSTATUS(status)==0 ? 0 : 1;
 }
 
-int main(void) {
+int main(int argc,char **argv) {
+  if(argc!=1){fprintf(stderr,"unexpected fixture operation: %s\n",argv[1]);return 2;}
   int error=gated_exec();
   if(error){fprintf(stderr,"gated exec failed: %s (%d)\n",strerror(error),error);return 1;}
   char *bad_argv[]={"/definitely/not/a/baton-native",NULL};

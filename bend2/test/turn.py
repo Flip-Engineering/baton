@@ -12,6 +12,8 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
+import fixture_teardown
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
@@ -110,7 +112,9 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         return self.call('recruit', name, parent, harness, model, effort, str(self.repo),
                           branch or (name + '-branch'), str(self.checkouts / name), self.base)
 
-    def tearDown(self): self.temp.cleanup()
+    def tearDown(self):
+        fixture_teardown.shut_down(EXE, self.db, self.cwd)
+        self.temp.cleanup()
 
     def read_count(self, ident, recipient=None):
         with sqlite3.connect(self.db) as database:
