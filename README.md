@@ -159,8 +159,9 @@ an explicit Player selection and reason. `branch continue` resumes the selected
 Player's existing conversation and workspace. The other branches remain
 available for inspection.
 
-Ensembles use loose coupling for hierarchy messaging and can enable tight
-coupling for direct peer messages. The [branching guide](docs/bend2/branching-ensembles.md)
+Players of one Conductor exchange messages directly, and so do Conductors of
+one tier. A tight Ensemble extends direct messages to members with different
+coordinators; a loose Ensemble separates its members. The [branching guide](docs/bend2/branching-ensembles.md)
 covers evaluator arguments, snapshot boundaries, selection, and recovery.
 
 ## Share findings with their evidence

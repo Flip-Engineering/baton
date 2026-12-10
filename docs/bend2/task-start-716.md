@@ -77,12 +77,24 @@ surface, fallback-account behavior and installed acceptance remain with
 
 ## Results and partial failures
 
-The JSON result contains complete input, message, request and session identities,
-project resolution, route-field provenance, setup command results and literal
-inspect commands. Every setup command retains its actual exit status or signal,
-complete stdout and stderr, and physical spawn cause. The database retains the
-complete input request and setup outcome through `task-input-record` and
-`task-input-result`. `task-input-read --current` selects the current actor's latest
+The stored JSON result contains complete input, message, request and session
+identities, project resolution, route-field provenance, setup command results and
+literal inspect commands. Every setup command retains its actual exit status or
+signal, complete stdout and stderr, and physical spawn cause. The database retains
+the complete input request and setup outcome through `task-input-record` and
+`task-input-result`.
+
+The printed result of a stored dispatch holds the head of that record: `session`,
+`route`, `verbatim` (the hand-off's verbatim share when the dispatched text holds
+the session's current assignment), `turnEnd` (for a task that a session dispatched
+and Baton admitted: the dispatching session can end its turn, and the next message
+of the new session to it starts its next turn), `status`, `task`, `kind`, `requestId`, `next`,
+the applicable `taken`, `wait`, `notify`, `error` and `exitCode`, and `read`, whose
+`record` command prints the stored record and whose `handoff` command prints the
+hand-off. Issue #1583 measured the complete result at 29.9 to 37 KB per new
+session; a harness that shows a preview of the first 2.6 KB placed the session
+identity outside it. A result with `inputRecordError` or `resultRecordError` is
+printed whole, because the database does not hold it. `task-input-read --current` selects the current actor's latest
 request and returns both records. `--session SESSION` selects a semantic actor;
 an explicit request ID remains available for historical inspection. Request
 input includes its source and complete body; invalid UTF-8 retains the original

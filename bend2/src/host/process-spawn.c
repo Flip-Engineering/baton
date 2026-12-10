@@ -538,7 +538,7 @@ static int br_checkpoint_unusable(int error) {
          error==EPIPE || error==ESTALE;
 }
 static int br_checkpoint_load(const char *directory,int spool_fd,uint32_t schema,
-                              uint64_t *offset,char **state,size_t *length);
+                              uint64_t *offset,char **state,size_t *length,int *missing);
 static int br_checkpoint_store(const char *directory,int spool_fd,uint32_t schema,
                                uint64_t incarnation,uint64_t offset,const char *state,size_t length);
 static int br_checkpoint_verified_offset(const char *directory,int spool_fd,uint64_t *offset);
@@ -1922,14 +1922,13 @@ static void baton_retained_call(BatonProcessCall *call) {
     return;
   }
   if(call->kind==BP_INSTANCE_RESTORE) {
-    /* Returns the committed reducer state and resumes at the offset that state
-       belongs to. A missing, malformed or corrupt record yields no state and
-       rewinds this reader to the beginning with a durable diagnostic, so the
-       caller replays with its own deduplication and never skips a frame. */
-    uint64_t offset=0;char *state=NULL;size_t length=0;
+    /* A fresh monitor starts at the beginning of its spool. A monitor with a
+       checkpoint requires validated state; full observers can replay. */
+    uint64_t offset=0;char *state=NULL;size_t length=0;int missing=0;
     int error=retained->spool<0?0:br_checkpoint_load(retained->directory,retained->spool,
-      (uint32_t)call->signal,&offset,&state,&length);
-    if(br_checkpoint_unusable(error)) {
+      (uint32_t)call->signal,&offset,&state,&length,&missing);
+    if(retained->observer_only && !error && !missing && !length)error=EINVAL;
+    if(!retained->observer_only && br_checkpoint_unusable(error)) {
       br_file(retained->directory,"checkpoint-error",
         "unusable observation checkpoint; replaying from the beginning\n",62,1);
       free(state);state=NULL;length=0;offset=0;error=0;
@@ -2106,6 +2105,15 @@ static int br_recovery_reap_unwatched(BrKeeper *keeper) {
 static int br_attempt_retired(BrKeeper *keeper) {
   return br_marker_recorded(keeper->directory,"released","released\n",9) ||
     br_marker_recorded(keeper->directory,"acknowledged","acknowledged\n",13);
+}
+/* A released attempt has no later consumer in this owner: recovery stops at the
+   marker and acknowledgment needs an attached observer. When the native has
+   exited, no observer is attached and no recovery is running, the keeper ends.
+   The owner's attempt count then returns to zero and a requested drain
+   completes. The spool stays in the attempt directory (#1685). */
+static void br_finish_released(BrKeeper *keeper) {
+  if(keeper->finishing || keeper->client>=0 || !keeper->exited || keeper->recovery_pending)return;
+  if(br_marker_recorded(keeper->directory,"released","released\n",9))keeper->finishing=1;
 }
 static void br_recover(BrKeeper *keeper) {
   if(keeper->recovery_attempted)return;
@@ -3121,12 +3129,16 @@ static int br_checkpoint_store(const char *directory,int spool_fd,uint32_t schem
    is EINVAL so the caller replays from the beginning; the caller writes the
    durable diagnostic. */
 static int br_checkpoint_load(const char *directory,int spool_fd,uint32_t schema,
-                              uint64_t *offset,char **state,size_t *length) {
-  *offset=0;*state=NULL;*length=0;
+                              uint64_t *offset,char **state,size_t *length,int *missing) {
+  *offset=0;*state=NULL;*length=0;*missing=0;
   char *path=br_checkpoint_path(directory);
   if(!path)return ENOMEM;
   int fd=open(path,O_RDONLY|O_CLOEXEC);
-  if(fd<0){int error=errno;free(path);return error==ENOENT?0:error;}
+  if(fd<0) {
+    int error=errno;free(path);
+    if(error==ENOENT){*missing=1;return 0;}
+    return error;
+  }
   BrCheckpoint checkpoint;
   int error=br_read_all(fd,&checkpoint,sizeof(checkpoint));
   /* A record shorter than its header is a torn write, which is corruption and
@@ -3660,6 +3672,7 @@ static int br_owner_loop(BrOwner *owner) {
       if(keeper->unwatched_recovery && (error=br_recovery_reap_unwatched(keeper))) {
         br_note(keeper,"observer-error",error);error=0;
       }
+      br_finish_released(keeper);
       if(keeper->finishing && !keeper->outgoing && !keeper->recovery_pending) {
         *link=keeper->next;
         if(owner->single)owner->finishing=1;
@@ -6926,7 +6939,7 @@ static int br_custody_write(const char *directory,BatonRetained *retained) {
      stored.manifest!=record.manifest || stored.birth.pid!=birth.pid ||
      stored.birth.first!=birth.first || stored.birth.second!=birth.second ||
      stored.spool_device!=record.spool_device || stored.spool_inode!=record.spool_inode ||
-     stored.check!=br_custody_check(&stored))return ESTALE;
+     stored.check!=br_custody_check(&stored) || offset<stored.offset)return ESTALE;
   return 0;
 }
 

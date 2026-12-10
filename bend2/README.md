@@ -162,9 +162,11 @@ message their immediate parent. Peer messages require non-operator sessions
 with no ancestor relationship and shared tight Ensemble membership. An explicit
 operator identity communicates with top-level Conductors.
 
-`ensemble ID OWNER` declares loose coupling. Add members with
-`ensemble-member ID OWNER SESSION add`, then use `ensemble ID OWNER tight`
-when the task requires direct peer communication. `role SESSION` and
+Sessions with the same current coordinator exchange messages directly.
+`ensemble ID OWNER` declares a tight Ensemble. Add members with
+`ensemble-member ID OWNER SESSION add`; members with different coordinators
+then exchange messages directly. `ensemble ID OWNER loose` removes the
+same-coordinator route between the sessions the Ensemble holds. `role SESSION` and
 `ensemble ID` read the declarations. Previously accepted input remains
 available after configuration changes.
 
