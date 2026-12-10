@@ -177,6 +177,7 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
         AgentInput.command_output(db,C.Pretty{read},saved)
     case C.RoleRead{session}: read_command(db,C.RoleRead{session})
     case C.EnsembleRead{id}: read_command(db,C.EnsembleRead{id})
+    case C.ChildRoster{id}: read_checked(db,C.ChildRoster{id})
     case C.Session{id}: read_checked(db,C.Session{id})
     case C.Delivery{id}: read_command(db,C.Delivery{id})
     case C.InputDetail{id}: read_command(db,C.InputDetail{id})

@@ -199,6 +199,42 @@ class RootWake(unittest.TestCase):
     owned_processes = receive.Receive.owned_processes
     process_names = receive.Receive.process_names
 
+    def test_managed_roster_compares_after_reading_an_offered_message(self):
+        requests, _ = self.public_proxy()
+        native = 'native-app-root'
+        self.coord('attach', 'root', 'codex', native, '')
+        self.coord('role', 'root', 'principal-conductor')
+        for child in ('child', 'other'):
+            self.recruit(child, 'root', 'fixture')
+            self.coord('connect', child, '', json.dumps([sys.executable, '-c', 'pass']))
+            self.coord('message', child + '-job', 'root', child, 'task-assignment', 'Original ' + child)
+        receiver = [str(EXE), str(self.db), 'codex-inbox-session', 'root', native]
+        self.coord('connect', 'root', native, json.dumps(receiver))
+
+        rosters = []
+        for index in range(3):
+            if index == 2:
+                self.coord('message', 'updated-job', 'root', 'child', 'task-assignment', 'Updated child')
+            message = 'wake-' + str(index)
+            state = json.loads(self.public_app_state.read_text())
+            self.public_app_state.write_text(json.dumps({**state, 'status': 'idle'}))
+            self.coord('report', message, 'child', 'Independent wake ' + str(index))
+            calls = [json.loads(line) for line in requests.read_text().splitlines()]
+            self.assertEqual(len(calls), index + 1)
+            prompt = calls[-1]['params']['input'][0]['text']
+            line = next(line for line in prompt.splitlines() if line.startswith('Direct child seats'))
+            rosters.append({row['seat']: row for row in json.loads(line[line.index('['):])})
+            self.coord('as', 'root', 'read', message)
+            reads = self.rows('SELECT message, recipient, native FROM message_reads')
+            self.assertIn({'message': message, 'recipient': 'root', 'native': native}, reads)
+
+        first, unchanged, changed = rosters
+        self.assertEqual(first['child']['assignment'], 'child-job')
+        self.assertEqual(first['other']['assignment'], 'other-job')
+        self.assertEqual(unchanged, {seat: {'seat': seat, 'state': 'open'} for seat in first})
+        self.assertEqual(changed['child']['assignment'], 'updated-job')
+        self.assertEqual(changed['other'], unchanged['other'])
+
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')

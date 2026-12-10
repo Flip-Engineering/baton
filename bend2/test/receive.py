@@ -2273,6 +2273,48 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(answer['attempt'], stale)
         self.assertTrue(answer['error'])
 
+    def test_retained_custody_controls_the_next_native_roster(self):
+        for seat, fail in [('unstarted', True), ('accepted', False)]:
+            with self.subTest(seat=seat):
+                self.player(seat, harness='claude-code')
+                native = 'native-' + seat
+                self.coord('connect', seat, native, '')
+                child = seat + '-child'
+                self.coord('recruit', child, seat, 'fixture', child, 'low', str(self.repo),
+                           child + '-branch', str(self.checkouts / child), self.base)
+                self.coord('connect', child, '', json.dumps([sys.executable, '-c', 'pass']))
+                assignment = child + '-job'
+                self.coord('message', assignment, seat, child, 'task-assignment', 'Coordinate this work.')
+                turn = seat + '-turn'
+                task = self.directory / turn
+                task.write_text('Coordinate the direct assignment.')
+                if fail:
+                    blocked = pathlib.Path(str(self.db) + '.direct-' + turn.encode().hex())
+                    blocked.mkdir()
+                    (blocked / 'foreign').write_text('Foreign data prevents native admission.')
+                observer = self.spawn('turn', seat, turn, self.fixture, seat, 'low', self.directory,
+                                      task, self.directory / (turn + '.jsonl'), '')
+                if fail:
+                    self.finish(observer, ok=False)
+                else:
+                    stream, delivered = self.accept_child(observer, seat)
+                    self.assertIn(assignment, delivered['prompt'])
+                prior, = self.initial_inputs(seat)
+                self.assertEqual(pathlib.Path(prior['attempt'], 'native.birth').exists(), not fail)
+                self.assertIn(assignment, prior['instruction'])
+                attachment = [str(EXE), str(self.db), 'native-attachment-input', seat, 'mcp-instructions']
+                result = subprocess.run(attachment, input='Resume coordination.', text=True,
+                                        capture_output=True, check=True)
+                line = next(line for line in result.stdout.splitlines() if line.startswith('Direct child seats'))
+                row, = json.loads(line[line.index('['):])
+                if fail:
+                    self.assertEqual(row['assignment'], assignment)
+                else:
+                    self.assertEqual(row, {'seat': child, 'state': 'open'})
+                    self.action(stream, body='Complete the turn.', ack_inbox=True)
+                    self.finish(observer)
+                self.assertEqual(json.loads(prior['roster'])['launchAccepted'], int(not fail))
+
     def test_terminal_start_failure_allows_the_next_retained_attempt(self):
         """A recorded start failure has no native birth to recover. The next
         receive starts a fresh attempt and keeps the failed attempt directory."""

@@ -177,7 +177,7 @@ class PackageLicenses(unittest.TestCase):
         helpers = prefix / 'libexec/baton2'
         shutil.copyfile(ROOT / 'bend2/harness/task-start.mjs', helpers / 'task-start.mjs')
         for name in ('mcp-conductor.mjs', 'codex-root-relay.mjs', 'root-channel-config.mjs',
-                     'root-notice.mjs', 'seat-events.mjs', 'seats.mjs', 'agent-summary-check.mjs',
+                     'root-notice.mjs', 'seat-events.mjs', 'child-roster.mjs', 'seats.mjs', 'agent-summary-check.mjs',
                      'no-agent-summary.js', 'mcp-seat-home.mjs'):
             shutil.copyfile(ROOT / 'bend2/scripts' / name, helpers / name)
         shutil.copytree(ROOT / '.claude/skills/baton-operator', prefix / 'share/baton2/skills/baton-operator')
@@ -293,7 +293,7 @@ class PackageLicenses(unittest.TestCase):
                       'context-query-artifact.mjs', 'context-worktree-capture.mjs',
                       'dsh-worker.mjs', 'dsh-baton-hooks.mjs', 'vibe-client.mjs', 'omp-completion.mjs',
                       'no-agent-summary.js', 'agent-summary-check.mjs',
-                      'codex-root-relay.mjs', 'root-channel-config.mjs', 'root-notice.mjs', 'seat-events.mjs',
+                      'codex-root-relay.mjs', 'root-channel-config.mjs', 'root-notice.mjs', 'seat-events.mjs', 'child-roster.mjs',
                       'seats.mjs', 'mcp-seat-home.mjs'))
         for name in names:
             shutil.copyfile(ROOT / 'bend2/scripts' / name, scripts / name)
