@@ -130,6 +130,7 @@ class ReplCritiqueFixtures(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with sqlite3.connect(self.db) as connection:
             connection.execute("UPDATE sessions SET workspace=? WHERE id='critic'", (str(self.directory),))
+        self.env['BATON_SESSION'] = 'critic'
 
     def compiler(self):
         if not hasattr(self, '_compiler'):

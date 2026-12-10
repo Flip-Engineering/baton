@@ -33,8 +33,13 @@ New sessions use the named saved route and explicit overrides. An existing
 session supplies its recorded route; --route explicitly selects saved values
 for configuration. Explicit harness, model and effort override those values.
 An existing receiver remains selected until an explicit command changes it.
-New sessions resolve codex, omp, muse, dsh, antigravity or claude through the current PATH.
-Full input and setup results are stored in the database and returned with inspect commands.
+New sessions resolve codex, omp, muse, dsh, antigravity, vibe or claude through the current PATH.
+The result names the session, its route and the share of the sender's source
+lines that the task text carries verbatim. A dispatch by a session that Baton
+admits adds turnEnd: the dispatching session can end its turn, and the next
+message of the new session to it starts its next turn. The outcome follows. The complete input
+and setup results are stored in the database; the read commands in the result
+print the stored record and the hand-off.
 A dispatch by the operator returns wait: one command that blocks until the next
 message for the operator after this task is committed (a report, question,
 completion request or provider refusal), prints the complete messages as one
@@ -131,12 +136,12 @@ function projectResolution(path) {
     stderr: run.stderr ?? '', error: run.error?.message ?? null };
 }
 
-export const HARNESSES = ['codex', 'omp', 'muse', 'claude-code', 'dsh', 'antigravity'];
+export const HARNESSES = ['codex', 'omp', 'muse', 'claude-code', 'dsh', 'antigravity', 'vibe'];
 // Executable and product names that operators type for a harness.
-const HARNESS_NAMES = { claude: 'claude-code', 'claude code': 'claude-code', agy: 'antigravity' };
+const HARNESS_NAMES = { claude: 'claude-code', 'claude code': 'claude-code', agy: 'antigravity', 'mistral-vibe': 'vibe', 'mistral vibe': 'vibe' };
 
 function executableInPath(harness) {
-  const name = { codex: 'codex', omp: 'omp', muse: 'muse', dsh: 'dsh', antigravity: 'agy', 'claude-code': 'claude' }[harness];
+  const name = { codex: 'codex', omp: 'omp', muse: 'muse', dsh: 'dsh', antigravity: 'agy', vibe: 'vibe', 'claude-code': 'claude' }[harness];
   for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(':')) {
     try {
       const path = realpathSync(resolve(directory || '.', name));
@@ -239,6 +244,45 @@ export function inputTaking(players, sessionId, harness) {
 function canonicalFile(path) {
   const absolute = resolve(path);
   return existsSync(absolute) ? realpathSync(absolute) : absolute;
+}
+
+// The verbatim share of the dispatched text when it holds the session's current
+// assignment: the hand-off read's line counts and share. A failed read leaves
+// the admitted dispatch as it is and names its cause.
+export function verbatimShare(call, database, sender, sessionId, id) {
+  let read;
+  try { read = call([database, 'as', sender, 'handoff', sessionId], undefined, false); }
+  catch (error) { return { error: error.message }; }
+  if (read?.assignment?.id !== id) return null;
+  return { share: read.verbatimShare, sourceLines: read.sourceLines, carriedLines: read.carriedLines };
+}
+
+// The session that dispatched an admitted task is the coordinator of its open
+// assignment. While that assignment is open the new session holds live work for
+// it (live_worker_sql in commands.bend): the dispatching session's turn may end,
+// and the new session's next message to it wakes it.
+export function turnEndSentence(sessionId) {
+  return `This session can end its turn now. While ${sessionId} holds this task, its next message to this session`
+    + ' (a completion request, a blocked report, a question or the report of a failed turn) starts this session\'s next turn.';
+}
+
+// The printed result of a stored dispatch: the session's identity, route,
+// verbatim share and turn-end sentence first, then the outcome and the commands that read the
+// complete stored record and the hand-off. The database keeps the complete
+// result (task-input-result).
+export function printedResult(executable, result) {
+  const route = result.route && { harness: result.route.harness, model: result.route.model,
+    effort: result.route.effort, name: result.route.name };
+  const shown = { session: result.session, route, verbatim: result.verbatim,
+    turnEnd: result.turnEnd, status: result.status,
+    task: result.task, kind: result.kind, requestId: result.requestId, next: result.next,
+    taken: result.taken, wait: result.wait, notify: result.notify, error: result.error,
+    exitCode: result.exitCode, inputRecordError: result.inputRecordError,
+    resultRecordError: result.resultRecordError,
+    read: result.requestId && result.database ? {
+      record: [executable, result.database, 'task-input-read', result.requestId],
+      handoff: [executable, result.database, 'as', result.actor?.id ?? 'operator', 'handoff', result.session] } : undefined };
+  return Object.fromEntries(Object.entries(shown).filter(([, value]) => value !== undefined));
 }
 
 export function startTask(executable, database, argv) {
@@ -495,6 +539,9 @@ export function startTask(executable, database, argv) {
     result.status = admission.status === 'pending' || admission.wake?.status === 'refused' ? 'pending' : 'admitted';
     result.next = result.status === 'pending' ? 'Inspect the retained wake cause and receiver, then resume the same session.' :
       'Inspect the recorded input and recipient receipt; admission does not establish task completion.';
+    const handoff = verbatimShare(call, database, sender, sessionId, id);
+    if (handoff) result.verbatim = handoff;
+    if (sender !== 'operator' && result.status === 'admitted') result.turnEnd = turnEndSentence(sessionId);
     if (taken) {
       result.taken = taken;
       result.next += taken === 'after-next-tool-call'
@@ -541,7 +588,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.stderr.write(help); process.exitCode = 2;
   } else {
     const result = startTask(executable, database, argv);
-    process.stdout.write(result.status === 'help' ? result.help : JSON.stringify(result) + '\n');
+    // A result the database could not store is printed whole.
+    const stored = result.requestId && !result.inputRecordError && !result.resultRecordError;
+    process.stdout.write(result.status === 'help' ? result.help
+      : JSON.stringify(stored ? printedResult(executable, result) : result) + '\n');
     process.exitCode = result.exitCode ?? (result.status === 'pending' || result.status === 'refused' ? 2 : 0);
   }
 }

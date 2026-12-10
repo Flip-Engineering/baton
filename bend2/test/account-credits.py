@@ -49,6 +49,9 @@ class AccountCredits(unittest.TestCase):
     call = identity.ControlIdentity.call
     root = identity.ControlIdentity.root
     dispatch = identity.ControlIdentity.dispatch
+    owned_processes = identity.ControlIdentity.owned_processes
+    process_names = identity.ControlIdentity.process_names
+    producers = identity.ControlIdentity.producers
     accept_any = identity.ControlIdentity.accept_any
     capture_child_output = identity.ControlIdentity.capture_child_output
     child_communication = identity.ControlIdentity.child_communication
@@ -74,9 +77,11 @@ class AccountCredits(unittest.TestCase):
         commands.mkdir()
         (commands / 'omp').symlink_to(self.fixture)
         self.environment['PATH'] = str(commands) + os.pathsep + self.environment.get('PATH', '')
+        # A launch names its session in BATON_SESSION. The receiver probe starts the
+        # fixture without it, so the probe falls back to the model's mapped session.
         fixture = self.fixture.read_text().replace(
             "session=config.get('sessions',{}).get(model,model)",
-            "session=os.environ['BATON_SESSION']")
+            "session=os.environ.get('BATON_SESSION') or config.get('sessions',{}).get(model,model)")
         self.fixture.write_text(fixture.replace(
             "    json.loads(filter_frame)\n"
             "    state=json.loads(sys.stdin.readline())\n"

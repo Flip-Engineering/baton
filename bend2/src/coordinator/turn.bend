@@ -6,6 +6,7 @@ import ./stop.bend as Stop
 import ./subscription-fallback.bend as Subs
 import ./accounts.bend as Accounts
 import ./delivery.bend as Delivery
+import ./range.bend as Range
 import ./silence.bend as Silence
 import ./control.bend as Control
 import ../host/session-lock.bend as Lock
@@ -31,6 +32,7 @@ import ../harness/muse-player.bend as Muse
 import ../harness/codex-player.bend as Codex
 import ../harness/dsh-player.bend as Dsh
 import ../harness/agy-player.bend as Agy
+import ./vibe-client.bend as Vibe
 import ../git/process.bend as GitProc
 import ../git/types.bend as G
 import ../storage/lifecycle.bend as Storage
@@ -271,18 +273,22 @@ def settle_account_attempt(+db: String, +attempt: String, +outcome: Outcome) -> 
   match outcome:
     case Ended{status,event,error,incomplete}: Accounts.attempt_completed_event(db,attempt,status,error,event)
 
+# The transaction that delivers the turn's report also evaluates the stated
+# ranges of the player's Orchestras; the range notices it stores are delivered
+# with the turn's other messages.
 def player_finished(+db: String, +player: String, +id: String, quiet: Bool, failed: Bool, event: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    +saved : String <- IO.try(String,Store.commit(db,C.Delivery{id}))
+    +saved : String <- IO.try(String,Store.transact_sql(db,Range.settlement_sql(player,id)))
     exit_id : String <- Bool.pick(IO(String),failed,Subs.exit_report_id(db,player,id,event),IO.pure(String,id ++ ":exit"))
     diagnostic_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id ++ ":observation","1","")
     delivered : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id,"1",saved)
     assignment_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,id ++ ":assignment","1","")
     exit_delivery : Result<&1,&1,U32 & String,String> <- Delivery.deliver(db,exit_id,"1","")
+    range_delivery : Result<&1,&1,U32 & String,String> <- Range.deliver(db,id)
     stopped : Result<&1,&1,U32 & String,Unit> <- Stop.deliver(db,player,id)
     written : Result<&1,&1,U32 & String,Unit> <- Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),quiet,
       IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),T.Text.control_output(saved))
-    IO.pure(Result<&1,&1,U32 & String,Unit>,combine(delivery_result(remember(remember(remember(remember("",diagnostic_delivery),delivered),assignment_delivery),exit_delivery)),combine(stopped,written)))
+    IO.pure(Result<&1,&1,U32 & String,Unit>,combine(delivery_result(remember(remember(remember(remember(remember("",diagnostic_delivery),delivered),assignment_delivery),exit_delivery),range_delivery)),combine(stopped,written)))
 
 def finish_parent(db: String, player: String, id: String, log: String, outcome: Outcome, parent: Bool, quiet: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   match outcome:
@@ -321,7 +327,7 @@ def input(+handle: U32, +prompt: String, +harness: String, level: String) -> IO(
     Omp.input(handle,prompt,level),
   Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), String.eq(harness,"muse\n"),
     Muse.input(handle,prompt),
-  Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), String.eq(harness,"codex\n"),
+  Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), Bool.or(String.eq(harness,"codex\n"),String.eq(harness,"vibe\n")),
     Codex.input(handle,prompt),
   Bool.pick(IO(Result<&1,&1,U32 & String,Unit>), String.eq(harness,"dsh\n"),
     Dsh.input(handle,prompt),
@@ -514,8 +520,11 @@ def omp_message(+db: String, decoded: Frame.FrameDecoded, +previous: String, ena
 # A completed provider error's response identity establishes when an elided
 # terminal repeats observed history. Any later assistant start or completion
 # updates the activity that the stream reached last.
+# An agent_end carries the messages of its own run, so the identities of
+# earlier runs are dropped at agent_start. The list otherwise grows by one
+# identity per failed turn for the whole attempt (#1662).
 def omp_activity_sql(+value: String, +previous_value: String) -> String:
-  "WITH frame(value,previous) AS (VALUES(" ++ value ++ "," ++ previous_value ++ ")),activity(value) AS (SELECT CASE WHEN json_valid(previous) THEN previous ELSE json_object('kind','','id','','errors',json_array()) END FROM frame) SELECT CASE WHEN json_extract(frame.value,'$.message.role')='assistant' AND json_extract(frame.value,'$.type') IN ('message_start','message_end') THEN json_set(CASE WHEN json_extract(frame.value,'$.type')='message_end' AND json_extract(frame.value,'$.message.stopReason')='error' AND coalesce(json_extract(frame.value,'$.message.responseId'),'')<>'' AND NOT EXISTS(SELECT 1 FROM json_each(activity.value,'$.errors') e WHERE e.value=json_extract(frame.value,'$.message.responseId')) THEN json_insert(activity.value,'$.errors[#]',json_extract(frame.value,'$.message.responseId')) ELSE activity.value END,'$.kind',json_extract(frame.value,'$.type'),'$.id',coalesce(json_extract(frame.value,'$.message.responseId'),'')) ELSE activity.value END FROM frame,activity;"
+  "WITH frame(value,previous) AS (VALUES(" ++ value ++ "," ++ previous_value ++ ")),activity(value) AS (SELECT CASE WHEN json_valid(previous) THEN previous ELSE json_object('kind','','id','','errors',json_array()) END FROM frame) SELECT CASE WHEN json_extract(frame.value,'$.message.role')='assistant' AND json_extract(frame.value,'$.type') IN ('message_start','message_end') THEN json_set(CASE WHEN json_extract(frame.value,'$.type')='message_end' AND json_extract(frame.value,'$.message.stopReason')='error' AND coalesce(json_extract(frame.value,'$.message.responseId'),'')<>'' AND NOT EXISTS(SELECT 1 FROM json_each(activity.value,'$.errors') e WHERE e.value=json_extract(frame.value,'$.message.responseId')) THEN json_insert(activity.value,'$.errors[#]',json_extract(frame.value,'$.message.responseId')) ELSE activity.value END,'$.kind',json_extract(frame.value,'$.type'),'$.id',coalesce(json_extract(frame.value,'$.message.responseId'),'')) WHEN json_extract(frame.value,'$.type')='agent_start' THEN CASE WHEN json_array_length(activity.value,'$.errors')>0 THEN json_set(activity.value,'$.errors',json_array()) ELSE frame.previous END ELSE activity.value END FROM frame,activity;"
 
 def omp_activity_text(+db: String, +line: String, +previous: String) -> IO(String):
   do IO<String>:
@@ -810,7 +819,7 @@ def deferred_note(+db: String, player: String, id: String, +event: String, termi
       record_deferred(db,player,id,event,episode,String.eq(later,"1\n"),harness)
 # Read the OMP frame type once for level filtering and event observation.
 def omp_frame_kind_sql(+value: String) -> String:
-  "WITH frame(value) AS (VALUES(" ++ value ++ ")) SELECT CASE WHEN json_valid(value) THEN CASE json_extract(value,'$.type') WHEN 'message_update' THEN 'message_update' WHEN 'tool_execution_update' THEN 'tool_execution_update' WHEN 'message_start' THEN 'message_start' WHEN 'response' THEN 'response' WHEN 'message_end' THEN 'message_end' WHEN 'tool_execution_start' THEN 'tool_execution_start' WHEN 'tool_execution_end' THEN 'tool_execution_end' WHEN 'turn_end' THEN 'turn_end' WHEN 'agent_end' THEN 'agent_end' WHEN 'extension_ui_request' THEN 'extension_ui_request' ELSE '' END ELSE '' END FROM frame;"
+  "WITH frame(value) AS (VALUES(" ++ value ++ ")) SELECT CASE WHEN json_valid(value) THEN CASE json_extract(value,'$.type') WHEN 'message_update' THEN 'message_update' WHEN 'tool_execution_update' THEN 'tool_execution_update' WHEN 'message_start' THEN 'message_start' WHEN 'response' THEN 'response' WHEN 'message_end' THEN 'message_end' WHEN 'tool_execution_start' THEN 'tool_execution_start' WHEN 'tool_execution_end' THEN 'tool_execution_end' WHEN 'turn_end' THEN 'turn_end' WHEN 'agent_end' THEN 'agent_end' WHEN 'agent_start' THEN 'agent_start' WHEN 'extension_ui_request' THEN 'extension_ui_request' ELSE '' END ELSE '' END FROM frame;"
 
 def omp_frame_kind_decoded(+db: String, decoded: Frame.FrameDecoded) -> IO(String):
   match decoded:
@@ -1264,7 +1273,7 @@ def consume_frame(+db: String, +player: String, +id: String, +log: String, +poli
     +frame_key : String <- IO.pure(String,Tx.trim_nl(frame_key_raw))
     +message_frame : Bool <- IO.pure(Bool,Bool.and(String.eq(harness,"omp\n"),String.eq(Tx.trim_nl(kind),"message_end")))
     +message : String <- omp_message(db,decoded,last_message,message_frame)
-    +activity_frame : Bool <- IO.pure(Bool,Bool.and(String.eq(harness,"omp\n"),Bool.or(String.eq(Tx.trim_nl(kind),"message_start"),String.eq(Tx.trim_nl(kind),"message_end"))))
+    +activity_frame : Bool <- IO.pure(Bool,Bool.and(String.eq(harness,"omp\n"),Bool.or(String.eq(Tx.trim_nl(kind),"agent_start"),Bool.or(String.eq(Tx.trim_nl(kind),"message_start"),String.eq(Tx.trim_nl(kind),"message_end")))))
     +claude : Bool <- IO.pure(Bool,String.eq(harness,"claude-code\n"))
     +background_state : String <- Guidance.background_after(db,decoded,Observer.omp_activity(checkpoint_state),claude)
     +activity : String <- omp_activity(db,decoded,background_state,activity_frame)
@@ -1320,7 +1329,10 @@ def consume_frame(+db: String, +player: String, +id: String, +log: String, +poli
         checkpoint_notice : Unit <- checkpoint_failure_notice(db,player,id,attempt,checkpoint_enabled,unshared_result(Unit,checkpointed))
         +next_error : String <- IO.pure(String,append_write_error(append_write_error(append_store_error(append_write_error(append_error(append_error(append_error(first_error,decode_error),question_frame_error(question_result)),question_text),unshared_result(Unit,written)),unshared_result(String,observed)),unshared_result(Unit,closed_input)),unshared_result(Unit,checkpointed)))
         +next_incomplete : Bool <- IO.pure(Bool,Bool.or(invalid,Bool.or(incomplete_observation,Bool.or(request_incomplete,Bool.or(question_frame_failed(question_result),Bool.or(observation_store_failed(unshared_result(String,observed)),Bool.or(checkpoint_write_failed(unshared_result(Unit,closed_input)),Bool.or(checkpoint_write_failed(unshared_result(Unit,checkpointed)),failed))))))))
-        +stopping : Bool <- IO.pure(Bool,Bool.or(invalid,Bool.not(String.is_empty(next_error))))
+        # A refused native request record is a diagnosis: its text is in next_error and the observation
+        # stays complete, so the native's later output and its reply are still read. Every other error
+        # of this step makes the observation incomplete and ends the span reads.
+        +stopping : Bool <- IO.pure(Bool,next_incomplete)
         next : Result<&1,&1,U32 & String,WakeRead> <- Bool.pick(IO(Result<&1,&1,U32 & String,WakeRead>),stopping,IO.pure(Result<&1,&1,U32 & String,WakeRead>,Fail{(0,"stopping before the next span read after a failure")}),next_wake(spool,handle,wake_sub,alive,spanned))
         IO.pure(WakeRead,Again{policy,Observer.held_after_checkpoint(checkpoint_enabled,Observer.held(next_checkpoint_state),next_held,unshared_result(Unit,checkpointed)),failed,next_cursor,message,next_primary,next_current,ended,next_filter,codex_state,next_error,next_checkpoint_state,next_incomplete,alive,wakes,next})))
 
@@ -1352,7 +1364,7 @@ def consume(+db: String, +player: String, +id: String, +log: String, +policy: Lo
       continuation : (List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>)) <- IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>),Bool.pick(List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>),String.is_empty(notice),
         pending => consume_exhausted(db,player,id,log,spool,held,log_failed,handle,harness,codex_log,terminal,filter,requested,first_error,sender,attempt,checkpoint_state,incomplete_observation,monitor,pending,wake_sub,alive),
         pending => do IO<Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>>:
-          +wake_safe : Bool <- IO.pure(Bool,Bool.and(String.is_empty(first_error),Bool.and(Bool.not(incomplete_observation),Bool.not(log_failed))))
+          +wake_safe : Bool <- IO.pure(Bool,Bool.and(Bool.not(incomplete_observation),Bool.not(log_failed)))
           next : Result<&1,&1,U32 & String,WakeRead> <- Bool.pick(IO(Result<&1,&1,U32 & String,WakeRead>),wake_safe,next_wake(spool,handle,wake_sub,alive,spanned),IO.pure(Result<&1,&1,U32 & String,WakeRead>,Fail{(0,"stopping after an earlier observation or durable write failure")}))
           consume(db,player,id,log,policy,held,log_failed,handle,harness,spool,spanned,drained,last_message,primary,current,terminal,filter,requested,codex_log,first_error,sender,attempt,checkpoint_state,incomplete_observation,monitor,wake_sub,alive,pending,next)))
       continuation(deliveries)
@@ -1434,7 +1446,7 @@ def retained_output(+db: String, +player: String, +id: String, +log: String, +ha
     +generation : String <- IO.pure(String,generation_log(log,id))
     +monitor : Bool <- Observer.monitor_handle(db,handle)
     output_present : Bool <- Logs.prepare_retained_output(generation)
-    restored : Observer.RestoreOutcome <- Bool.pick(IO(Observer.RestoreOutcome),Bool.or(monitor,output_present),Observer.restore(db,handle,monitor),Observer.empty_checkpoint_outcome(db,handle,monitor))
+    restored : Observer.RestoreOutcome <- Bool.pick(IO(Observer.RestoreOutcome),Bool.or(monitor,output_present),Observer.restore(db,handle,monitor),IO.pure(Observer.RestoreOutcome,Observer.Restored{Observer.empty()}))
     retained_output_restored(db,player,id,log,harness,attempt,directory,handle,supplied_requested,generation,monitor,restored)
 
 def muse_retained_arguments(cmd: String, model: String, effort: String, prompt_file: String, +session: String) -> List<String>:
@@ -1694,6 +1706,22 @@ def retained_launch_arguments(omp: Bool, claude: Bool, muse: Bool, cmd: String, 
     case None{}: retained_launch_plain(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,account,credit_refusal)
 
 
+def vibe_bound_arguments(+prefix: String, args: List<String>, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> Result<&1,&1,U32 & String,String>:
+  (binding,reason)=launch_credit
+  match binding:
+    case Some{entries}: Done{prefix ++ P.argv(Con{"/usr/bin/env",List.append(&1,String,entries,args)})}
+    case None{}: Bool.pick(Result<&1,&1,U32 & String,String>,Accounts.account_present(account),Fail{(2,reason)},Done{prefix ++ P.argv(args)})
+
+def vibe_retained_arguments(prefix: String, cmd: String, model: String, effort: String, native: String, account: Maybe<&2,Accounts.AccountRecord>, launch_credit: Maybe<List<String>> & String) -> IO(String):
+  do IO<String>:
+    args : List<String> <- Vibe.arguments("turn",cmd,[model,effort,native],"")
+    IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,vibe_bound_arguments(prefix,args,account,launch_credit)))
+
+def retained_route_arguments(harness: String, omp: Bool, claude: Bool, muse: Bool, cmd: String, model: String, effort: String, sessions: String, prompt_file: String, native: String, prefix: String, extension: String, history: String, account: Maybe<&2,Accounts.AccountRecord>, credit: Maybe<List<String>> & String) -> IO(String):
+  match harness:
+    case "vibe": vibe_retained_arguments(prefix,cmd,model,effort,native,account,credit)
+    case other: IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,extension,history,other,account,credit)))
+
 def retained_identity_result(identity: Result<&1,&1,U32 & String,String & String>, next: String & String -> IO(Result<&1,&1,U32 & String,RetainedLaunch>)) -> IO(Result<&1,&1,U32 & String,RetainedLaunch>):
   match identity:
     case Fail{error}: IO.pure(Result<&1,&1,U32 & String,RetainedLaunch>,Fail{error})
@@ -1736,7 +1764,7 @@ def retained_prepare_checked(+db: String, +player: String, +directory: String, +
         history : String <- current_history(db,player)
         launch_credit : Maybe<List<String>> & String <- Accounts.credit_launch_gate(db,player,directory,Tx.trim_nl(harness),account,identity_resolver(parts),store,Accounts.credit_guard_qualified())
         recorded : Unit <- Accounts.record_current_attempt(db,player,directory,predecessor,account)
-        +args : String <- IO.try(String,IO.pure(Result<&1,&1,U32 & String,String>,retained_launch_arguments(omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,history,Tx.trim_nl(harness),account,launch_credit)))
+        +args : String <- retained_route_arguments(Tx.trim_nl(harness),omp,claude,muse,cmd,model,effort,sessions,prompt_file,native,prefix,completion_extension,history,account,launch_credit)
         +runtime_args : String <- IO.pure(String,Bool.pick(String,muse,Muse.with_runtime_hooks(args,absolute_db,player,directory,executable),args))
         launch : Result<&1,&1,U32 & String,RetainedLaunch> <- retained_launch_checked(prepared,dsh,agy,prefix,home,cmd,model,effort,native,muse,runtime_args,initial,omp,claude,level,seal_prompt)
         IO.pure(Result<&1,&1,U32 & String,RetainedLaunch>,launch))
@@ -1882,6 +1910,12 @@ def dsh_launch(+db: String, +player: String, +log: String, +cmd: String, +model:
     prepared : Result<&1,&1,U32 & String,Dsh.Prepared> <- Dsh.prepare(directory,model,effort,"")
     dsh_launch_prepared(prepared,home,cmd,model,effort,cwd,stderr,session)
 
+def vibe_launch(+db: String, +player: String, cmd: String, model: String, effort: String, cwd: String, stderr: String, session: String) -> IO(Result<&1,&1,U32 & String,U32>):
+  do IO<Result<&1,&1,U32 & String,U32>>:
+    bound : Maybe<&2,Accounts.AccountRecord> <- Accounts.bound_account(db,player,"vibe")
+    store : String <- Accounts.store_in_force(db,player,"vibe",bound)
+    Vibe.launch(cmd,model,effort,session,cwd,stderr,store)
+
 def launch(+db: String, +player: String, sessions: String, +cmd: String, +model: String, +effort: String, +cwd: String, +stderr: String, +session: String, +harness: String, +log: String, task: String) -> IO(Result<&1,&1,U32 & String,U32>):
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"omp\n"),
     omp_launch_configured(db,player,sessions,cmd,model,effort,cwd,stderr,session),
@@ -1889,11 +1923,13 @@ def launch(+db: String, +player: String, sessions: String, +cmd: String, +model:
     muse_launch_configured(db,player,cmd,model,effort,cwd,stderr,session,task),
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"dsh\n"),
     dsh_launch(db,player,log,cmd,model,effort,cwd,stderr,session),
+  Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"vibe\n"),
+    vibe_launch(db,player,cmd,model,effort,cwd,stderr,session),
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"antigravity\n"),
     agy_launch(cmd,model,effort,cwd,stderr,session,String.is_empty(session)),
   Bool.pick(IO(Result<&1,&1,U32 & String,U32>), String.eq(harness,"codex\n"),
     Codex.start_player(cmd,model,effort,cwd,stderr,session,String.is_empty(session)),
-    claude_launch_configured(db,player,cmd,model,effort,cwd,stderr,session,String.is_empty(session)))))))
+    claude_launch_configured(db,player,cmd,model,effort,cwd,stderr,session,String.is_empty(session))))))))
 
 # The state the workspace holds when a turn restarts: the work an interrupted
 # turn had already written.
@@ -2463,7 +2499,7 @@ def player_checked(+db: String, +player: String, +id: String, +cmd: String, +mod
     case True{}: IO.die(Unit,2,"Player is not registered; register it before starting a turn.")
     case False{}:
       do IO<Unit>:
-        supported : Unit <- supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),Bool.or(String.eq(harness,"muse\n"),Bool.or(String.eq(harness,"dsh\n"),String.eq(harness,"antigravity\n")))))))
+        supported : Unit <- supported_harness(Bool.or(String.eq(harness,"omp\n"),Bool.or(String.eq(harness,"codex\n"),Bool.or(String.eq(harness,"claude-code\n"),Bool.or(String.eq(harness,"muse\n"),Bool.or(String.eq(harness,"dsh\n"),Bool.or(String.eq(harness,"antigravity\n"),String.eq(harness,"vibe\n"))))))))
         foreign : String <- IO.try(String,DB.Sql.query(db,id_owner_sql(id,player)))
         identity : Unit <- matching_turn(String.eq(foreign,"0\n"))
         +prompt : String <- supplied_task(task,supplied)

@@ -14,11 +14,13 @@ import ../src/coordinator/deepseek-usage.bend as Deepseek
 import ../src/coordinator/kimi-usage.bend as Kimi
 import ../src/coordinator/claude-usage.bend as Claude
 import ./claude-login.bend as ClaudeLogin
+import ../src/host/posix.bend as Posix
 import ./usage-response.bend as Response
 import ../src/coordinator/codex-rate-limits.bend as Codex
 import ../src/coordinator/muse-usage.bend as Muse
 import ../src/coordinator/omp-usage.bend as Omp
 import ../src/coordinator/harness-process.bend as H
+import ../src/coordinator/vibe-client.bend as Vibe
 
 # usage-read PROVIDER CREDENTIAL_REF (#1025). Performs one live read of the provider's
 # usage API and prints one baton2-usage-read-v1 document: the normalized windows, or
@@ -123,28 +125,29 @@ def claude_oauth_resolved(+reference: String, found: Result<&1,&1,U32 & String,S
     case Fail{(code,+detail)}: Fail{detail}
     case Done{+value}: secret_checked(Tx.trim_nl(value),reference)
 
-def claude_oauth_path(+reference: String, +path: String) -> IO(Result<&1,&1,String,String>):
-  do IO<Result<&1,&1,String,String>>:
-    found : Result<&1,&1,U32 & String,String> <- ClaudeLogin.access_token(path)
-    IO.pure(Result<&1,&1,String,String>,claude_oauth_resolved(reference,found))
-
-def claude_oauth_home(+reference: String, home: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,String,String>):
+def claude_oauth_home(home: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match home:
-    case Fail{error}: IO.pure(Result<&1,&1,String,String>,Fail{"Set HOME or CLAUDE_CONFIG_DIR to locate the Claude Code login"})
-    case Done{+path}: claude_oauth_path(reference,Tx.trim_nl(path) ++ "/.claude/.credentials.json")
+    case Fail{error}: IO.pure(Result<&1,&1,U32 & String,String>,Fail{(1,"Set HOME or CLAUDE_CONFIG_DIR to locate the Claude Code login")})
+    case Done{+path}: ClaudeLogin.access_token(Tx.trim_nl(path) ++ "/.claude/.credentials.json")
 
-def claude_oauth_default(+reference: String) -> IO(Result<&1,&1,String,String>):
-  do IO<Result<&1,&1,String,String>>:
+def claude_oauth_default() -> IO(Result<&1,&1,U32 & String,String>):
+  do IO<Result<&1,&1,U32 & String,String>>:
     config : Result<&1,&1,U32 & String,String> <- IO.get_env("CLAUDE_CONFIG_DIR")
     +directory : String = env_value(config)
-    Bool.pick(IO(Result<&1,&1,String,String>),String.is_empty(directory),
-      do IO<Result<&1,&1,String,String>>:
+    Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(directory),
+      do IO<Result<&1,&1,U32 & String,String>>:
         home : Result<&1,&1,U32 & String,String> <- IO.get_env("HOME")
-        claude_oauth_home(reference,home),
-      claude_oauth_path(reference,directory ++ "/.credentials.json"))
+        claude_oauth_home(home),
+      ClaudeLogin.access_token(directory ++ "/.credentials.json"))
+
+# The access token, or the login module's failure code and reason.
+def claude_oauth_found(+reference: String) -> IO(Result<&1,&1,U32 & String,String>):
+  Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(after_colon(reference)),claude_oauth_default(),ClaudeLogin.access_token(after_colon(reference)))
 
 def claude_oauth(+reference: String) -> IO(Result<&1,&1,String,String>):
-  Bool.pick(IO(Result<&1,&1,String,String>),String.is_empty(after_colon(reference)),claude_oauth_default(reference),claude_oauth_path(reference,after_colon(reference)))
+  do IO<Result<&1,&1,String,String>>:
+    found : Result<&1,&1,U32 & String,String> <- claude_oauth_found(reference)
+    IO.pure(Result<&1,&1,String,String>,claude_oauth_resolved(reference,found))
 
 def omp_default_from_home(home: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,String>:
   match home:
@@ -287,8 +290,32 @@ def claude_credit_reason() -> String:
 def claude_request(+key: String) -> IO(Result<&1,&1,U32 & String,String & String>):
   Http.Http.request("GET","https://api.anthropic.com/api/oauth/usage","Authorization: Bearer " ++ key ++ "\nanthropic-beta: oauth-2025-04-20\nAccept: application/json\nUser-Agent: baton2-usage-read/1.0\n","")
 
+# Claude Code keeps a Linux login only in the credentials file, so that file's
+# absence or its expired login without a refresh token needs a new sign-in. A
+# macOS login can be held in Keychain, so a file failure there stays unclassified.
+def claude_credential(+linux: Bool, +code: U32) -> String:
+  Bool.pick(String,Bool.not(linux),"",Bool.pick(String,U32.is_eq(code,ClaudeLogin.credential_missing()),"missing",Bool.pick(String,U32.is_eq(code,ClaudeLogin.login_required()),"loginRequired","")))
+
+def is_linux(platform: Result<&1,&1,U32 & String,String>) -> Bool:
+  match platform:
+    case Fail{error}: False{}
+    case Done{value}: String.eq(Tx.trim_nl(value),"linux")
+
+def claude_unresolved(+observed: String, +reason: String, +credential: String) -> IO(Unit):
+  Bool.pick(IO(Unit),String.is_empty(credential),print_unreadable("claude",Claude.claude_source(),observed,reason),
+    IO.print(UR.unreadable_credential_document("claude",Claude.claude_source(),observed,reason,credential)))
+
+def claude_found(+observed: String, +reference: String, found: Result<&1,&1,U32 & String,String>) -> IO(Unit):
+  match found:
+    case Fail{(+code,+reason)}: do IO<Unit>:
+      platform : Result<&1,&1,U32 & String,String> <- Posix.HostPosix.platform()
+      claude_unresolved(observed,reason,claude_credential(is_linux(platform),code))
+    case Done{+value}: http_resolved("claude",Claude.claude_source(),observed,key => claude_request(key),response => Claude.claude_windows_sql(response),response => Claude.claude_problem_sql(response),secret_checked(Tx.trim_nl(value),reference))
+
 def read_claude_max(+observed: String, +reference: String) -> IO(Unit):
-  read_http("claude",Claude.claude_source(),observed,reference,key => claude_request(key),response => Claude.claude_windows_sql(response),response => Claude.claude_problem_sql(response))
+  do IO<Unit>:
+    found : Result<&1,&1,U32 & String,String> <- claude_oauth_found(reference)
+    claude_found(observed,reference,found)
 
 # An API-key reference is an Anthropic API-credit account, which has no usage read.
 def read_claude(+observed: String, +reference: String) -> IO(Unit):
@@ -417,6 +444,19 @@ def codex_spawn(+observed: String, +reference: String, +recorded: String) -> IO(
 def read_codex(+observed: String, +reference: String, +recorded: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.eq(scheme_of(reference),"codex-home"),codex_spawn(observed,reference,recorded),print_unreadable("codex",Codex.codex_source(),observed,"unsupported credential reference; accepted forms: " ++ Reference.describe(["codex-home"])))
 
+def vibe_output(+observed: String, run: Result<&1,&1,U32 & String,H.Capture>) -> IO(Unit):
+  match run:
+    case Fail{(code,detail)}: print_unreadable("mistral","Vibe account/read",observed,detail)
+    case Done{H.Captured{+status,out,err}}:
+      Bool.pick(IO(Unit),String.eq(status,"exit 0"),IO.print(out),print_unreadable("mistral","Vibe account/read",observed,status))
+
+def vibe_quota(+observed: String, reference: String, +recorded: String) -> IO(Unit):
+  do IO<Unit>:
+    cmd : String = Bool.pick(String,String.is_empty(recorded),"vibe",recorded)
+    args : List<String> <- Vibe.arguments("quota",cmd,[observed],after_colon(reference))
+    run : Result<&1,&1,U32 & String,H.Capture> <- H.capture(args,".","/dev/null")
+    vibe_output(observed,run)
+
 def muse_argv(+home: String, +executable: String) -> List<String>:
   Bool.pick(List<String>,String.is_empty(home),
     ["/usr/bin/env","MUSE_NO_AUTO_UPDATE=1",executable,"serve","--no-session-log"],
@@ -477,6 +517,7 @@ def read_provider(+provider: String, +reference: String, +observed: String, +rec
     case "zai": read_omp_key(provider,Zai.zai_source(),observed,reference,recorded,key => zai_request(key),response => Zai.zai_windows_sql(response),response => Zai.zai_problem_sql(response))
     case "deepseek": read_deepseek(observed,reference)
     case "kimi-code": read_omp_key(provider,Kimi.kimi_source(),observed,reference,recorded,key => kimi_request(key),response => Kimi.kimi_windows_sql(response),response => Kimi.kimi_problem_sql(response))
+    case "mistral": Bool.pick(IO(Unit),String.eq(scheme_of(reference),"vibe-home"),vibe_quota(observed,reference,recorded),print_unreadable("mistral","Vibe account/read",observed,"select the Vibe login with " ++ Reference.describe(["vibe-home"])))
     case "codex": read_codex(observed,reference,recorded)
     case "claude": read_claude(observed,reference)
     case "muse": read_muse(observed,reference,recorded)

@@ -38,6 +38,7 @@ typedef struct {
   char *notice;
   size_t notice_length;
   int awake_alive;
+  int notice_socket;
 } BatonProcessCall;
 static int br_instance_decision(BatonProcessCall *call);
 static void br_instance_state_call(BatonProcessCall *call);
@@ -537,7 +538,7 @@ static int br_checkpoint_unusable(int error) {
          error==EPIPE || error==ESTALE;
 }
 static int br_checkpoint_load(const char *directory,int spool_fd,uint32_t schema,
-                              uint64_t *offset,char **state,size_t *length);
+                              uint64_t *offset,char **state,size_t *length,int *missing);
 static int br_checkpoint_store(const char *directory,int spool_fd,uint32_t schema,
                                uint64_t incarnation,uint64_t offset,const char *state,size_t length);
 static int br_checkpoint_verified_offset(const char *directory,int spool_fd,uint64_t *offset);
@@ -1921,14 +1922,13 @@ static void baton_retained_call(BatonProcessCall *call) {
     return;
   }
   if(call->kind==BP_INSTANCE_RESTORE) {
-    /* Returns the committed reducer state and resumes at the offset that state
-       belongs to. A missing, malformed or corrupt record yields no state and
-       rewinds this reader to the beginning with a durable diagnostic, so the
-       caller replays with its own deduplication and never skips a frame. */
-    uint64_t offset=0;char *state=NULL;size_t length=0;
+    /* A fresh monitor starts at the beginning of its spool. A monitor with a
+       checkpoint requires validated state; full observers can replay. */
+    uint64_t offset=0;char *state=NULL;size_t length=0;int missing=0;
     int error=retained->spool<0?0:br_checkpoint_load(retained->directory,retained->spool,
-      (uint32_t)call->signal,&offset,&state,&length);
-    if(br_checkpoint_unusable(error)) {
+      (uint32_t)call->signal,&offset,&state,&length,&missing);
+    if(retained->observer_only && !error && !missing && !length)error=EINVAL;
+    if(!retained->observer_only && br_checkpoint_unusable(error)) {
       br_file(retained->directory,"checkpoint-error",
         "unusable observation checkpoint; replaying from the beginning\n",62,1);
       free(state);state=NULL;length=0;offset=0;error=0;
@@ -2105,6 +2105,15 @@ static int br_recovery_reap_unwatched(BrKeeper *keeper) {
 static int br_attempt_retired(BrKeeper *keeper) {
   return br_marker_recorded(keeper->directory,"released","released\n",9) ||
     br_marker_recorded(keeper->directory,"acknowledged","acknowledged\n",13);
+}
+/* A released attempt has no later consumer in this owner: recovery stops at the
+   marker and acknowledgment needs an attached observer. When the native has
+   exited, no observer is attached and no recovery is running, the keeper ends.
+   The owner's attempt count then returns to zero and a requested drain
+   completes. The spool stays in the attempt directory (#1685). */
+static void br_finish_released(BrKeeper *keeper) {
+  if(keeper->finishing || keeper->client>=0 || !keeper->exited || keeper->recovery_pending)return;
+  if(br_marker_recorded(keeper->directory,"released","released\n",9))keeper->finishing=1;
 }
 static void br_recover(BrKeeper *keeper) {
   if(keeper->recovery_attempted)return;
@@ -3120,12 +3129,16 @@ static int br_checkpoint_store(const char *directory,int spool_fd,uint32_t schem
    is EINVAL so the caller replays from the beginning; the caller writes the
    durable diagnostic. */
 static int br_checkpoint_load(const char *directory,int spool_fd,uint32_t schema,
-                              uint64_t *offset,char **state,size_t *length) {
-  *offset=0;*state=NULL;*length=0;
+                              uint64_t *offset,char **state,size_t *length,int *missing) {
+  *offset=0;*state=NULL;*length=0;*missing=0;
   char *path=br_checkpoint_path(directory);
   if(!path)return ENOMEM;
   int fd=open(path,O_RDONLY|O_CLOEXEC);
-  if(fd<0){int error=errno;free(path);return error==ENOENT?0:error;}
+  if(fd<0) {
+    int error=errno;free(path);
+    if(error==ENOENT){*missing=1;return 0;}
+    return error;
+  }
   BrCheckpoint checkpoint;
   int error=br_read_all(fd,&checkpoint,sizeof(checkpoint));
   /* A record shorter than its header is a torn write, which is corruption and
@@ -3659,6 +3672,7 @@ static int br_owner_loop(BrOwner *owner) {
       if(keeper->unwatched_recovery && (error=br_recovery_reap_unwatched(keeper))) {
         br_note(keeper,"observer-error",error);error=0;
       }
+      br_finish_released(keeper);
       if(keeper->finishing && !keeper->outgoing && !keeper->recovery_pending) {
         *link=keeper->next;
         if(owner->single)owner->finishing=1;
@@ -5857,7 +5871,10 @@ static int br_instance_publish(const char *database,uint64_t cursor) {
 }
 static void br_subscription_free(BatonRetained *retained) {
   if(!retained)return;
-  if(retained->socket>=0)close(retained->socket);
+  if(retained->socket>=0) {
+    shutdown(retained->socket,SHUT_RDWR);
+    close(retained->socket);
+  }
   retained->socket=-1;
   if(retained->custody_lock>=0)close(retained->custody_lock);
   free(retained->directory);free(retained->database);
@@ -6130,11 +6147,9 @@ static void br_instance_subscribe_call(BatonProcessCall *call) {
   call->length=(size_t)written;
 }
 static void br_instance_notice_call(BatonProcessCall *call) {
-  BatonRetained *retained=call->child?call->child->retained:NULL;
-  if(!retained || retained->socket<0) {call->error=EBADF;return;}
   BrInstanceNotice notice={0};
   uint64_t generation=0;
-  int error=br_instance_notice(retained->socket,&notice,&generation);
+  int error=br_instance_notice(call->notice_socket,&notice,&generation);
   if(error) {call->error=error;return;}
   const char *kind=notice.kind==BN_COMMIT?"commit":notice.kind==BN_GAP?"gap":"unknown";
   char text[192];
@@ -6152,7 +6167,6 @@ static void br_instance_unsubscribe_call(BatonProcessCall *call) {
   if(!call->child) {call->error=EBADF;return;}
   br_subscription_free(call->child->retained);
   call->child->retained=NULL;
-  baton_children[call->index]=NULL;
   free(call->child);
   call->child=NULL;
 }
@@ -6505,6 +6519,7 @@ static Term baton_process_pack(Env e, IoWork *w) {
     baton_children[call->index]=NULL;
     free(call->child);call->child=NULL;
   }
+  if(call->notice_socket>=0)close(call->notice_socket);
   free(call->args);free(call->cwd);free(call->log);free(call->text);
   free(call->directory);free(call->initial);free(call->recovery);free(call->detail);free(call->database);free(call->notice);
   free(call->artifact_name);free(call->artifact);free(call->identity);free(call->owner_witness);free(call->spec);free(call->cursor);free(call->generation);free(call);
@@ -6515,6 +6530,7 @@ static Term baton_process_pack(Env e, IoWork *w) {
 static Term baton_process_begin_mode(Env e, Term *f, IoWork *w, int kind, int preserve_line) {
   BatonProcessCall *call=calloc(1,sizeof(*call));
   if(!call) return io_fail(e,ENOMEM,NULL);
+  call->notice_socket=-1;
   int acquire=kind==BP_SPAWN || kind==BP_SPAWN_ENV_FILE || kind==BP_RETAIN || kind==BP_ATTACH || kind==BP_ATTACH_OWNED ||
               kind==BP_INSTANCE_ADMIT || kind==BP_INSTANCE_PREPARE || kind==BP_INSTANCE_ATTACH || kind==BP_INSTANCE_ATTACH_OWNED || kind==BP_INSTANCE_RECOVER ||
               kind==BP_RETAIN_WITH_FILE || kind==BP_INSTANCE_ADMIT_WITH_FILE || kind==BP_INSTANCE_PREPARE_WITH_FILE ||
@@ -6627,6 +6643,15 @@ static Term baton_process_begin_mode(Env e, Term *f, IoWork *w, int kind, int pr
     call->child=baton_children[index];
     if(call->child->generation!=(call->handle>>16)) {free(call);return io_fail(e,ESTALE,NULL);}
     if(call->child->reaped && !call->child->retained && kind!=BP_WRITE && kind!=BP_INPUT_CLOSED) {free(call);return io_fail(e,ECHILD,NULL);}
+    if(kind==BP_INSTANCE_NOTICE) {
+      BatonRetained *retained=call->child->retained;
+      if(!retained || retained->socket<0) {free(call);return io_fail(e,EBADF,NULL);}
+      /* Own the notice read before an unsubscribe can retire its handle. */
+      call->notice_socket=fcntl(retained->socket,F_DUPFD_CLOEXEC,10);
+      if(call->notice_socket<0) {int error=errno;free(call);return io_fail(e,error,NULL);}
+      call->child=NULL;
+    }
+    if(kind==BP_INSTANCE_UNSUBSCRIBE)baton_children[index]=NULL;
     if(kind==BP_PID) {Term pid=io_done(e,(Term)call->child->pid);free(call);return pid;}
     if(kind==BP_WRITE) {u64 length=0;call->text=io_cstr(e,f[1],&length);call->length=length;}
     if(kind==BP_INSTANCE_COMMIT || kind==BP_INSTANCE_MONITOR_COMMIT) {
@@ -6914,7 +6939,7 @@ static int br_custody_write(const char *directory,BatonRetained *retained) {
      stored.manifest!=record.manifest || stored.birth.pid!=birth.pid ||
      stored.birth.first!=birth.first || stored.birth.second!=birth.second ||
      stored.spool_device!=record.spool_device || stored.spool_inode!=record.spool_inode ||
-     stored.check!=br_custody_check(&stored))return ESTALE;
+     stored.check!=br_custody_check(&stored) || offset<stored.offset)return ESTALE;
   return 0;
 }
 
