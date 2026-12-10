@@ -25,9 +25,12 @@ interrupted. Pending input means delivered but not yet read.
 does not print that message again. A shell pipeline that reduces the output of
 `inbox` to a count therefore reads the messages and discards their text
 (issue #1582 records 24 Orchestras whose Conductors did this in a polling
-loop). `pending` prints the same messages and leaves them pending. A seat
-whose own worker holds live work can end its turn; Baton starts the seat's
-next turn with the worker's next message as its input.
+loop). `inbox --index` lists the same messages by `seq`, `id`, `sender`,
+`recipient` and `kind`, without bodies, and records no read, so a count of its
+rows leaves every message pending. `pending` prints the pending messages of
+every recipient and records the read of the caller's own. A seat whose own
+worker holds live work can end its turn; Baton starts the seat's next turn
+with the worker's next message as its input.
 
 `report` and `ask` address the recorded coordinator. `send PLAYER TEXT` sends a
 report; `guide PLAYER TEXT` sends guidance. Baton creates the action identities.
