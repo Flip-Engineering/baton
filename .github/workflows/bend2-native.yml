@@ -1092,7 +1092,12 @@ jobs:
           if [[ -n "$BATON2_RELEASE_VERSION" ]]; then
             package_args+=(--release-version "$BATON2_RELEASE_VERSION")
           fi
-          python3 "$BATON2_NATIVE_RUN/build-source/bend2/scripts/package-native.py" "${package_args[@]}" \
+          packager="$source/bend2/scripts/package-native.py"
+          # A dispatch can select a source commit with an older packager.
+          if grep -q -- --stage-only "$packager"; then
+            package_args+=(--stage-only)
+          fi
+          python3 "$packager" "${package_args[@]}" \
             > "$BATON2_NATIVE_RUN/package-command.stdout" \
             2> "$BATON2_NATIVE_RUN/package-command.stderr"
 
@@ -1139,14 +1144,14 @@ jobs:
           finalize = finalizer.finalize(payload)
           assert finalize['files'] > 0
           result = json.loads((package / 'result.json').read_text())
-          archive = package / result['archive']['path']
+          archive = package / (manifest['archive_root'] + '-' + manifest['source']['commit'] + '.tar.gz')
           replacement = package / (archive.name + '.new')
           with tarfile.open(replacement, 'x:gz') as output:
               output.add(payload, arcname=manifest['archive_root'])
           replacement.replace(archive)
           digest = hashlib.sha256(archive.read_bytes()).hexdigest()
           (package / 'SHA256SUMS').write_text(digest + '  ' + archive.name + '\n')
-          result['archive']['sha256'] = digest
+          result.update(status='packaged', archive={'path': archive.name, 'sha256': digest})
           (package / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
           PY
 
