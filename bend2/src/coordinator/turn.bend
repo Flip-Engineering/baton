@@ -519,8 +519,11 @@ def omp_message(+db: String, decoded: Frame.FrameDecoded, +previous: String, ena
 # A completed provider error's response identity establishes when an elided
 # terminal repeats observed history. Any later assistant start or completion
 # updates the activity that the stream reached last.
+# An agent_end carries the messages of its own run, so the identities of
+# earlier runs are dropped at agent_start. The list otherwise grows by one
+# identity per failed turn for the whole attempt (#1662).
 def omp_activity_sql(+value: String, +previous_value: String) -> String:
-  "WITH frame(value,previous) AS (VALUES(" ++ value ++ "," ++ previous_value ++ ")),activity(value) AS (SELECT CASE WHEN json_valid(previous) THEN previous ELSE json_object('kind','','id','','errors',json_array()) END FROM frame) SELECT CASE WHEN json_extract(frame.value,'$.message.role')='assistant' AND json_extract(frame.value,'$.type') IN ('message_start','message_end') THEN json_set(CASE WHEN json_extract(frame.value,'$.type')='message_end' AND json_extract(frame.value,'$.message.stopReason')='error' AND coalesce(json_extract(frame.value,'$.message.responseId'),'')<>'' AND NOT EXISTS(SELECT 1 FROM json_each(activity.value,'$.errors') e WHERE e.value=json_extract(frame.value,'$.message.responseId')) THEN json_insert(activity.value,'$.errors[#]',json_extract(frame.value,'$.message.responseId')) ELSE activity.value END,'$.kind',json_extract(frame.value,'$.type'),'$.id',coalesce(json_extract(frame.value,'$.message.responseId'),'')) ELSE activity.value END FROM frame,activity;"
+  "WITH frame(value,previous) AS (VALUES(" ++ value ++ "," ++ previous_value ++ ")),activity(value) AS (SELECT CASE WHEN json_valid(previous) THEN previous ELSE json_object('kind','','id','','errors',json_array()) END FROM frame) SELECT CASE WHEN json_extract(frame.value,'$.message.role')='assistant' AND json_extract(frame.value,'$.type') IN ('message_start','message_end') THEN json_set(CASE WHEN json_extract(frame.value,'$.type')='message_end' AND json_extract(frame.value,'$.message.stopReason')='error' AND coalesce(json_extract(frame.value,'$.message.responseId'),'')<>'' AND NOT EXISTS(SELECT 1 FROM json_each(activity.value,'$.errors') e WHERE e.value=json_extract(frame.value,'$.message.responseId')) THEN json_insert(activity.value,'$.errors[#]',json_extract(frame.value,'$.message.responseId')) ELSE activity.value END,'$.kind',json_extract(frame.value,'$.type'),'$.id',coalesce(json_extract(frame.value,'$.message.responseId'),'')) WHEN json_extract(frame.value,'$.type')='agent_start' THEN CASE WHEN json_array_length(activity.value,'$.errors')>0 THEN json_set(activity.value,'$.errors',json_array()) ELSE frame.previous END ELSE activity.value END FROM frame,activity;"
 
 def omp_activity_text(+db: String, +line: String, +previous: String) -> IO(String):
   do IO<String>:
@@ -815,7 +818,7 @@ def deferred_note(+db: String, player: String, id: String, +event: String, termi
       record_deferred(db,player,id,event,episode,String.eq(later,"1\n"),harness)
 # Read the OMP frame type once for level filtering and event observation.
 def omp_frame_kind_sql(+value: String) -> String:
-  "WITH frame(value) AS (VALUES(" ++ value ++ ")) SELECT CASE WHEN json_valid(value) THEN CASE json_extract(value,'$.type') WHEN 'message_update' THEN 'message_update' WHEN 'tool_execution_update' THEN 'tool_execution_update' WHEN 'message_start' THEN 'message_start' WHEN 'response' THEN 'response' WHEN 'message_end' THEN 'message_end' WHEN 'tool_execution_start' THEN 'tool_execution_start' WHEN 'tool_execution_end' THEN 'tool_execution_end' WHEN 'turn_end' THEN 'turn_end' WHEN 'agent_end' THEN 'agent_end' WHEN 'extension_ui_request' THEN 'extension_ui_request' ELSE '' END ELSE '' END FROM frame;"
+  "WITH frame(value) AS (VALUES(" ++ value ++ ")) SELECT CASE WHEN json_valid(value) THEN CASE json_extract(value,'$.type') WHEN 'message_update' THEN 'message_update' WHEN 'tool_execution_update' THEN 'tool_execution_update' WHEN 'message_start' THEN 'message_start' WHEN 'response' THEN 'response' WHEN 'message_end' THEN 'message_end' WHEN 'tool_execution_start' THEN 'tool_execution_start' WHEN 'tool_execution_end' THEN 'tool_execution_end' WHEN 'turn_end' THEN 'turn_end' WHEN 'agent_end' THEN 'agent_end' WHEN 'agent_start' THEN 'agent_start' WHEN 'extension_ui_request' THEN 'extension_ui_request' ELSE '' END ELSE '' END FROM frame;"
 
 def omp_frame_kind_decoded(+db: String, decoded: Frame.FrameDecoded) -> IO(String):
   match decoded:
@@ -1269,7 +1272,7 @@ def consume_frame(+db: String, +player: String, +id: String, +log: String, +poli
     +frame_key : String <- IO.pure(String,Tx.trim_nl(frame_key_raw))
     +message_frame : Bool <- IO.pure(Bool,Bool.and(String.eq(harness,"omp\n"),String.eq(Tx.trim_nl(kind),"message_end")))
     +message : String <- omp_message(db,decoded,last_message,message_frame)
-    +activity_frame : Bool <- IO.pure(Bool,Bool.and(String.eq(harness,"omp\n"),Bool.or(String.eq(Tx.trim_nl(kind),"message_start"),String.eq(Tx.trim_nl(kind),"message_end"))))
+    +activity_frame : Bool <- IO.pure(Bool,Bool.and(String.eq(harness,"omp\n"),Bool.or(String.eq(Tx.trim_nl(kind),"agent_start"),Bool.or(String.eq(Tx.trim_nl(kind),"message_start"),String.eq(Tx.trim_nl(kind),"message_end")))))
     +claude : Bool <- IO.pure(Bool,String.eq(harness,"claude-code\n"))
     +background_state : String <- Guidance.background_after(db,decoded,Observer.omp_activity(checkpoint_state),claude)
     +activity : String <- omp_activity(db,decoded,background_state,activity_frame)
@@ -1325,7 +1328,10 @@ def consume_frame(+db: String, +player: String, +id: String, +log: String, +poli
         checkpoint_notice : Unit <- checkpoint_failure_notice(db,player,id,attempt,checkpoint_enabled,unshared_result(Unit,checkpointed))
         +next_error : String <- IO.pure(String,append_write_error(append_write_error(append_store_error(append_write_error(append_error(append_error(append_error(first_error,decode_error),question_frame_error(question_result)),question_text),unshared_result(Unit,written)),unshared_result(String,observed)),unshared_result(Unit,closed_input)),unshared_result(Unit,checkpointed)))
         +next_incomplete : Bool <- IO.pure(Bool,Bool.or(invalid,Bool.or(incomplete_observation,Bool.or(request_incomplete,Bool.or(question_frame_failed(question_result),Bool.or(observation_store_failed(unshared_result(String,observed)),Bool.or(checkpoint_write_failed(unshared_result(Unit,closed_input)),Bool.or(checkpoint_write_failed(unshared_result(Unit,checkpointed)),failed))))))))
-        +stopping : Bool <- IO.pure(Bool,Bool.or(invalid,Bool.not(String.is_empty(next_error))))
+        # A refused native request record is a diagnosis: its text is in next_error and the observation
+        # stays complete, so the native's later output and its reply are still read. Every other error
+        # of this step makes the observation incomplete and ends the span reads.
+        +stopping : Bool <- IO.pure(Bool,next_incomplete)
         next : Result<&1,&1,U32 & String,WakeRead> <- Bool.pick(IO(Result<&1,&1,U32 & String,WakeRead>),stopping,IO.pure(Result<&1,&1,U32 & String,WakeRead>,Fail{(0,"stopping before the next span read after a failure")}),next_wake(spool,handle,wake_sub,alive,spanned))
         IO.pure(WakeRead,Again{policy,Observer.held_after_checkpoint(checkpoint_enabled,Observer.held(next_checkpoint_state),next_held,unshared_result(Unit,checkpointed)),failed,next_cursor,message,next_primary,next_current,ended,next_filter,codex_state,next_error,next_checkpoint_state,next_incomplete,alive,wakes,next})))
 
@@ -1357,7 +1363,7 @@ def consume(+db: String, +player: String, +id: String, +log: String, +policy: Lo
       continuation : (List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>)) <- IO.pure(List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>),Bool.pick(List<Chan(Result<&1,&1,U32 & String,String>)> -> IO(Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>),String.is_empty(notice),
         pending => consume_exhausted(db,player,id,log,spool,held,log_failed,handle,harness,codex_log,terminal,filter,requested,first_error,sender,attempt,checkpoint_state,incomplete_observation,monitor,pending,wake_sub,alive),
         pending => do IO<Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>>:
-          +wake_safe : Bool <- IO.pure(Bool,Bool.and(String.is_empty(first_error),Bool.and(Bool.not(incomplete_observation),Bool.not(log_failed))))
+          +wake_safe : Bool <- IO.pure(Bool,Bool.and(Bool.not(incomplete_observation),Bool.not(log_failed)))
           next : Result<&1,&1,U32 & String,WakeRead> <- Bool.pick(IO(Result<&1,&1,U32 & String,WakeRead>),wake_safe,next_wake(spool,handle,wake_sub,alive,spanned),IO.pure(Result<&1,&1,U32 & String,WakeRead>,Fail{(0,"stopping after an earlier observation or durable write failure")}))
           consume(db,player,id,log,policy,held,log_failed,handle,harness,spool,spanned,drained,last_message,primary,current,terminal,filter,requested,codex_log,first_error,sender,attempt,checkpoint_state,incomplete_observation,monitor,wake_sub,alive,pending,next)))
       continuation(deliveries)

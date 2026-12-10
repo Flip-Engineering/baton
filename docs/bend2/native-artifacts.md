@@ -19,8 +19,9 @@ cog.out(help_text)
 cog.outl("```")
 ]]] -->
 ```text
-usage: package-native.py [-h] --output OUTPUT --bend BEND --compiler-archive
-                         COMPILER_ARCHIVE [--generated-c GENERATED_C]
+usage: package-native.py [-h] --output OUTPUT [--stage-only] --bend BEND
+                         --compiler-archive COMPILER_ARCHIVE
+                         [--generated-c GENERATED_C]
                          [--target-system TARGET_SYSTEM]
                          [--target-machine TARGET_MACHINE]
                          [--darwin-llvm-root DARWIN_LLVM_ROOT]
@@ -70,6 +71,8 @@ Build and package the Darwin arm64 receiver-layout native artifact.
 options:
   -h, --help            show this help message and exit
   --output OUTPUT       new output directory, retained on failure
+  --stage-only          stage the payload and manifest for workflow provenance
+                        and archive creation
   --bend BEND           installed Bend compiler
   --compiler-archive COMPILER_ARCHIVE
                         verified official Bend 2.0.25 archive used for license

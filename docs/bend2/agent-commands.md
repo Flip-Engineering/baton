@@ -25,9 +25,12 @@ interrupted. Pending input means delivered but not yet read.
 does not print that message again. A shell pipeline that reduces the output of
 `inbox` to a count therefore reads the messages and discards their text
 (issue #1582 records 24 Orchestras whose Conductors did this in a polling
-loop). `pending` prints the same messages and leaves them pending. A seat
-whose own worker holds live work can end its turn; Baton starts the seat's
-next turn with the worker's next message as its input.
+loop). `inbox --index` lists the same messages by `seq`, `id`, `sender`,
+`recipient` and `kind`, without bodies, and records no read, so a count of its
+rows leaves every message pending. `pending` prints the pending messages of
+every recipient and records the read of the caller's own. A seat whose own
+worker holds live work can end its turn; Baton starts the seat's next turn
+with the worker's next message as its input.
 
 `report` and `ask` address the recorded coordinator. `send PLAYER TEXT` sends a
 report; `guide PLAYER TEXT` sends guidance. Baton creates the action identities.
@@ -946,6 +949,38 @@ for this contextual action; the product dispatch frontend uses `--dispatch-id`
 for an explicit message identity.
 
 ## Workspaces and publication
+
+### New Flip operator seats
+
+Refresh the approved bare mirror from the operator account that already has
+GitHub read access. Use the mirror's resulting full `main` commit as the seat
+base.
+
+```sh
+BASE=$(git -C "$MIRROR" fetch --prune origin >&2 &&
+  git -C "$MIRROR" rev-parse --verify 'refs/heads/main^{commit}')
+```
+
+Pass that base and the approved HTTPS origin to the seat account. On atari-homelab
+the seat account is `batonci`. From a maintained Baton source checkout, run
+the following as that account with `WORKSPACE` set to the new, absolute seat
+checkout path and its parent directory already created.
+
+```sh
+ORIGIN=https://github.com/flip-engineer/flip.git
+node bend2/scripts/create-flip-seat.mjs "$MIRROR" "$BASE" "$ORIGIN" "$BRANCH" "$WORKSPACE"
+```
+
+The new checkout has its own Git directory, refs, configuration, stash and
+objects. It keeps the approved HTTPS origin for fetch and push. Each new Flip
+seat uses its own checkout. Register the workspace with `baton join` and the
+desired model and harness. Baton binds the session's Git-series identity to
+the repository named by its origin. For direct Git commands from an operator
+shell, use the existing [Git-series launch](git-series-identities.md#direct-command-selection)
+with `--repository flip-engineer/flip`. Use `baton push` with the registered
+workspace and `origin` for publication.
+
+### Workspace commands
 
 ```sh
 baton recruit --session worker --harness codex --model model-key --effort high \

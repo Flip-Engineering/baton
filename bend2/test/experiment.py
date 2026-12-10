@@ -38,6 +38,9 @@ class Experiment(unittest.TestCase):
     root = control.Control.root
     recruit = control.Control.recruit
     receiver = control.Control.receiver
+    owned_processes = control.Control.owned_processes
+    process_names = control.Control.process_names
+    producers = control.Control.producers
     accept_any = control.Control.accept_any
     action = control.Control.action
     finish = control.Control.finish
