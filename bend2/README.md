@@ -417,6 +417,20 @@ funding comes from the current chat or API plan. Vibe uses
 provided or unlocked. Direct DeepSeek API balances use the currency returned
 by DeepSeek.
 
+Antigravity CLI routes (harness `antigravity`) list the model slugs printed by
+`agy models` for the account signed in under the home of the user running
+Baton. A slug that ends in an effort word, such as `gemini-4-neon-xhigh`, lists
+that effort. The allowance comes from `agy usage --json` and keeps each quota
+bucket ID from agy. A remaining fraction is reported as a percentage. A
+remaining amount is reported with `unit: null`, because agy does not state its
+unit. A successful quota read reports `funding: "subscription"`, and `plan`
+repeats the plan tier that agy reports. When agy states that no account is
+signed in, the route shows `loginRequired: true`, and the subscription's
+funding is `unknown`. All agy seats share one route. Its catalog and quota reads
+use the agy command recorded for the first of those seats by session ID,
+or the installed `agy` when no seat records a command. `models --session
+SESSION` does not read an agy seat's catalog and reports `unsupportedHarness`.
+
 `models --session SESSION` reads the recorded session's native catalog in its
 workspace. The positional form `baton DATABASE models SESSION` also selects
 this inspection.

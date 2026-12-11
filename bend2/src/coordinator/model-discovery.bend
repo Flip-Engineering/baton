@@ -25,6 +25,7 @@ import ./model-allowance.bend as Allowance
 import ./harness-catalog.bend as Catalog
 import ./harness-installations.bend as Install
 import ./vibe-client.bend as Vibe
+import ./agy-usage.bend as Agy
 import ../harness/codex-player.bend as Codex
 import ../harness/omp-player.bend as Omp
 import ../host/sqlite.bend as DB
@@ -106,7 +107,7 @@ def routes_sql(+candidates: String, accounts_present: Bool) -> String:
   ++ " live AS (SELECT c.harness,c.account,coalesce(a.secret_ref,c.store) AS store,c.seat,a.id IS NOT NULL AS declared,"
   ++ " CASE WHEN c.harness='omp' THEN coalesce(a.provider,c.provider) ELSE '' END AS provider"
   ++ " FROM c LEFT JOIN a ON a.harness=c.harness AND a.id=c.account"
-  ++ " WHERE c.harness IN ('codex','claude-code','muse','omp','vibe') AND (a.id IS NULL OR (a.funding='subscription' AND a.state='active'))"
+  ++ " WHERE c.harness IN ('codex','claude-code','muse','omp','vibe','antigravity') AND (a.id IS NULL OR (a.funding='subscription' AND a.state='active'))"
   ++ " AND (c.account='' OR c.store<>'' OR a.id IS NOT NULL)"
   ++ " UNION ALL SELECT harness,id,secret_ref,'',1,CASE WHEN harness='omp' THEN provider ELSE '' END FROM a WHERE funding='subscription' AND state='active'),"
   ++ " routes AS (SELECT harness,account,store,max(declared) AS declared,json_group_array(DISTINCT provider) FILTER (WHERE provider<>'') AS providers,"
@@ -148,6 +149,7 @@ def read_catalog(+db: String, +harness: String, +command: String, +store: String
     case "codex": env_run(binding("codex",store),Codex.models_args(command))
     case "omp": env_run(binding("omp",store),Omp.models_args(command))
     case "vibe": vibe_catalog(command,store)
+    case "antigravity": Bool.pick(IO(T.RunRes),String.is_empty(store),Process.runFull([command,"models"],"."),IO.pure(T.RunRes,T.RSpawn{"noProfileBinding"}))
     case "claude-code": Catalog.catalog_bound(db,"claude-code",command,".",binding("claude-code",store))
     case "muse": Catalog.catalog_bound(db,"muse",command,".",binding("muse",store))
     case other: IO.pure(T.RunRes,T.RSpawn{"noCatalogReader"})
@@ -159,7 +161,20 @@ def catalog_outcome(run: T.RunRes) -> String & String:
     case T.RRun{T.SExit{code},out}: ("clientExited","")
     case T.RRun{T.SSignal{num},out}: ("clientSignaled","")
     case T.RSpawn{+detail}:
-      (Bool.pick(String,String.eq(detail,"missingProfile"),"missingProfile",Bool.pick(String,String.eq(detail,"noCatalogReader"),"noCatalogReader","clientNotStarted")),"")
+      (Bool.pick(String,String.eq(detail,"missingProfile"),"missingProfile",Bool.pick(String,String.eq(detail,"noCatalogReader"),"noCatalogReader",Bool.pick(String,String.eq(detail,"noProfileBinding"),"noProfileBinding","clientNotStarted"))),"")
+
+# agy prints its catalog as text. A read catalog becomes the JSON catalog form;
+# text without a model line is an invalid catalog.
+def agy_catalog(+db: String, +out: String) -> IO(String & String):
+  do IO<String & String>:
+    +converted : String <- IO.try(String,DB.Sql.read(db,Agy.catalog_sql(out)))
+    +json : String = Tx.trim_nl(converted)
+    IO.pure(String & String,Bool.pick(String & String,String.is_empty(json),("invalidCatalog",""),("",json)))
+
+def catalog_converted(+db: String, +harness: String, outcome: String & String) -> IO(String & String):
+  (+cause,+out)=outcome
+  Bool.pick(IO(String & String),Bool.and(String.eq(harness,"antigravity"),String.is_empty(cause)),
+    agy_catalog(db,out),IO.pure(String & String,(cause,out)))
 
 # Every catalog shape becomes [{model,efforts,aliases?,default?}]. The exact model
 # key is Claude's resolvedModel, OMP's provider-qualified selector, Codex's slug,
@@ -204,10 +219,15 @@ def route_json_sql(+harness: String, +account: String, +store: String, +command:
   ++ ",'seats',json(s.seats),'catalog',CASE WHEN status.cause IS NULL THEN 'read' ELSE 'unavailable' END,'cause',status.cause,'models',json(s.models),'unmapped',CASE WHEN json_array_length(s.unmapped)>0 THEN json(s.unmapped) END)),"
   ++ "'harness'," ++ C.q(harness) ++ ",'provider',s.provider,'account'," ++ C.q(account) ++ ",'store'," ++ C.q(store) ++ ",'command'," ++ C.q(command) ++ ",'seats',json(s.seats)) FROM selected s,status ORDER BY s.provider;"
 
+# The provider whose allowance a route draws on. Antigravity quota is read only
+# by discovery, so the launch provider of an agy seat is unchanged.
+def route_provider(+harness: String) -> String:
+  Bool.pick(String,String.eq(harness,"antigravity"),"antigravity",Windows.harness_provider(harness))
+
 def route_read(+db: String, +harness: String, +account: String, +store: String, +command: String, +declared: String, +providers: String, +seats: String, +registry: String, outcome: String & String) -> IO(List<String>):
   (cause,out)=outcome
   do IO<List<String>>:
-    +selected : String = Bool.pick(String,String.eq(harness,"omp"),providers,"[" ++ J.string_literal(Windows.harness_provider(harness)) ++ "]")
+    +selected : String = Bool.pick(String,String.eq(harness,"omp"),providers,"[" ++ J.string_literal(route_provider(harness)) ++ "]")
     answer : String <- IO.try(String,DB.Sql.read(db,route_json_sql(harness,account,store,command,declared,selected,seats,registry,cause,out)))
     IO.pure(List<String>,Tx.split_lines(Tx.trim_nl(answer)))
 
@@ -217,7 +237,8 @@ def route_entry(+db: String, +home: String, +registry: String, fields: List<&2,S
       +command : String <- route_command(home,harness,recorded)
       run : T.RunRes <- Bool.pick(IO(T.RunRes),Bool.and(Bool.not(String.is_empty(account)),String.is_empty(store)),
         IO.pure(T.RunRes,T.RSpawn{"missingProfile"}),read_catalog(db,harness,command,store))
-      route_read(db,harness,account,store,command,declared,providers,seats,registry,catalog_outcome(run))
+      outcome : String & String <- catalog_converted(db,harness,catalog_outcome(run))
+      route_read(db,harness,account,store,command,declared,providers,seats,registry,outcome)
     case other: IO.pure(List<String>,Nil{})
 
 def route_entries(+db: String, +home: String, +registry: String, lines: List<String>) -> IO(List<String>):
@@ -289,8 +310,9 @@ def subscription_json_sql(+provider: String, +account: String, +harnesses: Strin
   "WITH allowance(d) AS (SELECT CASE WHEN json_valid(" ++ C.q(allowance) ++ ") THEN " ++ C.q(allowance)
   ++ " ELSE json_object('state','unavailable','cause','allowanceUnreadable') END)"
   ++ " SELECT json_patch('{}',json_object('key'," ++ C.q(key) ++ ",'provider'," ++ C.q(provider) ++ ",'account',nullif(" ++ C.q(account) ++ ",''),'login',CASE WHEN " ++ C.q(account) ++ "='' THEN 'native' END,"
-  ++ "'funding',CASE " ++ C.q(provider) ++ " WHEN 'deepseek' THEN 'api-credit' WHEN 'mistral' THEN coalesce(d->>'$.funding','unknown') ELSE 'subscription' END,"
-  ++ "'harnesses',json(" ++ C.q(harnesses) ++ "),'seats',json(" ++ C.q(seats) ++ "),'allowance',json_remove(d,'$.funding'))) FROM allowance;"
+  ++ "'funding',CASE " ++ C.q(provider) ++ " WHEN 'deepseek' THEN 'api-credit' WHEN 'mistral' THEN coalesce(d->>'$.funding','unknown') WHEN 'antigravity' THEN coalesce(d->>'$.funding','unknown') ELSE 'subscription' END,"
+  ++ "'plan',d->>'$.plan',"
+  ++ "'harnesses',json(" ++ C.q(harnesses) ++ "),'seats',json(" ++ C.q(seats) ++ "),'allowance',json_remove(d,'$.funding','$.plan'))) FROM allowance;"
 
 # A configured store is read through its own reference; only a native login
 # uses the provider's default reference.
