@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import fixture_teardown
@@ -148,6 +149,44 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
     def run_turn(self,cmd=None,turn_id='turn-1'):
         return self.call('turn','worker',turn_id,str(cmd or self.player),'model','high',str(self.cwd),str(self.task),str(self.log),'')
 
+    @contextmanager
+    def direct_wake_fixture(self, *, guidance=None, success=False):
+        wakes = self.cwd / 'wakes.txt'
+        record_wake = """import sys
+with open(sys.argv[1], 'a', encoding='utf-8') as wakes:
+    wakes.write(sys.argv[2] + '\\n')
+"""
+        endpoint = [sys.executable, '-c', record_wake, str(wakes)]
+        self.call('connect', 'worker', '', json.dumps(endpoint))
+        child = self.cwd / 'direct-wake-fixture'
+        child.write_text('#!' + sys.executable + '\n'
+                         + f'db = {str(self.db)!r}\nguidance = {guidance!r}\nsuccess = {success!r}\n'
+                         + '''
+import json, sqlite3, sys
+
+prompt = json.loads(sys.stdin.readline())
+assert prompt['message']['content']
+if guidance:
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO messages(id,sender,recipient,kind,body) VALUES (?,'root','worker','guidance',?)",
+            guidance)
+if success:
+    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'wake-fixture'}))
+    print(json.dumps({'type': 'result', 'result': 'Direct result.', 'session_id': 'wake-fixture'}))
+else:
+    print('unframed startup failure')
+    sys.stderr.write('diagnosis')
+    sys.exit(7)
+''')
+        child.chmod(0o700)
+        try:
+            yield child, wakes
+        finally:
+            stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
+                                     capture_output=True, text=True)
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+
     def test_native_process_output_becomes_parent_report(self):
         self.run_turn()
         inbox=json.loads(self.call('inbox','root'))
@@ -250,6 +289,55 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
                 ('worker', 'turn-1')).fetchone()[0]
         self.assertTrue(directory)
         self.assertEqual((pathlib.Path(directory) / 'native.stderr').read_text(),'diagnosis')
+
+    def test_failed_direct_turn_leaves_its_original_input_owed(self):
+        with self.direct_wake_fixture() as (child, wakes):
+            self.run_turn(child)
+            report = json.loads(self.call('delivery', 'turn-1'))
+            self.assertEqual(report['recipient'], 'root')
+            self.assertIn('without a native result (exit 7)', report['body'])
+            self.assertEqual(self.generation('turn-1').read_text(), 'unframed startup failure\n')
+            with sqlite3.connect(self.db) as connection:
+                execution = connection.execute(
+                    'SELECT id, mode, status, directory FROM executions WHERE session=?',
+                    ('worker',)).fetchone()
+                retained = connection.execute(
+                    'SELECT id, body FROM messages WHERE recipient=?', ('worker',)).fetchall()
+            turn, mode, status, directory = execution
+            self.assertEqual((turn, mode, status), ('turn-1', 'direct', 'exit 7'))
+            self.assertEqual((pathlib.Path(directory) / 'native.stderr').read_text(), 'diagnosis')
+            self.assertFalse(wakes.exists())
+            self.assertEqual(retained, [('turn-1:task-input', self.task.read_text())])
+            self.assertEqual(self.read_count('turn-1:task-input'), 0)
+
+    def test_failed_direct_turn_wakes_later_guidance(self):
+        guidance = 'later-guidance', 'Keep the original input for recovery.'
+        with self.direct_wake_fixture(guidance=guidance) as (child, wakes):
+            self.run_turn(child)
+            ident, body = guidance
+            self.assertEqual(wakes.read_text().splitlines(), [ident])
+            with sqlite3.connect(self.db) as connection:
+                stored = connection.execute(
+                    'SELECT recipient, body FROM messages WHERE id=?', (ident,)).fetchone()
+            self.assertEqual(stored, ('worker', body))
+            self.call('as', 'root', 'read', ident)
+            self.assertEqual(self.read_count(ident), 0)
+            self.call('as', 'worker', 'read', ident)
+            self.assertGreater(self.read_count(ident, 'worker'), 0)
+            self.assertEqual(self.read_count(ident), self.read_count(ident, 'worker'))
+            self.assertEqual(self.read_count('turn-1:task-input'), 0)
+
+    def test_successful_direct_turn_wakes_from_the_first_owed_input(self):
+        with self.direct_wake_fixture(success=True) as (child, wakes):
+            with sqlite3.connect(self.db) as connection:
+                connection.execute(
+                    "INSERT INTO messages(id,sender,recipient,kind,body)"
+                    " VALUES ('earlier-guidance','root','worker','guidance','Keep the pending instruction.')")
+            self.run_turn(child)
+            report = json.loads(self.call('delivery', 'turn-1'))
+            self.assertEqual((report['recipient'], report['body']), ('root', 'Direct result.'))
+            self.assertEqual(wakes.read_text().splitlines(), ['earlier-guidance'])
+            self.assertEqual(self.read_count('earlier-guidance'), 0)
 
     def test_omp_prompt_session_route_and_terminal_report(self):
         self.register('omp-worker','root','omp','requested-model','high',str(self.cwd),'omp-branch','base')
