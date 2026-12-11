@@ -24,6 +24,9 @@ service account's `omp-batonci-env` wrapper keeps its environment bindings and
 runs the updated copy. Other receiver paths continue to select their recorded
 executable.
 
+Receiver registration records the standard Claude launcher path. The vendor
+updater can change its version target between attempts.
+
 Before each managed attempt or model discovery, Baton checks the installation.
 It reuses the most recent update result for the timer interval. It runs
 `codex update`, `claude update`, `omp update` or the Muse launcher installer

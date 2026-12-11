@@ -144,7 +144,8 @@ function executableInPath(harness) {
   const name = { codex: 'codex', omp: 'omp', muse: 'muse', dsh: 'dsh', antigravity: 'agy', vibe: 'vibe', 'claude-code': 'claude' }[harness];
   for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(':')) {
     try {
-      const path = realpathSync(resolve(directory || '.', name));
+      const entry = resolve(directory || '.', name);
+      const path = harness === 'claude-code' ? entry : realpathSync(entry);
       if (!statSync(path).isFile()) continue;
       accessSync(path, constants.X_OK);
       return path;
