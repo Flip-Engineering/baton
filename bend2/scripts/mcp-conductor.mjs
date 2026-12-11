@@ -13,7 +13,7 @@
 // coordinator executable for mutations. No npm dependencies; node stdlib only.
 
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { createServer, createConnection } from 'node:net';
@@ -407,12 +407,15 @@ function coordInputRaw(input, ...args) {
     const custody = rootHarness === 'codex' && activeReadMessage && connectionCustody
       ? { ...connectionCustody, endpoint: selectedSession()?.endpoint ?? '' }
       : connectionCustody;
+    const env = { ...process.env, BATON_SESSION: sessionId, BATON_DATABASE: dbPath,
+      BATON_MCP_INPUT: channelReady && connectionCustody
+        ? JSON.stringify({ ...custody, ...(nativePrompt ? { prompt: nativePrompt } : {}),
+          ...(activeReadMessage ? { readMessage: activeReadMessage } : {}), ready: true }) : '' };
+    // This coordinator command belongs to the connected relay. Its launcher
+    // may itself have been running a supervised native attempt.
+    delete env.BATON_ATTEMPT_DIRECTORY;
     return execFileSync(coordinatorExe, [dbPath, ...args], {
-      encoding: 'utf8', input, maxBuffer: Infinity,
-      env: { ...process.env, BATON_SESSION: sessionId, BATON_DATABASE: dbPath,
-        BATON_MCP_INPUT: channelReady && connectionCustody
-          ? JSON.stringify({ ...custody, ...(nativePrompt ? { prompt: nativePrompt } : {}),
-            ...(activeReadMessage ? { readMessage: activeReadMessage } : {}), ready: true }) : '' },
+      encoding: 'utf8', input, maxBuffer: Infinity, env,
     });
   } catch (error) {
     const status = Number.isInteger(error.status) ? `\nexit code: ${error.status}` : '';
@@ -473,7 +476,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_action',
-    description: 'Run any contextual CLI action as the attached session, including inbox, read, send, report, ask, guide, finish, confirm, dispatch, players, assignment, status, orchestra, handoff, measure, range, urgent, knowledge, verify, inspection, review, structure, propose, experiment, role, ensemble, phase, section, branch and repl. One call supplies one top-level action; its named arguments can include and or --and batch clauses. Compact positional forms, branch subcommands and REPL source use their own grammar. Use action help with [] for discovery or ["ACTION"] for usage, including ["branch"]. Branch compares alternatives on the selected Ensemble, evaluates evidence, selects a Player and continues that conversation. Complete argument strings travel through JSON standard input. Each batch clause retains its actual result and failure cause.',
+    description: 'Run any contextual CLI action as the attached session, including inbox, read, send, report, ask, guide, finish, confirm, dispatch, models, players, assignment, status, orchestra, handoff, measure, range, urgent, knowledge, verify, inspection, review, structure, propose, experiment, role, ensemble, phase, section, branch and repl. The models action lists exact dispatch routes and the allowance of configured subscriptions. One call supplies one top-level action; its named arguments can include and or --and batch clauses. Compact positional forms, branch subcommands and REPL source use their own grammar. Use action help with [] for discovery or ["ACTION"] for usage, including ["branch"]. Branch compares alternatives on the selected Ensemble, evaluates evidence, selects a Player and continues that conversation. Complete argument strings travel through JSON standard input. Each batch clause retains its actual result and failure cause.',
     inputSchema: { type: 'object', properties: {
       action: { type: 'string' }, arguments: { type: 'array', items: { type: 'string' } },
     }, required: ['action'], additionalProperties: false },
@@ -779,7 +782,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_input',
-    description: 'Read one complete stored message with its admission, delivered/read state, current recipient state, available attempt evidence and literal navigation commands.',
+    description: 'Inspect a complete stored message, its admission, existing read receipts, current recipient state, available attempt evidence and literal navigation commands. History inspection preserves the pending wake.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } },
       required: ['id'], additionalProperties: false },
   },
@@ -961,6 +964,53 @@ function pendingConductorMessage(messageId = null) {
   }
 }
 
+import { childRoster, recentRosterReceipts, rosterText } from './child-roster.mjs';
+
+let rosterDelivery = null;
+
+function initialRoster(db, native) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('native_initial_inputs') WHERE name='roster'").get()) return [];
+  const row = db.prepare(`SELECT json_extract(n.roster,'$.seats') AS seats,
+    coalesce(json_extract(n.roster,'$.succession'),0) AS succession FROM native_initial_inputs n
+    WHERE n.session=? AND json_extract(n.roster,'$.native')=?
+      AND coalesce(json_extract(n.roster,'$.launchAccepted'),1)=1 AND
+      (json_extract(n.roster,'$.input') IS NULL OR EXISTS (
+        SELECT 1 FROM messages m JOIN message_reads r ON r.message=m.id AND r.recipient=m.recipient
+        WHERE m.recipient=n.session AND r.native=? AND
+          CASE WHEN json_extract(n.roster,'$.readThrough') IS NULL THEN m.seq=json_extract(n.roster,'$.input')
+               ELSE m.seq<=json_extract(n.roster,'$.input') AND r.rowid>json_extract(n.roster,'$.readThrough') END))
+    ORDER BY n.rowid DESC LIMIT 1`).get(sessionId, native, native);
+  return row ? {rows: JSON.parse(row.seats), succession: row.succession} : null;
+}
+
+function selectRoster(message) {
+  const { id, native } = message;
+  if (rosterDelivery?.id === id && rosterDelivery.native === native) return rosterDelivery;
+  const db = openDb();
+  const current = childRoster(dbPath, coordinatorExe, sessionId, db);
+  const path = dbPath + '.root.log';
+  const type = 'root-channel-roster';
+  let prior;
+  if (current.rows.length || rosterDelivery?.rows.length) {
+    const read = db.prepare('SELECT 1 FROM message_reads WHERE recipient=? AND message=? AND native=?');
+    if (rosterDelivery?.native === native && read.get(sessionId, rosterDelivery.id, native)) {
+      prior = rosterDelivery;
+    } else {
+      // A reconnect to the same conversation can repeat an outstanding notice.
+      // Only a native read makes that notice the baseline for a subsequent input.
+      for (const record of recentRosterReceipts(path, type)) {
+        if (record.recipient !== sessionId || record.native !== native) continue;
+        if (record.id === id) return record;
+        if (read.get(sessionId, record.id, native)) { prior = record; break; }
+      }
+      prior ??= initialRoster(db, native);
+    }
+  }
+  const record = { type, recipient: sessionId, native, id, ...current, text: rosterText(current, prior) };
+  if (current.rows.length || prior?.rows?.length) appendFileSync(path, JSON.stringify(record) + '\n');
+  return record;
+}
+
 function rootNoticeContent(message, readInstruction = 'Baton records the read after the Codex root thread returns this complete input.') {
   const review = message.kind === 'completion-request'
     ? `\nReview the work against ${message.sender}'s assignment and the supplied evidence. When the assignment is satisfied, use completion-confirmed --to ${message.sender} to end the Player, or add --next TEXT to confirm and dispatch its next assignment together. When work remains, use guide --to ${message.sender} --text TEXT to state what is missing and direct the remaining work.`
@@ -1022,9 +1072,11 @@ function notifyPending(messageId = null) {
   const notice = rootNoticeContent(message, rootHarness === 'codex'
     ? 'Baton records the read after the Codex root thread returns this complete input.'
     : `Baton records the read when you call baton2_delivery ${JSON.stringify({ id: message.id })}.`);
+  rosterDelivery = selectRoster(message);
+  const roster = rosterDelivery.text;
   sendNotification('notifications/claude/channel', {
-    content: notice,
-    meta: { recipient: sessionId, messageIds: JSON.stringify([message.id]),
+    content: rootHarness === 'codex' || !roster ? notice : notice + '\n\n' + roster,
+    meta: { recipient: sessionId, ...(rootHarness === 'codex' && roster ? { roster } : {}), messageIds: JSON.stringify([message.id]),
       ...(rootHarness === 'codex' && connectionCustody ? { thread: connectionCustody.native } : {}) },
   });
   inputNotice = { key, id: message.id, native: message.native, body: message.body,

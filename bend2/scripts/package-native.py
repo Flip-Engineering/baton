@@ -217,7 +217,7 @@ def stage_adapters(payload, helper_binaries=None, system=None):
             name = harness + '-' + suffix + '.mjs'
             shutil.copyfile(ROOT / 'bend2/scripts' / name, directory / name)
     for name in ('codex-root-relay.mjs', 'root-channel-config.mjs', 'root-notice.mjs',
-                 'seat-events.mjs', 'mcp-seat-home.mjs'):
+                 'seat-events.mjs', 'child-roster.mjs', 'mcp-seat-home.mjs'):
         shutil.copyfile(ROOT / 'bend2/scripts' / name, directory / name)
     skill = payload / 'share/baton2/skills/baton-operator'
     skill.mkdir(parents=True, exist_ok=True)
@@ -251,6 +251,7 @@ def stage_adapters(payload, helper_binaries=None, system=None):
     shutil.copyfile(ROOT / 'bend2/scripts/dsh-worker.mjs', directory / 'dsh-worker.mjs')
     if (system or platform.system()) == 'Linux':
         shutil.copytree(ROOT / 'bend2/deploy/linux', payload / 'share/baton2/systemd/user')
+    shutil.copyfile(ROOT / 'bend2/scripts/vibe-client.mjs', directory / 'vibe-client.mjs')
     shutil.copyfile(ROOT / 'bend2/scripts/dsh-baton-hooks.mjs', directory / 'dsh-baton-hooks.mjs')
     shutil.copytree(ROOT / 'bend2/ui/orchestra', directory / 'ui')
     shutil.copyfile(ROOT / 'bend2/scripts/context-provider.mjs', directory / 'context-provider.mjs')
@@ -907,20 +908,21 @@ def package(args):
             'terms': terms,
         }
         write_json(payload / 'manifest.json', manifest)
-        spec = importlib.util.spec_from_file_location(
-            'finalize_native_payload', ROOT / 'bend2/scripts/finalize-native-payload.py')
-        finalizer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(finalizer)
-        finalizer.finalize(payload)
         shutil.copyfile(payload / 'manifest.json', output / 'manifest.json')
-        destination = output / (identity['archive_root'] + '-' + source['commit'] + '.tar.gz')
-        with tarfile.open(destination, 'x:gz') as artifact:
-            artifact.add(payload, arcname=identity['archive_root'])
-        archive_sha = sha256(destination)
-        (output / 'SHA256SUMS').write_text(archive_sha + '  ' + destination.name + '\n')
-        result.update(status='packaged', archive={'path': destination.name, 'sha256': archive_sha},
-                      manifest={'path': 'manifest.json'}, binaries=records,
+        result.update(status='staged', manifest={'path': 'manifest.json'}, binaries=records,
                       source=source, build=str(build_output))
+        if not args.stage_only:
+            spec = importlib.util.spec_from_file_location(
+                'finalize_native_payload', ROOT / 'bend2/scripts/finalize-native-payload.py')
+            finalizer = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(finalizer)
+            finalizer.finalize(payload)
+            destination = output / (identity['archive_root'] + '-' + source['commit'] + '.tar.gz')
+            with tarfile.open(destination, 'x:gz') as artifact:
+                artifact.add(payload, arcname=identity['archive_root'])
+            archive_sha = sha256(destination)
+            (output / 'SHA256SUMS').write_text(archive_sha + '  ' + destination.name + '\n')
+            result.update(status='packaged', archive={'path': destination.name, 'sha256': archive_sha})
         write_json(output / 'result.json', result)
         print(json.dumps(result), flush=True)
     except BaseException as error:
@@ -932,6 +934,8 @@ def package(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new output directory, retained on failure')
+    parser.add_argument('--stage-only', action='store_true',
+                        help='stage the payload and manifest for workflow provenance and archive creation')
     parser.add_argument('--bend', required=True, type=Path, help='installed Bend compiler')
     parser.add_argument('--compiler-archive', required=True, type=Path,
                         help='verified official Bend 2.0.25 archive used for license notices')

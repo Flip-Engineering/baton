@@ -129,9 +129,9 @@ def Instance.monitor_commit(handle: U32, schema: U32, state: String) -> IO(Resul
   import "./process-spawn.c"
 
 # Returns the persisted reducer state and positions the reader at the validated
-# matching offset. An empty String means no usable checkpoint and offset zero: a
-# corrupted or stale record returns empty with a durable diagnostic, while an
-# actual transport or effect error returns a failure.
+# matching offset. An empty String starts a fresh reader at offset zero. Full
+# observers can replay an unusable checkpoint with a durable diagnostic.
+# Monitor readers require valid state for an existing checkpoint.
 def Instance.restore(handle: U32, schema: U32) -> IO(Result<&1,&1,U32 & String,String>):
   import "./process-spawn.c"
 

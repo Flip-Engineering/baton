@@ -9,7 +9,7 @@ def usage() -> IO(Unit):
 
 def run(args: List<String>) -> IO(Unit):
   match args:
-    case "schema" <> Nil{}: IO.write(C.schema() ++ N.schema())
+    case "schema" <> Nil{}: IO.write(C.schema())
     case "recipient" <> +session <> Nil{}: IO.write("SELECT " ++ C.report_recipient(C.q(session)) ++ ";")
     case "predecessor" <> +session <> +inputs <> Nil{}: IO.write(N.predecessor_sql(session,inputs))
     case other: usage()

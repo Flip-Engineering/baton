@@ -26,6 +26,8 @@ name: bend2-native-development
       - 'bend2/scripts/darwin-sdk*.bend'
       - 'bend2/scripts/check-native.sh'
       - 'deploy/provision-baton2-native-homelab-runner-3.sh'
+      - 'deploy/darwin-guest/dispatch'
+      - 'deploy/darwin-guest/read-receipts.py'
       - 'bend2/scripts/package-native.py'
       - 'bend2/scripts/stage-repl-compiler.py'
       - 'bend2/scripts/check-install.py'
@@ -1092,11 +1094,17 @@ jobs:
           if [[ -n "$BATON2_RELEASE_VERSION" ]]; then
             package_args+=(--release-version "$BATON2_RELEASE_VERSION")
           fi
-          python3 "$BATON2_NATIVE_RUN/build-source/bend2/scripts/package-native.py" "${package_args[@]}" \
+          packager="$source/bend2/scripts/package-native.py"
+          # A dispatch can select a source commit with an older packager.
+          if grep -q -- --stage-only "$packager"; then
+            package_args+=(--stage-only)
+          fi
+          python3 "$packager" "${package_args[@]}" \
             > "$BATON2_NATIVE_RUN/package-command.stdout" \
             2> "$BATON2_NATIVE_RUN/package-command.stderr"
 
       - name: Bind producer evidence and finalize the package
+        id: finalize-package
         shell: bash
         run: |
           set -euo pipefail
@@ -1139,14 +1147,14 @@ jobs:
           finalize = finalizer.finalize(payload)
           assert finalize['files'] > 0
           result = json.loads((package / 'result.json').read_text())
-          archive = package / result['archive']['path']
+          archive = package / (manifest['archive_root'] + '-' + manifest['source']['commit'] + '.tar.gz')
           replacement = package / (archive.name + '.new')
           with tarfile.open(replacement, 'x:gz') as output:
               output.add(payload, arcname=manifest['archive_root'])
           replacement.replace(archive)
           digest = hashlib.sha256(archive.read_bytes()).hexdigest()
           (package / 'SHA256SUMS').write_text(digest + '  ' + archive.name + '\n')
-          result['archive']['sha256'] = digest
+          result.update(status='packaged', archive={'path': archive.name, 'sha256': digest})
           (package / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
           PY
 
@@ -1156,8 +1164,10 @@ jobs:
         with:
           name: baton2-${{ github.event_name == 'workflow_dispatch' && inputs.release_version || 'development' }}-darwin-arm64-${{ env.BATON2_SOURCE_SHA }}-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version != '' && env.BATON2_ARTIFACT_RELEASE_AND_TARGET_DAYS || env.BATON2_ARTIFACT_DEV_PACKAGE_DAYS }}
+          # The finalized archive contains the staged payload and its provenance.
           path: |
             ${{ env.BATON2_NATIVE_RUN }}/package/
+            ${{ steps.finalize-package.outcome == 'success' && format('!{0}/package/baton2-*-darwin-arm64/**', env.BATON2_NATIVE_RUN) || '' }}
             ${{ env.BATON2_NATIVE_RUN }}/compiler-selection/
             ${{ env.BATON2_NATIVE_RUN }}/compile-queue/
             ${{ env.BATON2_NATIVE_RUN }}/build-settings/
@@ -1175,7 +1185,9 @@ jobs:
 
   darwin-arm64-install:
     needs: [darwin-arm64]
-    runs-on: [self-hosted, macOS, ARM64, baton2-native-darwin-arm64]
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, baton2-native-linux-x64, baton2-native-darwin-cross]
     steps:
       - name: Checkout exact source
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -1206,7 +1218,7 @@ jobs:
           path: ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify and exercise the installed Darwin artifact
-        shell: bash
+        shell: /opt/baton2-darwin-guest/dispatch {0}
         run: |
           set -euo pipefail
           package="$RUNNER_TEMP/baton2-darwin-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/package"
@@ -1235,13 +1247,6 @@ jobs:
         with:
           name: baton2-darwin-install-${{ env.BATON2_SOURCE_SHA }}-${{ github.run_attempt }}
           retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version != '' && env.BATON2_ARTIFACT_RELEASE_AND_TARGET_DAYS || env.BATON2_ARTIFACT_REVIEW_DAYS }}
-          path: |
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/SHA256SUMS
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/manifest.json
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/*.tar.gz
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/smoke/
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/install-check/
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/*.stdout
-            ${{ runner.temp }}/baton2-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}/package/*.stderr
+          path: ${{ runner.temp }}/baton2-darwin-install-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: error
           include-hidden-files: true

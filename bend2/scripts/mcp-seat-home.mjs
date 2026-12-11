@@ -35,6 +35,7 @@ function channelContent(event) {
     const { claim, evidence, limits } = event.knowledge;
     lines.push(`Claim:\n${claim}\n\nEvidence:\n${evidence}\n\nLimits:\n${limits}`);
   } else lines.push(event.body);
+  if (event.body && event.roster) lines.push(event.roster);
   if (event.outputPath) lines.push(`Native output: ${event.outputPath}`);
   return lines.join('\n\n');
 }
