@@ -198,8 +198,12 @@ def Instance.unsubscribe(handle: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
 # replacement owner preserves the cursor for the same qualified birth; legacy
 # records and unknown births use generation-gap snapshot recovery.
 # A rolled-back transaction publishes nothing because it never calls here.
-def Instance.publish_commit(database: String, cursor: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+# The ordinary CLI can report an owner startup failure after the commit.
+def Instance.publish_commit_mode(database: String, cursor: String, startup_only: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
   import "./process-spawn.c"
+
+def Instance.publish_commit(database: String, cursor: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  Instance.publish_commit_mode(database,cursor,0)
 
 # Starts a native attempt under the database owner. No lock means the caller
 # holds no session guard for this attempt.

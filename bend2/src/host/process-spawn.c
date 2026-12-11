@@ -31,6 +31,7 @@ typedef struct {
   u32 handle, signal, index;
   uint64_t owner_incarnation,owner_attempt;
   int kind, error, eof, unstarted, fresh, preserve_line;
+  int owner_exit_status;
   char *directory, *initial, *recovery, *detail, *database, *artifact_name, *artifact, *identity, *owner_witness, *spec;
   size_t initial_length, recovery_length, artifact_name_length, artifact_length, identity_length;
   u32 keep_stdin, lock;
@@ -4706,10 +4707,9 @@ static int br_instance_record(const char *canonical,char **ipc_out,char **key_ou
   }
   return error;
 }
-static int br_instance_spawn(const char *canonical,pid_t *pid,const char *log_path) {
+static int br_instance_spawn(const char *canonical,pid_t *pid,int log,const char *log_path) {
   char *self=br_self();
-  int null=self?open("/dev/null",O_RDONLY|O_CLOEXEC):-1;
-  int log=log_path?open(log_path,O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0600):-1;
+  int null=self?open("/dev/null",O_RDWR|O_CLOEXEC):-1;
   if(log<0)log=null;
   char *argv[]={self,"--instance-owner",(char *)canonical,NULL};
   BrPlacement placement;
@@ -4727,17 +4727,50 @@ static int br_instance_spawn(const char *canonical,pid_t *pid,const char *log_pa
     }
   }
   if(!error) {
-    error=br_spawn_env(pid,placement.argv?placement.argv:argv,placement.envp?placement.envp:environ,NULL,null,log,null,-1,-1);
+    error=br_spawn_env(pid,placement.argv?placement.argv:argv,placement.envp?placement.envp:environ,NULL,null,log,log,-1,-1);
     br_placement_free(&placement);
   }
   if(null>=0)close(null);
-  if(log>=0 && log!=null)close(log);
   free(self);
-  if(!error) {
-    pthread_t reaper;
-    if(!pthread_create(&reaper,NULL,br_reap_detached,(void *)(intptr_t)*pid))pthread_detach(reaper);
-  }
   return error;
+}
+/* An election loser can join the owner that still holds the database lock. */
+static int br_instance_election_held(const char *path) {
+  int fd=open(path,O_RDONLY|O_CLOEXEC);
+  if(fd<0)return 0;
+  int result;
+  do {result=flock(fd,LOCK_SH|LOCK_NB);}while(result<0 && errno==EINTR);
+  int held=result<0 && errno==EWOULDBLOCK;
+  close(fd);
+  return held;
+}
+static void br_instance_startup_failure(BatonProcessCall *call,const char *database,int status,
+                                        const char *path,int log,off_t start) {
+  char outcome[64];
+  if(WIFEXITED(status)) {
+    int code=WEXITSTATUS(status);
+    call->owner_exit_status=code?code:EIO;
+    snprintf(outcome,sizeof(outcome),"exited with status %d",code);
+  } else {
+    int signal=WTERMSIG(status);
+    call->owner_exit_status=128+signal;
+    snprintf(outcome,sizeof(outcome),"was terminated by signal %d",signal);
+  }
+  struct stat info;
+  char *output=NULL;
+  if(start>=0 && !fstat(log,&info) && info.st_size>start &&
+     (uintmax_t)(info.st_size-start)<SIZE_MAX && lseek(log,start,SEEK_SET)==start) {
+    size_t length=(size_t)(info.st_size-start);
+    output=malloc(length+1);
+    if(output) {
+      if(br_read_all(log,output,length)) {free(output);output=NULL;}
+      else output[length]=0;
+    }
+  }
+  if(asprintf(&call->detail,"Baton owner for %s %s before its socket was ready%s%s%s%s",
+      database,outcome,log>=0?". Owner log ":"",log>=0?path:"",
+      output?" output since launch:\n":"",output?output:"")<0)call->detail=NULL;
+  free(output);
 }
 /* The socket pathname a client would use for this database. A failure detail
    carries it so a caller can tell a missing owner from an unreachable one. */
@@ -4774,11 +4807,13 @@ static int br_instance_socket_for(const char *database,char **socket_out) {
    connecting, so a socket left behind by an earlier owner incarnation is
    refused. When no listener answers and `spawn` is set, the client starts one
    owner and waits for it, so adding a session adds no custody process. */
-static int br_instance_connect(const char *database,int spawn,BrOwnerRecord *record,int *socket_out) {
+static int br_instance_connect(const char *database,BatonProcessCall *startup,BrOwnerRecord *record,int *socket_out) {
   char *canonical=realpath(database,NULL);
   if(!canonical)return errno;
-  int socket_fd=-1,started=0,error=0;
-  char *owner_log=NULL;
+  int socket_fd=-1,error=0,status=0,exited=0,log=-1;
+  off_t log_start=-1;
+  pid_t pid=0;
+  char *owner_log=NULL,*owner_lock=NULL;
   for(;;) {
     char *ipc=NULL,*key=NULL,*record_path=NULL;
     int record_error=br_instance_record(canonical,&ipc,&key,&record_path,record);
@@ -4786,17 +4821,17 @@ static int br_instance_connect(const char *database,int spawn,BrOwnerRecord *rec
       /* The record is only needed to propose a pathname; a first owner writes it. */
       struct stat info;
       if(stat(canonical,&info)) {error=errno;break;}
-      char *directory=NULL;
-      if((error=br_ipc_directory(&directory)))break;
+      if((error=br_ipc_directory(&ipc)))break;
       key=br_owner_key((uint64_t)info.st_dev,(uint64_t)info.st_ino);
-      record_path=br_ipc_path(directory,key,".sock");
-      if(!key || !record_path){error=ENOMEM;free(directory);free(key);free(record_path);break;}
+      record_path=key?br_ipc_path(ipc,key,".sock"):NULL;
+      if(!record_path){error=ENOMEM;free(ipc);free(key);break;}
       if((error=br_owner_socket_copy(record->socket,sizeof(record->socket),record_path))) {
-        free(directory);free(key);free(record_path);break;
+        free(ipc);free(key);free(record_path);break;
       }
-      char *log_path=br_ipc_path(directory,key,".log");
-      if(log_path){if(!owner_log)owner_log=log_path;else free(log_path);}
-      free(directory);
+    }
+    if(startup && !pid && !exited) {
+      owner_log=br_ipc_path(ipc,key,".log");
+      owner_lock=br_ipc_path(ipc,key,".lock");
     }
     struct sockaddr_un address;
     int address_error=br_socket_address(&address,record->socket);
@@ -4805,21 +4840,41 @@ static int br_instance_connect(const char *database,int spawn,BrOwnerRecord *rec
     socket_fd=socket(AF_UNIX,SOCK_STREAM,0);
     if(socket_fd<0){error=errno;break;}
     fcntl(socket_fd,F_SETFD,FD_CLOEXEC);
-    if(!connect(socket_fd,(struct sockaddr *)&address,sizeof(address)))break;
-    error=errno;close(socket_fd);socket_fd=-1;
+    if(!connect(socket_fd,(struct sockaddr *)&address,sizeof(address))) {
+      if(!startup || !record_error)break;
+      error=ENOENT;
+    } else error=errno;
+    close(socket_fd);socket_fd=-1;
     if(error!=ENOENT && error!=ECONNREFUSED)break;
-    if(!spawn)break;
-    if(!started) {
-      pid_t pid;
-      if((error=br_instance_spawn(canonical,&pid,owner_log)))break;
-      started=1;
+    if(!startup)break;
+    if(!pid && !exited) {
+      if(owner_log)log=open(owner_log,O_RDWR|O_CREAT|O_APPEND|O_CLOEXEC,0600);
+      if(log>=0)log_start=lseek(log,0,SEEK_END);
+      if((error=br_instance_spawn(canonical,&pid,log,owner_log)))break;
+    }
+    if(pid>0) {
+      pid_t waited;
+      do {waited=waitpid(pid,&status,WNOHANG);}while(waited<0 && errno==EINTR);
+      if(waited<0){error=errno;pid=0;break;}
+      if(waited==pid && (WIFEXITED(status) || WIFSIGNALED(status))){exited=1;pid=0;}
+    }
+    if(exited && !(WIFEXITED(status) && WEXITSTATUS(status)==EBUSY &&
+                   owner_lock && br_instance_election_held(owner_lock))) {
+      br_instance_startup_failure(startup,canonical,status,owner_log,log,log_start);
+      error=EIO;break;
     }
     error=0;
     struct timespec pause={0,20000000};
     nanosleep(&pause,NULL);
   }
+  /* Readiness transfers the child's wait to the usual detached reaper. */
+  if(pid>0) {
+    pthread_t reaper;
+    if(!pthread_create(&reaper,NULL,br_reap_detached,(void *)(intptr_t)pid))pthread_detach(reaper);
+  }
+  if(log>=0)close(log);
   free(canonical);
-  free(owner_log);
+  free(owner_log);free(owner_lock);
   if(error && socket_fd>=0){close(socket_fd);socket_fd=-1;}
   *socket_out=socket_fd;
   return error;
@@ -5043,14 +5098,13 @@ static int br_owner_witness_parse(const char *text,uint64_t *token,uint64_t *epo
   if(!error && (!*token || !*epoch))error=EINVAL;
   return error;
 }
-static int br_instance_request_witness(const char *database,BrInstanceFrame frame,const char *payload,int rights,BrInstanceFrame *reply,uint64_t expected_token,uint64_t expected_epoch) {
+static int br_instance_request_witness(const char *database,BrInstanceFrame frame,const char *payload,int rights,BrInstanceFrame *reply,uint64_t expected_token,uint64_t expected_epoch,BatonProcessCall *startup) {
   if((expected_token==0)!=(expected_epoch==0))return EINVAL;
-  int first=1;
   for(;;) {
     BrOwnerRecord record={0};
     int socket_fd=-1;
-    int error=br_instance_connect(database,first,&record,&socket_fd);
-    first=0;
+    int error=br_instance_connect(database,startup,&record,&socket_fd);
+    startup=NULL;
     if(error)return error;
     if(!record.token || !record.epoch) {
       /* The listener is bound before its incarnation record is published. */
@@ -5073,8 +5127,8 @@ static int br_instance_request_witness(const char *database,BrInstanceFrame fram
     nanosleep(&pause,NULL);
   }
 }
-static int br_instance_request(const char *database,BrInstanceFrame frame,const char *payload,int rights,BrInstanceFrame *reply) {
-  return br_instance_request_witness(database,frame,payload,rights,reply,0,0);
+static int br_instance_request(BatonProcessCall *call,BrInstanceFrame frame,const char *payload,int rights,BrInstanceFrame *reply) {
+  return br_instance_request_witness(call->database,frame,payload,rights,reply,0,0,call);
 }
 static int br_instance_signal_attempt(BatonProcessCall *call) {
   size_t path_length=strlen(call->directory);
@@ -5118,7 +5172,7 @@ static void br_instance_owner_witness(BatonProcessCall *call,int spawn) {
   BrInstanceFrame reply={0};
   for(;;) {
     BrOwnerRecord record={0};int socket_fd=-1;
-    call->error=br_instance_connect(call->database,spawn,&record,&socket_fd);
+    call->error=br_instance_connect(call->database,spawn?call:NULL,&record,&socket_fd);
     spawn=0;
     if(!call->error) {
       reply=(BrInstanceFrame){0};
@@ -5173,7 +5227,7 @@ static int br_instance_decision(BatonProcessCall *call) {
   if(!error && expected_token &&
      (expected_token!=retained->owner_incarnation || expected_epoch!=retained->owner_epoch))error=ESTALE;
   if(!error)error=br_instance_request_witness(retained->database,
-    (BrInstanceFrame){.op=op,.length=payload_length},payload,-1,&reply,expected_token,expected_epoch);
+    (BrInstanceFrame){.op=op,.length=payload_length},payload,-1,&reply,expected_token,expected_epoch,call);
   free(payload);
   if(!error && (reply.op!=BI_HELLO || reply.length!=sizeof(BrOwnerState)))error=EPROTO;
   if(!error && call->kind==BP_INSTANCE_START) {
@@ -5292,8 +5346,8 @@ static int br_instance_admit(BatonProcessCall *call,int dormant) {
       error=ESHUTDOWN;
     if(!error)error=br_instance_request_witness(call->database,
       (BrInstanceFrame){.op=dormant?BI_PREPARE:BI_ADMIT,.length=strlen(directory)+1},directory,
-      call->lock?(int)call->lock:-1,&reply,expected_token,expected_epoch);
-    if(error==EINVAL || error==ESTALE || error==ENOENT || error==ENOMEM || error==ESHUTDOWN) {
+      call->lock?(int)call->lock:-1,&reply,expected_token,expected_epoch,call);
+    if(call->owner_exit_status || error==EINVAL || error==ESTALE || error==ENOENT || error==ENOMEM || error==ESHUTDOWN) {
       if(error==ESHUTDOWN)br_drain_detail(call);
       /* Only an attempt this call created, that never reached custody, is
          discarded: the owner writes `launch` as its first custody step, so its
@@ -5320,7 +5374,7 @@ static int br_instance_attach_observer(BatonProcessCall *call,int64_t observer,i
   BrInstanceFrame reply={0};
   BatonRetained monitor={.custody_lock=-1,.directory=directory};
   int error=observer>1 && legacy_unknown?br_monitor_lock(&monitor):0;
-  if(!error)error=br_instance_request(call->database,
+  if(!error)error=br_instance_request(call,
     (BrInstanceFrame){.op=BI_ATTACH,.length=strlen(directory)+1},directory,-1,&reply);
   if(!error)error=br_instance_join(call,directory,reply.owner,reply.epoch,observer,observer>1 && legacy_unknown);
   else if(!observer && (error==ENOENT || error==ECONNREFUSED || error==EPIPE || error==ECONNRESET))
@@ -5445,7 +5499,7 @@ static int br_instance_attach_owned(BatonProcessCall *call) {
   char *directory=realpath(call->directory,NULL);
   if(!directory)return errno;
   BrInstanceFrame reply={0};
-  int error=br_instance_request(call->database,
+  int error=br_instance_request(call,
     (BrInstanceFrame){.op=BI_ATTACH,.length=strlen(directory)+1},directory,-1,&reply);
   if(!error) {
     error=br_instance_join(call,directory,reply.owner,reply.epoch,0,0);
@@ -5818,7 +5872,7 @@ static int br_parse_u64(const char *text,size_t length,uint64_t *value) {
 /* Opens the committed-change subscription on the elected owner. The connection
    stays open as the notice channel, so the handle carries one notice per commit
    the owner publishes. */
-static int br_instance_subscription(const char *database,uint64_t generation,uint64_t after_cursor,
+static int br_instance_subscription(BatonProcessCall *call,uint64_t generation,uint64_t after_cursor,
                                     BrInstanceReady *ready,int *socket_out) {
   BrInstanceSubscribe request={.generation=generation,.after_cursor=after_cursor};
   int first=1;
@@ -5826,7 +5880,7 @@ static int br_instance_subscription(const char *database,uint64_t generation,uin
     BrOwnerRecord record={0};
     int socket_fd=-1;
     BrInstanceFrame reply={0};
-    int error=br_instance_connect(database,first,&record,&socket_fd);
+    int error=br_instance_connect(call->database,first?call:NULL,&record,&socket_fd);
     first=0;
     if(error)return error;
     BrInstanceFrame frame={.op=BI_SUBSCRIBE,.owner=record.token,.epoch=record.epoch,
@@ -5863,12 +5917,6 @@ static int br_instance_notice(int socket_fd,BrInstanceNotice *notice,uint64_t *g
 /* Publishes one committed change: the caller has already committed the
    transaction that produced this cursor. A commit that does not advance the
    high-water publishes nothing, and a rolled-back transaction never calls here. */
-static int br_instance_publish(const char *database,uint64_t cursor) {
-  BrInstanceCommit commit={.cursor=cursor};
-  BrInstanceFrame reply={0};
-  return br_instance_request(database,(BrInstanceFrame){.op=BI_COMMIT,.length=sizeof(commit)},
-    (const char *)&commit,-1,&reply);
-}
 static void br_subscription_free(BatonRetained *retained) {
   if(!retained)return;
   if(retained->socket>=0) {
@@ -6117,7 +6165,7 @@ static void br_instance_subscribe_call(BatonProcessCall *call) {
   if(!error)error=br_parse_u64(call->cursor,call->cursor?strlen(call->cursor):0,&after_cursor);
   BrInstanceReady ready={0};
   int socket_fd=-1;
-  if(!error)error=br_instance_subscription(call->database,generation,after_cursor,&ready,&socket_fd);
+  if(!error)error=br_instance_subscription(call,generation,after_cursor,&ready,&socket_fd);
   BatonRetained *retained=error?NULL:calloc(1,sizeof(*retained));
   if(!error && !retained)error=ENOMEM;
   if(error) {
@@ -6171,10 +6219,12 @@ static void br_instance_unsubscribe_call(BatonProcessCall *call) {
   call->child=NULL;
 }
 static void br_instance_publish_call(BatonProcessCall *call) {
-  uint64_t cursor=0;
-  int error=br_parse_u64(call->text,call->length,&cursor);
-  if(!error)error=br_instance_publish(call->database,cursor);
-  call->error=error;
+  BrInstanceCommit commit={0};
+  BrInstanceFrame reply={0};
+  call->error=br_parse_u64(call->text,call->length,&commit.cursor);
+  if(!call->error)call->error=br_instance_request(call,
+    (BrInstanceFrame){.op=BI_COMMIT,.length=sizeof(commit)},(const char *)&commit,-1,&reply);
+  if(call->signal && !call->owner_exit_status)call->error=0;
 }
 static void br_hex(const unsigned char *bytes,size_t length,char *out) {
   static const char digits[]="0123456789abcdef";
@@ -6509,7 +6559,8 @@ static Term baton_process_pack(Env e, IoWork *w) {
     value=io_tup(e,(Term)call->handle,io_str(e,call->text?call->text:"",call->length));
 #endif
   int preparation=call->kind==BP_INSTANCE_PREPARE || call->kind==BP_INSTANCE_PREPARE_WITH_FILE;
-  Term result=call->error && (preparation || !call->unstarted) ? io_fail(e,call->error,call->detail) : io_done(e,value);
+  Term result=call->owner_exit_status?io_fail(e,call->owner_exit_status,call->detail):
+    call->error && (preparation || !call->unstarted)?io_fail(e,call->error,call->detail):io_done(e,value);
   if((call->kind==BP_SPAWN || call->kind==BP_SPAWN_ENV_FILE || call->kind==BP_RETAIN || call->kind==BP_ATTACH || call->kind==BP_ATTACH_OWNED ||
       call->kind==BP_INSTANCE_ADMIT || call->kind==BP_INSTANCE_PREPARE || call->kind==BP_INSTANCE_ATTACH || call->kind==BP_INSTANCE_ATTACH_OWNED ||
       call->kind==BP_RETAIN_WITH_FILE || call->kind==BP_INSTANCE_ADMIT_WITH_FILE || call->kind==BP_INSTANCE_PREPARE_WITH_FILE ||
@@ -6620,7 +6671,7 @@ static Term baton_process_begin_mode(Env e, Term *f, IoWork *w, int kind, int pr
          integer type, and a truncated cursor would resume the wrong range. */
       call->cursor=io_cstr(e,f[1],&length);
       call->generation=io_cstr(e,f[2],&length);
-    } else {call->text=io_cstr(e,f[1],&length);call->length=length;}
+    } else {call->text=io_cstr(e,f[1],&length);call->length=length;call->signal=(u32)f[2];}
   } else if(kind==BP_INSTANCE_ATTACH || kind==BP_INSTANCE_ATTACH_OWNED || kind==BP_INSTANCE_RECOVER || kind==BP_INSTANCE_JOB || kind==BP_INSTANCE_INPUT_WITNESS || kind==BP_INSTANCE_INPUT_PROMPT) {
     u64 length=0;call->database=io_cstr(e,f[0],&length);
     call->directory=io_cstr(e,f[1],&length);
@@ -6864,8 +6915,8 @@ BP_EFFECT(baton_instance_notice,CID_INSTANCE_NOTICE,BP_INSTANCE_NOTICE)
 #ifdef CID_INSTANCE_UNSUBSCRIBE
 BP_EFFECT(baton_instance_unsubscribe,CID_INSTANCE_UNSUBSCRIBE,BP_INSTANCE_UNSUBSCRIBE)
 #endif
-#ifdef CID_INSTANCE_PUBLISH_COMMIT
-BP_EFFECT(baton_instance_publish_commit,CID_INSTANCE_PUBLISH_COMMIT,BP_INSTANCE_PUBLISH)
+#ifdef CID_INSTANCE_PUBLISH_COMMIT_MODE
+BP_EFFECT(baton_instance_publish_commit_mode,CID_INSTANCE_PUBLISH_COMMIT_MODE,BP_INSTANCE_PUBLISH)
 #endif
 
 #undef BP_EFFECT
