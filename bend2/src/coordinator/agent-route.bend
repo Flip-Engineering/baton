@@ -26,8 +26,8 @@ type TailVerb is Data:
   OtherVerb{}
 
 def contextual_verb(+verb: String) -> Bool:
-  Bool.or(Domain.member(verb,["branch","repl","session","player","players","assignment",
-    "completion-request","completion-confirmed","finish","confirm","guide"]),Domain.known(verb))
+  Bool.or(A.science_verb(verb),Bool.or(Domain.member(verb,["branch","measure","repl","session","player","players","assignment",
+    "completion-request","completion-confirmed","finish","confirm","guide"]),Domain.known(verb)))
 
 def action_verb(+verb: String, project: Bool) -> Bool:
   Bool.or(Domain.member(verb,["read","send","completion-request",
@@ -51,6 +51,7 @@ def database_as(db: String, args: List<String>) -> Route:
 def database_inbox(db: String, args: List<String>) -> Route:
   match args:
     case Nil{}: Action{InDatabase{db,A.Inbox{}}}
+    case "--index" <> Nil{}: Action{InDatabase{db,A.InboxIndex{}}}
     case other: Legacy{Con{db,Con{"inbox",other}}}
 
 def help_flag(+value: String) -> Bool:
@@ -76,7 +77,7 @@ def database_named(+verb: String, +args: List<&2,String>) -> Bool:
           True{}))
 
 def database_other(+db: String, +verb: String, +args: List<&2,String>) -> Route:
-  Bool.pick(Route,Bool.or(Domain.member(verb,["branch","repl"]),Bool.or(Domain.member(verb,["help","--help","-h"]),database_named(verb,args))),
+  Bool.pick(Route,Bool.or(A.science_verb(verb),Bool.or(Domain.member(verb,["branch","measure","repl"]),Bool.or(Domain.member(verb,["help","--help","-h"]),database_named(verb,args)))),
     Action{InDatabase{db,A.parse(Con{verb,Domain.affine_strings(args)})}},
     Legacy{Con{db,Con{verb,Domain.affine_strings(args)}}})
 
@@ -100,6 +101,7 @@ def project_as(path: String, args: List<String>) -> Route:
 def project_inbox(path: String, args: List<String>) -> Route:
   match args:
     case Nil{}: Action{Implicit{path,True{},A.Inbox{}}}
+    case "--index" <> Nil{}: Action{Implicit{path,True{},A.InboxIndex{}}}
     case other: database_args("--project",Con{path,Con{"inbox",other}})
 
 def project_verb(kind: TailVerb, path: String, verb: String, args: List<String>) -> Route:

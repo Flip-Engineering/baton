@@ -1,5 +1,6 @@
 import Base
 import ./stop.bend as Stop
+import ./urgent-climb.bend as UrgentClimb
 import ./receive.bend as Receive
 import ../coordinator/commands.bend as C
 import ../host/process.bend as P
@@ -119,8 +120,9 @@ law idle_stop_submits_no_signal:
 def idle_stop_submits_no_signal(db,session,attempt,directory):
   {==}
 
-# Stop acceptance writes its current state after control submission. Native
-# exit and parent report delivery are performed by the retained observer.
+# Stop acceptance writes its current state after control submission and
+# evaluates the urgent climb, because a stopped holder cannot run. Native exit
+# and parent report delivery are performed by the retained observer.
 def accepted_stop(+db: String, +session: String, +id: String, +reason: String, +force: Bool) -> IO(Unit):
   do IO<Unit>:
     error : String <- IO.try(String,Stop.request(db,session,id,reason,force))
@@ -128,6 +130,7 @@ def accepted_stop(+db: String, +session: String, +id: String, +reason: String, +
     released : Unit <- Stop.release_starting(db,session)
     reconciled : Unit <- Stop.reconcile_request(db,session)
     announced : Unit <- Stop.announce_ended(db,id,force)
+    climbed : Unit <- UrgentClimb.climb(db)
     runtime_stopped : Unit <- ContextRuntime.runtime_stop_owner(db,session)
     result : String <- IO.try(String,DB.Sql.query(db,Stop.result_sql(session)))
     IO.write(result)

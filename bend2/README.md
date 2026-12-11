@@ -162,9 +162,11 @@ message their immediate parent. Peer messages require non-operator sessions
 with no ancestor relationship and shared tight Ensemble membership. An explicit
 operator identity communicates with top-level Conductors.
 
-`ensemble ID OWNER` declares loose coupling. Add members with
-`ensemble-member ID OWNER SESSION add`, then use `ensemble ID OWNER tight`
-when the task requires direct peer communication. `role SESSION` and
+Sessions with the same current coordinator exchange messages directly.
+`ensemble ID OWNER` declares a tight Ensemble. Add members with
+`ensemble-member ID OWNER SESSION add`; members with different coordinators
+then exchange messages directly. `ensemble ID OWNER loose` removes the
+same-coordinator route between the sessions the Ensemble holds. `role SESSION` and
 `ensemble ID` read the declarations. Previously accepted input remains
 available after configuration changes.
 
@@ -860,6 +862,12 @@ Subsequent report writers notify that endpoint;
 the server reads the committed message and emits a Claude channel notification.
 The server stays attached to the Claude process. Its socket is created beside
 the database and closes with the server.
+
+Use `baton2_input` to inspect a stored message and its existing receipts.
+History inspection leaves a pending wake available to its recipient. A Claude
+channel that receives a notification records its read through `baton2_delivery`.
+When the same Claude conversation reconnects, the current registered channel
+can receive and acknowledge the pending message.
 
 Within its recorded native context, the Conductor reads complete reports with
 `baton inbox`; Baton records each complete read internally and `baton read
