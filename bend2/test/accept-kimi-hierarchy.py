@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import fixture_teardown
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('hierarchy', ROOT / 'bend2/scripts/accept-kimi-hierarchy.py')
 DRIVER = importlib.util.module_from_spec(SPEC)
@@ -527,13 +529,43 @@ class GeneratedCheck(unittest.TestCase):
 
     def test_generated_check_builds_and_runs_selected_native_tests(self):
         shutil.copytree(ROOT / 'bend2', self.fixture / 'bend2')
+        for dependency in (
+            '.github/scripts/queue-native-checks.py',
+            '.github/scripts/compile-cgen-exec.py',
+            '.github/scripts/service-run.py',
+            'tools/cgen-clang-parallel/build_and_measure.py',
+            'tools/cgen-clang-parallel/shard_emitted_c.py',
+        ):
+            destination = self.fixture / dependency
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / dependency, destination)
         coordinator = self.fixture / '.scratch/bend2/baton2'
         self.assertFalse(coordinator.exists(), 'the fixture tree started with a coordinator')
-        result = self.check('bend2/test/receive.py')
+        database = self.fixture / 'selected-native.db'
+        self.addCleanup(fixture_teardown.shut_down, coordinator, database, self.fixture)
+        selected = self.select('bend2/test/hierarchy-check-native.py', '''
+import json
+from pathlib import Path
+import subprocess
+import unittest
+
+
+class NativeSelection(unittest.TestCase):
+    def test_built_coordinator_returns_the_attached_player(self):
+        binary = str(Path('.scratch/bend2/baton2').resolve())
+        database = str(Path('selected-native.db').resolve())
+        subprocess.run([binary, database, 'attach', 'selected', 'fixture', '', ''],
+                       check=True, capture_output=True, text=True)
+        players = subprocess.run([binary, database, 'players'], check=True,
+                                 capture_output=True, text=True)
+        self.assertEqual([player['id'] for player in json.loads(players.stdout)], ['selected'])
+        Path('native-selected.marker').write_text('ran')
+''')
+        result = self.check(selected)
         self.assertEqual(result.returncode, 0, f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}')
         self.assertEqual(result.stdout, '')
-        self.assertNotIn('unjudged', result.stdout + result.stderr)
         self.assertTrue(coordinator.is_file(), 'the adapter did not build the coordinator')
+        self.assertEqual((self.fixture / 'native-selected.marker').read_text(), 'ran')
 
     def test_generated_check_preserves_failure_identity_and_traceback(self):
         self.install_adapter()
