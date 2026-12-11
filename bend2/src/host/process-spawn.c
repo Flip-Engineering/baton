@@ -2410,8 +2410,8 @@ static int br_control_command(BrKeeper *keeper,BrControl *control,BrFrame frame,
     }
     if(!error && keeper->client>=0) {
       pid_t observer=0;
-      /* A completed attempt can transfer the selected observer's connection. */
-      if(frame.value>1 && frame.value<=INT_MAX && keeper->exited) {
+      /* Once the native has started, transfer its selected observer's connection. */
+      if(frame.value>1 && frame.value<=INT_MAX && keeper->native_pid>1) {
         BrBirth current={0};
         error=br_observer_pid(keeper->client,&observer);
         if(!error && observer==(pid_t)frame.value && observer==keeper->client_pid &&

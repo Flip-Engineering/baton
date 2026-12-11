@@ -827,6 +827,7 @@ class Receive(unittest.TestCase):
         self.fixture = self.directory / 'native fixture'
         self.fixture.write_text('#!' + sys.executable + '\n' + FIXTURE)
         self.fixture.chmod(0o755)
+        (self.directory / 'omp').symlink_to(self.fixture)
         self.server = socket.socket()
         self.server.bind(('127.0.0.1', 0))
         self.server.listen()
@@ -2483,8 +2484,6 @@ class Receive(unittest.TestCase):
         self.assertNotEqual(started['native'], missing)
         self.assertIn('[id: original-task]', started['prompt'])
         self.assertIn(task, started['prompt'])
-        self.assertIn('fresh conversation', started['prompt'])
-        self.assertIn(' M seed.txt', started['prompt'])
         self.assertEqual(journal.read_text(), partial)
         launches_path = self.directory / 'native-launches.jsonl'
         launches = [json.loads(line) for line in launches_path.read_text().splitlines()]
@@ -2515,6 +2514,11 @@ class Receive(unittest.TestCase):
 
         diagnostic = self.eventually(recovery_reports, 'missing conversation produced no recovery report')[0]
         self.assertIn('conversation', diagnostic['body'])
+        recovery_input = diagnostic['id'].removesuffix(':recovery') + ':recovery-input'
+        self.assertIn(f'[id: {recovery_input}]', started['prompt'])
+        recovery_body = self.coord('delivery', recovery_input)['body']
+        self.assertIn('fresh conversation', recovery_body)
+        self.assertIn(' M seed.txt', recovery_body)
         log = self.output_log('parent')
         for loss in range(observer_losses):
             if loss == 0:
@@ -3276,6 +3280,7 @@ class Receive(unittest.TestCase):
               f'device_renumbered={device_renumbered}, released={released}', file=sys.stderr, flush=True)
         self.coord('connect', 'root', 'native-root', json.dumps([str(self.fixture), 'parent_endpoint']))
         self.player(harness='omp')
+        self.coord('connect', 'parent', '', '')
         config_path = self.directory / 'fixture.json'
         config = json.loads(config_path.read_text())
         config['record_launches'] = True
@@ -3287,6 +3292,7 @@ class Receive(unittest.TestCase):
         original, started = self.accept_child(observer, 'parent')
         native_id = self.eventually(lambda: self.coord('player', 'parent')['native'],
                                     'The original native identity was not recorded.')
+        self.connect('parent')
         with sqlite3.connect(self.db) as database:
             attempt = pathlib.Path(database.execute(
                 "SELECT directory FROM executions WHERE session='parent' AND mode='retained'"
@@ -3298,12 +3304,14 @@ class Receive(unittest.TestCase):
         owner = [process for process in self.owned_processes() if instance_owner(self.db, process)]
         self.assertEqual(len(owner), 1)
         selected_observer = self.selected_process(observer.pid)
-        selected_owner = self.selected_process(owner[0]['pid'])
+        selected_owner = self.selected_process(started['ppid'])
+        self.assertIsNotNone(selected_owner)
+        self.assertTrue(selected_owner['command'].endswith(f' --instance-owner {self.db.resolve()}'))
         if not released:
             self.suspend_observer_without_database_reader(selected_observer)
         body = ('Original result after native exit.\nComplete Unicode result caféλ🙂.'
                 if released else 'Original result after native exit.')
-        self.action(original, body=body, exit_after_terminal=True)
+        self.action(original, body=body, exit_after_terminal=True, complete_task=released)
         print('WAIT: original native exit and retained status', file=sys.stderr, flush=True)
         self.assertEqual(original.readline(), b'')
         self.eventually(lambda: (attempt / 'status').exists(),
@@ -3413,13 +3421,15 @@ class Receive(unittest.TestCase):
                 self.assertEqual(current_owner['command'], selected_owner['command'])
             self.assertEqual(resumed['native'], native_id)
             self.assertIn('[id: second]', resumed['prompt'])
-            self.assertIn('Retain this queued input.', resumed['prompt'])
+            self.assertEqual(self.coord('delivery', 'second')['body'], 'Retain this queued input.')
             self.assertNotIn('[id: first]', resumed['prompt'])
-            self.action(continuation, body='Pending input completed in the original conversation.')
+            self.action(continuation, body='Pending input completed in the original conversation.',
+                        read=['second'])
             self.assertEqual(continuation.readline(), b'')
             print('WAIT: recovery reports and acknowledgment after native continuation', file=sys.stderr, flush=True)
             self.finish(recovery)
             self.assertEqual(self.coord('inbox', 'parent'), [])
+            self.assertTrue(read_recorded(self.db, 'second', 'parent'))
         turns = self.coord('turns', 'parent')
         self.assertEqual(sum(row['reportBody'] == body for row in turns), 1)
         if original_report is not None:
@@ -3457,6 +3467,94 @@ class Receive(unittest.TestCase):
 
     def test_completed_live_keeper_observer_handoff_recovers_original_and_pending_input(self):
         self.exercise_completed_observer(stopped=False, keeper_loss=False)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Live observer retirement uses Linux pidfds')
+    def test_live_observer_handoff_preserves_omp_rpc_and_checkpoint(self):
+        self.player(harness='omp')
+        self.coord('connect', 'parent', '', '')
+        self.prepare_input('first', 'parent', 'Start the original turn.', kind='task')
+        observer = self.spawn(*self.receive_args('parent'))
+        control, started = self.accept_child(observer, 'parent')
+        self.connect('parent')
+        native = self.selected_process(started['pid'])
+        attempt = pathlib.Path(self.execution('parent')[2])
+        checkpoint = attempt / 'checkpoint'
+        spool = attempt / 'stdout'
+        log = self.output_log('parent')
+
+        def checkpoint_with(marker):
+            if not checkpoint.exists():
+                return None
+            record = checkpoint.read_bytes()
+            state = json.loads(record[record.index(b'{"schema":1,'):])
+            return (record, state) if marker in state.get('last_message', '') else None
+
+        before = 'before-live-handoff'
+        self.action(control, emit_checkpoint_message=before)
+        self.assertEqual(json.loads(control.readline()), {'checkpoint_message_written': before})
+        saved_checkpoint, saved_state = self.eventually(
+            lambda: checkpoint_with(before), 'Original observer did not checkpoint the RPC output.')
+        spool_stat = spool.stat()
+        saved_spool = spool.read_bytes()
+        saved_output = log.read_bytes()
+        self.assertFalse((attempt / 'status').exists())
+
+        recovery = self.spawn('recover-observer', 'parent', observer.pid)
+        self.finish_observer_during_recovery(observer, recovery)
+        self.assertEqual(observer.returncode, -signal.SIGTERM)
+        self.assertIsNone(recovery.poll())
+        self.assertFalse((attempt / 'status').exists())
+        self.assertEqual(self.execution('parent'), ('running', '', str(attempt)))
+        self.assertEqual(self.selected_process(started['pid'])['start'], native['start'])
+        self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
+        self.assertEqual((spool.stat().st_dev, spool.stat().st_ino),
+                         (spool_stat.st_dev, spool_stat.st_ino))
+        self.assertEqual(spool.read_bytes(), saved_spool)
+        self.assertEqual(checkpoint.read_bytes(), saved_checkpoint)
+
+        # The retired observer and keeper PIDs both identify the same executable.
+        # Only the current peer owns the observation socket.
+        for pid in (observer.pid, started['ppid']):
+            refused = self.coord('recover-observer', 'parent', pid, ok=False)
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertIn(os.strerror(errno.ESTALE), refused.stderr)
+        self.assertIsNone(recovery.poll())
+
+        body = 'Complete guidance after handoff.\nSecond line café λ.'
+        self.action(control, read_steer=True, signal_steer_wait=True)
+        self.assertEqual(json.loads(control.readline()), {'waiting_for_steer': True})
+        self.message('after-handoff', 'parent', body)
+        steer = json.loads(control.readline())['steer_received']
+        self.assertEqual((steer['id'], steer['message']),
+                         ('after-handoff', f'Message (guidance) from root [id: after-handoff]:\n{body}'))
+
+        after = 'after-live-handoff'
+        self.action(control, emit_checkpoint_message=after)
+        self.assertEqual(json.loads(control.readline()), {'checkpoint_message_written': after})
+        _, current_state = self.eventually(
+            lambda: checkpoint_with(after), 'Replacement observer did not checkpoint the RPC output.')
+        self.assertGreater(int(current_state['output']), int(saved_state['output']))
+        self.assertTrue(spool.read_bytes().startswith(saved_spool))
+        output = log.read_bytes()
+        self.assertTrue(output.startswith(saved_output))
+        self.assertEqual(output.count(before.encode()), saved_output.count(before.encode()))
+        self.assertIn(after.encode(), output)
+        self.assert_no_start()
+
+        self.action(control, body='Completed after live handoff.', hold_exit=True, report_input=True)
+        terminal = json.loads(control.readline())
+        self.assertTrue(terminal['terminal_written'])
+        later_inputs = [json.loads(line)['id'] for line in terminal['input_after_prompt'].splitlines()]
+        confirmation = f"fixture-completion-{started['pid']}:confirmed"
+        self.assertIn(later_inputs, ([], [confirmation]))
+        self.action(control, exit_fixture=True)
+        self.assertEqual(control.readline(), b'')
+        self.finish_without_start(recovery)
+        self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
+                         ['Completed after live handoff.'])
+        self.assertEqual(self.coord('inbox', 'parent'), [])
+        self.assertTrue((attempt / 'acknowledged').exists())
+        self.shutdown_idle_database_owner('The live handoff owner did not exit naturally.')
 
     def test_released_unacknowledged_observer_recovers_original_and_pending_input(self):
         self.exercise_completed_observer(stopped=False, keeper_loss=False, released=True)
