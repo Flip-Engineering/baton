@@ -50,6 +50,7 @@ class TaskStart(unittest.TestCase):
         for directory, name in (('harness', 'task-start.mjs'),
                                 ('harness', 'project-settings.mjs'),
                                 ('scripts', 'mcp-conductor.mjs'),
+                                ('scripts', 'child-roster.mjs'),
                                 ('scripts', 'dsh-worker.mjs'),
                                 ('scripts', 'omp-completion.mjs')):
             source = controls.ROOT / 'bend2' / directory / name
@@ -288,7 +289,7 @@ class TaskStart(unittest.TestCase):
 
     def test_an_operator_dispatch_starts_the_notify_follower_that_runs_the_configured_command(self):
         import os, signal
-        for name in ('root-notice.mjs', 'seat-events.mjs', 'seats.mjs'):
+        for name in ('root-notice.mjs', 'seat-events.mjs', 'child-roster.mjs', 'seats.mjs'):
             shutil.copy2(controls.ROOT / 'bend2/scripts' / name, self.prefix / 'libexec/baton2' / name)
         received = self.directory / 'notified.jsonl'
         hook = self.directory / 'notify-hook.py'
@@ -396,7 +397,7 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(result['error']['reason'], 'taskHarnessUnsupported')
         detail = result['error']['detail']
         self.assertIn('The harness "claude" is not a Baton harness name.', detail)
-        self.assertIn('Harness names: codex, omp, muse, claude-code, dsh, antigravity.', detail)
+        self.assertIn('Harness names: codex, omp, muse, claude-code, dsh, antigravity, vibe.', detail)
         self.assertIn('Use --harness claude-code.', detail)
         self.assertEqual(self.rows('SELECT * FROM messages ORDER BY seq'), before)
 

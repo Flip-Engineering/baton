@@ -202,6 +202,23 @@ else:
         self.assertEqual(json.loads(self.call('player','worker'))['native'],'native-fixture')
         self.assertEqual(len(self.generation('turn-1').read_text().splitlines()),3)
 
+    def test_direct_launch_guides_work_and_evidence_against_the_assignment(self):
+        try:
+            self.run_turn()
+        finally:
+            shutdown = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
+                                      capture_output=True, text=True)
+            self.assertEqual(shutdown.returncode, 0, shutdown.stderr)
+        delivered = (self.cwd / 'received.txt').read_text()
+        self.assertIn('Message (task-assignment) from worker [id: turn-1:task-input]:', delivered)
+        self.assertTrue(delivered.endswith(self.task.read_text()))
+        self.assertIn('Report completed work, unfinished work, and any qualification the assignment still requires.',
+                      delivered)
+        self.assertIn('Revisit established results when changes, gaps, or the assignment warrant further checks.',
+                      delivered)
+        self.assertIn('Reuse existing findings and record new ones with their supporting evidence and its limits.',
+                      delivered)
+
     def test_completed_turn_retry_does_not_start_another_process(self):
         self.run_turn()
         before=self.generation('turn-1').read_text()

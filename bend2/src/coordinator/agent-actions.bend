@@ -21,6 +21,7 @@ type Action is Type:
   Session{id: String}
   Player{id: String}
   Players{}
+  Models{}
   Assignment{id: String}
   Native{items: List<&2,Domain.Operation>}
   Branch{args: List<String>}
@@ -339,9 +340,14 @@ def parse_verb(+verb: String, args: List<String>) -> Action:
     case other: parse_verb_shared(verb,Domain.shared_strings(other))
 
 def parse_one(+verb: String) -> Action:
-  Bool.pick(Action,Bool.or(String.eq(verb,"help"),Bool.or(String.eq(verb,"--help"),String.eq(verb,"-h"))),
-    Help{""},Bool.pick(Action,String.eq(verb,"inbox"),Inbox{},
-      Bool.pick(Action,String.eq(verb,"players"),Players{},parse_verb(verb,Nil{}))))
+  match verb:
+    case "help": Help{""}
+    case "--help": Help{""}
+    case "-h": Help{""}
+    case "inbox": Inbox{}
+    case "players": Players{}
+    case "models": Models{}
+    case other: parse_verb(other,Nil{})
 
 def parse_two(+verb: String, +arg: String, help: Bool) -> Action:
   match help:
@@ -399,4 +405,4 @@ def help(action: String) -> String:
     case "send": "send PLAYER TEXT\nsend PLAYER [--kind KIND] (--text TEXT | --file PATH) [--id ID] [and PLAYER ...]\nSend a complete report to a Player. The named form selects an explicit kind and supports independent messages. Baton generates omitted identities. PATH - reads stdin.\n"
     case +other:
       +domain = Domain.help(other)
-      Bool.pick(String,String.is_empty(domain),"usage: baton ACTION ARGS\nActions: inbox, read, send, report, ask, guide, finish, confirm, dispatch, players, assignment, status, role, ensemble, ensemble-member, section, section-member, orchestra, measure, range, verify, inspection, review, structure, experiment, urgent, propose, phase, handoff, branch, knowledge, repl, clear-stop, doctor.\nBaton resolves your project and session. Baton records delivery and complete reads internally. Use help ACTION for usage and explicit context options. Use help role for responsibilities, help ensemble for team coupling, help section for capability groups, help branch for alternatives, score-based selection and continuation, and help repl for Bend expressions, definitions and saved results.\n",domain)
+      Bool.pick(String,String.is_empty(domain),"usage: baton ACTION ARGS\nActions: inbox, read, send, report, ask, guide, finish, confirm, dispatch, models, players, assignment, status, role, ensemble, ensemble-member, section, section-member, orchestra, measure, range, verify, inspection, review, structure, experiment, urgent, propose, phase, handoff, branch, knowledge, repl, clear-stop, doctor.\nBaton resolves your project and session. Baton records delivery and complete reads internally. Use help ACTION for usage and explicit context options. Use help role for responsibilities, help ensemble for team coupling, help section for capability groups, help branch for alternatives, score-based selection and continuation, and help repl for Bend expressions, definitions and saved results.\n",domain)
