@@ -38,7 +38,7 @@ def deliver(+db: String, +id: String) -> IO(Unit):
 def read_input(+db: String, +session: String, +id: String) -> IO(Unit):
   do IO<Unit>:
     saved : String <- IO.try(String,DB.Sql.read(db,
-      "SELECT json_array(json_object('status','found','id',m.id,'recipient',m.recipient,'body',m.body)) FROM messages m WHERE m.id=" ++ C.q(id) ++ ";"))
+      "SELECT json_array(json_object('status','found','delivery',json_object('id',m.id,'recipient',m.recipient,'body',m.body))) FROM messages m WHERE m.id=" ++ C.q(id) ++ ";"))
     AgentInput.external_read(db,session,Tx.trim_nl(saved),True{})
 
 def route(args: List<String>) -> IO(Unit):
@@ -49,6 +49,8 @@ def route(args: List<String>) -> IO(Unit):
     case "report" <> db <> id <> Nil{}: report(db,id)
     case "deliver" <> db <> id <> Nil{}: deliver(db,id)
     case "read" <> db <> session <> id <> Nil{}: read_input(db,session,id)
+    case "wait" <> db <> Nil{}: Custody.Instance.print_wait(db)
+    case "shutdown" <> db <> Nil{}: IO.try(Unit,Custody.Instance.shutdown(db))
     case "--instance-owner" <> db <> Nil{}: IO.try(Unit,Custody.Instance.owner(db))
     case other: IO.die(Unit,2,"usage: root-channel install|warn DB | message|report|deliver DB ID")
 
