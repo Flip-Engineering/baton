@@ -342,14 +342,17 @@ def vibe_store(+db: String, +session: String) -> IO(String):
     bound : Maybe<&2,Accounts.AccountRecord> <- Accounts.bound_account(db,session,"vibe")
     Accounts.store_in_force(db,session,"vibe",bound)
 
+def vibe_provider_document(command: String, answer: String & String) -> String:
+  (+document,reason)=answer
+  Bool.pick(String,String.is_empty(document),provider_usage_unknown("vibe",command,"null","usageObservationHostFailure","null",reason),document)
+
 def vibe_provider_usage(+db: String, +session: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
     helper : String <- Windows.read_helper()
     +store : String <- vibe_store(db,session)
     +command : String <- Windows.read_executable(db,session,"mistral")
     answer : String & String <- Windows.run_read(helper,"mistral","vibe-home:" ++ store,command)
-    (+document,reason) = answer
-    IO.pure(Result<&1,&1,U32 & String,String>,Done{Bool.pick(String,String.is_empty(document),provider_usage_unknown("vibe",command,"null","usageObservationHostFailure","null",reason),document)})
+    IO.pure(Result<&1,&1,U32 & String,String>,Done{vibe_provider_document(command,answer)})
 
 def provider_usage_for_session(+db: String, +session: String, +harness: String) -> IO(Result<&1,&1,U32 & String,String>):
   do IO<Result<&1,&1,U32 & String,String>>:
