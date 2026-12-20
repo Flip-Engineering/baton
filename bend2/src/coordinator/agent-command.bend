@@ -2,6 +2,7 @@ import Base
 import ./agent-actions.bend as A
 import ./agent-route.bend as Route
 import ./agent-native.bend as Native
+import ./model-discovery.bend as ModelDiscovery
 import ./agent-input.bend as AgentInput
 import ../coordinator/message-status.bend as MessageStatus
 import ./branching.bend as Branching
@@ -434,6 +435,9 @@ def execute(+db: String, +session: String, action: A.Action) -> IO(Unit):
     case A.Players{}: do IO<Unit>:
       saved : String <- PlayerRows.players(db)
       IO.write(saved ++ "\n")
+    case A.Models{}: do IO<Unit>:
+      saved : String <- ModelDiscovery.models(db)
+      IO.print(saved)
     case A.Assignment{+id}: do IO<Unit>:
       target : String = Bool.pick(String,String.is_empty(id),session,id)
       saved : String <- IO.try(String,Store.read(db,C.Session{target}))
@@ -497,10 +501,10 @@ def worker_context_fields(fields: List<String>, +db: String, +session: String, +
       witness : String <- IO.try(String,Custody.Instance.input_witness(db,directory))
       +saved : String <- IO.try(String,DB.Sql.read(db,
         "SELECT json_object('session',s.id,'attempt',e.id,'directory',e.directory,'native',s.native,'harness',s.harness,'workspace',s.workspace,'branch',s.branch,'model',s.model) FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=" ++ C.q(session)
-        ++ " AND s.harness='dsh' AND s.native=" ++ C.q(native) ++ " AND e.id=" ++ C.q(attempt)
+        ++ " AND s.harness IN ('dsh','vibe') AND s.native=" ++ C.q(native) ++ " AND e.id=" ++ C.q(attempt)
         ++ " AND e.directory=" ++ C.q(directory) ++ " AND e.phase='running' AND json_extract(" ++ C.q(witness) ++ ",'$.live')=1"
         ++ " AND NOT " ++ C.stopped_session_sql(C.q(session)) ++ ";"))
-      Bool.pick(IO(Unit),String.is_empty(saved),IO.die(Unit,2,"Worker operations require the current DSH execution, live native birth and effective stop state."),IO.write(saved))
+      Bool.pick(IO(Unit),String.is_empty(saved),IO.die(Unit,2,"Worker operations require the current native execution, live native birth and effective stop state."),IO.write(saved))
     case other: IO.die(Unit,2,"Worker operations require the current admitted native execution.")
 
 def worker_context(+db: String) -> IO(Unit):
@@ -562,12 +566,23 @@ def prepare_valid(source: ContextSource, action: A.Action) -> IO(PreparedRequest
     context : String & String <- resolve_source(source)
     IO.pure(PreparedRequest,prepared_context(context,action))
 
+def project_database(source: ContextSource) -> IO(String):
+  match source:
+    case Direct{db,session}: IO.pure(String,db)
+    case Registered{path,session}: Project.database(path)
+    case Current{session}: implicit_database(".",False{})
+    case Implicit{path,registered}: implicit_database(path,registered)
+    case Database{db}: IO.pure(String,db)
+
 def prepare_parsed(parsed: ParsedRequest) -> IO(PreparedRequest):
   match parsed:
     case Parsed{source,action}:
       match action:
         case A.Help{action}: IO.pure(PreparedRequest,Prepared{"","",A.Help{action}})
         case A.Invalid{cause}: IO.pure(PreparedRequest,Prepared{"","",A.Invalid{cause}})
+        case A.Models{}: do IO<PreparedRequest>:
+          db : String <- project_database(source)
+          IO.pure(PreparedRequest,Prepared{db,"",A.Models{}})
         case valid: prepare_valid(source,valid)
 
 def prepare_request(request: Route.Context) -> IO(PreparedRequest):

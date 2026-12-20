@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 export const SETTINGS_SCHEMA = 'baton2-project-settings-v1';
 export const SETTINGS_RELATIVE_PATH = 'baton2/settings.json';
 
-const ROUTE_HARNESSES = new Set(['codex', 'omp', 'muse', 'claude-code', 'dsh', 'antigravity']);
-const SUBSCRIPTION_HARNESSES = new Set(['codex', 'omp', 'muse', 'claude-code', 'claude']);
+const ROUTE_HARNESSES = new Set(['codex', 'omp', 'muse', 'claude-code', 'dsh', 'antigravity', 'vibe']);
+const SUBSCRIPTION_HARNESSES = new Set(['codex', 'omp', 'muse', 'claude-code', 'claude', 'vibe']);
 
 function refused(reason, detail = null) {
   return Object.freeze({ status: 'refused', reason, detail });

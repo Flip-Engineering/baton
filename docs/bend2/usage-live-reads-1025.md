@@ -47,6 +47,13 @@ If the exchange is rejected, run `claude auth login` with
 `CLAUDE_CONFIG_DIR` set to that profile. A lost or invalid reply, or a failed
 local save, can leave the token service with a newer login than the file.
 Renew the login in Claude Code before doing another manual usage read.
+On Linux, an unreadable Claude document has `credential` set when the login
+itself needs a new sign-in: `missing` when the selected profile directory or
+its credentials file does not exist, and `loginRequired` when the access token
+has expired and the file holds no refresh token. Lock contention, a rejected or
+lost renewal, a failed save and provider responses leave `credential` unset,
+because a later read or Claude Code itself can still succeed. On macOS the field
+is not set, because the login can be held in Keychain instead of the file.
 The Linux writer uses an unnamed staging file when the filesystem supports
 it. A later locked renewal clears any owner-only staging file left by an
 interruption before rename. The credential store on macOS can use Keychain.

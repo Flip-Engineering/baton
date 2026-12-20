@@ -10,8 +10,25 @@ import ../src/host/text.bend as Text
 def reauthenticate(+path: String) -> String:
   " using claude auth login with CLAUDE_CONFIG_DIR set to the directory containing " ++ path
 
+# access_token fails with credential_missing() when no credentials file or
+# profile directory exists at the selected path, and with login_required() when
+# the access token has expired and the stored login has no refresh token. Both
+# need a new Claude Code sign-in. Every other failure keeps code 1 or the lock's
+# code, because a retry or the client itself can still succeed.
+def credential_missing() -> U32:
+  201
+
+def login_required() -> U32:
+  202
+
+def refused(+code: U32, +path: String, +reason: String) -> IO(Result<&1,&1,U32 & String,String>):
+  IO.pure(Result<&1,&1,U32 & String,String>,Fail{(code,reason ++ "; renew the Claude Code login" ++ reauthenticate(path))})
+
 def unavailable(+path: String, +reason: String) -> IO(Result<&1,&1,U32 & String,String>):
-  IO.pure(Result<&1,&1,U32 & String,String>,Fail{(1,reason ++ "; renew the Claude Code login" ++ reauthenticate(path))})
+  refused(1,path,reason)
+
+def absent_code(+code: U32) -> U32:
+  Bool.pick(U32,U32.is_eq(code,2),credential_missing(),1)
 
 type Lease is Data:
   Held{directory: String, oauth: U32, legacy: U32, storage: U32}
@@ -78,7 +95,7 @@ def send_refresh(+path: String, +before: String, lease: Lease, result: Result<&1
     case Fail{error}: unavailable(path,"could not read renewal fields from " ++ path)
     case Done{+value}:
       +request = Tx.trim_nl(value)
-      Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(request),unavailable(path,"no refresh token in " ++ path),
+      Bool.pick(IO(Result<&1,&1,U32 & String,String>),String.is_empty(request),refused(login_required(),path,"no refresh token in " ++ path),
         prepared_refresh(path,before,request,lease))
 
 def current_key(+path: String, +text: String, renew: String -> IO(Result<&1,&1,U32 & String,String>), key: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
@@ -88,7 +105,7 @@ def current_key(+path: String, +text: String, renew: String -> IO(Result<&1,&1,U
 
 def file_read(+path: String, renew: String -> IO(Result<&1,&1,U32 & String,String>), read: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match read:
-    case Fail{(code,detail)}: unavailable(path,"could not open " ++ path ++ " as a regular credentials file (" ++ U32.show(code) ++ "). Select the profile directory that contains the actual credentials file")
+    case Fail{(+code,detail)}: refused(absent_code(code),path,"could not open " ++ path ++ " as a regular credentials file (" ++ U32.show(code) ++ "). Select the profile directory that contains the actual credentials file")
     case Done{+text}: do IO<Result<&1,&1,U32 & String,String>>:
       key : Result<&1,&1,U32 & String,String> <- DB.Sql.query(":memory:",login_sql(text))
       current_key(path,text,renew,key)
@@ -133,7 +150,7 @@ def login_directory(+path: String, +directory: String) -> IO(Result<&1,&1,U32 & 
 
 def from_directory(+path: String, +filename: String, actual: Result<&1,&1,U32 & String,String>) -> IO(Result<&1,&1,U32 & String,String>):
   match actual:
-    case Fail{(code,detail)}: unavailable(path,"could not resolve the directory containing " ++ path ++ " (" ++ U32.show(code) ++ ")")
+    case Fail{(+code,detail)}: refused(absent_code(code),path,"could not resolve the directory containing " ++ path ++ " (" ++ U32.show(code) ++ ")")
     case Done{+canonical}: login_directory(canonical ++ "/" ++ filename,canonical)
 
 def access_at(+path: String, parts: List<&2,String>) -> IO(Result<&1,&1,U32 & String,String>):

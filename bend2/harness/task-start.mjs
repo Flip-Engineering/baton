@@ -33,7 +33,7 @@ New sessions use the named saved route and explicit overrides. An existing
 session supplies its recorded route; --route explicitly selects saved values
 for configuration. Explicit harness, model and effort override those values.
 An existing receiver remains selected until an explicit command changes it.
-New sessions resolve codex, omp, muse, dsh, antigravity or claude through the current PATH.
+New sessions resolve codex, omp, muse, dsh, antigravity, vibe or claude through the current PATH.
 Full input and setup results are stored in the database and returned with inspect commands.
 A dispatch by the operator returns wait: one command that blocks until the next
 message for the operator after this task is committed (a report, question,
@@ -131,12 +131,12 @@ function projectResolution(path) {
     stderr: run.stderr ?? '', error: run.error?.message ?? null };
 }
 
-export const HARNESSES = ['codex', 'omp', 'muse', 'claude-code', 'dsh', 'antigravity'];
+export const HARNESSES = ['codex', 'omp', 'muse', 'claude-code', 'dsh', 'antigravity', 'vibe'];
 // Executable and product names that operators type for a harness.
-const HARNESS_NAMES = { claude: 'claude-code', 'claude code': 'claude-code', agy: 'antigravity' };
+const HARNESS_NAMES = { claude: 'claude-code', 'claude code': 'claude-code', agy: 'antigravity', 'mistral-vibe': 'vibe', 'mistral vibe': 'vibe' };
 
 function executableInPath(harness) {
-  const name = { codex: 'codex', omp: 'omp', muse: 'muse', dsh: 'dsh', antigravity: 'agy', 'claude-code': 'claude' }[harness];
+  const name = { codex: 'codex', omp: 'omp', muse: 'muse', dsh: 'dsh', antigravity: 'agy', vibe: 'vibe', 'claude-code': 'claude' }[harness];
   for (const directory of (process.env.PATH ?? '/usr/bin:/bin').split(':')) {
     try {
       const path = realpathSync(resolve(directory || '.', name));

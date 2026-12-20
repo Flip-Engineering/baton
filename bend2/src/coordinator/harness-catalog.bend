@@ -87,20 +87,25 @@ def read_child(+db: String, +harness: String, +command: String, +stderr: String,
       waited : Result<&1,&1,U32 & String,P.Capture> <- P.settle(handle,stderr)
       IO.pure(T.RunRes,child_result(harness,command,protocol,waited))
 
-def read_staged(+db: String, +harness: String, +command: String, cwd: String, stage: Result<&1,&1,U32 & String,String>) -> IO(T.RunRes):
+def read_staged(+db: String, +harness: String, +command: String, cwd: String, binding: List<String>, stage: Result<&1,&1,U32 & String,String>) -> IO(T.RunRes):
   match stage:
     case Fail{(code,detail)}: IO.pure(T.RunRes,T.RSpawn{detail})
     case Done{+dir}: do IO<T.RunRes>:
       +stderr : String = dir ++ "/stderr"
-      args : List<String> = List.append(&1,String,["/usr/bin/env","MUSE_NO_AUTO_UPDATE=1","DISABLE_AUTOUPDATER=1",command],arguments(harness))
+      args : List<String> = List.append(&1,String,List.append(&1,String,["/usr/bin/env","MUSE_NO_AUTO_UPDATE=1","DISABLE_AUTOUPDATER=1"],List.append(&1,String,binding,[command])),arguments(harness))
       started : Result<&1,&1,U32 & String,U32> <- Child.ProcessChild.spawn(Child.argv(args),cwd,stderr)
       answer : T.RunRes <- read_child(db,harness,command,stderr,started)
       removed : Result<&1,&1,U32 & String,Unit> <- F.Files.remove(stderr)
       cleared : Result<&1,&1,U32 & String,Unit> <- F.Files.rmdir(dir)
       IO.pure(T.RunRes,answer)
 
-def catalog(+db: String, +harness: String, +command: String, +cwd: String) -> IO(T.RunRes):
+# binding holds VARIABLE=VALUE environment assignments, such as the credential
+# store of one subscription profile, placed before the client command.
+def catalog_bound(+db: String, +harness: String, +command: String, +cwd: String, binding: List<String>) -> IO(T.RunRes):
   do IO<T.RunRes>:
     env : Result<&1,&1,U32 & String,String> <- IO.get_env("TMPDIR")
     stage : Result<&1,&1,U32 & String,String> <- P.directory(P.value_or(env,"/tmp") ++ "/baton-catalog-XXXXXXXXXX",".")
-    read_staged(db,harness,command,cwd,stage)
+    read_staged(db,harness,command,cwd,binding,stage)
+
+def catalog(+db: String, +harness: String, +command: String, +cwd: String) -> IO(T.RunRes):
+  catalog_bound(db,harness,command,cwd,Nil{})

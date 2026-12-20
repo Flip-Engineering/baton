@@ -34,5 +34,11 @@ def unreadable_fields(+provider: String, +source: String, +observed_at: String, 
 def unreadable_document(+provider: String, +source: String, +observed_at: String, +reason: String) -> String:
   unreadable_fields(provider,source,observed_at,reason) ++ "}"
 
+# credential is missing when no credential exists at the selected reference and
+# loginRequired when the stored login cannot authenticate without a new sign-in.
+# A temporary or unclassified failure has no credential field.
+def unreadable_credential_document(+provider: String, +source: String, +observed_at: String, +reason: String, +credential: String) -> String:
+  unreadable_fields(provider,source,observed_at,reason) ++ ",\"credential\":" ++ J.string_literal(credential) ++ "}"
+
 def unreadable_response(+provider: String, +source: String, +observed_at: String, +reason: String, +raw: String) -> String:
   unreadable_fields(provider,source,observed_at,reason) ++ ",\"rawResponse\":" ++ J.string_literal(raw) ++ "}"
