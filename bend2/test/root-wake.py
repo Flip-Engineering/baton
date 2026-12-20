@@ -93,7 +93,7 @@ spec.loader.exec_module(wake_wait)
 # adapter records, and holds its terminal event until the test releases that turn, so
 # the test controls when the completion path runs.
 FIXTURE = '''#!__PYTHON__
-import json,os,pathlib,re,subprocess,sys,time
+import json,os,pathlib,re,sqlite3,subprocess,sys,time
 EXE=__EXE__
 DB=__DB__
 CALLS=pathlib.Path(__CALLS__)
@@ -112,9 +112,21 @@ elif claude:
     prompt=json.loads(frame)['message']['content']
     resume=args[args.index('--resume')+1] if '--resume' in args else ''
 elif omp:
-    json.loads(sys.stdin.readline())
+    print(json.dumps({'type':'ready'}),flush=True)
+    line=sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    interrupt=json.loads(line)
+    assert interrupt['type']=='set_interrupt_mode', interrupt
     state=json.loads(sys.stdin.readline())
-    prompt=json.loads(sys.stdin.readline())['message']
+    if state['type']=='set_event_filter':
+        print(json.dumps({'type':'response','command':'set_event_filter','success':True,
+                          'id':state.get('id'),'data':{'events':state['events'],
+                          'messageUpdates':state['messageUpdates']}}),flush=True)
+        state=json.loads(sys.stdin.readline())
+    request=json.loads(sys.stdin.readline())
+    assert state['type']=='get_state' and request['type']=='prompt', (state,request)
+    prompt=request['message']
     resume=args[args.index('--resume')+1] if '--resume' in args else ''
 else:
     prompt=sys.stdin.read()
@@ -125,9 +137,6 @@ with record.open('a') as output:
     output.write(json.dumps({'pid':os.getpid(),'args':args,'cwd':os.getcwd(),'prompt':prompt,
                              'native':native,'resume':resume,'frame':frame})+chr(10))
 turn=len([line for line in record.read_text().splitlines() if line.strip()])
-for ident in re.findall(r'\\[id: (.*?)\\]:',prompt):
-    accepted=subprocess.run([EXE,DB,'read',ident],capture_output=True,text=True,env=os.environ)
-    assert accepted.returncode==0, accepted.stderr
 if omp:
     print(json.dumps({'type':'response','command':'get_state','success':True,'id':state['id'],
                       'data':{'sessionId':native,'model':{'provider':'fixture','id':session}}}),flush=True)
@@ -138,6 +147,31 @@ elif claude:
     print(json.dumps({'type':'system','subtype':'init','session_id':native,'model':session}),flush=True)
 else:
     print(json.dumps({'type':'thread.started','thread_id':native}),flush=True)
+# Wait for the binding of the session event we just emitted and the delivered prompt.
+directory = pathlib.Path(os.environ['BATON_ATTEMPT_DIRECTORY'])
+while True:
+    with sqlite3.connect(pathlib.Path(DB).as_uri()+'?mode=ro', uri=True) as database:
+        bound = database.execute(
+            "SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+            "WHERE s.id=? AND s.native=? AND e.directory=? AND e.phase='running' "
+            "AND NOT EXISTS(SELECT 1 FROM session_stops WHERE session=s.id)",
+            (session, native, str(directory))).fetchone()
+    if bound and (directory / 'input-delivered').exists():
+        break
+    time.sleep(.01)
+reads={}
+for ident in re.findall(r'\\[id: (.*?)\\]',prompt):
+    accepted=subprocess.run([EXE,DB,'read',ident],capture_output=True,text=True,env=os.environ)
+    assert accepted.returncode==0, (ident,accepted.stderr)
+    value=json.loads(accepted.stdout)
+    if isinstance(value,list):
+        assert len(value)==1, value
+        value=value[0]
+    reads[ident]=value.get('delivery',value)['body']
+target=pathlib.Path(CALLS,session+'.'+str(turn)+'.reads')
+temporary=target.with_suffix('.tmp')
+temporary.write_text(json.dumps(reads))
+temporary.rename(target)
 while not pathlib.Path(RELEASES,session+'.'+str(turn)+'.release').exists():
     time.sleep(0.05)
 body='Fixture turn '+str(turn)+' for '+session+' completed.'
@@ -252,10 +286,15 @@ class RootWake(unittest.TestCase):
         return subprocess.run([str(EXE), str(self.db), *map(str, args)], env=self.environment,
                               text=True, capture_output=True)
 
-    def rows(self, sql):
+    def rows(self, sql, parameters=()):
         with sqlite3.connect(f'file:{self.db}?mode=ro', uri=True) as database:
             database.row_factory = sqlite3.Row
-            return [dict(row) for row in database.execute(sql)]
+            return [dict(row) for row in database.execute(sql, parameters)]
+
+    def message_row(self, ident):
+        messages = self.rows('SELECT * FROM messages WHERE id=?', (ident,))
+        self.assertEqual(len(messages), 1, ident)
+        return messages[0]
 
     def calls(self, session):
         path = self.calls_directory / f'{session}.jsonl'
@@ -264,7 +303,16 @@ class RootWake(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
     def prompt_ids(self, call):
-        return re.findall(r'\[id: (.*?)\]:', call['prompt'])
+        return re.findall(r'\[id: (.*?)\]', call['prompt'])
+
+    def complete_reads(self, session, turn):
+        path = self.calls_directory / f'{session}.{turn}.reads'
+        return self.eventually(lambda: json.loads(path.read_text()) if path.exists() else None,
+                               f'{session} did not read its first input in turn {turn}')
+
+    def terminal_reports(self, sender, recipient):
+        return self.rows("SELECT m.* FROM messages m JOIN turns t ON m.id=t.id "
+                         "WHERE m.sender=? AND m.recipient=? AND m.kind='report'", (sender, recipient))
 
     def release(self, session, turn):
         (self.releases / f'{session}.{turn}.release').write_text('go\n')
@@ -527,8 +575,8 @@ while True:
         calls = [json.loads(line) for line in queued.read_text().splitlines()]
         self.assertEqual(len(calls), 2, calls)
         self.assertEqual(calls[-1]['params']['input'][0]['text'], first_prompt)
-        self.assertEqual(json.loads(self.coord('delivery', 'seeded-app-input'))['body'], body)
-        self.assertIsNone(json.loads(self.coord('delivery', 'seeded-app-input'))['receipt'])
+        self.assertEqual(self.message_row('seeded-app-input')['body'], body)
+        self.assertIsNone(self.message_row('seeded-app-input')['receipt'])
 
         self.coord('connect', 'root', 'native-app-next', '')
         self.public_app_state.write_text(json.dumps({'status': 'idle', 'number': 0,
@@ -540,8 +588,8 @@ while True:
         next_prompt = calls[-1]['params']['input'][0]['text']
         self.assert_contextual_notice(next_prompt)
         self.assertNotEqual(next_prompt.split('\n\n', 1)[0], first_seed)
-        self.assertEqual(json.loads(self.coord('delivery', 'seeded-app-input'))['body'], body)
-        self.assertIsNone(json.loads(self.coord('delivery', 'seeded-app-input'))['receipt'])
+        self.assertEqual(self.message_row('seeded-app-input')['body'], body)
+        self.assertIsNone(self.message_row('seeded-app-input')['receipt'])
 
     def test_initial_prompt_storage_failure_keeps_input_and_closes_the_native_proxy(self):
         queued, _ = self.public_proxy()
@@ -559,7 +607,7 @@ while True:
         self.assertIn(cause, failed.stderr)
         self.assertEqual(len(queued.read_text().splitlines()), 1,
                          'Native input was admitted after initialization storage failed')
-        retained = json.loads(self.coord('delivery', 'seed-storage-failure'))
+        retained = self.message_row('seed-storage-failure')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         log = pathlib.Path(str(self.db) + '.root.log').read_text()
@@ -578,7 +626,7 @@ while True:
         for ident, body in owed.items():
             pending = self.coord_raw('report', ident, 'child', body)
             self.assertNotEqual(pending.returncode, 0)
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
         self.assertFalse(queued.exists())
         self.coord('connect', 'root', 'native-app-root', '')
         owed['app-root-report'] = 'Read the completed child work.'
@@ -608,10 +656,15 @@ while True:
         text = request['params']['input'][0]['text']
         self.assert_contextual_notice(text)
         inbox = {message['id']: message for message in json.loads(self.coord('inbox', 'root'))}
-        self.assertEqual(set(inbox), set(owed))
+        usage_notices = {row['message'] for row in self.rows(
+            "SELECT m.id AS message FROM messages m JOIN usage_reads r "
+            "ON m.id='usage-read:'||r.id||':unreadable' AND m.sender=r.session "
+            "WHERE m.sender='root' AND m.recipient='root' AND m.kind='report' "
+            "AND r.provider='codex' AND r.trigger='admission' AND r.state='unreadable'")}
+        self.assertEqual(set(inbox) - usage_notices, set(owed))
         for ident, body in owed.items():
             self.assertEqual(inbox[ident]['body'], body)
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
         self.assertEqual(json.loads(self.coord('turns', 'root')), [])
         self.assert_managed_endpoint('root', 'native-app-root')
 
@@ -623,7 +676,7 @@ while True:
         self.assert_contextual_notice(calls[1]['params']['input'][0]['text'])
         self.assertTrue(receive.read_recorded(self.db, accepted, 'root'))
         for ident in set(owed) - {accepted}:
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
 
     def test_refused_codex_input_preserves_pending_input_and_failure(self):
         queued, refused_queue = self.public_proxy()
@@ -635,7 +688,7 @@ while True:
                                  env=self.environment, text=True, capture_output=True)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('Message committed; session delivery failed', refused.stderr)
-        retained = json.loads(self.coord('delivery', 'refused-app-input'))
+        retained = self.message_row('refused-app-input')
         self.assertEqual(retained['body'], 'This report remains owed.')
         self.assertIsNone(retained['receipt'])
         self.assertEqual(json.loads(self.coord('turns', 'root')), [])
@@ -661,16 +714,16 @@ while True:
             additional = self.coord_raw('report', ident, 'child', 'Further work remains owed.')
             self.assertNotEqual(additional.returncode, 0)
             assert_cause(additional.stderr)
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
         calls = [json.loads(line) for line in queued.read_text().splitlines()]
         self.assertEqual(len(calls), 4, calls)
-        self.assertIsNone(json.loads(self.coord('delivery', 'refused-app-input'))['receipt'])
+        self.assertIsNone(self.message_row('refused-app-input')['receipt'])
 
         retried = self.coord_raw('resume', 'root')
         self.assertNotEqual(retried.returncode, 0, retried.stdout)
         assert_cause(retried.stderr)
         self.assertEqual(len(queued.read_text().splitlines()), 5)
-        self.assertIsNone(json.loads(self.coord('delivery', 'refused-app-input'))['receipt'])
+        self.assertIsNone(self.message_row('refused-app-input')['receipt'])
 
         refused_queue.unlink()
         self.coord('resume', 'root')
@@ -681,7 +734,7 @@ while True:
         self.assert_contextual_notice(calls[-1]['params']['input'][0]['text'])
         owed = ['refused-app-input'] + ['refused-app-more-' + str(index) for index in range(3)]
         for ident in owed:
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
         self.coord('resume', 'root')
         self.assertEqual(len(queued.read_text().splitlines()), 6)
 
@@ -691,7 +744,7 @@ while True:
         self.assertEqual(len(calls), 7, calls)
         self.assert_contextual_notice(calls[-1]['params']['input'][0]['text'])
         for ident in ['refused-app-more-' + str(index) for index in range(3)] + ['retry-after-root-progress']:
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
 
     def test_recorded_codex_endpoint_coalesces_bursts_and_admits_new_idle_input(self):
         queued, _ = self.public_proxy()
@@ -741,10 +794,15 @@ while True:
         self.coord('report', 'managed-idle-report', 'child', owed['managed-idle-report'])
         self.assertEqual(len(queued.read_text().splitlines()), 3)
         inbox = {message['id']: message for message in json.loads(self.coord('inbox', 'root'))}
-        self.assertEqual(set(inbox), set(owed))
+        usage_notices = {row['message'] for row in self.rows(
+            "SELECT m.id AS message FROM messages m JOIN usage_reads r "
+            "ON m.id='usage-read:'||r.id||':unreadable' AND m.sender=r.session "
+            "WHERE m.sender='root' AND m.recipient='root' AND m.kind='report' "
+            "AND r.provider='codex' AND r.trigger='admission' AND r.state='unreadable'")}
+        self.assertEqual(set(inbox) - usage_notices, set(owed))
         for ident, body in owed.items():
             self.assertEqual(inbox[ident]['body'], body)
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
 
         direct = 'Stop the current work.\nPreserve the operator text: café Ω 🙂'
         delivered = subprocess.run([str(EXE), str(self.db), 'codex-inbox-deliver',
@@ -777,7 +835,7 @@ while True:
         refused_queue.unlink()
         self.coord('resume', 'root')
         self.assertEqual(len(queued.read_text().splitlines()), 2)
-        self.assertIsNone(json.loads(self.coord('delivery', 'legacy-pending'))['receipt'])
+        self.assertIsNone(self.message_row('legacy-pending')['receipt'])
 
     def test_legacy_codex_receiver_migrates_its_recorded_environment(self):
         queued, _ = self.public_proxy()
@@ -804,7 +862,7 @@ while True:
         self.assertTrue(environments)
         self.assertTrue(all(environment == {'home': str(home), 'codexHome': str(codex_home)}
                             for environment in environments), environments)
-        retained = json.loads(self.coord('delivery', 'migrated-receiver-input'))
+        retained = self.message_row('migrated-receiver-input')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
 
@@ -860,7 +918,7 @@ while True:
         first.terminate()
         first.wait()
         self.assertNotEqual(first.returncode, 0, first_error.read_text())
-        self.assertIsNone(json.loads(self.coord('delivery', 'initial-follow-input'))['receipt'])
+        self.assertIsNone(self.message_row('initial-follow-input')['receipt'])
 
         second, second_output, second_error = follower('second-follow')
         self.eventually(lambda: decision(second, second_output, second_error, ('codexInboxTurnRetained',)),
@@ -872,7 +930,7 @@ while True:
                         'fresh input remained behind the failed admission claim')
         self.assertEqual(len(queued.read_text().splitlines()), 2)
         for ident in ('initial-follow-input', 'fresh-after-follower-exit'):
-            self.assertIsNone(json.loads(self.coord('delivery', ident))['receipt'])
+            self.assertIsNone(self.message_row(ident)['receipt'])
         self.coord('stop', 'root', 'follow-stop', 'Keep the remaining input.')
         self.wait_stopped_follower(second, second_output, second_error)
 
@@ -903,8 +961,10 @@ while True:
         self.coord('role', 'root', 'principal-conductor')
         self.recruit('worker', 'root', 'codex')
         body = 'Retain the complete unread task: café Ω 🙂\nSecond line.'
-        self.assertNotEqual(self.coord_raw(
-            'message', 'terminal-restart-input', 'root', 'worker', 'task', body).returncode, 0)
+        self.coord('message', 'terminal-restart-input', 'root', 'worker', 'task', body)
+        self.assertEqual(self.message_row('terminal-restart-input')['body'], body)
+        self.assertFalse(receive.read_recorded(self.db, 'terminal-restart-input', 'worker'))
+        self.assertFalse(queued.exists())
         self.coord('connect', 'worker', 'native-app-root', '')
 
         def follower(name):
@@ -941,7 +1001,7 @@ while True:
         second, second_output, second_error = follower('terminal-restart-second')
         self.assertEqual(self.rows('SELECT * FROM messages WHERE id=' + repr(ident)), [original])
         self.assertEqual(len(queued.read_text().splitlines()), 1)
-        retained = json.loads(self.coord('delivery', 'terminal-restart-input'))
+        retained = self.message_row('terminal-restart-input')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         self.coord('stop', 'worker', 'terminal-restart-stop', 'Keep the complete unread task.')
@@ -997,7 +1057,7 @@ while True:
         text = admitted[0]['params']['input'][0]['text']
         self.assert_contextual_notice(text)
         self.assertTrue(text.endswith(suffix), text)
-        retained = json.loads(self.coord('delivery', 'legacy-busy-input'))
+        retained = self.message_row('legacy-busy-input')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         self.assert_managed_endpoint('root', 'native-app-root')
@@ -1012,7 +1072,7 @@ while True:
         self.assert_contextual_notice(changed_text)
         self.assertTrue(changed_text.endswith(changed_suffix), changed_text)
         self.assertEqual(changed_text.split('\n\n', 1)[0], text.split('\n\n', 1)[0])
-        self.assertIsNone(json.loads(self.coord('delivery', 'legacy-busy-input'))['receipt'])
+        self.assertIsNone(self.message_row('legacy-busy-input')['receipt'])
 
     def test_legacy_admitted_metadata_waits_out_a_held_database_writer(self):
         queued, _ = self.public_proxy()
@@ -1073,7 +1133,7 @@ while True:
                          ('native-app-root', claim['token']))
         self.assertEqual(json.loads(retained_claim['cause']),
                          {'inputSeq': input_seq, 'turnId': 'fixture-turn'})
-        retained = json.loads(self.coord('delivery', 'admitted-busy-input'))
+        retained = self.message_row('admitted-busy-input')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         self.assertEqual(json.loads(self.coord('turns', 'root')), [])
@@ -1122,7 +1182,7 @@ while True:
         self.assertEqual(calls[0]['method'], 'turn/start')
         self.assertEqual(calls[0]['params']['threadId'], 'native-app-root')
         self.assert_contextual_notice(calls[0]['params']['input'][0]['text'])
-        retained = json.loads(self.coord('delivery', 'claim-empty-writer-input'))
+        retained = self.message_row('claim-empty-writer-input')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         self.coord('stop', 'root', 'empty-writer-stop', 'Keep the complete input.')
@@ -1137,8 +1197,10 @@ while True:
         self.coord('role', 'root', 'principal-conductor')
         self.recruit('worker', 'root', 'codex')
         body = 'Retain the complete input across terminal contention: café Ω 🙂\nSecond line.'
-        self.assertNotEqual(self.coord_raw(
-            'message', 'terminal-writer-input', 'root', 'worker', 'task', body).returncode, 0)
+        self.coord('message', 'terminal-writer-input', 'root', 'worker', 'task', body)
+        self.assertEqual(self.message_row('terminal-writer-input')['body'], body)
+        self.assertFalse(receive.read_recorded(self.db, 'terminal-writer-input', 'worker'))
+        self.assertFalse(queued.exists())
         self.coord('connect', 'worker', 'native-app-root', '')
         output = self.directory / 'terminal-writer-follow.jsonl'
         diagnostic = self.directory / 'terminal-writer-follow.stderr'
@@ -1174,7 +1236,7 @@ while True:
         terminal = json.loads(reports[0]['body'])
         self.assertEqual(terminal['turn'],
                          {'id': 'fixture-turn-1', 'status': 'completed', 'items': [], 'error': None})
-        retained = json.loads(self.coord('delivery', 'terminal-writer-input'))
+        retained = self.message_row('terminal-writer-input')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
         self.assertEqual(len(queued.read_text().splitlines()), 1)
@@ -1235,7 +1297,7 @@ while True:
                             for line in output.read_text().splitlines()
                             if (event := json.loads(line))), output.read_text())
         self.assertFalse(queued.exists(), queued.read_text() if queued.exists() else '')
-        retained = json.loads(self.coord('delivery', 'claim-busy-input'))
+        retained = self.message_row('claim-busy-input')
         self.assertEqual(retained['body'], body)
         self.assertIsNone(retained['receipt'])
 
@@ -1277,18 +1339,17 @@ while True:
                 events = [json.loads(line) for line in output.splitlines()]
                 retained = next(event for event in events if event['type'] == 'codexInboxCoalesced')
                 self.assertEqual(retained['stopped'], disposition == 'stop')
-                saved = json.loads(self.coord('delivery', ident))
+                saved = self.message_row(ident)
                 self.assertEqual(saved['body'], body)
                 self.assertEqual(saved['receipt'], None)
                 self.assertEqual(receive.read_recorded(self.db, ident, disposition),
                                  disposition != 'stop')
 
     def test_codex_root_endpoint_wakes_the_root_and_routes_to_the_operator(self):
-        self.release('root', 1)
         self.dispatch('start', 'root', 'codex', str(self.fixture), 'root', 'low', str(self.repo),
                       str(self.root_log), 'start-task', str(self.task))
         first = self.eventually(lambda: self.calls('root')[:1], 'the principal never started its task turn.')
-        self.assertEqual(self.accepted('start-task'), 'fixture reviewed')
+        self.assertTrue(self.accepted('start-task'))
         root = json.loads(self.coord('player', 'root'))
         operator = json.loads(self.coord('session', 'operator'))
         self.assertEqual((root['role'], root['parent']), ('principal-conductor', None))
@@ -1309,6 +1370,17 @@ while True:
         self.assertEqual(first[0]['args'][first[0]['args'].index('--model') + 1], 'root')
         self.assertEqual(first[0]['native'], 'native-root')
 
+        # Keep assignment completion awaiting an explicit operator decision.
+        request = 'root-ready-for-review'
+        self.coord_raw('message', request, 'root', 'operator', 'completion-request',
+                       'The first controlled turn is ready for review.')
+        self.assertEqual(self.rows('SELECT sender,recipient,kind FROM messages WHERE id=?', (request,)),
+                         [{'sender': 'root', 'recipient': 'operator', 'kind': 'completion-request'}])
+        self.release('root', 1)
+        self.completed('root', 1)
+        self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='root' "
+                                  "AND kind='task-continuation'"), [])
+
         # A child's report and question each start a turn in the idle root through
         # the recorded endpoint, resuming the thread the first turn recorded.
         self.recruit('child', 'root', 'omp')
@@ -1316,6 +1388,7 @@ while True:
         self.release('root', 3)
         self.dispatch('dispatch-file', 'child-report', 'child', 'root', 'report', str(self.report_body))
         second = self.eventually(lambda: self.calls('root')[1:2], 'the report never woke the root.')
+        self.completed('root', 2)
         self.dispatch('dispatch-file', 'child-question', 'child', 'root', 'question',
                       str(self.question_body))
         third = self.eventually(lambda: self.calls('root')[2:3], 'the question never woke the root.')
@@ -1323,29 +1396,36 @@ while True:
         self.assertEqual(len(self.calls('root')), 3)
         for call in (second[0], third[0]):
             self.assertEqual(call['args'][call['args'].index('resume') + 1], 'native-root')
-        self.assertIn('Report body for the root.', second[0]['prompt'])
-        self.assertNotIn('Question for the root.', second[0]['prompt'])
-        self.assertIn('Question for the root.', third[0]['prompt'])
+        self.assertIn('child-report', self.prompt_ids(second[0]))
+        self.assertEqual(self.complete_reads('root', 2)['child-report'], self.report_body.read_text())
+        self.assertNotIn('child-question', self.prompt_ids(second[0]))
+        self.assertIn('child-question', self.prompt_ids(third[0]))
+        self.assertEqual(self.complete_reads('root', 3)['child-question'], self.question_body.read_text())
         for ident, kind in (('child-report', 'report'), ('child-question', 'question')):
-            self.assertEqual(self.accepted(ident), 'fixture reviewed')
-            saved = json.loads(self.coord('delivery', ident))
+            self.assertTrue(self.accepted(ident))
+            saved = self.message_row(ident)
             self.assertEqual((saved['sender'], saved['recipient'], saved['kind']),
                              ('child', 'root', kind))
         self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-root')
 
         # Each principal terminal result reaches the operator row.
         self.completed('root', 3)
-        inbox = json.loads(self.coord('inbox', 'operator'))
+        inbox = self.terminal_reports('root', 'operator')
         self.assertEqual({row['sender'] for row in inbox}, {'root'})
         self.assertEqual(len(inbox), len(json.loads(self.coord('turns', 'root'))))
         self.assert_consumed_once_and_by_its_recipient(['root'])
 
     def test_muse_and_omp_reports_chain_to_the_codex_root_on_one_database(self):
-        self.release('root', 1)
         self.dispatch('start', 'root', 'codex', str(self.fixture), 'root', 'low', str(self.repo),
                       str(self.root_log), 'start-task', str(self.task))
         self.eventually(lambda: self.calls('root')[:1], 'the principal never started its task turn.')
-        self.assertEqual(self.accepted('start-task'), 'fixture reviewed')
+        self.assertTrue(self.accepted('start-task'))
+        self.coord_raw('message', 'root-ready-for-review', 'root', 'operator', 'completion-request',
+                       'The first controlled turn is ready for review.')
+        self.assertEqual(self.rows("SELECT kind FROM messages WHERE id='root-ready-for-review'"),
+                         [{'kind': 'completion-request'}])
+        self.release('root', 1)
+        self.completed('root', 1)
         self.recruit('lead', 'root', 'muse')
         self.coord('role', 'lead', 'associate-conductor')
         self.coord('receiver', 'lead', str(self.fixture), str(self.directory / 'lead.jsonl'))
@@ -1357,6 +1437,7 @@ while True:
                                          'task', str(self.child_task)))
         self.assertEqual(admitted['id'], 'child-task')
         child_turn = self.eventually(lambda: self.calls('child')[:1], 'the OMP child never started.')
+        self.assertTrue(self.accepted('child-task'))
         self.assertEqual(self.rows("SELECT phase FROM executions WHERE session='child'"),
                          [{'phase': 'running'}])
         os.kill(child_turn[0]['pid'], 0)
@@ -1372,7 +1453,7 @@ while True:
         # Input committed while the lead's turn is live waits for the session owner.
         self.dispatch('dispatch-file', 'late-lead', 'root', 'lead', 'guidance', str(self.late_lead))
         self.assertEqual(len(self.calls('lead')), 1)
-        self.assertIsNone(json.loads(self.coord('delivery', 'late-lead'))['receipt'])
+        self.assertIsNone(self.message_row('late-lead')['receipt'])
         self.release('lead', 1)
 
         # The lead's completion report starts the Codex root's second turn, and the
@@ -1380,13 +1461,14 @@ while True:
         self.eventually(lambda: self.calls('root')[1:2], 'the lead report never woke the Codex root.')
         drained = self.eventually(lambda: self.calls('lead')[1:2], 'the queued lead input was never drained.')
         self.assertEqual(drained[0]['args'][drained[0]['args'].index('--session-id') + 1], 'native-lead')
-        self.assertIn('Late guidance for the Muse lead.', drained[0]['prompt'])
+        self.assertIn('late-lead', self.prompt_ids(drained[0]))
+        self.assertEqual(self.complete_reads('lead', 2)['late-lead'], self.late_lead.read_text())
         self.assertNotIn('Task for the OMP child.', drained[0]['prompt'])
 
         # A report committed while the root's turn is live waits for the root.
         self.dispatch('dispatch-file', 'late-root', 'lead', 'root', 'report', str(self.late_root))
         self.assertEqual(len(self.calls('root')), 2)
-        self.assertIsNone(json.loads(self.coord('delivery', 'late-root'))['receipt'])
+        self.assertIsNone(self.message_row('late-root')['receipt'])
         self.release('lead', 2)
 
         # The lead's second completion reaches the live root, and the root's own drain
@@ -1394,21 +1476,26 @@ while True:
         self.completed('lead', 2)
         self.release('root', 2)
         root_drain = self.eventually(lambda: self.calls('root')[2:3], 'the root never drained its late input.')
-        self.assertIn('Late report for the Codex root.', root_drain[0]['prompt'])
-        self.assertIn('Fixture turn 2 for lead completed.', root_drain[0]['prompt'])
+        self.assertIn('late-root', self.prompt_ids(root_drain[0]))
+        root_reads = self.complete_reads('root', 3)
+        self.assertEqual(root_reads['late-root'], self.late_root.read_text())
+        self.assertIn('Fixture turn 2 for lead completed.', root_reads.values())
         self.assertNotIn('Start the principal.', root_drain[0]['prompt'])
         self.release('root', 3)
         self.completed('root', 3)
 
-        self.assertEqual([len(self.calls(session)) for session in ('root', 'lead', 'child')], [3, 2, 1])
+        for session, turn in (('lead', 3), ('child', 2)):
+            [continued] = self.rows("SELECT id FROM messages WHERE recipient=? AND kind='task-continuation'",
+                                    (session,))
+            reads = self.complete_reads(session, turn)
+            self.assertIn(continued['id'], reads)
+        self.assertEqual([len(self.calls(session)) for session in ('root', 'lead', 'child')], [3, 3, 2])
         self.assertEqual([len(json.loads(self.coord('turns', session)))
                           for session in ('root', 'lead', 'child')], [3, 2, 1])
         self.assertEqual([call['resume'] for call in self.calls('root')[1:]], ['native-root'] * 2)
         self.assertEqual(self.calls('lead')[1]['resume'], 'native-lead')
         for session, parent, assignment in (
                 ('lead', 'root', 'late-lead'), ('child', 'lead', 'child-task')):
-            self.assertEqual(self.rows("SELECT id FROM messages WHERE recipient='" + session +
-                                      "' AND kind='task-continuation'"), [])
             state = json.loads(self.coord('session', session))['taskCompletion']
             self.assertEqual((state['assignmentId'], state['coordinator'], state['requestId']),
                              (assignment, parent, None))
@@ -1417,12 +1504,13 @@ while True:
         for session in ('root', 'lead', 'child'):
             self.assertEqual(json.loads(self.coord('player', session))['native'], f'native-{session}')
         # Every hop reached its own recipient, and each input was consumed once.
-        self.assertEqual(json.loads(self.coord('delivery', 'child-task'))['recipient'], 'child')
-        self.assertEqual(self.accepted('late-lead'), 'fixture reviewed')
-        self.assertEqual(self.accepted('late-root'), 'fixture reviewed')
-        self.assertEqual({row['recipient'] for row in self.rows("SELECT recipient FROM messages WHERE sender='lead'")},
-                         {'root', 'child'})
-        inbox = json.loads(self.coord('inbox', 'operator'))
+        self.assertEqual(self.message_row('child-task')['recipient'], 'child')
+        self.assertTrue(self.accepted('late-lead'))
+        self.assertTrue(self.accepted('late-root'))
+        self.assertEqual({row['recipient'] for row in self.rows(
+            "SELECT recipient FROM messages WHERE sender='lead' AND kind<>'task-continuation'")},
+            {'root', 'child'})
+        inbox = self.terminal_reports('root', 'operator')
         self.assertEqual({row['sender'] for row in inbox}, {'root'})
         self.assertEqual(len(inbox), 3)
         self.assert_consumed_once_and_by_its_recipient(['root', 'lead', 'child'])
@@ -1432,9 +1520,10 @@ while True:
         self.coord('attach', 'root', 'codex', 'native-app-root', '')
         self.coord('role', 'root', 'principal-conductor')
         self.recruit('child', 'root', 'omp')
-        first = self.coord_raw('report', 'held-child-report', 'child', 'Report while the root app is active.')
-        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertEqual(len(queued.read_text().splitlines()), 1)
+        self.coord('report', 'held-child-report', 'child', 'Report while the root app is active.')
+        first = [json.loads(line) for line in queued.read_text().splitlines()]
+        self.assertEqual([call['method'] for call in first], ['turn/steer'])
+        self.assertFalse(receive.read_recorded(self.db, 'held-child-report', 'root'))
         with sqlite3.connect(str(self.db)) as database:
             database.execute("UPDATE codex_inbox_wakes SET cause='' WHERE session='root'")
 
@@ -1476,7 +1565,7 @@ while True:
         self.dispatch('start', 'root', 'codex', str(self.fixture), 'root', 'low', str(self.repo),
                       str(self.root_log), 'start-task', str(self.task))
         first = self.eventually(lambda: self.calls('root')[:1], 'the registered root never started a turn.')
-        self.assertEqual(self.accepted('start-task'), 'fixture reviewed')
+        self.assertTrue(self.accepted('start-task'))
         binding = first[0]['args']
         self.assertEqual(binding[binding.index('resume') + 1], 'native-attached')
         self.assertEqual(first[0]['cwd'], str(self.repo.resolve()))
@@ -1494,8 +1583,9 @@ while True:
         self.dispatch('dispatch-file', 'child-report', 'child', 'root', 'report', str(self.report_body))
         second = self.eventually(lambda: self.calls('root')[1:2], 'the report never woke the registered root.')
         self.assertEqual(second[0]['cwd'], str(directory.resolve()))
-        self.assertIn('Report body for the root.', second[0]['prompt'])
-        self.assertEqual(self.accepted('child-report'), 'fixture reviewed')
+        self.assertIn('child-report', self.prompt_ids(second[0]))
+        self.assertEqual(self.complete_reads('root', 2)['child-report'], self.report_body.read_text())
+        self.assertTrue(self.accepted('child-report'))
         self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-attached')
         self.assert_consumed_once_and_by_its_recipient(['root', 'child'])
 
@@ -1519,12 +1609,13 @@ while True:
         self.assertIn('[id: leaf-task]', frame['message']['content'])
 
         self.dispatch('dispatch-file', 'leaf-followup', 'root', 'leaf', 'guidance', str(self.leaf_followup))
-        self.assertIsNone(json.loads(self.coord('delivery', 'leaf-followup'))['receipt'])
+        self.assertIsNone(self.message_row('leaf-followup')['receipt'])
         self.release('leaf', 1)
         second = self.eventually(lambda: self.calls('leaf')[1:2], 'the follow-up never woke the leaf.')
         self.assertEqual(second[0]['args'][second[0]['args'].index('--resume') + 1], 'native-leaf')
-        self.assertIn('Follow-up for the Claude player.', json.loads(second[0]['frame'])['message']['content'])
-        self.assertEqual(self.accepted('leaf-followup'), 'fixture reviewed')
+        self.assertIn('leaf-followup', self.prompt_ids(second[0]))
+        self.assertEqual(self.complete_reads('leaf', 2)['leaf-followup'], self.leaf_followup.read_text())
+        self.assertTrue(self.accepted('leaf-followup'))
         self.release('leaf', 2)
         self.completed('leaf', 2)
         self.assertEqual([len(self.calls('leaf')), len(json.loads(self.coord('turns', 'leaf')))], [2, 2])
@@ -1537,7 +1628,7 @@ while True:
         self.assertEqual(json.loads(self.coord('player', 'leaf'))['native'], 'native-leaf')
         self.assertEqual({row['recipient'] for row in self.rows("SELECT recipient FROM messages WHERE sender='leaf'")},
                          {'root'})
-        self.assertEqual(self.accepted('leaf-task'), 'fixture reviewed')
+        self.assertTrue(self.accepted('leaf-task'))
         self.assert_consumed_once_and_by_its_recipient(['leaf'])
 
     def test_a_parentless_conductor_without_the_operator_role_reaches_no_inbox(self):
@@ -1545,17 +1636,17 @@ while True:
         self.release('root', 2)
         self.dispatch('start', 'root', 'codex', str(self.fixture), 'root', 'low', str(self.repo),
                       str(self.root_log), 'start-task', str(self.task))
-        self.assertEqual(self.accepted('start-task'), 'fixture reviewed')
+        self.assertTrue(self.accepted('start-task'))
         self.completed('root', 1)
-        before = (len(json.loads(self.coord('turns', 'root'))), len(json.loads(self.coord('inbox', 'operator'))))
+        before = (len(json.loads(self.coord('turns', 'root'))), len(self.terminal_reports('root', 'operator')))
         self.assertEqual(before, (1, 1))
         # Withdrawing the operator role from the parentless row removes the routing.
         self.coord('role', 'operator', 'player')
         self.recruit('child', 'root', 'omp')
         self.dispatch('dispatch-file', 'after-role-change', 'child', 'root', 'report', str(self.report_body))
-        self.assertEqual(self.accepted('after-role-change'), 'fixture reviewed')
+        self.assertTrue(self.accepted('after-role-change'))
         self.eventually(lambda: len(self.calls('root')) == 2, 'the root did not start a second turn.')
-        after = (len(json.loads(self.coord('turns', 'root'))), len(json.loads(self.coord('inbox', 'operator'))))
+        after = (len(json.loads(self.coord('turns', 'root'))), len(self.terminal_reports('root', 'operator')))
         self.assertEqual(after, before)
 
 
