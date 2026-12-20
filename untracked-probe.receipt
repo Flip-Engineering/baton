@@ -1,0 +1,4 @@
+<!-- [[[cog
+raise RuntimeError()
+]]] -->
+<!-- [[[end]]] -->
