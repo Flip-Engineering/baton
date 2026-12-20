@@ -28,7 +28,6 @@ class TaskStart(unittest.TestCase):
     call = identity.ControlIdentity.call
     read_count = identity.ControlIdentity.read_count
     root = identity.ControlIdentity.root
-    accept = identity.ControlIdentity.accept
     accept_any = identity.ControlIdentity.accept_any
     capture_child_output = identity.ControlIdentity.capture_child_output
     child_communication = identity.ControlIdentity.child_communication
@@ -47,7 +46,9 @@ class TaskStart(unittest.TestCase):
         self.environment.pop('CODEX_THREAD_ID', None)
         for directory, name in (('harness', 'task-start.mjs'),
                                 ('harness', 'project-settings.mjs'),
-                                ('scripts', 'mcp-conductor.mjs')):
+                                ('scripts', 'mcp-conductor.mjs'),
+                                ('scripts', 'dsh-worker.mjs'),
+                                ('scripts', 'omp-completion.mjs')):
             source = controls.ROOT / 'bend2' / directory / name
             copy = self.prefix / 'libexec/baton2' / name
             shutil.copy2(source, copy)
@@ -58,10 +59,17 @@ class TaskStart(unittest.TestCase):
         fixture = self.fixture.read_text()
         fixture = fixture.replace("'apiKeyVariablesPresent':",
                                   "'codexHome':os.environ.get('CODEX_HOME'),'apiKeyVariablesPresent':", 1)
+        fixture = fixture.replace("        reply({'read':ident})",
+                                  "        reply({'read':ident,'body':json.loads(read['stdout'])[0]['delivery']['body']})", 1)
         self.fixture.write_text(fixture)
         self.root()
         self.call('project', self.repo)
         self.settings_path = self.repo / '.git/baton2/settings.json'
+
+    def accept(self, session):
+        stream, native = controls.Control.accept(self, session)
+        self.eventually(lambda: self.call('session', session)['native'] == native['native'])
+        return stream, native
 
     def route(self, session, model='gpt-6-astra'):
         path = self.directory / 'fixture.json'
@@ -130,7 +138,7 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(request['request']['messageId'], result['task'])
         self.assertEqual(request['request']['session'], result['session'])
         self.assertEqual(request['result'], result)
-        saved = self.call('delivery', result['task'])
+        saved, = self.rows('SELECT body,recipient FROM messages WHERE id=?', (result['task'],))
         self.assertEqual(saved['body'], body)
         self.assertEqual(saved['recipient'], result['session'])
         self.assertEqual(result['inspect']['input'], [str(self.binary.resolve()), str(self.db), 'input', result['task']])
@@ -154,7 +162,8 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(native['prompt'].count(prefix), 1)
         self.assertEqual((pathlib.Path(initial['attempt']) / 'prompt.txt').read_bytes(),
                          native['prompt'].encode())
-        self.assertEqual(self.call('delivery', result['task'])['body'], body)
+        saved, = self.rows('SELECT body FROM messages WHERE id=?', (result['task'],))
+        self.assertEqual(saved['body'], body)
         return initial['seed']
 
     def failed_turn(self, session, stream, report):
@@ -193,6 +202,12 @@ class TaskStart(unittest.TestCase):
                          (session, state['parent'] or 'operator', 'report', turn['reportBody']))
         self.eventually(lambda: self.call('session', session)['blockedCause'] == 'provider-failure')
         return turn
+
+    def assert_native_input(self, stream, native, ident, body):
+        prompt = native['prompt']
+        retained = f'[id: {ident}] retained {len(body.encode())} bytes; read the complete body with baton read {ident}.'
+        self.assertIn(retained, prompt)
+        self.assertEqual(self.action(stream, read_message=ident), {'read': ident, 'body': body})
 
     def test_complete_text_stdin_and_utf8_file_use_owned_setup_and_transcripts(self):
         body = '\ufeffTask λ🙂\nReview "quotes" and the entire input.\n' * 2000
@@ -312,7 +327,13 @@ class TaskStart(unittest.TestCase):
         guided = self.task_call('--to', session, '--text', 'Use the new plan.')
         self.assertEqual(guided['taken'], 'next-turn-boundary')
         self.assertIn('it takes this input at its next turn boundary', guided['next'])
-        self.finish(stream, 'First turn done.')
+        self.assertEqual(self.action(stream, finish='First turn done.', complete_task=False),
+                         {'terminal_written': True})
+        self.assertEqual(stream.readline(), b'')
+        next_stream, next_native = self.accept(session)
+        self.assertEqual(next_native['native'], native['native'])
+        self.assert_native_input(next_stream, next_native, guided['task'], 'Use the new plan.')
+        self.finish(next_stream, 'Applied the new plan.')
 
     def test_an_unknown_harness_name_is_refused_with_the_harness_names(self):
         before = self.rows('SELECT * FROM messages ORDER BY seq')
@@ -503,6 +524,12 @@ class TaskStart(unittest.TestCase):
                     self.failed_turn(session, stream, 'Complete ' + label + ' literal ' + body + ' fixture result.')
 
     def test_explicit_database_dispatch_preserves_executable_at_non_git_project_pointer(self):
+        self.dispatch_from_collision(explicit_project=True)
+
+    def test_database_dispatch_uses_the_named_workspace_from_a_non_git_directory(self):
+        self.dispatch_from_collision(explicit_project=False)
+
+    def dispatch_from_collision(self, *, explicit_project):
         collision = self.directory / 'baton2'
         shutil.copy2(self.binary, collision)
         digest = hashlib.sha256(collision.read_bytes()).hexdigest()
@@ -511,16 +538,22 @@ class TaskStart(unittest.TestCase):
                        'GIT_CEILING_DIRECTORIES': str(self.directory.parent)}
         session = 'explicit-database-child'
         self.call('join', session, 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
+        unrelated = 'unrelated-seat-with-private-status'
+        self.call('join', unrelated, 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
         self.route(session)
         before = self.call('session', session)
         body = '\ufeffComplete database dispatch λ🙂\nPreserve every input line.\n' * 2000
-        result = self.task_call('--to', session, '--stdin', '--command', self.fixture,
+        project_args = ('--project', self.directory) if explicit_project else ()
+        result = self.task_call(*project_args, '--to', session, '--stdin', '--command', self.fixture,
                                 stdin=body.encode(), database=True, project=self.directory,
                                 environment=environment)
         self.assertEqual(result['status'], 'admitted')
         self.assertEqual(result['database'], str(self.db.resolve()))
-        self.assertEqual(result['projectKey'], str(self.directory.resolve()))
-        self.assertEqual(result['projectResolution']['rule'], 'path-prefix')
+        project, key, rule = (self.directory, self.directory, 'path-prefix') if explicit_project else (
+            self.repo, self.repo / '.git', 'common-dir')
+        self.assertEqual(result['project'], str(project.resolve()))
+        self.assertEqual(result['projectKey'], str(key.resolve()))
+        self.assertEqual(result['projectResolution']['rule'], rule)
         self.assertEqual(result['actor'], {'id': 'root', 'source': 'agent-launch-context'})
         for field in ('id', 'parent', 'workspace', 'harness', 'model', 'effort'):
             self.assertEqual(result['currentSession'][field], before[field])
@@ -551,6 +584,25 @@ class TaskStart(unittest.TestCase):
         self.assertEqual(refused['input']['body'], body)
         self.assertEqual(hashlib.sha256(collision.read_bytes()).hexdigest(), digest)
         self.assertEqual(collision.stat().st_mode, mode)
+        self.assertNotIn(unrelated, json.dumps(result))
+
+    def test_recruitment_uses_the_recorded_parent_receiver_log_directory(self):
+        parent_log = self.directory / 'parent-logs' / 'root.jsonl'
+        parent_log.parent.mkdir()
+        for label, expected in (('plain', self.db.parent), ('receiver', parent_log.parent)):
+            with self.subTest(parent=label):
+                parent = 'root'
+                if label == 'receiver':
+                    parent = 'registered-parent'
+                    self.call('join', parent, 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
+                    receiver = self.call('receiver', parent, self.fixture, parent_log)
+                    self.assertEqual(receiver['endpoint'][-1], str(parent_log))
+                session = 'log-child-' + label
+                checkout = self.directory / session
+                self.call('recruit', session, parent, 'codex', 'gpt-6-astra', 'low',
+                          self.repo, session, checkout, 'HEAD')
+                recorded = self.call('session', session)
+                self.assertEqual(recorded['endpointArgv'][-1], str(expected / (session + '.native.jsonl')))
 
     def test_explicit_database_dispatch_preserves_readable_project_pointer_conflict(self):
         pointer = self.repo / '.git/baton2/database'
@@ -723,7 +775,8 @@ class TaskStart(unittest.TestCase):
             result = self.task_call('--sender', 'root', '--to', session,
                                     '--effort', 'high', '--text', body)
             self.assert_retained_input(result, body)
-            self.assertEqual(self.call('delivery', result['task'])['kind'], 'task-continuation')
+            saved, = self.rows('SELECT kind FROM messages WHERE id=?', (result['task'],))
+            self.assertEqual(saved['kind'], 'task-continuation')
             current = result['currentSession']
             for field in ('native', 'parent', 'workspace', 'branch', 'base', 'endpointArgv'):
                 self.assertEqual(current[field], before[field])
@@ -734,8 +787,9 @@ class TaskStart(unittest.TestCase):
         stream, native = self.accept(session)
         self.assertEqual(native['native'], 'recorded-native-continuation')
         self.assertIn('model_reasoning_effort="high"', native['args'])
-        for text in (body, 'Original owed task λ.', 'Preserve this pending note.'):
-            self.assertIn(text, native['prompt'])
+        self.assertIn('Original owed task λ.', native['prompt'])
+        self.assert_native_input(stream, native, result['task'], body)
+        self.assert_native_input(stream, native, 'prior-pending', 'Preserve this pending note.')
         self.finish(stream, 'The immediate fixture coordinator confirms the assigned work.')
         self.exited(session)
         completion = self.call('session', session)['taskCompletion']
@@ -770,16 +824,16 @@ class TaskStart(unittest.TestCase):
         self.assert_retained_input(result, body)
         stream, native = self.accept(session)
         self.assertEqual(native['cwd'], assignment['workspace'])
-        self.assertIn(body, native['prompt'])
-        self.eventually(lambda: self.call('session', session)['native'] == native['native'])
+        self.assert_native_input(stream, native, result['task'], body)
         self.finish(stream, 'The repaired receiver delivered the continued task.')
         self.exited(session)
 
     def test_stopped_session_and_explicit_new_assignment_leave_owned_state_unchanged(self):
         self.call('join', 'stopped', 'root', 'codex', 'gpt-6-astra', 'low', self.repo)
-        self.pending_input('owed-original', 'root', 'stopped', 'task', 'Retain the stopped task.')
-        open_result = self.task_call('--session', 'stopped', '--new', '--text', 'A fresh session is required.', ok=False)
-        self.assertEqual(open_result['error']['reason'], 'taskSessionExists')
+        with self.held_session('stopped'):
+            self.pending_input('owed-original', 'root', 'stopped', 'task', 'Retain the stopped task.')
+            open_result = self.task_call('--session', 'stopped', '--new', '--text', 'A fresh session is required.', ok=False)
+            self.assertEqual(open_result['error']['reason'], 'taskSessionExists')
         self.call('stop', 'stopped', 'explicit-stop', 'The operator stopped this session.')
         before = self.rows('SELECT * FROM sessions ORDER BY id'), self.rows('SELECT * FROM messages ORDER BY seq')
         stopped = self.task_call('--session', 'stopped', '--continue', '--text', 'Retain this refusal.', ok=False)
@@ -799,7 +853,8 @@ class TaskStart(unittest.TestCase):
             self.pending_input('operator-original', 'operator', session, 'task', 'Retain the operator task.')
             before = self.call('session', session)
             result = self.task_call('--session', session, '--text', 'Continue the operator task λ🙂.')
-            self.assertEqual(self.call('delivery', result['task'])['kind'], 'task-continuation')
+            saved, = self.rows('SELECT kind FROM messages WHERE id=?', (result['task'],))
+            self.assertEqual(saved['kind'], 'task-continuation')
             self.assertEqual(result['currentSession']['taskCompletion']['assignmentId'], 'operator-original')
             for field in ('native', 'parent', 'workspace', 'branch', 'base', 'endpointArgv'):
                 self.assertEqual(result['currentSession'][field], before[field])
@@ -807,7 +862,7 @@ class TaskStart(unittest.TestCase):
         stream, native = self.accept(session)
         self.assertEqual(native['native'], 'recorded-principal-native')
         self.assertIn('Retain the operator task.', native['prompt'])
-        self.assertIn('Continue the operator task λ🙂.', native['prompt'])
+        self.assert_native_input(stream, native, result['task'], 'Continue the operator task λ🙂.')
         self.failed_turn(session, stream, 'Retain the unfinished operator task and its provider cause.')
 
     def test_project_selection_rejects_an_unrelated_recorded_session(self):
@@ -815,12 +870,13 @@ class TaskStart(unittest.TestCase):
         subprocess.run(['git', 'clone', '--quiet', '--shared', str(self.repo), str(unrelated)],
                        env=self.environment, check=True, capture_output=True)
         self.call('join', 'foreign', 'root', 'codex', 'gpt-6-astra', 'low', unrelated)
-        self.pending_input('foreign-task', 'root', 'foreign', 'task', 'Retain the other project task.')
-        before = self.rows('SELECT * FROM sessions ORDER BY id'), self.rows('SELECT * FROM messages ORDER BY seq')
-        result = self.task_call('--session', 'foreign', '--continue', '--text', 'No cross-project selection.', ok=False)
-        self.assertEqual(result['error']['reason'], 'taskProjectSessionConflict')
-        self.assertEqual((self.rows('SELECT * FROM sessions ORDER BY id'),
-                          self.rows('SELECT * FROM messages ORDER BY seq')), before)
+        with self.held_session('foreign'):
+            self.pending_input('foreign-task', 'root', 'foreign', 'task', 'Retain the other project task.')
+            before = self.rows('SELECT * FROM sessions ORDER BY id'), self.rows('SELECT * FROM messages ORDER BY seq')
+            result = self.task_call('--session', 'foreign', '--continue', '--text', 'No cross-project selection.', ok=False)
+            self.assertEqual(result['error']['reason'], 'taskProjectSessionConflict')
+            self.assertEqual((self.rows('SELECT * FROM sessions ORDER BY id'),
+                              self.rows('SELECT * FROM messages ORDER BY seq')), before)
 
     def test_registered_database_and_git_common_directory_preserve_trailing_spaces(self):
         controls.shutdown_fixture_owner(self)
@@ -926,7 +982,7 @@ class TaskStart(unittest.TestCase):
                         'effort': 'high', 'profile': 'primary'}],
                       [{'harness': 'codex', 'label': 'primary', 'store': str(store)}])
         profile_path = pathlib.Path(str(self.db) + '.profile-' + session.encode().hex())
-        profile_path.mkdir()
+        profile_path.touch(mode=0o400)
         body = 'Keep complete task text after a physical profile write failure.\nλ🙂'
         result = self.task_call('--session', session, '--route', 'profile', '--text', body, ok=False)
         self.assertEqual(result['error']['reason'], 'taskOperationFailed')

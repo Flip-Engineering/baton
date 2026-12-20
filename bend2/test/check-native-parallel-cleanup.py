@@ -75,8 +75,7 @@ class NativeSuiteCleanupTest(unittest.TestCase):
         (root / '.scratch/bend2').mkdir(parents=True)
         (root / '.gitignore').write_text('.scratch/\n')
         (root / 'bend2/test/one.py').write_text('print("fixture")\n')
-        for name in ('baton2', 'process-test', 'process-test.c', 'instance-test',
-                     'git-test', 'land-test'):
+        for name in MODULE.BUILT_ARTIFACTS:
             (root / '.scratch/bend2' / name).write_text(name)
         subprocess.run(['git', 'init', '-q', '-b', 'main', str(root)], check=True)
         subprocess.run(['git', '-C', str(root), 'config', 'user.name', 'Fixture'], check=True)

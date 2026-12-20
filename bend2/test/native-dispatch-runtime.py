@@ -55,7 +55,8 @@ class DispatchRuntime(unittest.TestCase):
         stub = self.root / 'stub.c'
         stub.write_text(STUB)
         self.exe = self.bin / 'dispatch-test'
-        subprocess.run([compiler(), '-O1', '-pthread', str(NATIVE_ENTRY), str(stub),
+        subprocess.run([compiler(), '-O1', '-pthread', '-DBATON2_NATIVE_RECEIVER_ROUTER=1',
+                        str(NATIVE_ENTRY), str(stub),
                         '-o', str(self.exe)], check=True, capture_output=True, text=True)
 
     def run_dispatch(self, extra=None):
@@ -96,6 +97,14 @@ class DispatchRuntime(unittest.TestCase):
         result = self.run_dispatch()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.receipt_rows()[0], ['runtime', str(node)])
+
+    def test_database_command_checks_owner_receiver_before_entering_the_runtime(self):
+        database = self.root / 'orchestra.db'
+        result = subprocess.run([str(self.exe), str(database), 'attach', 'operator',
+                                 'operator', '', ''], cwd=self.bin, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertIn('focused receiver is missing or not executable', result.stderr)
+        self.assertFalse(database.exists())
 
 
 if __name__ == '__main__':

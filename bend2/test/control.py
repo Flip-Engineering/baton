@@ -61,9 +61,10 @@ if muse and resume:
 if omp:
     print(json.dumps({'type':'ready','protocolVersion':1,'supported':[1,2],
                       'maxFrameBytes':1048576,'maxReassembled':67108864}),flush=True)
-    filter_frame=sys.stdin.readline()
-    if not filter_frame.strip(): sys.exit(0)
-    json.loads(filter_frame)
+    interrupt_frame=sys.stdin.readline()
+    if not interrupt_frame.strip(): sys.exit(0)
+    assert json.loads(interrupt_frame)['type']=='set_interrupt_mode',interrupt_frame
+    assert json.loads(sys.stdin.readline())['type']=='set_event_filter'
     state=json.loads(sys.stdin.readline())
     prompt=json.loads(sys.stdin.readline())['message']
     storage=pathlib.Path(args[args.index('--session-dir')+1])
@@ -1002,6 +1003,7 @@ class Control(unittest.TestCase):
 
     def test_completed_player_moves_to_shared_checkout_and_resumes_after_task_retirement(self):
         self.root()
+        self.assertEqual(self.call('account', 'read', *[''] * 8)['accounts'], [])
         assignment = self.recruit('completed', 'muse')
         workspace = pathlib.Path(assignment['workspace'])
         configuration = self.directory / 'fixture.json'
@@ -1016,6 +1018,7 @@ class Control(unittest.TestCase):
         self.dispatch('dispatch-file', 'completed-task', 'root', 'completed', 'task', self.task)
         stream, first = self.accept('completed')
         self.assertEqual(first['cwd'], str(workspace))
+        self.eventually(lambda: self.call('session', 'completed')['native'] == first['native'])
         self.finish(stream, 'Completed contribution is ready to integrate.')
         self.exited('completed')
         shutdown_fixture_owner(self)
@@ -1603,7 +1606,9 @@ else:
         self.call('connect', 'legacy-muse', native, '')
         self.call('message', 'owed-legacy-input', 'root', 'legacy-muse', 'task',
                   'Continue the original conversation.')
-        self.assertIsNone(self.call('delivery', 'owed-legacy-input')['receipt'])
+        self.assertEqual(self.rows('SELECT receipt FROM messages WHERE id=?', ('owed-legacy-input',)),
+                         [{'receipt': None}])
+        self.assertEqual(self.read_count('owed-legacy-input', 'legacy-muse'), 0)
         replay = subprocess.Popen([str(EXE), str(self.db), 'turn', 'legacy-muse',
                                    'completed-legacy-turn', str(self.fixture),
                                    'legacy-muse', 'low', assignment['workspace'],

@@ -817,6 +817,21 @@ class AgentActions(unittest.TestCase):
         self.assertTrue(self.completion('worker-a')['ended'])
         self.assertEqual(self.stop_rows(), [])
 
+    def test_operator_confirmation_ends_a_principal_without_delivering_another_turn(self):
+        self.legacy('attach', 'operator', 'operator', '', '')
+        self.legacy('role', 'operator', 'operator')
+        self.legacy('message', 'operator-task', 'operator', 'root', 'task', 'Do the work.')
+        self.action('root', 'read', 'operator-task')
+        requested = self.action('root', 'completion-request', '--text', 'Work complete.')[0]
+        self.action('operator', 'read', requested['id'])
+        delivered = self.endpoint_output()
+        confirmed = self.action('operator', 'completion-confirmed', '--to', 'root')[0]
+        self.assertEqual(confirmed['delivery']['body'], requested['id'])
+        self.assertEqual(self.endpoint_output(), delivered)
+        session = self.legacy('session', 'root')
+        self.assertTrue(session['taskCompletion']['ended'])
+        self.assertEqual(session['wake']['pending'], 0)
+
     def test_confirmation_with_next_assignment_is_one_transaction_and_continues(self):
         request = self.requested('worker-a')
         text = 'Next bounded assignment.\nλ🙂'
@@ -1416,6 +1431,7 @@ class AgentActions(unittest.TestCase):
     def test_replayed_confirmation_cannot_dispatch_a_new_task_past_an_explicit_stop(self):
         self.legacy('recruit', 'replay-worker', 'root', 'omp', 'model', 'low',
                     str(self.repo), 'replay-branch', str(self.directory / 'replay'), 'HEAD')
+        self.legacy('connect', 'replay-worker', '', self.endpoint)
         request = self.requested('replay-worker')
         plain = self.action('root', 'completion-confirmed', '--to', 'replay-worker',
                             '--id', 'plain-decision')
@@ -2204,11 +2220,14 @@ class AgentActions(unittest.TestCase):
     def test_named_turn_stdin_keeps_complete_task_and_native_report(self):
         fixture = self.directory / 'direct-claude-fixture'
         prompt = self.directory / 'direct-prompt.txt'
-        fixture.write_text('#!' + sys.executable + '\nimport json,pathlib,sys\n'
+        fixture.write_text('#!' + sys.executable + '\nimport json,pathlib,subprocess,sys\n'
                            'text=json.loads(sys.stdin.readline())["message"]["content"]\n'
                            f'pathlib.Path({str(prompt)!r}).write_text(text,encoding="utf-8")\n'
                            'print(json.dumps({"type":"system","subtype":"init",'
                            '"session_id":"named-native","model":"model"}),flush=True)\n'
+                           f'argv={list(map(str, [EXE, self.db, "as", "worker-a", "completion-request"]))!r}\n'
+                           'request=json.loads(subprocess.check_output(argv+["--text","Named task ready."]))\n'
+                           'assert request[0]["status"]=="admitted",request\n'
                            'print(json.dumps({"type":"result","result":"Named task completed.",'
                            '"session_id":"named-native","is_error":False}),flush=True)\n')
         fixture.chmod(0o755)
@@ -2244,6 +2263,7 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(actor['native'], 'named-native')
         self.assertTrue(actor['taskCompletion']['open'])
         self.assertFalse(actor['taskCompletion']['confirmed'])
+        self.assertEqual(self.legacy('delivery', actor['taskCompletion']['requestId'])['body'], 'Named task ready.')
         self.assertIn('Named task completed.',
                       '\n'.join(row['body'] for row in self.legacy('inbox', 'root')))
 
