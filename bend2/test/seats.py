@@ -7,6 +7,7 @@ database, as one JSON array or as a short table.
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,7 @@ class Seats(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
-    def seat_project(self, name, seat):
+    def seat_project(self, name, seat, harness='fixture', endpoint=''):
         checkout = self.home / name
         subprocess.run(['git', 'init', '-q', str(checkout)], check=True, capture_output=True)
         database = checkout / '.git/baton2/orchestra.db'
@@ -58,7 +59,7 @@ class Seats(unittest.TestCase):
         self.call(database, 'project', checkout)
         self.call(database, 'attach', 'operator', 'fixture', '', '')
         self.call(database, 'role', 'operator', 'operator')
-        self.call(database, 'attach', seat, 'fixture', '', '')
+        self.call(database, 'attach', seat, harness, '', endpoint)
         self.call(database, 'role', seat, 'principal-conductor')
         self.call(database, 'message', seat + '-task', 'operator', seat, 'task', 'Do the work.')
         return database.resolve()
@@ -81,6 +82,30 @@ class Seats(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].startswith(f'{first}  seat-a  blocked  harness-unsupported  '), lines[0])
         self.assertTrue(lines[0].endswith(rows[0]['operatorWaitingSince']), lines[0])
+
+    def test_retained_exit_takes_precedence_over_stale_working_state(self):
+        database = self.seat_project('stale', 'seat', 'claude-code', json.dumps(['/bin/true']))
+        attempt = self.directory / 'attempt'
+        attempt.mkdir()
+        with sqlite3.connect(database) as db:
+            db.execute("INSERT INTO executions(session,id,mode,directory,phase) VALUES(?,?,?,?,?)",
+                       ('seat', 'attempt', 'retained', str(attempt), 'running'))
+        self.assertEqual(self.call('seats', '--database', database)[0]['state'], 'working')
+        (attempt / 'status').write_text('0\n')
+        self.assertEqual(self.call('seats', '--database', database)[0]['state'], 'ended')
+        self.assertEqual(self.call(database, 'session', 'seat')['taskCompletion']['open'], True)
+
+    def test_retirement_preserves_input_and_drains_the_database_owner(self):
+        database = self.seat_project('retiring', 'seat', 'claude-code', json.dumps(['/bin/true']))
+        self.call(database, 'as', 'seat', 'read', 'seat-task')
+        self.call(database, 'as', 'seat', 'blocked', '--text', 'Waiting for the remote.')
+        self.assertEqual(self.call('seats', '--database', database)[0]['state'], 'blocked')
+        for _ in range(2):
+            self.assertEqual(self.call('seats', 'retire', '--database', database),
+                             {'database': str(database), 'state': 'retired'})
+        self.assertEqual(self.call('--instance-status', database)['state'], 'absent')
+        self.assertEqual(self.call('seats', '--database', database)[0]['state'], 'ended')
+        self.assertEqual(self.call(database, 'delivery', 'seat-task')['body'], 'Do the work.')
 
 
 if __name__ == '__main__':
