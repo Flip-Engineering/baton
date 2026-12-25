@@ -10,15 +10,15 @@ readonly RUNNER_LABELS=self-hosted,Linux,X64,baton2-native-linux-x64,baton2-nati
 readonly BASE=/mnt/nvme4tb/ci-runners/baton2-native-homelab-3
 readonly RUNNER_DIR=$BASE/runner
 readonly SERVICE_NAME=baton2-native-homelab-3.service
-readonly RUNNER_VERSION=2.337.0
+readonly RUNNER_VERSION=2.338.2
 readonly RESUME_UID=980
 readonly RESUME_GID=971
 readonly QUEUE_GROUP_GID=974
 readonly SOURCE_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly UNIT_SOURCE=$SOURCE_ROOT/deploy/systemd/baton2-native-homelab-3.service
 readonly UNIT_DEST=/etc/systemd/system/baton2-native-homelab-3.service
-readonly ARCHIVE=/mnt/nvme4tb/ci-runners/_dist/actions-runner-linux-x64-2.337.0.tar.gz
-readonly ARCHIVE_SHA256=70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613
+readonly ARCHIVE=/mnt/nvme4tb/ci-runners/_dist/actions-runner-linux-x64-2.338.2.tar.gz
+readonly ARCHIVE_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 readonly DARWIN_LLVM_SOURCE=/mnt/nvme4tb/ci-runners/baton2-native-homelab/qualifications/code-semantics-d5384042/staged/llvm
 readonly CONFIG_STDOUT=$BASE/.provision-config.stdout
 readonly CONFIG_STDERR=$BASE/.provision-config.stderr
@@ -131,7 +131,7 @@ getent group baton-compile >/dev/null || fail 'shared compile queue group baton-
 command -v zstd >/dev/null 2>&1 || fail 'zstd is required to extract the Darwin LLVM toolchain'
 
 printf '%s  %s\n' "$ARCHIVE_SHA256" "$ARCHIVE" | sha256sum --check --status \
-    || fail 'runner archive digest does not match the pinned 2.337.0 release'
+    || fail 'runner archive digest does not match the pinned 2.338.2 release'
 
 if [[ $mode == resume ]]; then
     verify_archive_member ./config.sh "$RUNNER_DIR/config.sh"
