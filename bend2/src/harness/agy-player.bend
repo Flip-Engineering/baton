@@ -59,8 +59,10 @@ def kind(+line: String) -> String:
 def event_sql(line: String) -> String:
   "WITH frame(value) AS (VALUES(" ++ Dsh.sql_quote(line) ++ ")) SELECT CASE WHEN NOT json_valid(value) THEN '' ELSE CASE json_extract(value,'$.event') "
   ++ "WHEN 'init' THEN json_object('type','session','id',json_extract(value,'$.conversation_id'),'cwd',json_extract(value,'$.init.cwd')) "
-  ++ "WHEN 'result' THEN json_object('type','result','is_error',CASE WHEN json_extract(value,'$.result.status')='SUCCESS' THEN 0 ELSE 1 END,"
-  ++ "'result',CASE WHEN json_extract(value,'$.result.status')='SUCCESS' THEN coalesce(json_extract(value,'$.result.response'),'') ELSE coalesce(nullif(json_extract(value,'$.result.error'),''),json_extract(value,'$.result.status'),'agy error') END) "
+  ++ "WHEN 'result' THEN json_patch(json_object('type','result','is_error',CASE WHEN json_extract(value,'$.result.status')='SUCCESS' THEN 0 ELSE 1 END,"
+  ++ "'result',CASE WHEN json_extract(value,'$.result.status')='SUCCESS' THEN coalesce(json_extract(value,'$.result.response'),'') ELSE coalesce(nullif(json_extract(value,'$.result.error'),''),json_extract(value,'$.result.status'),'agy error') END),"
+  ++ "CASE WHEN json_extract(value,'$.result.status')='ERROR' AND json_extract(value,'$.result.conversation_id')='' AND json_extract(value,'$.result.error')='authentication failed or timed out' "
+  ++ "THEN json_object('next','Run agy interactively as the account that runs Baton to verify sign-in, then resume the seat with Baton.') ELSE '{}' END) "
   ++ "ELSE value END END FROM frame;"
 
 def event_trimmed(line: String, value: String) -> String:

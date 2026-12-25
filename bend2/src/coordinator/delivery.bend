@@ -18,7 +18,7 @@ def endpoint_sql(id: String, condition: String) -> String:
   "SELECT coalesce((SELECT (SELECT group_concat(length(CAST(value AS BLOB)) || ':' || value,'') FROM json_each(s.endpoint)) FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND " ++ C.owed_sql("m") ++ " AND CASE WHEN json_valid(s.endpoint) THEN json_type(s.endpoint)='array' ELSE 0 END AND " ++ condition ++ "),'');"
 
 def native_receiver_sql() -> String:
-  "CASE WHEN json_valid(s.endpoint) THEN s.harness IN ('codex','omp','muse','claude-code','dsh','antigravity') AND json_extract(s.endpoint,'$[#-7]')='receive' AND json_extract(s.endpoint,'$[#-6]')=s.id ELSE 0 END"
+  "CASE WHEN json_valid(s.endpoint) THEN s.harness IN ('codex','omp','muse','claude-code','dsh','antigravity','vibe') AND json_extract(s.endpoint,'$[#-7]')='receive' AND json_extract(s.endpoint,'$[#-6]')=s.id ELSE 0 END"
 
 def codex_inbox_endpoint_sql(id: String, condition: String) -> String:
   "SELECT EXISTS(SELECT 1 FROM messages m JOIN sessions s ON s.id=m.recipient WHERE m.id=" ++ C.q(id) ++ " AND " ++ C.owed_sql("m") ++ " AND " ++ condition ++ " AND s.harness='codex' AND " ++ CodexRoute.managed_sql("s.endpoint","s.id","s.native") ++ ");"
@@ -392,9 +392,18 @@ def wake_result(result: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 &
 def wake_sql(+session: String, cursor: String) -> String:
   "SELECT coalesce((SELECT id FROM messages WHERE recipient=" ++ C.q(session) ++ " AND kind<>'completion-confirmed' AND " ++ C.owed_sql("messages") ++ " AND seq>CAST(" ++ C.q(cursor) ++ " AS INTEGER) AND NOT " ++ C.stopped_session_sql(C.q(session)) ++ " AND NOT " ++ C.task_closed_sql(C.q(session)) ++ " ORDER BY seq LIMIT 1),'');"
 
+def deliver_wake(db: String, +id: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  do IO<Result<&1,&1,U32 & String,Unit>>:
+    delivered : Result<&1,&1,U32 & String,String> <- deliver(db,id,"1","")
+    IO.pure(Result<&1,&1,U32 & String,Unit>,wake_result(delivered))
+
+# An empty selection completes the wake.
+def wake_message(db: String, +id: String) -> IO(Result<&1,&1,U32 & String,Unit>):
+  Bool.pick(IO(Result<&1,&1,U32 & String,Unit>),String.is_empty(id),
+    IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}}),deliver_wake(db,id))
+
 # The completed native owner has released its session lock before this read.
 def wake_pending(+db: String, session: String, cursor: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
-    +id : String <- IO.try(String,DB.Sql.query(db,wake_sql(session,cursor)))
-    delivered : Result<&1,&1,U32 & String,String> <- deliver(db,Tx.trim_nl(id),"1","")
-    IO.pure(Result<&1,&1,U32 & String,Unit>,wake_result(delivered))
+    id : String <- IO.try(String,DB.Sql.query(db,wake_sql(session,cursor)))
+    wake_message(db,Tx.trim_nl(id))

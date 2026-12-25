@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 import fixture_teardown
@@ -144,15 +145,27 @@ class ConductorRest(unittest.TestCase):
         for ident, _, _ in self.unread():
             self.call('as', 'seat', 'read', ident)
 
-    def test_a_stop_of_the_last_live_worker_queues_the_seats_continuation(self):
+    def test_a_stop_of_the_last_live_worker_wakes_the_seat(self):
         self.worker('worker-a')
         self.assertEqual(self.stop_hook(), '')
         self.assertEqual(self.unread(), [])
+        deliveries = self.directory / 'stop-deliveries'
+        endpoint = [sys.executable, '-c',
+                    'import sys; open(sys.argv[1], "a").write(sys.argv[2] + "\\n")',
+                    str(deliveries)]
+        self.call('connect', 'seat', '', json.dumps(endpoint))
         self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
-        # The stopped worker sends the seat nothing, so the stop queues the seat's continuation.
-        self.assertEqual(self.unread(), [('stop:operator-stop:task-continuation', 'seat', 'task-continuation')])
+        continuation = 'stop:operator-stop:task-continuation'
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if deliveries.exists() and deliveries.read_text().endswith('\n'):
+                break
+            time.sleep(0.01)
+        self.assertTrue(deliveries.exists(), 'Stopping the last worker did not reach the seat endpoint.')
+        self.assertEqual(deliveries.read_text().splitlines(), [continuation])
+        self.assertEqual(self.unread(), [(continuation, 'seat', 'task-continuation')])
         with sqlite3.connect(self.db) as db:
-            body, = db.execute("SELECT body FROM messages WHERE id='stop:operator-stop:task-continuation'").fetchone()
+            body, = db.execute("SELECT body FROM messages WHERE id=?", (continuation,)).fetchone()
         self.assertIn('worker-a was stopped, and no worker of this session holds live work.', body)
         self.assertIn('unread inputs', json.loads(self.stop_hook())['reason'])
         self.read_all()
@@ -160,6 +173,7 @@ class ConductorRest(unittest.TestCase):
         # The same stop, repeated, queues nothing more.
         self.call('stop', 'worker-a', 'operator-stop', 'Operator ended this worker.')
         self.assertEqual(self.unread(), [])
+        self.assertEqual(deliveries.read_text().splitlines(), [continuation])
 
     def test_a_stop_of_one_worker_queues_nothing_while_another_holds_live_work(self):
         self.worker('worker-a')

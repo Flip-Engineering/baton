@@ -41,6 +41,7 @@ tag=fake
 log=''
 out=''
 sleep_s=0
+release=''
 fail=0
 gpu=0
 suffix_sensitive=0
@@ -50,6 +51,7 @@ for arg in "$@"; do
     --tag) tag=$arg ;;
     --log) log=$arg ;;
     --sleep) sleep_s=$arg ;;
+    --release) release=$arg ;;
   esac
   case $arg in
     --fail) fail=1 ;;
@@ -67,6 +69,7 @@ if [ "$fail" = 1 ]; then
   exit 3
 fi
 [ "$sleep_s" = 0 ] || sleep "$sleep_s"
+while [ -n "$release" ] && [ ! -e "$release" ]; do sleep 0.05; done
 if [ "$gpu" = 1 ]; then
   printf 'gpu-artifact-%s' "$tag" > "$0.gpu"
 elif [ "$suffix_sensitive" = 1 ] && [ -n "$out" ]; then
@@ -490,28 +493,65 @@ wait "$c2" || bad 'identical cgen second requester failed'
 [ "$(count_starts)" = 1 ] && pass 'identical cgen shared one execution' || bad "identical cgen starts=$(count_starts)"
 [ "$(cat "$T/cgen1")" = "$(cat "$T/cgen2")" ] && pass 'identical cgen artifacts match' || bad 'identical cgen artifacts differ'
 
-# Distinct cgen requests serialize.
-: > "$LOG"
-run_cgen serial1 "$T/serial1" --sleep 1 & s1=$!
-run_cgen serial2 "$T/serial2" --sleep 1 & s2=$!
-wait "$s1" || bad 'serial first requester failed'
-wait "$s2" || bad 'serial second requester failed'
-python3 - "$LOG" <<'PY' && pass 'distinct cgen serialized' || bad 'distinct cgen intervals overlap'
+# Measured requests with distinct keys can overlap when memory fits. Each
+# command holds at a barrier until both commands have recorded their start.
+measured_pair() {
+  pair=$1
+  first=$2
+  second=$3
+  release=$T/$pair.release
+  : > "$LOG"
+  "run_$first" "$pair-first" "$T/$pair-first.c" --release "$release" & first_pid=$!
+  "run_$second" "$pair-second" "$T/$pair-second.c" --release "$release" & second_pid=$!
+  if python3 - "$LOG" "$pair" <<'PY_OVERLAP'
+from pathlib import Path
 import sys
-rows=[]
-for line in open(sys.argv[1]):
-    parts=line.split()
-    if len(parts)>=3 and parts[0] in ('start','end'):
-        rows.append((parts[2],parts[0],int(parts[1])))
-intervals={}
-for tag,kind,ts in rows:
-    intervals.setdefault(tag,{})[kind]=ts
-values=[(v['start'],v['end']) for v in intervals.values() if 'start' in v and 'end' in v]
-for i in range(len(values)):
-    for j in range(i+1,len(values)):
-        if values[i][0] < values[j][1] and values[j][0] < values[i][1]:
-            sys.exit(1)
-PY
+import time
+
+log, pair = sys.argv[1:]
+expected = {pair + '-first', pair + '-second'}
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline:
+    started = {line.split()[3] for line in Path(log).read_text().splitlines()
+               if line.startswith('start ') and len(line.split()) == 4}
+    if started == expected:
+        sys.exit(0)
+    time.sleep(0.05)
+sys.exit(1)
+PY_OVERLAP
+  then
+    pass "$pair measured commands overlapped"
+  else
+    bad "$pair measured commands did not overlap"
+  fi
+  : > "$release"
+  wait "$first_pid" || bad "$pair first request failed"
+  wait "$second_pid" || bad "$pair second request failed"
+  [ "$(cat "$T/$pair-first.c")" = "artifact-$pair-first" ] &&
+    [ "$(cat "$T/$pair-second.c")" = "artifact-$pair-second" ] &&
+    pass "$pair published distinct artifacts" || bad "$pair published incorrect artifacts"
+}
+
+# Warm both kinds in a private state so the overlap cases have retained peaks.
+original_state=$STATE
+STATE=$T/measured-state
+mkdir -m 2770 "$STATE" || exit 2
+BATON_COMPILE_QUEUE_ROOT=$STATE
+export BATON_COMPILE_QUEUE_ROOT
+run_cgen measured-cgen "$T/measured-cgen.c" --sleep 1 || bad 'cgen measurement failed'
+run_cc measured-cc "$T/measured-cc" --sleep 1 || bad 'cc measurement failed'
+peak=$(awk -F= '$1 == "peak_kb" && $2 > peak { peak = $2 } END { print peak + 0 }' "$STATE"/keys/*/peak)
+if [ "$peak" -gt 0 ]; then
+  available=$((peak * 8))
+  printf 'total_kb=%s\navailable_kb=%s\n' "$available" "$available" > "$STATE/meminfo"
+else
+  bad 'measured commands retained no peak'
+fi
+measured_pair distinct-cgen cgen cgen
+measured_pair distinct-cc cc cc
+measured_pair mixed-cgen-cc cgen cc
+STATE=$original_state
+BATON_COMPILE_QUEUE_ROOT=$STATE
 
 assert_serialized() {
   python3 - "$LOG" <<'PY'
@@ -533,22 +573,6 @@ for i in range(len(values)):
             sys.exit(1)
 PY
 }
-
-# Distinct cc requests serialize under the host lock.
-: > "$LOG"
-run_cc cc1 "$T/cc1" --sleep 1 & q1=$!
-run_cc cc2 "$T/cc2" --sleep 1 & q2=$!
-wait "$q1" || bad 'first cc requester failed'
-wait "$q2" || bad 'second cc requester failed'
-assert_serialized && pass 'distinct cc serialized' || bad 'distinct cc intervals overlap'
-
-# C generation and native C compilation share the same host lock.
-: > "$LOG"
-run_cgen mixed-cgen "$T/mixed.c" --sleep 1 & m1=$!
-run_cc mixed-cc "$T/mixed-bin" --sleep 1 & m2=$!
-wait "$m1" || bad 'mixed cgen requester failed'
-wait "$m2" || bad 'mixed cc requester failed'
-assert_serialized && pass 'cgen and cc serialized together' || bad 'cgen and cc intervals overlap'
 
 # The retained reference launcher and the installed native queue share the
 # heavy execution custody. Run their distinct cgen requests concurrently and

@@ -9,6 +9,9 @@ def Control.output(path: String) -> IO(Result<&1,&1,U32 & String,String>):
 def Control.command(path: String) -> IO(Result<&1,&1,U32 & String,String>):
   import "./control.c"
 
+def Control.receiver_command(path: String) -> IO(Result<&1,&1,U32 & String,String>):
+  import "./control.c"
+
 def Control.identity(executable: String) -> IO(Result<&1,&1,U32 & String,String & String>):
   import "./control.c"
 

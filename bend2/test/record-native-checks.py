@@ -36,7 +36,7 @@ class Evidence(unittest.TestCase):
 
 
 class Recorder(Evidence):
-    def observe(self, body, release=False, filename='root-wake.py', script=None, pass_fds=()):
+    def observe(self, body, release=False, filename='root-wake.py', script=None, pass_fds=(), limits=None):
         root = self.directory
         test = root / 'bend2/test' / filename
         test.parent.mkdir(parents=True)
@@ -49,6 +49,7 @@ class Recorder(Evidence):
         # These obsolete settings exercise the target's rejected silence policy.
         # The fixture releases the live operation explicitly in every execution.
         env = dict(os.environ, BATON2_STALL_SECONDS='.05', BATON2_STALL_SAMPLE_SECONDS='.01')
+        env.update(limits or {})
         with (root / 'stderr').open('wb') as stderr:
             child = subprocess.Popen(argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=stderr, pass_fds=pass_fds)
             first = b''
@@ -132,6 +133,66 @@ class Recorder(Evidence):
         self.assertEqual(code, 0, error)
         self.assertEqual(output, b'waiting\n')
         self.assertTrue(document['judged'])
+
+    def test_a_test_without_a_result_is_recorded_as_a_timeout_and_the_next_test_runs(self):
+        script = ('import pathlib, time, unittest\n'
+                  'class Case(unittest.TestCase):\n'
+                  '    def test_a_waits(self):\n'
+                  '        self.addCleanup(pathlib.Path("cleaned").write_text, "cleaned")\n'
+                  '        while True: time.sleep(.01)\n'
+                  '    def test_b_follows(self):\n'
+                  '        print("followed", flush=True)\n'
+                  'unittest.main()\n')
+        code, output, error, document = self.observe('', script=script, limits={'BATON2_TEST_SECONDS': '1'})
+        self.assertEqual(code, 1)
+        self.assertEqual(output, b'followed\n')
+        self.assertIn(b'TestTimeout: no result within 1 seconds', error)
+        self.assertTrue((self.directory / 'cleaned').exists())
+        self.assertTrue(document['judged'])
+        self.assertEqual(document['runs'], [{'expected_tests': 2, 'tests_run': 2,
+            'failures': [['__main__.Case.test_a_waits', 'timeout']], 'skipped': [], 'expected_failures': []}])
+
+    def test_a_test_keeps_its_limit_after_it_runs_another_test(self):
+        script = ('import time, unittest\n'
+                  'class Inner(unittest.TestCase):\n'
+                  '    def test_inner(self):\n'
+                  '        pass\n'
+                  'class Case(unittest.TestCase):\n'
+                  '    def test_body(self):\n'
+                  '        Inner("test_inner").run(unittest.TestResult())\n'
+                  '        while True: time.sleep(.01)\n'
+                  'unittest.main(defaultTest="Case")\n')
+        code, output, error, document = self.observe('', script=script, limits={'BATON2_TEST_SECONDS': '1'})
+        self.assertEqual(code, 1)
+        self.assertTrue(document['judged'])
+        self.assertEqual(document['runs'][0]['failures'], [['__main__.Case.test_body', 'timeout']])
+
+    def test_a_class_fixture_without_a_result_is_recorded_as_a_timeout(self):
+        script = ('import time, unittest\n'
+                  'class Case(unittest.TestCase):\n'
+                  '    @classmethod\n'
+                  '    def setUpClass(cls):\n'
+                  '        while True: time.sleep(.01)\n'
+                  '    def test_body(self):\n'
+                  '        pass\n'
+                  'unittest.main()\n')
+        code, output, error, document = self.observe('', script=script, limits={'BATON2_FIXTURE_SECONDS': '1'})
+        self.assertNotEqual(code, 0)
+        self.assertIn(b'TestTimeout: no result within 1 seconds', error)
+        self.assertEqual(document['runs'][0]['failures'], [['setUpClass (__main__.Case)', 'timeout']])
+        # The class's test did not run, so the file's outcome is incomplete.
+        self.assertEqual(document['runs'][0]['tests_run'], 0)
+        self.assertFalse(document['judged'])
+
+    def test_a_released_wait_completes_inside_the_test_limit(self):
+        code, output, error, document = self.observe(
+            'print("waiting", flush=True)\n'
+            'while not pathlib.Path("release").exists():\n    time.sleep(.01)\n'
+            'print("complete", flush=True)', release=True, limits={'BATON2_TEST_SECONDS': '30'})
+        self.assertEqual(code, 0, error)
+        self.assertEqual(output, b'waiting\ncomplete\n')
+        self.assertTrue(document['judged'])
+        self.assertEqual(document['runs'][0]['failures'], [])
 
     def test_unittest_error_preserves_its_actual_failure_type(self):
         code, output, error, document = self.observe('raise RuntimeError("actual exception λ🙂")')

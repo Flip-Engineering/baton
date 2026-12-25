@@ -13,6 +13,7 @@ type Message is Data:
 
 type Action is Type:
   Inbox{}
+  InboxIndex{}
   Read{ids: List<String>}
   Send{items: List<&2,Message>}
   CompletionRequest{id: String, body: Body}
@@ -20,6 +21,7 @@ type Action is Type:
   Session{id: String}
   Player{id: String}
   Players{}
+  Models{}
   Assignment{id: String}
   Native{items: List<&2,Domain.Operation>}
   Branch{args: List<String>}
@@ -338,14 +340,21 @@ def parse_verb(+verb: String, args: List<String>) -> Action:
     case other: parse_verb_shared(verb,Domain.shared_strings(other))
 
 def parse_one(+verb: String) -> Action:
-  Bool.pick(Action,Bool.or(String.eq(verb,"help"),Bool.or(String.eq(verb,"--help"),String.eq(verb,"-h"))),
-    Help{""},Bool.pick(Action,String.eq(verb,"inbox"),Inbox{},
-      Bool.pick(Action,String.eq(verb,"players"),Players{},parse_verb(verb,Nil{}))))
+  match verb:
+    case "help": Help{""}
+    case "--help": Help{""}
+    case "-h": Help{""}
+    case "inbox": Inbox{}
+    case "players": Players{}
+    case "models": Models{}
+    case other: parse_verb(other,Nil{})
 
-def parse_two(+verb: String, arg: String, help: Bool) -> Action:
+def parse_two(+verb: String, +arg: String, help: Bool) -> Action:
   match help:
     case True{}: Bool.pick(Action,String.eq(verb,"help"),Help{arg},Help{verb})
-    case False{}: parse_verb(verb,Con{arg,Nil{}})
+    case False{}:
+      Bool.pick(Action,Bool.and(String.eq(verb,"inbox"),String.eq(arg,"--index")),InboxIndex{},
+        parse_verb(verb,Con{arg,Nil{}}))
 
 def compound_help(+verb: String, +sub: String, args: List<String>, help: Bool) -> Action:
   match help:
@@ -382,7 +391,7 @@ def help(action: String) -> String:
     case "propose": "propose [--since REVISION] [--target RATE] (--clusters | NAME=PATH[,PATH...] ...)\npropose score [ID]\npropose\nWith a division, record a proposal for your repository and print it: the cost of the division as structure partition gives it; the coupling of each pair of assignments, tight when their co-change weight is above the weight a random graph with the same shares gives and loose otherwise; each route's record, the author route with the lowest share of failed claims among its verified claims and the reviewer routes of another model; for a target RATE of outgoing defects, the CSP-1 plan of each sampling fraction with the smallest clearance number that keeps the outgoing defect limit at or below RATE, and the plan with the lowest expected share of verified claims; and predictions of accepted completions per hour, the outgoing defect bound and provider usage. A prediction that the records do not support is null with its reason. Baton stores the proposal and changes nothing else. propose score compares a proposal (the named one, or your latest) with the records made after it by you and the sessions under you: sessions that ran, accepted completions per hour, verified and failed claims, the failed share of claims no draw selected, and the rise of provider usage. propose without arguments lists your proposals.\n"
     case "phase": "phase ENSEMBLE [POLICY...|next]\nState, advance or read the coupling schedule of an Ensemble. POLICY is loose, tight or sealed. The recorded owner states the schedule, which begins its first phase, and calls next to begin the next phase. A sealed phase also ends when every member has sent its completion request: each member receives the other members' requests and findings. Without further arguments, read the schedule, the current phase and the time each phase began.\n"
     case "handoff": "handoff [PLAYER]\nRead the hand-off of PLAYER's current assignment: its task text, its source (the sender's own assignment and the messages the sender had read before the dispatch), the share of the source's non-empty lines that the task text contains verbatim, the source lines it does not contain, and the first message the Player sent the sender afterwards. Without PLAYER, one row per assigned session with the line counts and the share.\n"
-    case "inbox": "inbox\nRead every pending message for the current agent with complete bodies. Pending means delivered but not yet read. Each message that inbox prints is recorded as read, and a later inbox call does not print it again; print the output where you read it. pending prints the same messages and leaves them pending.\n"
+    case "inbox": "inbox\ninbox --index\nRead every pending message for the current agent with complete bodies. Pending means delivered but not yet read. Each message that inbox prints is recorded as read, and a later inbox call does not print it again; print the output where you read it. inbox --index lists the same messages by seq, id, sender, recipient and kind, without bodies, and records no read: a count of its rows leaves every message pending.\n"
     case "read": "read ID...\nRead complete stored messages in argument order; the read is recorded as a real read event. Already read messages remain readable. Each ID has its own result.\n"
     case "session": "session [SESSION]\nRead the complete registered session record. Omitted SESSION selects the current agent.\n" ++ Domain.help("session")
     case "player": "player SESSION\nRead the complete registered Player record.\n" ++ Domain.help("player")
@@ -396,4 +405,4 @@ def help(action: String) -> String:
     case "send": "send PLAYER TEXT\nsend PLAYER [--kind KIND] (--text TEXT | --file PATH) [--id ID] [and PLAYER ...]\nSend a complete report to a Player. The named form selects an explicit kind and supports independent messages. Baton generates omitted identities. PATH - reads stdin.\n"
     case +other:
       +domain = Domain.help(other)
-      Bool.pick(String,String.is_empty(domain),"usage: baton ACTION ARGS\nActions: inbox, read, send, report, ask, guide, finish, confirm, dispatch, players, assignment, status, role, ensemble, ensemble-member, section, section-member, orchestra, measure, range, verify, inspection, review, structure, experiment, urgent, propose, phase, handoff, branch, knowledge, repl, clear-stop, doctor.\nBaton resolves your project and session. Baton records delivery and complete reads internally. Use help ACTION for usage and explicit context options. Use help role for responsibilities, help ensemble for team coupling, help section for capability groups, help branch for alternatives, score-based selection and continuation, and help repl for Bend expressions, definitions and saved results.\n",domain)
+      Bool.pick(String,String.is_empty(domain),"usage: baton ACTION ARGS\nActions: inbox, read, send, report, ask, guide, finish, confirm, dispatch, models, players, assignment, status, role, ensemble, ensemble-member, section, section-member, orchestra, measure, range, verify, inspection, review, structure, experiment, urgent, propose, phase, handoff, branch, knowledge, repl, clear-stop, doctor.\nBaton resolves your project and session. Baton records delivery and complete reads internally. Use help ACTION for usage and explicit context options. Use help role for responsibilities, help ensemble for team coupling, help section for capability groups, help branch for alternatives, score-based selection and continuation, and help repl for Bend expressions, definitions and saved results.\n",domain)

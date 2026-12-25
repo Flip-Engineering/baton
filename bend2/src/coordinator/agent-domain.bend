@@ -328,7 +328,7 @@ def help(action: String) -> String:
     case "context-eval": "context eval --session SESSION --expression EXPR [--frame HANDLE] [--id QUERY] [--owner SESSION] [--cwd PATH]\nEvaluate one expression in an already launched runtime session through the existing native runtime operation and retain the complete result. Omitted cwd uses the owner's recorded workspace; an owner with no recorded workspace is refused.\n"
     case "context-result": "context result [--id QUERY]\nRead the latest query owned by the current actor when its ID is omitted, or the explicitly selected retained query.\n"
     case "context": "context engines|install|query|eval|result NAMED_ARGS\nUse help with the corresponding context action name.\n"
-    case "models": "models [--session SESSION] [--all]\nRead observed model capability information for the selected session. --all reads every recorded harness route.\n"
+    case "models": "models\nList dispatchable model IDs and efforts by harness and configured subscription, with remaining allowance and provider reset times.\nmodels --session SESSION [--all]\nInspect the recorded session's native catalog. --all reads the recorded sessions' catalogs.\n"
     case "harness-inventory": "harness-inventory\nRead recorded harness/model/effort identities across sessions with operator account profiles and limits. Runs no harness command and decides nothing.\n"
     case "observed-usage": "observed-usage [--session SESSION]\nRead the selected session's actual usage observations.\n"
     case "logs": "logs [--session SESSION] [--level LEVEL]\nInspect or configure existing native log capture through its ordinary operation.\n"

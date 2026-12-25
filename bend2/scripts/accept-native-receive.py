@@ -167,14 +167,26 @@ def codex_reports(events):
             raise AssertionError({'native_root_failure': frame})
 
 
-def stage_native_assets(repo, out):
+def native_helper_binaries(source, repo):
+    """Name the source tree's built helper for each helper that the selected clone has no build of.
+
+    Packaging reads its helper binaries from .scratch/bend2, which Git ignores, so a clone holds none.
+    """
+    built = '.scratch/bend2'
+    return {name: source / built / name for name in ('claude-credit-observe', 'api-key-exec', 'usage-read')
+            if not (repo / built / name).is_file() and (source / built / name).is_file()}
+
+
+def stage_native_assets(source, repo, out):
     packaging = repo / 'bend2/scripts/package-native.py'
     spec = importlib.util.spec_from_file_location('acceptance_package_native', packaging)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.stage_adapters(out)
+    helpers = native_helper_binaries(source, repo)
+    module.stage_adapters(out, helpers)
     return {'packaging_source': str(packaging),
             'packaging_sha256': hashlib.sha256(packaging.read_bytes()).hexdigest(),
+            'helper_binaries': {name: str(path) for name, path in helpers.items()},
             'files': {str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest()
                       for path in sorted((out / 'libexec/baton2').rglob('*')) if path.is_file()}}
 
@@ -187,7 +199,7 @@ def prepare_coordinator(source, repo, out, supplied):
         binary.chmod(0o700)
         provenance = {'mode': 'caller_supplied', 'path': str(supplied.resolve()),
                       'source_linkage': 'Unverified by this driver.'}
-        provenance['native_assets'] = stage_native_assets(repo, out)
+        provenance['native_assets'] = stage_native_assets(source, repo, out)
         compatibility = out / 'baton2'
         compatibility.symlink_to(Path('bin/baton2'))
         return compatibility, provenance
@@ -213,7 +225,7 @@ def prepare_coordinator(source, repo, out, supplied):
                                   'version': command([compiler, 'version'],
                                                      env={**environment, 'BEND_NO_TELEMETRY': '1'}),
                                   'executable_sha256': hashlib.sha256(Path(compiler).read_bytes()).hexdigest()}
-    provenance['native_assets'] = stage_native_assets(repo, out)
+    provenance['native_assets'] = stage_native_assets(source, repo, out)
     compatibility = out / 'baton2'
     compatibility.symlink_to(Path('bin/baton2'))
     return compatibility, provenance

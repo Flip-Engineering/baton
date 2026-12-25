@@ -217,6 +217,9 @@ static int baton_sql_install_projection(sqlite3 *db, const char *schema, char **
   }
   if (code == SQLITE_OK)
     code = sqlite3_exec(db, schema, NULL, NULL, error);
+  if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "native_initial_inputs", "attempt", NULL, NULL, NULL, NULL, NULL) == SQLITE_OK &&
+      sqlite3_table_column_metadata(db, NULL, "native_initial_inputs", "roster", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)
+    code = sqlite3_exec(db, "ALTER TABLE native_initial_inputs ADD COLUMN roster TEXT", NULL, NULL, error);
   if (code == SQLITE_OK)
     code = sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS knowledge (id TEXT UNIQUE NOT NULL,author TEXT NOT NULL,claim TEXT NOT NULL,evidence TEXT NOT NULL,limits TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'finding');", NULL, NULL, error);
   if (code == SQLITE_OK && sqlite3_table_column_metadata(db, NULL, "knowledge", "kind", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK)

@@ -906,7 +906,7 @@ test('view CLI streams native commits and returns to the original project sessio
     && !existsSync(process.env.BATON2_NATIVE_BINARY
       || join(process.cwd(), '.scratch/bend2/baton2')),
 }, async (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'baton-orchestra-owner-view-'));
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'baton-orchestra-owner-view-')));
   const databasePath = join(directory, 'orchestra.db');
   const repository = join(directory, 'repository');
   const workspace = join(directory, 'child-worktree');
@@ -944,8 +944,12 @@ test('view CLI streams native commits and returns to the original project sessio
   git('commit', '-q', '--allow-empty', '-m', 'fixture');
   native('attach', 'root', 'codex', '', '');
   native('role', 'root', 'principal-conductor');
-  native('recruit', 'child', 'root', 'muse', 'configured-model', 'low', repository,
+  native('recruit', 'child', 'root', 'fixture', 'configured-model', 'low', repository,
     'child-branch', workspace, 'HEAD');
+  // Keep input pending until the project receiver is attached below.
+  native('configure', 'child', 'muse', 'configured-model', 'low', process.execPath,
+    join(directory, 'child-native.jsonl'), 'fixture', 'configured-model', 'low');
+  native('connect', 'child', '', JSON.stringify([process.execPath, '-e', '']));
 
   const path = [binDirectory, dirname(process.execPath), process.env.PATH || ''].join(delimiter);
   const view = spawn(binary, [databasePath, 'view', 'child', 'root', '0'], {
@@ -1062,11 +1066,10 @@ execFileSync(command[0], [...command.slice(1), 'as', 'child', 'read', message]);
     .run('project-prior-report', 'child', 'root', 'report', 'Original project report.', 'reviewed');
   seeded.prepare('INSERT INTO messages(id,sender,recipient,kind,body,receipt) VALUES(?,?,?,?,?,?)')
     .run('previous-root-report', 'previous-root', 'root', 'report', 'Previous project conversation report.', 'reviewed');
-  for (const ident of ('project-prior-report', 'previous-root-report')) {
-    seeded.prepare('INSERT INTO message_reads(attempt,message,recipient,native,identity) VALUES(?,?,?,?,?)')
-      .run('legacy', ident, 'root', '', 'receipt');
-  }
   seeded.close();
+  for (const ident of ['project-prior-report', 'previous-root-report']) {
+    native('as', 'root', 'read', ident);
+  }
 
   const priorResponse = await fetch(`${base}orchestra/project-sessions?actor=child`);
   assert.equal(priorResponse.status, 200);
@@ -1116,15 +1119,19 @@ execFileSync(command[0], [...command.slice(1), 'as', 'child', 'read', message]);
   const stopped = await stoppedResponse.json();
   assert.equal(stopped.execution.code, 2);
   assert.match(stopped.execution.stderr, /terminally stopped/);
-  assert.equal(JSON.parse(native('delivery', 'stopped-project-input')).receipt, null);
+  const stoppedDatabase = new DatabaseSync(databasePath, { readOnly: true });
+  assert.equal(stoppedDatabase.prepare('SELECT receipt FROM messages WHERE id=?').get('stopped-project-input').receipt, null);
+  assert.equal(stoppedDatabase.prepare('SELECT count(*) AS n FROM message_reads WHERE message=?').get('stopped-project-input').n, 0);
+  stoppedDatabase.close();
   const liftedResponse = await fetch(`${base}orchestra/resume`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ session: 'child', liftStop: true }),
   });
-  assert.equal(liftedResponse.status, 200);
-  assert.equal((await liftedResponse.json()).delivery.receipt, null);
+  const lifted = await liftedResponse.json();
+  assert.equal(liftedResponse.status, 200, JSON.stringify(lifted));
+  assert.equal(lifted.delivery.receipt, null);
   { const check = new DatabaseSync(databasePath);
-    assert.equal(check.prepare('SELECT count(*) AS n FROM message_reads WHERE message=?').get(messageId).n, 1);
+    assert.equal(check.prepare('SELECT count(*) AS n FROM message_reads WHERE message=?').get('stopped-project-input').n, 1);
     check.close(); }
   assert.equal(JSON.parse(native('session', 'child')).native, retained.native);
   execFileSync(binary, ['--instance-shutdown', databasePath]);

@@ -84,7 +84,15 @@ class StorageProcessRefs(unittest.TestCase):
 
     @unittest.skipUnless(LINUX, 'proc scan is Linux only')
     def test_large_descriptor_list_has_a_definite_answer(self):
-        script = "import os,sys; fds=[os.open(os.devnull,os.O_RDONLY) for _ in range(6000)]; print('ready'); sys.stdin.read()"
+        script = """import os, resource, sys
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if soft != resource.RLIM_INFINITY and soft < 6016:
+    target = 6016 if hard == resource.RLIM_INFINITY else min(6016, hard)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+fds = [os.open(os.devnull, os.O_RDONLY) for _ in range(6000)]
+print('ready')
+sys.stdin.read()
+"""
         with peer(script, self.root):
             run = self.scan()
             self.assertEqual(run.stdout.strip(), 'absent', run.stderr)

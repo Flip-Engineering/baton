@@ -23,11 +23,21 @@
 // of seat-events.mjs: messages for the recipient plus blocked seats, ended
 // natives, untaken operator input, unconfirmed completion requests and silent
 // natives, over every selected database.
+import { childRoster, recentRosterReceipts, rosterText } from './child-roster.mjs';
 import { spawn } from 'node:child_process';
 import { appendFileSync, realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+
+function noticeRoster(path, session, native, senders, messages, current) {
+  for (const record of recentRosterReceipts(path, 'root-notice-written')) {
+    if (record.recipient !== session || record.native !== native || record.senders !== senders || !record.roster) continue;
+    if (record.through === messages.at(-1).seq && record.messages[0] === messages[0].id) return record.roster;
+    if (record.through < messages[0].seq) return {...current, text: rosterText(current, record.roster)};
+  }
+  return {...current, text: rosterText(current)};
+}
 
 export async function rootNotice({ database, coordinator, session, native = null, fresh = false, index = false, after = null, afterMessage = null, from = [] }, output = process.stdout) {
   if ([fresh, after !== null, afterMessage !== null].filter(Boolean).length > 1) throw new Error('--new, --after and --after-message select different starting points; pass one of them.');
@@ -44,7 +54,7 @@ export async function rootNotice({ database, coordinator, session, native = null
   // A position, from --new, --after or --after-message, selects by sequence number alone.
   const positioned = fresh || after !== null;
   const start = after !== null ? after : fresh ? db.prepare('SELECT coalesce(max(seq),0) AS seq FROM messages').get().seq : 0;
-  const senders = JSON.stringify(from);
+  const senders = JSON.stringify([...new Set(from)].sort());
   const env = { ...process.env };
   for (const name of ['BATON_SESSION', 'BATON_DATABASE', 'BATON_ATTEMPT_DIRECTORY', 'BATON_MCP_INPUT']) delete env[name];
   const child = spawn(coordinator, [database, 'ui-subscribe', '0', '0'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -76,10 +86,13 @@ export async function rootNotice({ database, coordinator, session, native = null
       const rearm = positioned
         ? `Handle this batch, then start this background subscription again with --after ${through} in place of --new, --after-message or the earlier --after value. That selects every message committed after this batch, including input committed while it was handled.`
         : 'Read the complete pending input through Baton, then start this background subscription again with --new omitted. Pending replay includes input committed while the previous batch was handled.';
-      const notice = { type: 'baton-root-input', recipient: session, native, through, messages, content, rearm };
+      const path = database + '.root.log';
+      const current = childRoster(database, coordinator, session, db);
+      const roster = noticeRoster(path, session, native, senders, rows, current);
+      const notice = { type: 'baton-root-input', recipient: session, native, through, messages, content: [content, roster.text].filter(Boolean).join('\n\n'), rearm };
       await new Promise((resolve, reject) => output.write(JSON.stringify(notice) + '\n', error => error ? reject(error) : resolve()));
-      appendFileSync(database + '.root.log', JSON.stringify({ type: 'root-notice-written', recipient: session,
-        native, through, messages: rows.map(row => row.id), state: 'written-to-background-job', read: 'unrecorded' }) + '\n');
+      appendFileSync(path, JSON.stringify({ type: 'root-notice-written', recipient: session,
+        native, through, senders, roster, messages: rows.map(row => row.id), state: 'written-to-background-job', read: 'unrecorded' }) + '\n');
       delivered = true;
       break;
     }

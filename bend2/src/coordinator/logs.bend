@@ -419,7 +419,7 @@ def quiet_keep(keep: Bool, +line: String, held: String) -> List<String> & String
     case False{}: (Nil{},held)
 
 def step_quiet(+kind: String, +line: String, held: String) -> List<String> & String:
-  quiet_keep(Bool.or(terminal_kind(kind),String.is_empty(kind)),line,held)
+  quiet_keep(Bool.or(terminal_kind(kind),Bool.or(String.is_empty(kind),String.eq(kind,"agent_start"))),line,held)
 
 def step_message_end(end: Bool, +kind: String, +id: String, +line: String, +held: String) -> List<String> & String:
   match end:

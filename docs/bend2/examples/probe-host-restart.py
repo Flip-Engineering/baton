@@ -53,7 +53,9 @@ def admit_pending(fixture, ident, recipient, body):
         capture_output=True, text=True)
     fixture.assertEqual(result.returncode, 0, result.stderr)
     fixture.assertEqual(json.loads(result.stdout)[0]['admission']['status'], 'admitted')
-    stored = fixture.coord('delivery', ident)
+    # The stored row comes from the database. A `delivery` read by this driver records the
+    # recipient's read of the message (#1587), and the receive that follows finds nothing pending.
+    stored = next(row for row in message_rows(fixture) if row['id'] == ident)
     fixture.assertEqual((stored['id'], stored['sender'], stored['recipient'], stored['kind'],
                          stored['body'], stored['receipt']),
                         (ident, 'root', recipient, 'guidance', body, None))
@@ -156,9 +158,12 @@ def main():
         for name in NAMES:
             fixture.coord('recruit', name, parent, 'codex', name, 'low', repo,
                           'bend2/' + name, directory / (name + '-wt'), base)
+            # recruit registers a default receiver. The probe disconnects it and
+            # connects its own endpoint below.
+            fixture.coord('connect', name, '', '')
             parent = name
 
-        # Input that must survive: one message per session, queued before any
+        # Input that must survive: one message per session, queued while no
         # endpoint is connected, so posting does not start a native turn.
         for name in NAMES:
             admit_pending(fixture, 'pending-' + name, name, 'work after process loss')
@@ -185,7 +190,9 @@ def main():
             'status': fixture.coord('status'),
             'worktrees': git('worktree', 'list', '--porcelain', cwd=repo).splitlines(),
             'branches': {n: git('rev-parse', 'bend2/' + n, cwd=repo) for n in NAMES},
-            'inbox': {n: fixture.coord('inbox', n) for n in NAMES},
+            # The index lists the pending input and records no read; inbox with bodies would
+            # record each session's read, and the restarted turn would carry no pending input.
+            'inbox': {n: fixture.coord('inbox', n, '--index') for n in NAMES},
             'messages': message_rows(fixture),
         }
 
@@ -209,7 +216,9 @@ def main():
             'workers': fixture.coord('workers'),
             'worktree': {n: fixture.coord('worktree', n) for n in NAMES},
             'turns': {n: fixture.coord('turns', n) for n in NAMES},
-            'inbox': {n: fixture.coord('inbox', n) for n in NAMES},
+            # The index lists the pending input and records no read; inbox with bodies would
+            # record each session's read, and the restarted turn would carry no pending input.
+            'inbox': {n: fixture.coord('inbox', n, '--index') for n in NAMES},
         }
 
         # Every session's worktree and branch are back.
@@ -262,10 +271,9 @@ def main():
                 fixture.action(controls[name])
         while owned_processes(directory):
             processes = owned_processes(directory)
-            owner = f'{receive.EXE.resolve()} --instance-owner {fixture.db.resolve()}'
             if (not select.select([fixture.server], [], [], 0)[0]
                     and all(child.poll() is not None for child in fixture.children)
-                    and [row['command'] for row in processes] == [owner]):
+                    and len(processes) == 1 and receive.instance_owner(fixture.db, processes[0])):
                 evidence['ownerBeforeShutdown'] = processes
                 fixture.shutdown_idle_database_owner('Recovered probe owner did not exit.',
                                                        reject_start=True)

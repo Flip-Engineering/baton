@@ -27,8 +27,9 @@ import pathlib
 import subprocess
 import sqlite3
 import tempfile
-import time
 import unittest
+
+from fixture_database import shutdown_fixture_database
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
@@ -42,7 +43,7 @@ class McpContract(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
         self.db = pathlib.Path(self.temp.name) / 'state.db'
-        self.addCleanup(self.shutdown_instance_owner)
+        self.addCleanup(shutdown_fixture_database, EXE, self.db)
         repo = pathlib.Path(self.temp.name) / 'repository'
         repo.mkdir()
         for argv in (['init', '-q', '-b', 'main'], ['config', 'user.email', 'fixture@example.invalid'],
@@ -54,30 +55,12 @@ class McpContract(unittest.TestCase):
                        check=True, capture_output=True)
         base = subprocess.run(['git', '-C', str(repo), 'rev-parse', 'HEAD'],
                               check=True, capture_output=True, text=True).stdout.strip()
+        (pathlib.Path(self.temp.name) / 'worktrees').mkdir()
         self.coord('attach', 'root', 'claude-code', 'native-root', '')
         self.coord('recruit', 'w1', 'root', 'omp', 'model', 'low',
                    str(repo), 'w1-branch', str(pathlib.Path(self.temp.name) / 'worktrees' / 'w1'), base)
         self.body = 'surface-开始 λ\n' + 'coordinator output λ\n' * 4000 + 'surface-完成 λ'
         self.coord('report', 'turn-1', 'w1', self.body)
-
-    def instance_owner_pids(self):
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        owners = set()
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] == expected and not fields[2].startswith('Z'):
-                owners.add(int(fields[0]))
-        return owners
-
-    def shutdown_instance_owner(self):
-        owners = self.instance_owner_pids()
-        stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                 capture_output=True, text=True)
-        self.assertEqual(stopped.returncode, 0, stopped.stderr)
-        while owners & self.instance_owner_pids():
-            time.sleep(.01)
 
     def coord(self, *args, ok=True, input=None):
         p = subprocess.run([str(EXE), str(self.db), *args],
@@ -123,6 +106,30 @@ class McpContract(unittest.TestCase):
             with self.subTest(tool=tool['name']):
                 self.assertEqual(tool['inputSchema']['type'], 'object')
                 self.assertNotIn('outputSchema', tool)
+
+    def test_attachment_replay_retains_roster_and_new_input_reads_the_current_assignment(self):
+        endpoint = json.dumps(['/bin/true'])
+        self.coord('connect', 'w1', '', endpoint)
+        self.coord('message', 'job-one', 'root', 'w1', 'task-assignment', 'First job')
+        directory = pathlib.Path(self.temp.name)
+        self.coord('recruit', 'unchanged-child', 'root', 'omp', 'model', 'low',
+                   str(directory / 'repository'), 'unchanged-branch', str(directory / 'worktrees' / 'unchanged-child'), 'HEAD')
+        self.coord('connect', 'unchanged-child', '', endpoint)
+        self.coord('message', 'job-unchanged', 'root', 'unchanged-child', 'task-assignment', 'Ongoing assignment')
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}
+        first = self.mcp(request)[0]['result']['instructions']
+        self.assertIn('Direct child seats', first)
+        self.assertIn('"assignment":"job-one"', first)
+        self.assertIn('"assignment":"job-unchanged"', first)
+        self.coord('message', 'job-two', 'root', 'w1', 'task-assignment', 'Second job')
+        self.assertEqual(self.mcp(request)[0]['result']['instructions'], first)
+        fresh = self.coord('native-attachment-input', 'root', 'initial-task', input='Read the update').stdout
+        self.assertIn('"assignment":"job-two"', fresh)
+        self.assertNotIn('job-one', fresh)
+        self.assertIn('{"seat":"unchanged-child","state":"open"}', fresh)
+        self.assertNotIn('Ongoing assignment', fresh)
+        self.assertNotIn('job-unchanged', fresh)
+        self.assertEqual(fresh, self.coord('native-attachment-input', 'root', 'initial-task', input='Read the update').stdout)
 
     def test_initialize_retains_complete_guidance_and_shares_the_native_seed(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}

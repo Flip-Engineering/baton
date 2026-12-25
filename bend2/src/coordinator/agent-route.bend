@@ -51,6 +51,7 @@ def database_as(db: String, args: List<String>) -> Route:
 def database_inbox(db: String, args: List<String>) -> Route:
   match args:
     case Nil{}: Action{InDatabase{db,A.Inbox{}}}
+    case "--index" <> Nil{}: Action{InDatabase{db,A.InboxIndex{}}}
     case other: Legacy{Con{db,Con{"inbox",other}}}
 
 def help_flag(+value: String) -> Bool:
@@ -66,7 +67,7 @@ def named_start(+verb: String, args: List<&2,String>) -> Bool:
 
 def database_named(+verb: String, +args: List<&2,String>) -> Bool:
   match args:
-    case Nil{}: String.eq(verb,"knowledge")
+    case Nil{}: Domain.member(verb,["knowledge","models"])
     case +head <> rest:
       +compound = Domain.subverb(verb,head)
       Bool.and(Domain.known(verb),
@@ -100,6 +101,7 @@ def project_as(path: String, args: List<String>) -> Route:
 def project_inbox(path: String, args: List<String>) -> Route:
   match args:
     case Nil{}: Action{Implicit{path,True{},A.Inbox{}}}
+    case "--index" <> Nil{}: Action{Implicit{path,True{},A.InboxIndex{}}}
     case other: database_args("--project",Con{path,Con{"inbox",other}})
 
 def project_verb(kind: TailVerb, path: String, verb: String, args: List<String>) -> Route:

@@ -52,7 +52,7 @@ line.on('line', value => {
   if (request.id === 'conductor-channel-ready') {
     process.stdout.write(JSON.stringify({ jsonrpc:'2.0', method:'notifications/claude/channel', params:{
       content: "Message (completion-request) from lead [id: request-1]:\\nFull body\\nReview the work against lead's assignment.",
-      meta: { recipient:'operator', messageIds:'[\\"request-1\\"]', ...(process.env.ROOT_RELAY_META_THREAD ? { thread: process.env.ROOT_RELAY_META_THREAD } : {}) }
+      meta: { recipient:'operator', roster: 'Direct child seats: assignment for worker', messageIds:'[\\"request-1\\"]', ...(process.env.ROOT_RELAY_META_THREAD ? { thread: process.env.ROOT_RELAY_META_THREAD } : {}) }
     } }) + '\\n');
     if (process.env.ROOT_RELAY_SSH_DROP_AFTER_HUNG_PROXY && launches === 1) {
       const deadline = Date.now() + 5000;
@@ -321,11 +321,13 @@ test('the Codex root relay records the read after the root thread returns the no
   const queued = JSON.parse(readFileSync(queueLog, 'utf8'));
   assert.deepEqual(queued.slice(0, 3), ['queue', '--thread', 'thread-1']);
   assert.ok(queued.at(-1).includes('Full body'));
+  assert.ok(queued.at(-1).includes('Direct child seats: assignment for worker'));
   assert.ok(queued.at(-1).includes("Review the work against lead's assignment."));
   const reads = readFileSync(readLog, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(reads.length, 1);
   assert.equal(reads[0].name, 'baton2_root_delivery');
   assert.equal(reads[0].id, 'request-1');
+  assert.ok(!reads[0].content.includes('Direct child seats'));
   assert.equal(reads[0].thread, 'thread-1');
   assert.equal(reads[0].turn, 'turn-1');
   assert.equal(reads[0].item, 'item-1');

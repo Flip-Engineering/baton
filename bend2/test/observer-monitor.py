@@ -1017,8 +1017,7 @@ class ObserverMonitor(unittest.TestCase):
         self.assertFalse((self.attempt / 'acknowledged').exists())
         self.assertFalse((self.attempt / 'released').exists())
 
-    def test_invalid_monitor_checkpoint_state_is_rejected_without_writes(self):
-        first_line = 'monitor-line\n'
+    def start_checkpointed_monitor(self, first_line):
         observer, birth, manifest = self.start_attempt(
             stdout_text=first_line, sleep_seconds=12)
         first = subprocess.Popen(
@@ -1037,6 +1036,11 @@ class ObserverMonitor(unittest.TestCase):
         self.assertEqual(checkpoint_offset(self.attempt), len(first_line.encode()),
                          'first monitor recovery did not persist a valid cursor')
         self.wait_native_exit(timeout=20)
+        return observer, birth, manifest
+
+    def test_invalid_monitor_checkpoint_state_is_rejected_without_writes(self):
+        first_line = 'monitor-line\n'
+        observer, birth, manifest = self.start_checkpointed_monitor(first_line)
 
         # The host record is valid at the nonzero cursor and its checksum is
         # rebuilt for the new state, so only the observer validity check can
@@ -1068,6 +1072,26 @@ class ObserverMonitor(unittest.TestCase):
         self.assertEqual(self.row('SELECT count(*) FROM message_reads WHERE message=? AND recipient=?',
                                   'task', 'parent'), (0,))
         self.assertEqual(self.row("SELECT COUNT(*) FROM messages WHERE kind='report' AND sender='parent' AND id NOT LIKE '%:exit'"), (0,))
+
+    def test_missing_checkpoint_cannot_rewind_committed_monitor_custody(self):
+        first_line = 'monitor-line\n'
+        observer, birth, manifest = self.start_checkpointed_monitor(first_line)
+        checkpoint = self.attempt / 'checkpoint'
+        checkpoint.unlink()
+        custody_file = self.attempt / 'custody'
+        custody = custody_file.read_bytes()
+        self.assertEqual(custody_offset(self.attempt), len(first_line.encode()))
+
+        recovered = self.recover(observer)
+        self.assertNotEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertFalse(checkpoint.exists())
+        self.assertEqual(custody_file.read_bytes(), custody)
+        self.assertEqual((self.attempt / 'stdout').read_bytes(), first_line.encode())
+        self.assertEqual((self.attempt / 'native.birth').read_bytes(), birth)
+        self.assertEqual((self.attempt / 'manifest').read_bytes(), manifest)
+        self.assertEqual(self.row('SELECT count(*) FROM message_reads WHERE message=?', 'task'), (0,))
+        self.assertFalse((self.attempt / 'acknowledged').exists())
+        self.assertFalse((self.attempt / 'released').exists())
 
     def test_concurrent_observers_advance_the_cursor_once(self):
         observer, birth, manifest = self.start_attempt(sleep_seconds=30)

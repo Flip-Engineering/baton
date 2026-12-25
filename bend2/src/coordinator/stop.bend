@@ -207,7 +207,7 @@ def result_sql(+session: String) -> String:
 
 # Legacy direct attempts have no keeper directory. Refusal preserves their rows.
 def supported_sql(+session: String) -> String:
-  "EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(session) ++ " AND harness IN ('omp','codex','muse','claude-code','dsh','antigravity')) AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='direct' AND phase<>'exited' AND directory='')"
+  "EXISTS(SELECT 1 FROM sessions WHERE id=" ++ C.q(session) ++ " AND harness IN ('omp','codex','muse','claude-code','dsh','antigravity','vibe')) AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ C.q(session) ++ " AND mode='direct' AND phase<>'exited' AND directory='')"
 
 # The operator resolution of a stopped session's wake obligation: the admitted
 # stop clears the claim, so no driver hands the retained input on, and the input
@@ -216,6 +216,18 @@ def supported_sql(+session: String) -> String:
 # stop leaves a live claim alone.
 def stop_claim_sql(+session: String, +id: String, +reason: String) -> String:
   "DELETE FROM wake_claims WHERE session=" ++ C.q(session) ++ " AND EXISTS(SELECT 1 FROM session_stops WHERE session=" ++ C.q(session) ++ " AND id=" ++ C.q(id) ++ " AND reason=" ++ C.q(reason) ++ ");"
+
+# The native stop hook allows the current OMP turn to settle naturally. The
+# stop prevents another admission while ordinary exit settlement reports it.
+def provider_denied_sql(+session: String, +directory: String, +reason: String) -> String:
+  "BEGIN IMMEDIATE;INSERT OR IGNORE INTO session_stops(session,id,reason,attempt,directory,signal,outcome,report_id) SELECT e.session,e.id || ':entitlement-stop'," ++ C.q(reason) ++ ",e.id,e.directory,0,'requested',e.id || ':entitlement-stop:report' FROM executions e WHERE e.session=" ++ C.q(session) ++ " AND e.directory=" ++ C.q(directory) ++ " AND e.directory<>'' AND e.mode='retained' AND e.phase='running';"
+  ++ "DELETE FROM wake_claims WHERE session=" ++ C.q(session) ++ " AND changes()=1;COMMIT;"
+
+def provider_denied(+db: String, +session: String, +directory: String, +cause: String) -> IO(Unit):
+  do IO<Unit>:
+    +reason : String = "Kimi Code subscription entitlement denied: " ++ cause ++ "\nAfter entitlement changes, run resume " ++ session ++ " --lift-stop."
+    saved : String <- IO.try(String,Store.transact_sql(db,provider_denied_sql(session,directory,reason)))
+    IO.pure(Unit,Unit{})
 
 def request_sql(+session: String, +id: String, +reason: String) -> String:
   "BEGIN IMMEDIATE;" ++ C.schema()

@@ -114,16 +114,15 @@ class DshRetained(unittest.TestCase):
              'deepseek/deepseek-flash', 'max'],
             text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        bridge = next((line.split('\t', 1)[1] for line in result.stdout.splitlines()
-                       if line.startswith('arg\tBATON_DSH_WORKER_BRIDGE=')), '')
         expected_bridge = str(self.receiver_helpers / 'dsh-worker.mjs')
         expected_hooks = str(self.receiver_helpers / 'dsh-baton-hooks.mjs')
-        self.assertEqual(bridge, expected_bridge, result.stdout)
+        self.assertIn('arg\tBATON_DSH_WORKER_BRIDGE=' + expected_bridge, result.stdout.splitlines())
         self.assertTrue((self.receiver_helpers / 'dsh-worker.mjs').is_file())
         self.assertTrue((self.receiver_helpers / 'dsh-baton-hooks.mjs').is_file())
         tools = (self.patches / 'dsh-tools.patch.yml').read_text()
         self.assertIn('name: ' + repr(expected_hooks), tools)
-        self.assertIn('input\tfixture task', result.stdout)
+        prompt = result.stdout.split('input\t', 1)[1].split('\nkeep\t', 1)[0]
+        self.assertEqual(prompt.splitlines()[-1], 'fixture task')
 
     def run_fixture(self):
         result = subprocess.run(

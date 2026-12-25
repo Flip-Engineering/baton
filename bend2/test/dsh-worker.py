@@ -63,15 +63,18 @@ class DshWorker(unittest.TestCase):
         self.save_state()
         identity = self.root / 'identity'
         identity.mkdir()
-        (identity / 'identity-series.json').write_text(json.dumps({
+        metadata = identity / 'identity-series.json'
+        metadata.write_text(json.dumps({
             'seriesKey': 'deepseek', 'displaySeries': 'DeepSeek', 'github': {
                 'appId': 1, 'botId': 2, 'clientId': 'fixture', 'slug': 'fixture-deepseek',
                 'botLogin': 'fixture-deepseek[bot]',
                 'commitEmail': '2+fixture-deepseek[bot]@users.noreply.github.com',
                 'permissions': {'contents': 'write', 'pull_requests': 'write', 'metadata': 'read'}}}))
+        metadata.chmod(0o600)
         registry = self.root / 'registry.json'
         registry.write_text(json.dumps({'models': {'exact-deepseek-model': 'deepseek'},
                                        'series': {'deepseek': str(identity)}}))
+        registry.chmod(0o600)
         self.env.update(BATON_DATABASE=str(self.database), BATON_SESSION='worker',
                         BATON_ATTEMPT_DIRECTORY=str(self.attempt), BATON_COORDINATOR=str(self.coordinator),
                         BATON2_GIT_REGISTRY=str(registry), GIT_CONFIG_COUNT='1',
@@ -198,6 +201,21 @@ class DshWorker(unittest.TestCase):
             self.assertEqual(operation['argv'], [str(self.database), 'agent-contextual-input', 'worker'])
             self.assertEqual(json.loads(operation['stdin']), action)
             self.assertEqual(operation['session'], 'worker')
+
+    def test_models_returns_the_project_discovery_document(self):
+        discovery = {'schema': 'baton2-models-v1', 'routes': [], 'subscriptions': []}
+        self.state['stdout'] = json.dumps(discovery)
+        for harness in ('dsh', 'vibe'):
+            self.state['context']['harness'] = harness
+            self.save_state()
+            result = self.call('models', {})
+            self.assertIn('models', self.tools)
+            self.assertFalse(result.get('isError'), result)
+            self.assertEqual(json.loads(result['content'][0]['text']), discovery)
+            check, operation = self.calls()[-2:]
+            self.assertEqual(check['argv'], [str(self.database), 'agent-worker-context'])
+            self.assertEqual(operation['argv'], [str(self.database), 'agent-contextual-input', 'worker'])
+            self.assertEqual(json.loads(operation['stdin']), ['models'])
 
     def test_read_custody_failure_preserves_printed_body_and_readonly_cause(self):
         self.state.update(code=8, stdout=json.dumps([{'status': 'found', 'delivery': {
