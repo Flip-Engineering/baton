@@ -40,7 +40,7 @@ def copy_tree(source, destination, log):
 
 
 def cleanup_successful_run(work, ipc, successful):
-    """Remove only this run's copies after every test child has exited cleanly."""
+    """Remove the copies of a suite, or of the whole run, once its test children exited cleanly."""
     if not successful:
         return False
     shutil.rmtree(work)
@@ -181,6 +181,9 @@ def main():
             write(output / 'results.json', results)
             print(json.dumps({'completed': spec['label'], 'exit_code': row['exit_code'],
                               'elapsed_seconds': row['elapsed_seconds'], 'evidence': str(evidence)}), flush=True)
+        # A passed suite's results are in `evidence`. Its source copy goes at once, so a run
+        # with a failed suite, or a stopped run, does not leave a copy for every suite.
+        cleanup_successful_run(directory, runtime, row['exit_code'] == 0)
         return row['exit_code']
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -188,7 +191,7 @@ def main():
     cleaned = cleanup_successful_run(work, ipc, not any(codes))
     if not cleaned:
         print(json.dumps({'preserved_work': str(work), 'preserved_runtime_root': str(ipc),
-                          'reason': 'one or more suites failed; retain isolated trees for review'}),
+                          'reason': 'one or more suites failed; their isolated trees stay for review'}),
               flush=True)
     print(json.dumps({'suites': len(codes), 'failures': sum(code != 0 for code in codes),
                       'results': str(output / 'results.json'), 'work': str(work),

@@ -90,8 +90,11 @@ class NativeSuiteCleanupTest(unittest.TestCase):
         class FinishedProcess:
             pid = 2147483000
 
+            def __init__(self, argv):
+                self.argv = argv
+
             def wait(self):
-                return return_code
+                return return_code(self.argv) if callable(return_code) else return_code
 
         def fake_popen(argv, *args, **kwargs):
             if not kwargs.get('start_new_session'):
@@ -100,7 +103,7 @@ class NativeSuiteCleanupTest(unittest.TestCase):
             destination = Path(env['FINAL_NATIVE_CONTEXT_EVIDENCE'])
             (destination / 'fixture.json').write_text(json.dumps({
                 'argv': argv, 'helpers': {name: env.get(name) for name in MODULE.HELPER_VARIABLES}}))
-            return FinishedProcess()
+            return FinishedProcess(argv)
 
         stream = io.StringIO()
         with patch.object(MODULE, 'ROOT', root), \
@@ -182,6 +185,28 @@ class NativeSuiteCleanupTest(unittest.TestCase):
             self.assertTrue(rows)
             for row in rows:
                 self.assertTrue(Path(row['native_evidence']).is_dir())
+                self.assertTrue((Path(row['native_evidence']) / 'fixture.json').is_file())
+
+    def test_main_with_a_failed_suite_keeps_only_that_suites_copy(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name) / 'repository'
+            root.mkdir()
+            (root / 'bend2/test').mkdir(parents=True)
+            (root / 'bend2/test/fails.py').write_text('print("fixture")\n')
+            self.make_repository(root)
+            result, summary = self.run_main_fixture(
+                root, {}, lambda argv: int(argv[-1].endswith('fails.py')))
+
+            self.assertEqual(result, 1)
+            self.assertEqual(summary['failures'], 1)
+            self.assertEqual(summary['scratch_cleanup'], 'preserved')
+            work = Path(summary['work'])
+            rows = {row['label']: row for row in json.loads(Path(summary['results']).read_text())}
+            self.assertTrue(Path(rows['fails.py']['cwd']).is_dir())
+            self.assertFalse(Path(rows['one.py']['cwd']).exists())
+            self.assertEqual({entry.name for entry in work.iterdir()},
+                             {'seed', Path(rows['fails.py']['cwd']).parent.name})
+            for row in rows.values():
                 self.assertTrue((Path(row['native_evidence']) / 'fixture.json').is_file())
 
     def test_main_preserves_work_when_a_child_process_group_remains(self):

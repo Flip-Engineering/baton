@@ -9,7 +9,15 @@ python3 bend2/scripts/check-runner-group-readiness.py \
   --workflow-branch release/main-cgen-reuse-20261028
 ```
 
-The script verifies the pinned Actions Runner 2.337.0 archive, creates account `batonci3`, registers runner `atari-homelab-baton2-native-3` in the existing group with the workflow labels, installs the dedicated service unit, and starts only that new service. It copies the pinned `bin/runsvc.sh` to the runner root as `runsvc.sh`, as required by the SDK service-install procedure. It verifies the shared compile queue group name and GID before adding the runner account to that group. The service binds the maintained compile queue. Build invocations continue through `.github/scripts/queue-native-checks.py`. Before registration, the script builds the Bend2 SDK resolver and runs it under the new runner account. The checkout must be readable by that account. The check keeps its log and selection receipt under the runner's private `temp` directory.
+The script verifies the pinned Actions Runner 2.338.2 archive, creates account `batonci3`, registers runner `atari-homelab-baton2-native-3` in the existing group with the workflow labels, installs the dedicated service unit, and starts only that new service. It copies the pinned `bin/runsvc.sh` to the runner root as `runsvc.sh`, as required by the SDK service-install procedure. It verifies the shared compile queue group name and GID before adding the runner account to that group. The service binds the maintained compile queue. Build invocations continue through `.github/scripts/queue-native-checks.py`. Before registration, the script builds the Bend2 SDK resolver and runs it under the new runner account. The checkout must be readable by that account. The check keeps its log and selection receipt under the runner's private `temp` directory.
+
+The runners do not update themselves. GitHub refuses a runner some months after
+newer releases: the listener then logs that its version is deprecated and the
+service ends, as all three did on 2026-12-25. To move a runner to a newer
+release, stop its service, check the archive in `_dist` against the digest on
+the release page, replace `bin` and `externals` as the runner's own account,
+copy `bin/runsvc.sh` to the runner root, start the service, and change the pin
+in the script. The registration stays.
 
 The Darwin package job reads the pinned LLVM tree at
 `/mnt/nvme4tb/ci-runners/baton2-native-homelab/qualifications/code-semantics-d5384042/staged/llvm`.
