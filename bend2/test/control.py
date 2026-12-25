@@ -3,6 +3,7 @@ import errno
 import json
 import os
 import pathlib
+import re
 import select
 import signal
 import socket
@@ -22,6 +23,7 @@ from receive import install_public_queue_codex
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
+REPORT_ENDPOINT = [sys.executable, '-c', 'import sys; print("delivered " + sys.argv[-1])']
 
 
 def shutdown_fixture_owner(case):
@@ -36,7 +38,7 @@ def shutdown_fixture_owner(case):
     case.assertEqual(result.returncode, 0, result.stderr)
 
 
-FIXTURE = r'''import json,os,pathlib,re,socket,sqlite3,subprocess,sys
+FIXTURE = r'''import json,os,pathlib,re,socket,sqlite3,subprocess,sys,time
 home=pathlib.Path(__file__).resolve().parent
 config=json.loads((home/'fixture.json').read_text())
 args=sys.argv[1:]
@@ -113,15 +115,30 @@ def fixture_completion(body):
         assert sent['code']==0,sent
     read=command('delivery',request)
     assert read['code']==0,read
+    # delivery returns the stored request to any caller. The coordinator's read is its own action.
+    read=command('as',parent,'read',request)
+    assert read['code']==0,read
     confirmation=request+':confirmed'
     sent=command('message',confirmation,parent,session,'completion-confirmed',request)
     assert sent['code']==0,sent
     read=command('delivery',confirmation)
     assert read['code']==0,read
+def owned_read(ident):
+    # An owned read needs this attempt's running execution and this native recorded for the session (#1412).
+    attempt=os.environ.get('BATON_ATTEMPT_DIRECTORY')
+    while True:
+        with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
+            if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                                "WHERE s.id=? AND s.native=? AND (? IS NULL OR e.directory=?) "
+                                "AND e.phase='running'",
+                                (session,native,attempt,attempt)).fetchone(): break
+        time.sleep(.01)
+    read=command('read',ident)
+    assert read['code']==0,read
+    return read
 def read_prompt_inputs():
     for ident in re.findall(r'^Message \([^\n]*\) from [^\n]* \[id: (.*?)\]:$',prompt,re.M):
-        read=command('read',ident)
-        assert read['code']==0,read
+        owned_read(ident)
 reply({'pid':os.getpid(),'ppid':os.getppid(),'pgid':os.getpgrp(),'session':session,
        'native':native,'resume':resume,'args':args,'prompt':prompt,'cwd':os.getcwd(),
        'apiKeyVariablesPresent':[key for key in ('OPENAI_API_KEY','CODEX_API_KEY') if key in os.environ]})
@@ -136,8 +153,7 @@ while True:
         continue
     if action.get('read_message'):
         ident=action['read_message']
-        read=command('read',ident)
-        assert read['code']==0,read
+        read=owned_read(ident)
         reply({'read':ident})
         continue
     if action.get('public_report'):
@@ -254,8 +270,8 @@ class Control(unittest.TestCase):
             self.assertNotEqual(child.returncode, 0, stdout)
         return record if raw or not ok else json.loads(stdout)
 
-    def root(self):
-        self.call('attach', 'root', 'codex', 'saved-root', json.dumps(['/usr/bin/true']))
+    def root(self, endpoint=None):
+        self.call('attach', 'root', 'codex', 'saved-root', json.dumps(endpoint or ['/usr/bin/true']))
         self.call('role', 'root', 'principal-conductor')
         self.call('attach', 'operator', 'operator', '', '')
         self.call('role', 'operator', 'operator')
@@ -320,19 +336,19 @@ class Control(unittest.TestCase):
         self.dispatches.append(result['deliveryPid'])
         return result
 
-    def accept_any(self):
-        connection, _ = self.server.accept()
-        stream = connection.makefile('rwb', buffering=0)
-        self.controls.append((stream, connection))
-        start = json.loads(stream.readline())
-        return stream, start
+    # The receive fixture's wait for a native: it fails when no process of this fixture but the
+    # idle database owner is left to connect one.
+    owned_processes = receive_fixture.Receive.owned_processes
+    process_names = receive_fixture.Receive.process_names
+    producers = receive_fixture.Receive.producers
+    accept_any = receive_fixture.Receive.accept_any
 
-    def accept(self, session, child=None):
+    def accept(self, session, child=None, description='project resume'):
         if child is None:
             stream, start = self.accept_any()
         else:
             stream, start = receive_fixture.Receive.accept_or_child_exit(
-                self, child, f'{session} project resume did not start its native fixture')
+                self, child, f'{session} {description} did not start its native fixture')
         self.assertEqual(start['session'], session)
         with (self.directory / 'native-starts.jsonl').open('a') as output:
             output.write(json.dumps(start) + '\n')
@@ -636,7 +652,10 @@ class Control(unittest.TestCase):
         stream, _ = self.accept('root')
         self.finish(stream)
         self.exited('root')
-        before = self.call('player', 'root')
+        # The wake claim of root's finished turn is live state. The row is compared once it has
+        # settled, so a difference below comes from a refused start.
+        before = self.eventually(lambda: next(
+            (row for row in [self.call('player', 'root')] if not row['wake']['claim']), None))
         for harness, model, effort, cwd in (('omp', 'root', 'high', self.repo),
                                            ('codex', 'other-model', 'high', self.repo),
                                            ('codex', 'root', 'low', self.repo),
@@ -848,9 +867,18 @@ class Control(unittest.TestCase):
                         else:
                             self.assertEqual(start['resume'], first['native'])
                         self.assertEqual(start['cwd'], assignment['workspace'])
-                        self.assertIn(failed['id'], start['prompt'])
-                        self.assertIn('Continue unfinished work', start['prompt'])
-                        self.assertIn('The latest accepted task is ' + task_id + '.', start['prompt'])
+                        # The resume instruction reaches the prompt as a reference to its stored body.
+                        references = re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: (resume:[^\]]+)\] retained',
+                                                start['prompt'], re.M)
+                        self.assertEqual(len(references), 1, start['prompt'])
+                        instruction = self.rows('SELECT body FROM messages WHERE id=?', (references[0],))[0]['body']
+                        self.assertIn(failed['id'], instruction)
+                        self.assertIn('Continue unfinished work', instruction)
+                        self.assertIn('The latest read task is ' + task_id + '.', instruction)
+                        # The native reads the instruction its prompt refers to; an OMP native
+                        # already has it as a steer frame.
+                        self.assertEqual(self.action(continued, read_message=references[0]),
+                                         {'read': references[0]})
                         self.assertGreater(self.read_count(task_id, session), 0)
                         self.assertEqual(self.call('turns', session), original_turns)
                     finally:
@@ -1135,7 +1163,7 @@ class Control(unittest.TestCase):
         self.assertFalse(self.dispatch_log('wrong-route').exists())
 
     def test_independent_players_overlap_and_large_output_uses_regular_dispatch_streams(self):
-        self.root()
+        self.root(REPORT_ENDPOINT)
         self.initialize_empty_accounts()
         streams = []
         for name, harness in (('omp-leaf', 'omp'), ('codex-leaf', 'codex')):
@@ -1153,12 +1181,13 @@ class Control(unittest.TestCase):
             body = text if name == 'omp-leaf' else 'Concurrent Codex task completed.'
             self.finish(stream, body)
             self.exited(name)
-            self.assertEqual(self.call('turns', name)[0]['reportBody'], body)
+            report = self.call('turns', name)[0]
+            self.assertEqual(report['reportBody'], body)
             stdout = self.dispatch_log(name + '-task')
             stderr = self.dispatch_log(name + '-task', '.stderr')
             self.assertTrue(stat.S_ISREG(stdout.stat().st_mode))
             self.assertTrue(stat.S_ISREG(stderr.stat().st_mode))
-            self.eventually(lambda: self.report_logged(body))
+            self.eventually(lambda: self.report_delivered(report['id'], name, body))
         frames = [json.loads(line) for line in self.output_log('omp-leaf').read_text().splitlines()]
         self.assertIn(text, [frame.get('text') for frame in frames])
 
@@ -1174,20 +1203,28 @@ class Control(unittest.TestCase):
         self.assertTrue(logs)
         self.assertTrue(all(len(path.name) <= 255 for path in logs), logs)
 
-    def report_logged(self, body):
+    def report_delivered(self, ident, sender, body):
+        """Match the complete stored report to the endpoint's receipt of that message ID."""
+        stored = self.rows("SELECT 1 FROM messages WHERE id=? AND sender=? AND recipient='root' "
+                           "AND kind='report' AND body=?", (ident, sender, body))
         log = pathlib.Path(str(self.db) + '.root.log')
-        if not log.exists():
-            return False
-        for line in log.read_bytes().split(b'\n')[:-1]:
-            if not line.startswith(b'{'):
-                continue
-            try:
-                saved = json.loads(line)
-            except json.JSONDecodeError:
-                return False
-            if saved.get('body') == body:
-                return True
-        return False
+        return bool(stored) and log.exists() and 'delivered ' + ident in log.read_text().splitlines()
+
+    def test_report_delivery_requires_the_current_report_id(self):
+        self.root(REPORT_ENDPOINT)
+        body = 'Consecutive report.'
+        self.call('message', 'first-report', 'operator', 'root', 'report', body)
+        self.eventually(lambda: self.report_delivered('first-report', 'operator', body))
+        self.call('as', 'root', 'read', 'first-report')
+
+        rejecting_endpoint = [sys.executable, '-c',
+                              'import sys; print("rejected " + sys.argv[-1]); sys.exit(1)']
+        self.call('connect', 'root', 'saved-root', json.dumps(rejecting_endpoint))
+        self.call('message', 'second-report', 'operator', 'root', 'report', body)
+        log = pathlib.Path(str(self.db) + '.root.log')
+        self.eventually(lambda: 'rejected second-report' in log.read_text().splitlines())
+        self.assertEqual(self.rows("SELECT body FROM messages WHERE id='second-report'"), [{'body': body}])
+        self.assertFalse(self.report_delivered('second-report', 'operator', body))
 
     def test_dispatch_stream_refuses_symlink_and_fifo_and_retains_committed_input(self):
         self.root()
@@ -1513,7 +1550,7 @@ else:
                             session, 'low', assignment['workspace'], str(self.task), str(log), native],
                             env=self.environment, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
-                    stream, start = self.accept(session)
+                    stream, start = self.accept(session, child, 'direct turn')
                     self.assertEqual(start['resume'], native)
                     endpoint = self.call('session', session)['endpointArgv']
                     if harness == 'codex':
@@ -1524,17 +1561,35 @@ else:
                                                    'low', assignment['workspace'], str(log.resolve())])
                     messages = [(session + '-pending-first', 'Finish the first pending task λ.'),
                                 (session + '-pending-second', 'Finish the second pending task 🙂.')]
+                    # A live OMP native receives each owed input as a steer, which records its
+                    # read. The other harnesses keep input that arrives during the turn queued.
+                    steered = harness == 'omp'
                     for message, body in messages:
                         self.call('message', message, 'root', session, 'task', body)
-                        self.assert_unread(message, session)
+                        if steered:
+                            self.eventually(lambda: self.read_count(message, session) > 0)
+                        else:
+                            self.assert_unread(message, session)
                     self.finish(stream, 'The initial direct turn ended.', complete_task=False)
                     continued, resumed = self.accept(session)
                     self.assertEqual(resumed['native'], native)
                     self.assertEqual(resumed['cwd'], assignment['workspace'])
                     for message, body in messages:
+                        if steered:
+                            # The steered tasks were handled with the first turn; the open
+                            # assignment continues.
+                            self.assertNotIn('[id: ' + message + ']', resumed['prompt'])
+                            continue
                         self.assertIn('[id: ' + message + ']', resumed['prompt'])
                         self.assertIn(body, resumed['prompt'])
-                        self.assert_unread(message, session)
+                        if harness == 'muse':
+                            # The muse witness evidences the read once its complete marker is recorded.
+                            self.assert_unread(message, session)
+                        else:
+                            # A prompt-carried read is recorded once the input is written to the native.
+                            self.eventually(lambda: self.read_count(message, session) > 0)
+                    if steered:
+                        self.assertIn('[id: ' + ident + ':task-continuation]', resumed['prompt'])
                     self.finish(continued, 'Both pending tasks were handled.')
                     self.exited(session)
                     for message, _ in messages:
@@ -1663,8 +1718,11 @@ else:
         self.assertEqual((retained['sender'], retained['recipient'], retained['kind'], retained['body']),
                          ('leaf', 'root', 'report', body))
         self.assertEqual(self.call('session', 'root')['endpointArgv'], ['/usr/bin/true'])
+        # inbox with its bodies records root's reads, so a second call lists nothing. The index of
+        # every state is the inbox read that two calls answer alike.
         for args in (('status',), ('players',), ('orchestra',), ('pending',), ('player', 'leaf'),
-                     ('session', 'leaf'), ('inbox', 'root'), ('delivery', 'review-report'), ('turns', 'leaf')):
+                     ('session', 'leaf'), ('inbox', 'root', '--index', '--state', 'all'),
+                     ('delivery', 'review-report'), ('turns', 'leaf')):
             with self.subTest(args=args):
                 ordinary = self.call(*args, raw=True)
                 readable = self.call(*args, '--pretty', raw=True)

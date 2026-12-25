@@ -252,6 +252,8 @@ with socket.create_connection(('127.0.0.1',int(sys.argv[1]))) as stream:
         self.addCleanup(fixture.doCleanups)
         host.report_pid(fixture)
         fixture.player('controlled')
+        # The default receiver of the recruit would deliver the input before this test's receive.
+        fixture.coord('connect', 'controlled', '', '')
         host.admit_pending(fixture, 'pending', 'controlled', TEXT)
         observer = fixture.spawn(*fixture.receive_args('controlled'))
         _, started = host.accept_any(fixture, observer)

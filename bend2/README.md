@@ -394,12 +394,48 @@ read as the remote operand and answers `failed` with the read's own status.
 .scratch/bend2/baton2 state.db remote-tip /path/to/repo target-branch origin
 ```
 
-`models SESSION` queries the session's recorded harness in its recorded
-workspace. Codex and OMP return model catalogs; Muse returns the requested
-model's profile text with model existence recorded as unknown. The response
-retains the complete provider output, observation time and process errors.
+`baton models` lists the exact model IDs and efforts for dispatch through the
+project's configured subscriptions. Each subscription appears once with its
+remaining allowance and UTC reset times when the provider reports them.
+Use the listed harness, model ID and effort in `baton recruit` or `baton join`.
+When a Git identity registry is configured, `unmapped` lists catalog model IDs
+that need a series mapping before Baton can dispatch them.
 
-`observed-usage SESSION` also queries OMP account usage through the recorded
+A fresh reading comes from the provider during the command. A stale reading
+retains the last available observation and its timestamp. An unavailable
+reading has no current allowance value, and zero means a provider-reported
+balance of zero or a fully used window. A definitive login failure, such as a
+missing Claude Code login on Linux, makes the allowance unavailable. The
+affected routes show `loginRequired: true` and an empty dispatchable model list.
+A scoped window applies to the named model or model family. Percentage
+windows report the remaining share of their
+named allowance. Vibe reports Mistral's monthly allowance for a Vibe chat
+plan, including for DeepSeek models served through Vibe. A Vibe API plan
+reports `funding: "api"` and an unavailable subscription allowance. Vibe
+funding comes from the current chat or API plan. Vibe uses
+`credentialSetupRequired` when the selected Mistral credential needs to be
+provided or unlocked. Direct DeepSeek API balances use the currency returned
+by DeepSeek.
+
+Antigravity CLI routes (harness `antigravity`) list the model slugs printed by
+`agy models` for the account signed in under the home of the user running
+Baton. A slug that ends in an effort word, such as `gemini-4-neon-xhigh`, lists
+that effort. The allowance comes from `agy usage --json` and keeps each quota
+bucket ID from agy. A remaining fraction is reported as a percentage. A
+remaining amount is reported with `unit: null`, because agy does not state its
+unit. A successful quota read reports `funding: "subscription"`, and `plan`
+repeats the plan tier that agy reports. When agy states that no account is
+signed in, the route shows `loginRequired: true`, and the subscription's
+funding is `unknown`. All agy seats share one route. Its catalog and quota reads
+use the agy command recorded for the first of those seats by session ID,
+or the installed `agy` when no seat records a command. `models --session
+SESSION` does not read an agy seat's catalog and reports `unsupportedHarness`.
+
+`models --session SESSION` reads the recorded session's native catalog in its
+workspace. The positional form `baton DATABASE models SESSION` also selects
+this inspection.
+
+`observed-usage SESSION` also queries Mistral Vibe subscription usage or OMP account usage through the recorded
 harness command. `providerUsage` contains that provider answer beside the
 conversation totals.
 
@@ -826,6 +862,12 @@ Subsequent report writers notify that endpoint;
 the server reads the committed message and emits a Claude channel notification.
 The server stays attached to the Claude process. Its socket is created beside
 the database and closes with the server.
+
+Use `baton2_input` to inspect a stored message and its existing receipts.
+History inspection leaves a pending wake available to its recipient. A Claude
+channel that receives a notification records its read through `baton2_delivery`.
+When the same Claude conversation reconnects, the current registered channel
+can receive and acknowledge the pending message.
 
 Within its recorded native context, the Conductor reads complete reports with
 `baton inbox`; Baton records each complete read internally and `baton read

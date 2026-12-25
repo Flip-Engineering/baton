@@ -114,6 +114,7 @@ class UsageRead(unittest.TestCase):
         self.assertEqual("may have already rotated" in document["reason"], uncertain)
         self.assertIn("claude auth login", document["reason"])
         self.assertNotIn("retry", document["reason"])
+        self.assertNotIn("credential", document)
         self.assertEqual(self.requests, [("/v1/oauth/token", True, True)])
         self.check_original()
 
@@ -199,6 +200,7 @@ class UsageRead(unittest.TestCase):
                 document = self.read()
                 self.assertEqual(document["state"], "unreadable")
                 self.assertIn("retry", document["reason"])
+                self.assertNotIn("credential", document)
                 self.assertEqual(self.requests, [])
                 self.assertEqual(lock.stat().st_ino, before.st_ino)
                 self.assertEqual(sum(path.exists() for path in self.locks), 1)
@@ -233,6 +235,29 @@ class UsageRead(unittest.TestCase):
         self.assertTrue(abandoned.is_dir())
         self.assertFalse(any(lock.exists() for lock in self.locks[:2]))
 
+    def check_credential(self, expected):
+        document = self.read()
+        self.assertEqual(document["state"], "unreadable")
+        self.assertEqual(document["credential"], expected)
+        self.assertIn("claude auth login", document["reason"])
+        self.assertEqual(self.requests, [])
+        self.assertFalse(any(lock.exists() for lock in self.locks))
+
+    def test_missing_credentials_file(self):
+        self.path.unlink()
+        self.check_credential("missing")
+
+    def test_missing_profile_directory(self):
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.work / "no-such-profile")
+        self.check_credential("missing")
+
+    def test_expired_login_without_refresh_token(self):
+        login = dict(self.before)
+        login["claudeAiOauth"] = {key: value for key, value in self.before["claudeAiOauth"].items()
+                                  if key != "refreshToken"}
+        self.path.write_text(json.dumps(login))
+        self.check_credential("loginRequired")
+
     def test_symlink_credentials(self):
         target = self.work / ".credentials.json"
         self.path.rename(target)
@@ -240,6 +265,7 @@ class UsageRead(unittest.TestCase):
         document = self.read()
         self.assertEqual(document["state"], "unreadable")
         self.assertIn("actual credentials file", document["reason"])
+        self.assertNotIn("credential", document)
         self.assertEqual(self.requests, [])
         self.assertTrue(self.path.is_symlink())
         self.assertEqual(self.path.readlink(), target)

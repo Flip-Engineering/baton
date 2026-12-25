@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Worker MCP operations run in the DSH host with the recorded native context.
+// Worker MCP operations run in the native harness host with the recorded native context.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -36,9 +36,9 @@ function admit() {
   const child = run(coordinator, [database, 'agent-worker-context']);
   const context = JSON.parse(child.stdout);
   if (context.session !== session || context.directory !== attemptDirectory
-      || context.harness !== 'dsh' || !context.native || !context.attempt
+      || !['dsh', 'vibe'].includes(context.harness) || !context.native || !context.attempt
       || realpathSync(context.workspace) !== workspace) {
-    throw new Error('The worker operation requires its recorded DSH launch context.');
+    throw new Error('The worker operation requires its recorded native launch context.');
   }
   return context;
 }
@@ -128,6 +128,8 @@ const tools = [
   { name: 'read', description: 'Read complete stored messages by ID through the recorded actor context. Stored messages remain readable after their complete read is recorded. Baton records recipient-owned reads against the current native attempt.',
     inputSchema: { type: 'object', properties: { ids: { type: 'array', items: { type: 'string' } } },
       required: ['ids'], additionalProperties: false } },
+  { name: 'models', description: 'List exact dispatch routes and the remaining allowance of configured subscriptions in the project.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'report', description: 'Send a complete report to the recorded coordinator.', inputSchema: textSchema },
   { name: 'completion_request', description: 'Send completion evidence to the recorded immediate parent.', inputSchema: textSchema },
   { name: 'completion_confirmed', description: 'Resolve a Player\'s current completion request through the recorded coordinator context.',
@@ -159,6 +161,9 @@ function handle(request) {
           else if (name === 'inbox') {
             argumentsOf(args, []);
             value = contextual(['inbox']);
+          } else if (name === 'models') {
+            argumentsOf(args, []);
+            value = JSON.parse(contextual(['models']).stdout);
           } else if (name === 'read') {
             argumentsOf(args, ['ids']);
             if (!Array.isArray(args.ids) || !args.ids.length) throw new Error('Select stored message IDs.');

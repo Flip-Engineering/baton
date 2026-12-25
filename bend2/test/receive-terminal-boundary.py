@@ -8,7 +8,9 @@ remains pending until the actor handles it in the current turn or continuation.
 import importlib.util
 import json
 import pathlib
+import re
 import select
+import sqlite3
 import sys
 import unittest
 
@@ -24,9 +26,24 @@ def late_terminal(text):
 
 
 class ReceiveTerminalBoundary(RECEIVE.Receive):
+    def observed_player(self):
+        """Recruit the OMP Player and disconnect it.
+
+        A message to a connected session starts a receive through the endpoint, and the endpoint
+        of a recruit runs the omp that PATH resolves (#1598). These cases start the attempt with
+        their own receive, so the session has no endpoint when its task arrives.
+        """
+        self.player(harness='omp')
+        self.coord('connect', 'parent', self.coord('session', 'parent')['native'], '')
+
+    def fixture_endpoint(self, session):
+        """The endpoint a recruit records, with the native fixture as its command."""
+        return json.dumps([str(RECEIVE.EXE), str(self.db), 'receive', session, str(self.fixture),
+                           '', '', '', str(self.directory / (session + '.native.jsonl'))])
+
     def sealed_attempt(self, task, body, guidance=None):
         """Run the first terminal of an attempt and return its sealed report ID."""
-        self.player(harness='omp')
+        self.observed_player()
         self.coord('connect', 'root', 'native-root', json.dumps([sys.executable, '-c', 'pass']))
         self.coord('message', task, 'root', 'parent', 'task', 'Task before the settled terminal.')
         observer = self.spawn(*self.receive_args('parent'))
@@ -46,6 +63,10 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.action(stream, native_request=value)
         self.assertEqual(json.loads(stream.readline()), {'request_written': value})
 
+    def stored_body(self, ident):
+        with sqlite3.connect(f'{self.db.as_uri()}?mode=ro', uri=True) as database:
+            return database.execute('SELECT body FROM messages WHERE id=?', (ident,)).fetchone()[0]
+
     def arrivals(self):
         found = []
         while select.select([self.server], [], [], 0)[0]:
@@ -60,7 +81,9 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         acceptance = {'type': 'response', 'command': 'steer', 'success': True,
                       'id': 'boundary-guidance'}
         self.frame(stream, acceptance)
-        self.assertIsNone(self.coord('delivery', 'boundary-guidance')['receipt'])
+        # The stored reads give the read state. A delivery call for the message records the
+        # recipient's read of it, and the continuation then starts without the guidance.
+        self.assertFalse(RECEIVE.read_recorded(self.db, 'boundary-guidance'))
         self.frame(stream, late_terminal('Aborted episode body.'))
         self.action(stream, exit_fixture=True)
         continuation, resumed = self.accept('parent')
@@ -106,12 +129,17 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.shutdown_idle_database_owner('boundary fixtures did not exit')
 
     def test_replayed_response_before_the_first_terminal_keeps_handled_guidance_receipt(self):
-        self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
-        self.player(harness='omp')
+        self.observed_player()
         self.coord('message', 'replay-task', 'root', 'parent', 'task', 'Work before the replay.')
         observer = self.spawn(*self.receive_args('parent'))
         original, started = self.accept_child(observer, 'parent',
                                               'Replay receive exited before native startup')
+        # The attempt outlives its observer below, and its recovery runs through the endpoint.
+        self.coord('connect', 'parent', self.coord('player', 'parent')['native'],
+                   self.fixture_endpoint('parent'))
+        # Root gets its endpoint after the task is admitted: the admission to a session without
+        # an endpoint reports to root, and a connected root would start a native for that report.
+        self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
         self.coord('message', 'replay-guidance', 'root', 'parent', 'guidance',
                    'Guidance accepted before the first terminal.')
         self.frame(original, {'type': 'message_end', 'message': {'role': 'user', 'content': []}})
@@ -133,7 +161,11 @@ class ReceiveTerminalBoundary(RECEIVE.Receive):
         self.assertEqual(len(arrivals), 1, 'one root report produced one native call')
         self.assertEqual({event['session'] for _, event in arrivals}, {'root'})
         stream, event = arrivals[0]
-        self.assertIn(report, event['prompt'])
+        # A report reaches the prompt of its recipient as a reference to the stored body. Root's
+        # prompt also refers to the report that the Player had no endpoint when its task arrived.
+        references = re.findall(r'^Message \(report\) from parent \[id: ([^\]]+)\] retained [0-9]+ bytes; '
+                                r'read the complete body with baton read \1\.$', event['prompt'], re.M)
+        self.assertIn(report, [self.stored_body(ident) for ident in references])
         self.assertNotIn('[id: replay-guidance]', event['prompt'])
         self.action(stream)
         self.assertEqual(stream.readline(), b'')

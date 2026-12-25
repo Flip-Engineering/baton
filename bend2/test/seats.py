@@ -14,6 +14,7 @@ import tempfile
 import unittest
 
 import receive as receive_fixture
+from fixture_database import wait_for_fixture_database_writers
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -43,6 +44,7 @@ class Seats(unittest.TestCase):
                 owner = self.call('--instance-shutdown', database)
                 if owner['state'] != 'absent':
                     self.assertEqual(self.call('--instance-wait', database)['state'], 'absent')
+                wait_for_fixture_database_writers(EXE, database)
         names = {EXE.resolve().name[:15], 'baton-focused'}
         receive_fixture.Receive.eventually(self, lambda: not any(
             str(self.directory) in process['command'] and not process['status'].startswith('Z')

@@ -609,7 +609,7 @@ function noticeThread(options, params) {
 // these steps and only one context creates a user item for this notice. The
 // waits before and after run without the lock. A lost app-server session
 // throws `lostAppSession` so the caller releases the lock and retries.
-async function scanAndQueue(session, options, thread, id, content) {
+async function scanAndQueue(session, options, thread, id, content, roster) {
   const threadLock = await acquireRootThreadLock(thread);
   session.releaseOnLoss = true;
   try {
@@ -624,7 +624,7 @@ async function scanAndQueue(session, options, thread, id, content) {
     if (state.queued && state.queued.id === id && state.queued.content === content) {
       return { before, received: null, alreadyQueued: true };
     }
-    const queued = await queueMessage({ ...options, thread }, id, content);
+    const queued = await queueMessage({ ...options, thread }, id, roster ? content + '\n\n' + roster : content);
     writeDeliveryState(options.database, thread, { ...state, queued: { id, content } });
     return { before, received: null, queued };
   } finally {
@@ -665,7 +665,7 @@ async function deliverNotice(peer, delivery, options, params) {
       for (;;) {
         if (delivery.exited) throw endedDelivery(delivery, 'Baton message ' + id + ' was queued.');
         try {
-          const scan = await scanAndQueue(session, options, thread, id, params.content);
+          const scan = await scanAndQueue(session, options, thread, id, params.content, params.meta?.roster);
           before = scan.before;
           received = scan.received;
           reused = Boolean(scan.reused);

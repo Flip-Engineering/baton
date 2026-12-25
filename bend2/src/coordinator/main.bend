@@ -58,7 +58,7 @@ def print_result(+result: String) -> IO(Unit):
 # answers. Refused admissions never reach the driver: Store.apply fails first.
 def run(+db: String, +command: C.Command) -> IO(Unit):
   do IO<Unit>:
-    +result : String <- IO.try(String, Store.apply(db,command))
+    +result : String <- IO.try(String, Store.apply_cli(db,command))
     answer : String <- IO.try(String,Wake.command_result(db,command,Done{result}))
     print_result(answer)
 
@@ -127,7 +127,10 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
   match command:
     case C.Help{}: IO.write(AgentCommand.help() ++ usage() ++ Knowledge.tool_help())
     case C.Invalid{}: IO.die(Unit,2,usage() ++ Knowledge.tool_help())
-    case C.Stop{session,id,reason}: Stop.run(db,session,id,reason,False{})
+    case C.Stop{session,+id,reason}: do IO<Unit>:
+      stopped : Unit <- Stop.run(db,session,id,reason,False{})
+      woken : Result<&1,&1,U32 & String,Unit> <- Wake.drive_id(db,C.stop_continuation_id(id))
+      IO.pure(Unit,Unit{})
     case C.ForceStop{session,id}: Stop.run(db,session,id,"",True{})
     case C.StartSetup{session,harness,cmd,model,effort,cwd,log}:
       do IO<Unit>:
@@ -177,6 +180,7 @@ def execute(+db: String, command: C.Command) -> IO(Unit):
         AgentInput.command_output(db,C.Pretty{read},saved)
     case C.RoleRead{session}: read_command(db,C.RoleRead{session})
     case C.EnsembleRead{id}: read_command(db,C.EnsembleRead{id})
+    case C.ChildRoster{id}: read_checked(db,C.ChildRoster{id})
     case C.Session{id}: read_checked(db,C.Session{id})
     case C.Delivery{id}: read_command(db,C.Delivery{id})
     case C.InputDetail{id}: read_command(db,C.InputDetail{id})

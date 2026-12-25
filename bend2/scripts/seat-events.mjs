@@ -33,6 +33,7 @@
 // event of it is due. Every event but silent derives from the database alone; a
 // running attempt with no output yet or an already reported silence is due at
 // every interval, because its stdout file is outside the database.
+import { childRoster, rosterText } from './child-roster.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -205,6 +206,14 @@ export function evaluate({ database, coordinator, session, entry, now, periods, 
       else if (phase === 'running') dueAt(now);
     }
     entry.through = messages.length ? messages[messages.length - 1].seq : start;
+    if (events.length) {
+      const current = childRoster(database, coordinator, session, db);
+      for (const event of events) {
+        const roster = rosterText(current, entry.roster);
+        if (roster) event.roster = roster;
+        entry.roster = current;
+      }
+    }
     if (recordedEnds) entry.nativeThrough = nativeThrough;
     delete entry.found;
     entry.file = file;

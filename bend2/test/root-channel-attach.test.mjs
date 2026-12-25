@@ -88,9 +88,9 @@ test('a database that does not exist on this host is refused', (t) => {
 });
 
 // The fake coordinator records each argv as one JSON line.
-async function attach(t, session, setup = () => {}, extraArgs = [], nativeAttachment = false, initializationError = null) {
+async function attach(t, session, setup = () => {}, extraArgs = [], nativeAttachment = false, initializationError = null, rosterFixture = {}) {
   const dir = scratch(t);
-  const database = orchestra(dir);
+  const database = rosterFixture.database ?? orchestra(dir);
   const connection = new DatabaseSync(database);
   setup(connection);
   connection.close();
@@ -128,6 +128,8 @@ if (args[1] === 'native-attachment-input') {
       .run('fixture-read',message.id,message.recipient,context.native,'fixture-coordinator');
   }
   console.log(JSON.stringify(message ?? null));
+} else if (args[1] === 'child-roster') {
+  console.log(JSON.stringify(${JSON.stringify(rosterFixture.rows ?? [])}));
 } else if (args[1] === 'status') console.log('{}');
 db.close();
 `);
@@ -892,3 +894,103 @@ test('new committed input sends its full body while older unread history stays r
   assert.equal(db.prepare('SELECT body,receipt FROM messages WHERE id=?').get('old-report').receipt, null);
   db.close();
 });
+
+test('a reconnected native conversation gets compact rows after a confirmed root read', async t => {
+  const args = ['--root-harness', 'codex', '--thread', 'thread-1'];
+  const rows = [{ seat: 'lead', state: 'open', assignment: 'id-task', summary: 'Full retained assignment' }];
+  const first = await attach(t, 'operator', db => {
+    db.prepare("UPDATE sessions SET harness='codex',native='thread-1' WHERE id='operator'").run();
+    db.prepare("UPDATE sessions SET parent='operator' WHERE id='lead'").run();
+    db.prepare("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m1','lead','operator','report','First body')").run();
+  }, args, false, null, { rows });
+  first.channel.activate();
+  await first.channel.until(() => first.channel.notes().length === 1, 'first notice');
+  const notice = first.channel.notes()[0];
+  const roster = text => JSON.parse(text.slice(text.indexOf('[')));
+  assert.deepEqual(roster(notice.params.meta.roster), rows);
+  const claim = { id: 'm1', thread: 'thread-1', content: notice.params.content, turn: 't1', item: 'i1' };
+  const read = await rootDelivery(first.channel, 'first-read', claim,
+    { thread: 'thread-1', turn: 't1', item: 'i1', type: 'userMessage',
+      text: notice.params.content + '\n\n' + notice.params.meta.roster });
+  assert.equal(read.isError, undefined);
+  const exited = once(first.channel.child, 'exit');
+  first.channel.child.kill();
+  await exited;
+
+  const second = await attach(t, 'operator', db => {
+    assert.equal(db.prepare("SELECT native FROM message_reads WHERE message='m1'").get().native, 'thread-1');
+    db.prepare("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('m2','lead','operator','report','Second body')").run();
+  }, args, false, null, { database: first.database, rows });
+  second.channel.activate();
+  await second.channel.until(() => second.channel.notes().length === 1, 'notice after reconnect');
+  const secondNotice = second.channel.notes()[0];
+  assert.deepEqual(roster(secondNotice.params.meta.roster), [{ seat: 'lead', state: 'open' }]);
+  const secondClaim = { id: 'm2', thread: 'thread-1', content: secondNotice.params.content, turn: 't2', item: 'i2' };
+  const secondRead = await rootDelivery(second.channel, 'second-read', secondClaim, {
+    thread: 'thread-1', turn: 't2', item: 'i2', type: 'userMessage',
+    text: secondNotice.params.content + '\n\n' + secondNotice.params.meta.roster
+  });
+  assert.equal(secondRead.isError, undefined);
+  const secondExit = once(second.channel.child, 'exit');
+  second.channel.child.kill();
+  await secondExit;
+
+  const third = await attach(t, 'operator', db => {
+    db.prepare("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('succession:old:operator','operator','old','succession','{}'),('m3','lead','operator','forwarded-input','handoff')").run();
+  }, args, false, null, { database: first.database, rows });
+  third.channel.activate();
+  await third.channel.until(() => third.channel.notes().length === 1, 'handoff notice');
+  assert.deepEqual(roster(third.channel.notes()[0].params.meta.roster), rows);
+});
+
+test('switching from a managed Codex wake retains only the roster its conversation read', async t => {
+  const lead = { seat: 'lead', state: 'open', assignment: 'edit', summary: 'Edit the article' };
+  const editor = { seat: 'editor', state: 'open', assignment: 'verify', summary: 'Verify the revisions' };
+  const rows = [editor, lead];
+  const calls = await attach(t, 'operator', db => {
+    db.exec(`UPDATE sessions SET harness='codex',native='thread-1' WHERE id='operator';
+      UPDATE sessions SET parent='operator' WHERE id='lead';
+      INSERT INTO sessions(id,parent) VALUES('editor','operator');
+      CREATE TABLE native_initial_inputs(session TEXT,roster TEXT);
+      INSERT INTO messages(seq,id,sender,recipient,kind,body) VALUES
+        (1,'old','lead','operator','report','old'),(2,'first','lead','operator','report','first'),
+        (3,'upper','lead','operator','report','upper'),(4,'later','lead','operator','report','later'),
+        (5,'now','lead','operator','report','now');`);
+    const read = db.prepare("INSERT INTO message_reads(message,recipient,native) VALUES(?,'operator',?)");
+    const save = db.prepare("INSERT INTO native_initial_inputs(session,roster) VALUES('operator',?)");
+    const snapshot = (seats, readThrough) => JSON.stringify({ native: 'thread-1', input: 3, readThrough, seats });
+    read.run('old', 'thread-1');
+    save.run(snapshot([{ ...editor, state: 'available', assignment: null, summary: null }, lead], 1));
+    read.run('first', 'thread-1');
+    save.run(snapshot(rows, 2));
+    read.run('upper', 'thread-2');
+    read.run('later', 'thread-1');
+  }, ['--root-harness', 'codex', '--thread', 'thread-1'], false, null, { rows });
+  calls.channel.activate();
+  await calls.channel.until(() => calls.channel.notes().length === 1, 'channel wake');
+  const { meta } = calls.channel.notes()[0].params;
+  assert.deepEqual(JSON.parse(meta.messageIds), ['now']);
+  assert.deepEqual(JSON.parse(meta.roster.slice(meta.roster.indexOf('['))), [editor, { seat: 'lead', state: 'open' }]);
+});
+
+for (const [label, launchAccepted, compact] of [
+  ['a retained launch that failed before spawn', 0, false],
+  ['a retained launch confirmed by custody', 1, true],
+  ['a recorded external native attachment', undefined, true],
+]) {
+  test(`the channel recovers its direct assignments after ${label}`, async t => {
+    const rows = [{ seat: 'lead', state: 'open', assignment: 'edit', summary: 'Edit the article' }];
+    const input = JSON.stringify({ native: 'thread-1', input: null, seats: rows, launchAccepted });
+    const calls = await attach(t, 'operator', db => {
+      db.exec(`UPDATE sessions SET harness='codex',native='thread-1' WHERE id='operator';
+        UPDATE sessions SET parent='operator' WHERE id='lead';
+        CREATE TABLE native_initial_inputs(session TEXT,roster TEXT);
+        INSERT INTO messages(id,sender,recipient,kind,body) VALUES('now','lead','operator','report','now');`);
+      db.prepare("INSERT INTO native_initial_inputs(session,roster) VALUES('operator',?)").run(input);
+    }, ['--root-harness', 'codex', '--thread', 'thread-1'], false, null, { rows });
+    calls.channel.activate();
+    await calls.channel.until(() => calls.channel.notes().length === 1, 'channel wake');
+    const { roster } = calls.channel.notes()[0].params.meta;
+    assert.deepEqual(JSON.parse(roster.slice(roster.indexOf('['))), compact ? [{ seat: 'lead', state: 'open' }] : rows);
+  });
+}

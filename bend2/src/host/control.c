@@ -22,6 +22,29 @@ static char *baton_control_join(const char *a, const char *b) {
   return s;
 }
 
+static char *baton_control_native_path(const char *candidate, int receiver) {
+  char *resolved=realpath(candidate,NULL);
+  if(!resolved || !receiver) return resolved;
+  const char *name=strrchr(candidate,'/');
+  const char *home=getenv("HOME");
+  if(!name || strcmp(name+1,"claude") || !home || !*home) return resolved;
+  char *directory=strndup(candidate,(size_t)(name-candidate));
+  char *install=baton_control_join(home,"/.local/bin");
+  if(directory && install) {
+    char *parent=realpath(directory,NULL);
+    char *bin=realpath(install,NULL);
+    if(parent && bin && !strcmp(parent,bin)) {
+      char *alias=baton_control_join(install,"/claude");
+      if(alias) {free(resolved);resolved=alias;}
+    }
+    free(parent);
+    free(bin);
+  }
+  free(directory);
+  free(install);
+  return resolved;
+}
+
 #define BATON_CONTROL_NAME_MAX 255
 
 static uint64_t baton_control_hash(const char *text,uint64_t seed) {
@@ -222,8 +245,8 @@ static void baton_control_call(IoWork *w) {
     if(!call->path) call->error=error;
     return;
   }
-  if(call->kind==5) {
-    if(strchr(call->input,'/')) call->path=realpath(call->input,NULL);
+  if(call->kind==5 || call->kind==7) {
+    if(strchr(call->input,'/')) call->path=baton_control_native_path(call->input,call->kind==7);
     else {
       const char *search=getenv("PATH");
       char *path=strdup(search?search:"/usr/bin:/bin");
@@ -236,7 +259,7 @@ static void baton_control_call(IoWork *w) {
         char *candidate=prefix?baton_control_join(prefix,call->input):NULL;
         free(prefix);
         if(!candidate) {call->error=ENOMEM;break;}
-        if(!access(candidate,X_OK)) call->path=realpath(candidate,NULL);
+        if(!access(candidate,X_OK)) call->path=baton_control_native_path(candidate,call->kind==7);
         free(candidate);
         if(call->path) break;
         cursor=next;
@@ -280,6 +303,17 @@ static void baton_control_call(IoWork *w) {
   else if(!S_ISDIR(info.st_mode)) call->error=ENOTDIR;
 }
 
+/* The failure text of a command lookup (kind 5) names the command that is absent
+   or not executable (#1645). The caller frees the text. */
+static char *baton_control_command_failure(const BatonControl *call) {
+  if(call->kind!=5 || !call->input || (call->error!=ENOENT && call->error!=EACCES)) return NULL;
+  char *subject=baton_control_join("The native command ",call->input);
+  char *text=subject?baton_control_join(subject,strchr(call->input,'/')
+    ?" is not an executable file.":" is not an executable file on PATH."):NULL;
+  free(subject);
+  return text;
+}
+
 static Term baton_control_pack(Env e,IoWork *w) {
   BatonControl *call=(BatonControl *)w->data;
   Term value=0;
@@ -290,7 +324,9 @@ static Term baton_control_pack(Env e,IoWork *w) {
       value=io_str(e,text,strlen(text));
     } else value=io_str(e,call->path,strlen(call->path));
   }
-  Term result=call->error?io_fail(e,call->error,"Native control setup failed; inspect the registered session and retained input."):io_done(e,value);
+  char *named=call->error?baton_control_command_failure(call):NULL;
+  Term result=call->error?io_fail(e,call->error,named?named:"Native control setup failed; inspect the registered session and retained input."):io_done(e,value);
+  free(named);
   free(call->input);free(call->database);free(call->id);free(call->path);free(call->helper);free(call->out);free(call->err);free(call);
   w->data=NULL;return result;
 }
@@ -326,6 +362,10 @@ static void __attribute__((constructor)) baton_control_use_output(void) {io_eff(
 #ifdef CID_CONTROL_COMMAND
 static Term baton_control_command(Env e,Term *f,IoWork *w) {return baton_control_begin(e,f,w,5);}
 static void __attribute__((constructor)) baton_control_use_command(void) {io_eff(CID_CONTROL_COMMAND,baton_control_command,0);}
+#endif
+#ifdef CID_CONTROL_RECEIVER_COMMAND
+static Term baton_control_receiver_command(Env e,Term *f,IoWork *w) {return baton_control_begin(e,f,w,7);}
+static void __attribute__((constructor)) baton_control_use_receiver_command(void) {io_eff(CID_CONTROL_RECEIVER_COMMAND,baton_control_receiver_command,0);}
 #endif
 #ifdef CID_CONTROL_LAUNCH
 static Term baton_control_spawn(Env e,Term *f,IoWork *w) {return baton_control_begin(e,f,w,3);}

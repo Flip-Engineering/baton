@@ -20,7 +20,8 @@ first case asserts the stored message_reads row from that public read. The
 second case runs the same read against a read-only snapshot of the active
 attempt state and preserves the observed failure: complete body returned,
 then exit 8 and the exact SQLite message, with no read row stored. The
-fixture never inserts a read row itself.
+fixture never inserts a read row itself. After its reads the stub requests
+completion of its assignment, which ends the receive.
 """
 import json
 import os
@@ -41,6 +42,10 @@ class DshPublicRead(unittest.TestCase):
         config['dsh_public_read'] = True
         config_path.write_text(json.dumps(config))
         self.fx.player('dsh-parent', harness='dsh')
+        # Each case starts the attempt with its own receive. A message to a connected session
+        # starts a receive through the endpoint of the recruit, so the session has no endpoint
+        # when its input arrives (#1598).
+        self.fx.coord('connect', 'dsh-parent', self.fx.coord('session', 'dsh-parent')['native'], '')
         self.fx.prepare_input('dsh-input', 'dsh-parent',
                               'Read the complete DSH input.\n', kind='guidance')
 

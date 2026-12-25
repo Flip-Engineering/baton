@@ -53,6 +53,7 @@ def harness_provider(+harness: String) -> String:
     case "claude-code": "claude"
     case "muse": "muse"
     case "dsh": "deepseek"
+    case "vibe": "mistral"
     case _: ""
 
 # The provider a seat is read against: the model's provider prefix, or the
@@ -250,6 +251,7 @@ def default_credential_ref(+provider: String) -> String:
     case "codex": "codex-home:"
     case "claude": "claude-oauth:"
     case "muse": "muse-home:"
+    case "mistral": "vibe-home:"
     case _: ""
 
 def store_ref(+provider: String, +store: String) -> String:
@@ -257,13 +259,14 @@ def store_ref(+provider: String, +store: String) -> String:
     case "codex": "codex-home:" ++ store
     case "claude": "claude-oauth:" ++ store ++ "/.credentials.json"
     case "muse": "muse-home:" ++ store
+    case "mistral": "vibe-home:" ++ store
     case _: store
 
 def account_provider_sql(+expression: String) -> String:
   "CASE " ++ expression ++ " WHEN 'claude' THEN 'anthropic' WHEN 'codex' THEN 'openai' ELSE " ++ expression ++ " END"
 
 def credential_ref_sql(+harness: String, +provider: String, +account: String) -> String:
-  "SELECT coalesce((SELECT CASE WHEN a.funding='api_key' THEN a.secret_ref WHEN a.harness='codex' THEN 'codex-home:'||a.secret_ref WHEN a.harness='claude-code' THEN 'claude-oauth:'||a.secret_ref||'/.credentials.json' WHEN a.harness='muse' THEN 'muse-home:'||a.secret_ref WHEN a.harness='omp' THEN a.secret_ref ELSE '' END"
+  "SELECT coalesce((SELECT CASE WHEN a.funding='api_key' THEN a.secret_ref WHEN a.harness='codex' THEN 'codex-home:'||a.secret_ref WHEN a.harness='claude-code' THEN 'claude-oauth:'||a.secret_ref||'/.credentials.json' WHEN a.harness='vibe' THEN 'vibe-home:'||a.secret_ref WHEN a.harness='muse' THEN 'muse-home:'||a.secret_ref WHEN a.harness='omp' THEN a.secret_ref ELSE '' END"
   ++ " FROM accounts a WHERE a.harness=" ++ C.q(harness) ++ " AND a.id=" ++ C.q(account)
   ++ " AND (" ++ account_provider_sql("a.provider") ++ ")=(" ++ account_provider_sql(C.q(provider)) ++ ")),'');"
 
@@ -345,7 +348,7 @@ def run_outcome(outcome: T.RunRes) -> String & String:
 # matching native client or the OMP client that owns the provider store.
 def recorded_client_sql(+session: String, +provider: String) -> String:
   "SELECT coalesce((SELECT CASE json_array_length(endpoint) WHEN 9 THEN json_extract(endpoint,'$[4]') WHEN 17 THEN json_extract(endpoint,'$[12]') WHEN 19 THEN json_extract(endpoint,'$[14]') END FROM sessions WHERE id=" ++ C.q(session)
-  ++ " AND json_valid(endpoint) AND (harness='omp' OR (harness IN ('codex','muse') AND harness=" ++ C.q(provider) ++ "))), '');"
+  ++ " AND json_valid(endpoint) AND (harness='omp' OR (harness='vibe' AND " ++ C.q(provider) ++ "='mistral') OR (harness IN ('codex','muse') AND harness=" ++ C.q(provider) ++ "))), '');"
 
 def recorded_text(found: Result<&1,&1,U32 & String,String>) -> String:
   match found:

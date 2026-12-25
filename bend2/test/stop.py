@@ -78,6 +78,7 @@ class Stop(unittest.TestCase):
     close_children = receive.Receive.close_children
     owned_processes = receive.Receive.owned_processes
     process_names = receive.Receive.process_names
+    producers = receive.Receive.producers
     eventually = receive.Receive.eventually
     coord = receive.Receive.coord
     spawn = receive.Receive.spawn
@@ -124,12 +125,14 @@ class Stop(unittest.TestCase):
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
                                             'Stop observer exited before native startup')
+        self.eventually(lambda: self.rows(
+            "SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+            "WHERE s.id='parent' AND s.native=? AND e.phase='running'", [started['native']]),
+            'The fixture native and its running execution were not recorded.')
         self.action(stream, read_only=True)
         self.assertEqual(json.loads(stream.readline()), {'read': True})
         self.action(stream, progress='output before terminal stop')
         self.assertEqual(json.loads(stream.readline()), {'progress_written': 'output before terminal stop'})
-        self.eventually(lambda: self.coord('player', 'parent')['native'] == started['native'],
-                        'native identity was not recorded')
         if resist:
             self.action(stream, resist_term=True)
             self.assertEqual(json.loads(stream.readline()), {'resists_term': True})
@@ -418,8 +421,11 @@ class Stop(unittest.TestCase):
     def test_legacy_direct_turn_refuses_stop_without_mutating_input(self):
         self.configure()
         self.player(harness='codex')
-        self.prepare_input('owed', 'parent', 'Retain this input.')
+        # The owed input and the legacy turn are stored as rows. A message command would also wake
+        # the session, and that wake replaces a direct execution that has no process.
         with sqlite3.connect(self.db) as database:
+            database.execute("INSERT INTO messages(id,sender,recipient,kind,body) "
+                             "VALUES ('owed','root','parent','guidance','Retain this input.')")
             database.execute("INSERT INTO executions(session,id,mode,directory,phase,status) "
                              "VALUES ('parent','legacy-direct','direct','','running','')")
         original = self.rows("SELECT * FROM messages WHERE recipient='parent'")
