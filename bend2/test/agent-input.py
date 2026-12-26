@@ -50,13 +50,20 @@ class AgentInput(unittest.TestCase):
                 'SELECT attempt,message,recipient,native,identity,handled '
                 'FROM message_reads ORDER BY attempt,message')]
 
+    def turn_reads(self):
+        """The reads bound to an exact Codex turn, beside the recipient's own command reads."""
+        return [row for row in self.reads() if row['attempt'].startswith('codex-turn:')]
+
     def start(self):
         child = self.fx.spawn(*self.fx.receive_args('parent'))
         stream, started = self.fx.accept_child(child, 'parent')
         self.fx.eventually(lambda: self.fx.coord('session', 'parent')['native'] ==
                           started['native'], 'native identity was not recorded')
-        self.fx.eventually(lambda: any(row['message'] == 'owned-input' for row in self.reads()),
-                          'complete initial input was not recorded with its actual native identity')
+        # The prompt names a guidance input by pointer. Its read is the native's own.
+        self.assertIn('read the complete body with baton read owned-input.', started['prompt'])
+        self.assertEqual(self.action(stream, 'read', 'owned-input')['code'], 0)
+        self.assertEqual([row['native'] for row in self.reads() if row['message'] == 'owned-input'],
+                         [started['native']])
         return child, stream, started
 
     def action(self, stream, *arguments, output_file=None, legacy=False):
@@ -97,7 +104,7 @@ class AgentInput(unittest.TestCase):
                          {'owned-input', 'already-handled'})
         self.assertTrue(all(row['recipient'] == 'parent' and
                             row['native'] == started['native'] and row['identity'] and
-                            row['handled'] is None for row in before))
+                            row['handled'] is None for row in before if row['attempt'] != 'legacy'))
         repeated = self.action(stream, 'read', 'owned-input')
         self.assertEqual(repeated['code'], 0, repeated)
         self.assertEqual(self.reads(), before)
@@ -123,15 +130,12 @@ class AgentInput(unittest.TestCase):
         child, stream, _ = self.start()
         result = self.action(stream, 'inbox')
         self.assertEqual(result['code'], 0, result)
-        self.assertEqual({row['id'] for row in json.loads(result['stdout'])},
-                         {'owned-input', 'second-owned-input'})
+        self.assertEqual([row['id'] for row in json.loads(result['stdout'])],
+                         ['second-owned-input'])
         self.assertEqual({row['message'] for row in self.reads()},
                          {'owned-input', 'second-owned-input'})
         self.end(child, stream, complete_task=True)
-        rows = self.reads()
-        self.assertTrue(all(row['handled'] is None for row in rows))
-        self.assertEqual({row['message'] for row in rows},
-                         {'owned-input', 'second-owned-input'})
+        self.assertTrue(all(row['handled'] is None for row in self.reads()))
         self.assertEqual(self.fx.coord('inbox', 'parent'), [])
         self.fx.shutdown_idle_database_owner('full inbox observer did not record reads')
 
@@ -162,7 +166,7 @@ class AgentInput(unittest.TestCase):
         # The acknowledge action is removed: read recording is the read evidence.
         refused = self.action(stream, 'acknowledge')
         self.assertEqual(refused['code'], 2, refused)
-        self.assertIn('Choose inbox, read', refused['stderr'])
+        self.assertIn('Choose inbox, send', refused['stderr'])
         for ident in ('owned-input', 'ack-read-owned'):
             self.assertIsNone(self.fx.coord('delivery', ident)['receipt'])
             self.assertEqual(self.fx.coord('delivery', ident)['nativeInputStatus']['read'],
@@ -173,7 +177,7 @@ class AgentInput(unittest.TestCase):
             self.assertIsNone(self.fx.coord('delivery', ident)['receipt'])
         self.assertEqual(self.fx.coord('session', 'parent')['taskCompletion'], state)
         self.end(child, stream, failed=True,
-                 successor_body='This late input has not been read.')
+                 successor_body='read the complete body with baton read ack-unread-owned.')
         self.assertIsNone(self.fx.coord('delivery', 'owned-input')['receipt'])
         self.assertEqual(self.fx.coord('delivery', 'owned-input')['nativeInputStatus']['read'],
                          'recorded')
@@ -227,8 +231,7 @@ class AgentInput(unittest.TestCase):
 
         self.end(child, stream, complete_task=True)
         after = self.reads()
-        self.assertEqual({row['message'] for row in after},
-                         {row['message'] for row in before})
+        self.assertTrue(all(row in after for row in before), after)
         self.assertTrue(all(row['handled'] is None for row in after))
         for row in after:
             self.assertIsNone(self.fx.coord('delivery', row['message'])['receipt'])
@@ -328,18 +331,22 @@ class AgentInput(unittest.TestCase):
                        complete_task=False, fail=True)
         self.assertEqual(stream.readline(), b'')
         successor, started = self.fx.accept_child(child, 'parent')
-        self.assertIn('Input admitted after the original prompt.\nλ🙂', started['prompt'])
+        self.assertIn('read the complete body with baton read late-owned-input.', started['prompt'])
         self.assertNotIn('late-owned-input',
                          {row['message'] for row in self.reads() if row['attempt'] == original})
         self.end(child, successor, failed=True)
         self.assertIsNone(self.fx.coord('delivery', 'late-owned-input')['receipt'])
 
     def test_administrative_and_foreign_reads_preserve_observations(self):
-        self.fx.coord('as', 'parent', 'read', 'owned-input')
         self.fx.coord('as', 'root', 'read', 'owned-input')
         self.fx.coord('delivery', 'owned-input')
         self.assertEqual(self.reads(), [])
         self.assertIsNone(self.fx.coord('delivery', 'owned-input')['receipt'])
+        # The recipient's own command outside a native turn is a read as well.
+        self.fx.prepare_input('command-input', 'parent', 'Input read by command.\n')
+        self.fx.coord('as', 'parent', 'read', 'command-input')
+        self.assertEqual([(row['message'], row['attempt'], row['identity']) for row in self.reads()],
+                         [('command-input', 'cli', 'cli')])
         child, stream, _ = self.start()
         before = self.reads()
         result = self.action(stream, 'read', 'foreign-input')
@@ -368,8 +375,7 @@ class AgentInput(unittest.TestCase):
                         ident += ':task-input'
                     stream, started = self.fx.accept_child(child, name)
                     self.assertIn('[id: ' + ident + ']:\n' + text, started['prompt'])
-                    self.fx.action(stream, body='Initial input completed.', ack=False,
-                                   complete_task=False)
+                    self.fx.action(stream, body='Initial input completed.', ack=False)
                     successor = self.fx.accept_or_child_exit(
                         child, 'Initial input turn did not settle.', allow_exit=True)
                     if successor is not None:
@@ -396,8 +402,8 @@ class AgentInput(unittest.TestCase):
                     self.assertEqual(detail['attemptRelation']['attempts'][0]['native'], started['native'])
                     state = self.fx.coord('session', name)['taskCompletion']
                     self.assertEqual(state['assignmentId'], ident)
-                    self.assertTrue(state['open'])
-                    self.assertFalse(state['confirmed'])
+                    self.assertFalse(state['open'])
+                    self.assertTrue(state['confirmed'])
 
     def test_failed_initial_stdin_records_the_read_for_every_harness(self):
         for harness in ('codex', 'omp', 'claude-code', 'muse'):
@@ -427,9 +433,9 @@ class AgentInput(unittest.TestCase):
                               kind='task')
         child, stream, started = self.start()
         self.assertIn(quote, started['prompt'])
-        self.end(child, stream)
-        self.assertEqual({row['message'] for row in self.reads()},
+        self.assertEqual({row['message'] for row in self.reads() if row['attempt'] != 'legacy'},
                          {'owned-input', 'actual-selected'})
+        self.end(child, stream, complete_task=True)
         self.assertEqual(self.fx.coord('delivery', 'quoted-earlier')['receipt'],
                          'Earlier explicit receipt.')
         # The legacy receipt backfills a synthetic read row, so the stored message
@@ -438,7 +444,10 @@ class AgentInput(unittest.TestCase):
         self.assertEqual(status['read'], 'recorded')
         self.assertTrue(all(row['identity'] == 'receipt' for row in status['attempts']))
 
-    def app_action(self, *arguments, native='native-root', session=None, output=None, mcp_context=None):
+    def app_action(self, *arguments, native='native-root', session=None, output=None):
+        return self.app_command('as', 'root', *arguments, native=native, session=session, output=output)
+
+    def app_command(self, *arguments, native='native-root', session=None, output=None, mcp_context=None):
         environment = os.environ.copy()
         environment['CODEX_THREAD_ID'] = native
         for name in ('BATON_DATABASE', 'BATON_SESSION', 'BATON_ATTEMPT_DIRECTORY',
@@ -448,7 +457,7 @@ class AgentInput(unittest.TestCase):
             environment['BATON_SESSION'] = session
         if mcp_context is not None:
             environment['BATON_MCP_INPUT'] = json.dumps(mcp_context)
-        command = [str(receive.EXE), str(self.fx.db), 'as', 'root', *arguments]
+        command = [str(receive.EXE), str(self.fx.db), *arguments]
         return subprocess.run(command, stdout=output or subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, env=environment)
 
@@ -463,10 +472,9 @@ class AgentInput(unittest.TestCase):
             db.execute("UPDATE sessions SET harness='codex',native='native-root',endpoint=? WHERE id='root'",
                        (endpoint,))
         context = {'ready': True, 'database': database, 'session': 'root',
-                   'native': 'native-root', 'harness': 'codex', 'endpoint': endpoint,
-                   'connection': 'connection-1', 'readMessage': ident}
-        result = self.app_action('delivery', ident, native='native-root', session='root',
-                                 mcp_context=context)
+                   'native': 'native-root', 'thread': 'native-root', 'harness': 'codex',
+                   'endpoint': endpoint, 'connection': 'connection-1', 'readMessage': ident}
+        result = self.app_command('delivery', ident, session='root', mcp_context=context)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['body'], 'Complete remote root input. λ🙂')
         rows = [row for row in self.reads() if row['message'] == ident]
@@ -486,10 +494,9 @@ class AgentInput(unittest.TestCase):
             db.execute("UPDATE sessions SET harness='codex',native='native-root',endpoint=? WHERE id='root'",
                        (endpoint,))
         context = {'ready': True, 'database': database, 'session': 'root',
-                   'native': 'native-root', 'harness': 'codex', 'endpoint': endpoint,
-                   'connection': 'connection-1', 'readMessage': 'another-message'}
-        result = self.app_action('delivery', ident, native='native-root', session='root',
-                                 mcp_context=context)
+                   'native': 'native-root', 'thread': 'native-root', 'harness': 'codex',
+                   'endpoint': endpoint, 'connection': 'connection-1', 'readMessage': 'another-message'}
+        result = self.app_command('delivery', ident, session='root', mcp_context=context)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertNotIn(ident, {row['message'] for row in self.reads()})
 
@@ -498,12 +505,16 @@ class AgentInput(unittest.TestCase):
         self.fx.prepare_input('parent-pending', 'parent', 'Parent pending input.\n', kind='guidance')
         result = self.app_action('pending', '--pretty', native='unmatched-native', session='root')
         self.assertEqual(result.returncode, 0, result.stderr)
-        pending = json.loads(result.stdout)
-        self.assertEqual([row['id'] for row in pending], ['root-pending'])
-        self.assertEqual(pending[0]['body'], 'Root pending input.\n')
-        # The explicit session selects the pending recipient. The unmatched
-        # Codex native does not identify a turn that can own a read record.
-        self.assertEqual(self.reads(), [])
+        outcome, = json.loads(result.stdout)
+        pending = {row['id']: row for row in json.loads(outcome['stdout'])}
+        self.assertEqual(pending['root-pending']['body'], 'Root pending input.\n')
+        self.assertEqual(pending['parent-pending']['body'], 'Parent pending input.\n')
+        # pending prints every recipient's input and records the read of the caller's own. The
+        # explicit session is the caller. The unmatched Codex native identifies no turn.
+        reads = {row['message']: row for row in self.reads()}
+        self.assertIn('root-pending', reads)
+        self.assertEqual({row['recipient'] for row in reads.values()}, {'root'})
+        self.assertEqual({row['attempt'] for row in reads.values()}, {'cli'})
         self.assertIsNone(self.fx.coord('delivery', 'root-pending')['receipt'])
         self.assertIsNone(self.fx.coord('delivery', 'parent-pending')['receipt'])
 
@@ -514,7 +525,7 @@ class AgentInput(unittest.TestCase):
         result = self.app_action('read', 'app-task', 'app-guidance', 'foreign-input', 'absent')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)[0]['delivery']['body'], 'Actual App task.\nλ🙂')
-        rows = self.reads()
+        rows = self.turn_reads()
         self.assertEqual({row['message'] for row in rows}, {'app-task', 'app-guidance', 'foreign-input'})
         self.assertTrue(all(row['attempt'] == 'codex-turn:fixture-turn' and
                             row['native'] == 'native-root' and row['handled'] is None for row in rows))
@@ -536,7 +547,8 @@ class AgentInput(unittest.TestCase):
                               kind='guidance')
         result = self.app_action('read', 'app-earlier-read')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.reads()[0]['attempt'], 'codex-turn:fixture-turn')
+        self.assertEqual([(row['message'], row['attempt']) for row in self.turn_reads()],
+                         [('app-earlier-read', 'codex-turn:fixture-turn')])
         proxy = self.fx.directory / 'codex'
         proxy.write_text(proxy.read_text().replace("'fixture-turn'", "'next-read-turn'"))
         self.fx.prepare_input('app-current-read', 'root', 'Current complete read.\nλ🙂',
@@ -547,7 +559,7 @@ class AgentInput(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)[0]['delivery']['body'],
                          'Current complete read.\nλ🙂')
-        self.assertEqual({(row['message'], row['attempt']) for row in self.reads()},
+        self.assertEqual({(row['message'], row['attempt']) for row in self.turn_reads()},
                          {('app-earlier-read', 'codex-turn:fixture-turn'),
                           ('app-current-read', 'codex-turn:next-read-turn')})
         before = self.reads()
@@ -589,15 +601,18 @@ class AgentInput(unittest.TestCase):
 
     def test_app_foreign_context_and_stop_preserve_reads(self):
         self.fx.prepare_input('app-task', 'root', 'Unfinished App input.', kind='task')
+        # A conversation that is not the root's own is no turn of the root. The command names the
+        # root as its reader, and that is what the read records.
         result = self.app_action('read', 'app-task', native='foreign-native')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.reads(), [])
+        self.assertEqual([(row['message'], row['attempt']) for row in self.reads()],
+                         [('app-task', 'cli')])
         result = self.app_action('read', 'owned-input')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.reads(), [])
+        self.assertEqual([row['message'] for row in self.reads()], ['app-task'])
         result = self.app_action('read', 'app-task')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([row['message'] for row in self.reads()], ['app-task'])
+        self.assertEqual([row['message'] for row in self.turn_reads()], ['app-task'])
         self.assertIsNone(self.fx.coord('delivery', 'app-task')['receipt'])
         self.fx.coord('stop', 'root', 'app-stop', 'Keep the explicit operator stop.')
         self.assertTrue(all(row['handled'] is None for row in self.reads()))
@@ -609,7 +624,8 @@ class AgentInput(unittest.TestCase):
         self.fx.prepare_input('app-task', 'root', 'Input whose native route changes.', kind='task')
         proxy = self.fx.directory / 'codex'
         source = proxy.read_text()
-        proxy.write_text(source.replace("'type':'active'", "'type':'idle'"))
+        self.assertIn("else 'active'", source)
+        proxy.write_text(source.replace("else 'active'", "else 'idle'"))
         result = self.app_action('read', 'app-task')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)[0]['delivery']['body'],
@@ -617,7 +633,7 @@ class AgentInput(unittest.TestCase):
         self.assertEqual(self.reads(), [])
         proxy.write_text(source)
         self.assertEqual(self.app_action('read', 'app-task').returncode, 0)
-        self.assertEqual([row['message'] for row in self.reads()], ['app-task'])
+        self.assertEqual([row['message'] for row in self.turn_reads()], ['app-task'])
         self.fx.coord('connect', 'root', 'replacement-native', '')
         # A rebound native conversation keeps the earlier turn's read evidence.
         self.assertTrue(all(row['handled'] is None for row in self.reads()))
@@ -649,12 +665,7 @@ class AgentInput(unittest.TestCase):
         result = self.action(stream, 'delivery-batch', '["late-legacy-input","foreign-input"]', legacy=True)
         self.assertEqual(result['code'], 0, result)
         self.assertEqual({row['message'] for row in self.reads()}, {'owned-input', 'late-legacy-input'})
-        self.fx.action(stream, body='Controlled native result.', ack=False,
-                       complete_task=False, fail=True)
-        self.assertEqual(stream.readline(), b'')
-        successor, started = self.fx.accept_child(child, 'parent')
-        self.assertIn(body, started['prompt'])
-        self.end(child, successor, failed=True)
+        self.end(child, stream, failed=True)
         self.assertTrue(all(row['handled'] is None for row in self.reads()))
 
     def test_old_schema_read_converges_and_reports_read_state(self):
@@ -696,8 +707,10 @@ class AgentInput(unittest.TestCase):
             expected = f'Message ({kind}) from root [id: {ident}]:\n{body}'
             if kind == 'completion-request':
                 expected += ("\nReview the work against root's assignment and the supplied evidence. "
-                             'Confirm with completion-confirmed --to root when the assignment is satisfied. '
-                             'Otherwise use guide --to root --text TEXT to state what is missing and direct the remaining work.')
+                             'When the assignment is satisfied, use completion-confirmed --to root to end the Player, '
+                             'or add --next TEXT to confirm and dispatch its next assignment together. '
+                             'When work remains, use guide --to root --text TEXT to state what is missing and '
+                             'direct the remaining work.')
             self.assertEqual(steered['message'], expected)
             expected_ids.add(ident)
             self.assertEqual({row['message'] for row in self.reads()}, expected_ids)
@@ -717,8 +730,10 @@ class AgentInput(unittest.TestCase):
         self.fx.prepare_input('legacy-receipted', 'parent', 'Receipted before reads existed.\n',
                               kind='task')
         self.legacy_receipt('legacy-receipted', 'historical receipt')
+        with sqlite3.connect(self.fx.db) as database:
+            database.execute('DROP TABLE message_reads')
         # The next command converges the schema and backfills the read evidence.
-        listed = self.fx.coord('inbox', 'parent')
+        listed = self.fx.coord('inbox', 'parent', '--index')
         self.assertEqual([row['id'] for row in listed], ['owned-input'])
         status = self.fx.coord('delivery', 'legacy-receipted')['nativeInputStatus']
         self.assertEqual(status['read'], 'recorded')
@@ -734,7 +749,7 @@ class AgentInput(unittest.TestCase):
         self.assertTrue(any(row['identity'] != 'receipt' for row in status['attempts']))
         self.assertEqual(self.fx.coord('delivery', 'legacy-receipted')['receipt'],
                          'historical receipt')
-        self.fx.action(stream, body='Controlled native result.', complete_task=False)
+        self.fx.action(stream, body='Controlled native result.')
         self.fx.finish(child)
         self.fx.shutdown_idle_database_owner('legacy read observer did not exit')
 

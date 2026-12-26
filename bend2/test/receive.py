@@ -644,10 +644,11 @@ while True:
                 continue
         frame=json.loads(sys.stdin.readline())
         assert frame['type']=='steer',frame
-        if action.get('check_steer_read'):
+        # The read row follows the successful write of the frame.
+        while action.get('check_steer_read'):
             with sqlite3.connect(config['db']) as database:
-                recorded=database.execute('SELECT count(*) FROM message_reads WHERE message=? AND recipient=?',(frame['id'],session)).fetchone()[0]
-            assert recorded>0,frame
+                if database.execute('SELECT 1 FROM message_reads WHERE message=? AND recipient=?',(frame['id'],session)).fetchone(): break
+            time.sleep(.01)
         if action.get('finish_fragment'): print(action['finish_fragment'],flush=True)
         print(json.dumps({'type':'response','command':'steer','success':True,'id':frame['id']}),flush=True)
         reply({'steer_received':frame})
@@ -951,15 +952,19 @@ class Receive(unittest.TestCase):
         return child
 
     def player(self, name='parent', harness='codex'):
-        """Recruit the session into a fixture repository of this run."""
-        # Recruitment resolves the harness command on PATH, and setUp puts this directory first on
-        # PATH. The fixture serves as the dsh command, so a DSH recruit runs without a DSH
-        # installation (#1645).
-        command = self.directory / harness
-        if harness == 'dsh' and not command.is_symlink():
+        """Recruit the session into a fixture repository of this run.
+
+        recruit registers a receiver that runs the harness command found on PATH. setUp puts this
+        directory first on PATH, and the fixture serves as the command, so a recruit needs no
+        installed client (#1645). The registered receiver is disconnected again: these tests start
+        their receivers themselves, so input sent before that stays owed.
+        """
+        command = self.directory / {'claude-code': 'claude'}.get(harness, harness)
+        if not command.exists():
             command.symlink_to(self.fixture)
-        return self.coord('recruit', name, 'root', harness, name, 'low', str(self.repo),
-                          name + '-branch', str(self.checkouts / name), self.base)
+        self.coord('recruit', name, 'root', harness, name, 'low', str(self.repo),
+                   name + '-branch', str(self.checkouts / name), self.base)
+        return self.coord('connect', name, '', '')
 
     def receive_args(self, session, executable=None):
         return ['receive', session, str(executable or self.fixture), session, 'low',
