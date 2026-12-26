@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Run the remaining native Python suites and Node groups in isolated workers."""
+"""Run the native Python suites that check-native.sh leaves over, and the Node groups, in isolated workers."""
 import concurrent.futures
 import datetime
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -16,14 +17,21 @@ import traceback
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILT_ARTIFACTS = ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test',
                    'instance-test', 'git-test', 'land-test', 'stop-hook-entry',
-                   'prompt-status-entry', 'account-order-entry', 'usage-read',
+                   'prompt-status-entry', 'usage-read',
                    'compile-queue-test', 'claude-credit-observe', 'api-key-exec')
-HELPER_VARIABLES = {'BATON2_API_KEY_EXEC': 'api-key-exec', 'BATON2_CREDIT_OBSERVE': 'claude-credit-observe',
-                    'BATON2_USAGE_READ': 'usage-read'}
 
 
 def write(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n')
+
+
+def run_by_check_native(root):
+    """Return the suites that check-native.sh runs itself, with the programs each of them needs.
+
+    A line that names single tests of a suite does not count: the whole suite runs here.
+    """
+    script = (root / 'bend2/scripts/check-native.sh').read_text().replace('\\\n', ' ')
+    return set(re.findall(r'bend2/test/([\w.-]+\.py)(?!.*\.test_)', script))
 
 
 def copy_tree(source, destination, log):
@@ -100,9 +108,10 @@ def main():
     for name in BUILT_ARTIFACTS:
         shutil.copy2(ROOT / '.scratch/bend2' / name, scratch / name)
     python = sys.argv[1]
+    already_run = run_by_check_native(seed)
     queue = [{'label': path.name, 'argv': [python, 'bend2/test/' + path.name]}
              for path in sorted((seed / 'bend2/test').glob('*.py'))
-             if path.name != 'stop-hook-entry.py']
+             if path.name not in already_run]
     queue.extend([
         {'label': 'node-git-series', 'argv': ['node', '--test', 'bend2/test/git-series.mjs']},
         {'label': 'node-api-key-exec', 'argv': ['node', '--test', 'bend2/test/api-key-exec.test.mjs']},
@@ -149,10 +158,6 @@ def main():
                                FINAL_NATIVE_CONTEXT_EVIDENCE=str(native_evidence))
             if spec['label'] in ('test_compile_queue_history_group.py', 'test_compile_queue_history_fallback.py'):
                 environment['BATON2_COMPILE_QUEUE_BIN'] = str(source / '.scratch/bend2/compile-queue-test')
-            if spec['label'] == 'native-helper-install.py':
-                # The file installs the three helpers and exits when one of its variables is unset.
-                for variable, helper in HELPER_VARIABLES.items():
-                    environment[variable] = str(source / '.scratch/bend2' / helper)
             # The inherited Python shim records each selected suite in its original output directory.
             with (evidence / 'stdout').open('wb') as stdout, (evidence / 'stderr').open('wb') as stderr:
                 child = subprocess.Popen(spec['argv'], cwd=source, env=environment,
