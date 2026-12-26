@@ -50,6 +50,7 @@ BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seats.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/mcp-seat-home.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/blocked-report.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/start-setup-remote.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/recruit-command-absent.py
 sh bend2/scripts/build-native.sh bend2/test/sqlite-stack-entry.bend .scratch/bend2/sqlite-stack-entry
 BATON2_EXE="$root/.scratch/bend2/baton2" BATON2_SQLITE_STACK_FIXTURE="$root/.scratch/bend2/sqlite-stack-entry" "$PYTHON3" bend2/test/sqlite-old-parser.py
 "$PYTHON3" bend2/test/sqlite-read-reuse.py
