@@ -761,7 +761,6 @@ def route_applied(+db: String, +session: String, +id: String, +attempt: String, 
     case Some{+route}: do IO<Result<&1,&1,U32 & String,Unit>>:
       noted : Unit <- Subs.report_route_chosen(db,session,id,route,cause)
       configured : String <- Control.configure(db,session,Subs.route_harness(route),Subs.route_model(route),effort,Subs.route_cmd(route),log,old_harness,old_model,effort)
-      cleared : Unit <- Subs.clear_incompatible_native(db,session,old_harness,Subs.route_harness(route))
       guided : Unit <- route_guidance(db,session,id,attempt,native,Subs.route_harness(route),Subs.route_model(route))
       next : Result<&1,&1,U32 & String,Unit> <- again(attempt)
       IO.pure(Result<&1,&1,U32 & String,Unit>,next)

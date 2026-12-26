@@ -198,7 +198,9 @@ def connect_selected(+db: String, +id: String, +native: String, endpoint: String
 def connect(+db: String, +id: String, +native: String, endpoint: String) -> IO(String):
   do IO<String>:
     harness : String <- IO.try(String,DB.Sql.read(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(id) ++ ";"))
-    connect_selected(db,id,native,endpoint,Bool.and(String.eq(harness,"codex\n"),Bool.not(String.is_empty(native))))
+    selected : String <- IO.try(String,DB.Sql.read(db,"SELECT " ++ C.launch_native_sql(C.q(id),C.q(native)) ++ ";"))
+    +current : String <- IO.pure(String,Tx.trim_nl(selected))
+    connect_selected(db,id,current,endpoint,Bool.and(String.eq(harness,"codex\n"),Bool.not(String.is_empty(current))))
 
 def receiver_directory(+session: String, +cwd: String) -> String:
   "(CASE WHEN " ++ C.q(cwd) ++ "<>'' THEN 1 ELSE (SELECT length(coalesce(workspace,''))>0 FROM sessions WHERE id=" ++ C.q(session) ++ ") END)"

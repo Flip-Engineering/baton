@@ -179,16 +179,46 @@ async function claudeHistory(cwd, native, fromStore, toStore) {
     rolloutPath: selected.transcript, historyPath, preservedHistory };
 }
 
+async function findTranscript(directory, matches) {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+  const paths = [];
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isFile() && matches(entry.name)) paths.push(path);
+    if (entry.isDirectory()) paths.push(...await findTranscript(path, matches));
+  }
+  return paths;
+}
+
+async function locateHistory(harness, cwd, native, fromStore) {
+  const codex = harness === 'codex';
+  const configured = codex ? process.env.CODEX_HOME : process.env.CLAUDE_CONFIG_DIR;
+  const store = absolute(fromStore || configured || join(homedir(), codex ? '.codex' : '.claude'), cwd);
+  const directories = codex ? ['sessions', 'archived_sessions'] : ['projects'];
+  const matches = codex ? name => (name === `${native}.jsonl` || name.endsWith(`-${native}.jsonl`)) : name => name === `${native}.jsonl`;
+  const paths = (await Promise.all(directories.map(directory => findTranscript(join(store, directory), matches)))).flat();
+  if (paths.length > 1) throw new Error(`Multiple transcripts match native conversation ${native}`);
+  return { path: paths[0] || '' };
+}
+
 const [mode, harness, command, cwdArgument, native, fromStore, toStore, previous] = process.argv.slice(2);
 try {
-  if (mode !== 'prepare') throw new Error(`Unknown native history command: ${mode}`);
   const cwd = resolve(cwdArgument);
   const kept = previous ? JSON.parse(previous) : {};
   let history;
-  if (harness === 'codex') history = await codexHistory(command, cwd, native, fromStore, toStore, kept);
-  else if (harness === 'claude-code' || harness === 'claude') {
-    history = await claudeHistory(cwd, native, fromStore, toStore);
-  } else throw new Error(`Unknown native history harness: ${harness}`);
+  if (mode === 'locate') history = await locateHistory(harness, cwd, native, fromStore);
+  else if (mode === 'prepare') {
+    if (harness === 'codex') history = await codexHistory(command, cwd, native, fromStore, toStore, kept);
+    else if (harness === 'claude-code' || harness === 'claude') {
+      history = await claudeHistory(cwd, native, fromStore, toStore);
+    } else throw new Error(`Unknown native history harness: ${harness}`);
+  } else throw new Error(`Unknown native history command: ${mode}`);
   process.stdout.write(JSON.stringify(history) + '\n');
 } catch (error) {
   process.stderr.write(`${error.code ? `${error.code}: ` : ''}${error.message}\n`);
