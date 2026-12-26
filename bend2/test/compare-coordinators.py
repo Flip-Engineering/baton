@@ -10,12 +10,13 @@ import json
 import os
 import pathlib
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+import harness_commands
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
@@ -41,6 +42,9 @@ class NativeStatus(unittest.TestCase):
         subprocess.run(['git', '-C', str(cls.repo), 'add', 'seed.txt'], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(cls.repo), 'commit', '-qm', 'Create status fixture'],
                        check=True, capture_output=True)
+        commands = mock.patch.dict(os.environ, PATH=harness_commands.path(cls.path))
+        commands.start()
+        cls.addClassCleanup(commands.stop)
         base = subprocess.check_output(['git', '-C', str(cls.repo), 'rev-parse', 'HEAD'],
                                        text=True).strip()
         cls.call('attach', 'root', 'fixture-root', 'root-login', '')
@@ -52,11 +56,12 @@ class NativeStatus(unittest.TestCase):
         }}
         for ident, parent, harness, model, effort in (
                 ('alpha', 'root', 'omp', 'requested-alpha', 'high'),
-                ('beta', 'alpha', 'codex', 'requested-beta', 'low')):
+                ('beta', 'alpha', 'fixture-beta', 'requested-beta', 'low')):
             workspace = str(cls.path / ident)
             branch = ident + '-branch'
             cls.call('recruit', ident, parent, harness, model, effort,
                      str(cls.repo), branch, workspace, base)
+            cls.call('connect', ident, '', json.dumps(['/usr/bin/true', ident]))
             observed = {'native': ident + '-login', 'observedHarness': 'observed-' + harness,
                         'observedModel': 'observed-' + model, 'observedEffort': 'medium'}
             cls.call('bind', ident, observed['native'], observed['observedHarness'],
@@ -92,10 +97,9 @@ class NativeStatus(unittest.TestCase):
                 if actual != expected:
                     raise AssertionError((actual, expected))
         cls.before_metadata = copy.deepcopy(cls.expected)
-        with sqlite3.connect(cls.db) as database:
-            for ident, endpoint in database.execute('SELECT id,endpoint FROM sessions'):
-                cls.before_metadata[ident]['endpoint'] = endpoint
-                cls.before_metadata[ident]['endpointArgv'] = json.loads(endpoint) if endpoint else None
+        for ident in ('alpha', 'beta'):
+            argv = ['/usr/bin/true', ident]
+            cls.before_metadata[ident].update(endpoint=json.dumps(argv), endpointArgv=argv)
         cls.before_read = cls.call('status')
         cls.call('as', 'root', 'read', 'alpha-report-1')
         cls.call('as', 'alpha', 'read', 'alpha-guide')

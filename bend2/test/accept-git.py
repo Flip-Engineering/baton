@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import harness_commands
+
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 SPEC = importlib.util.spec_from_file_location('accept_git', ROOT / 'bend2/scripts/accept-git.py')
@@ -33,6 +35,7 @@ class GitAcceptance(unittest.TestCase):
             'GIT_COMMITTER_NAME': 'Git acceptance fixture',
             'GIT_COMMITTER_EMAIL': 'fixture@example.invalid',
             'GIT_EDITOR': 'true',
+            'PATH': harness_commands.path(self.out),
         })
         env_patch.start()
         self.addCleanup(env_patch.stop)
@@ -81,6 +84,7 @@ class GitAcceptance(unittest.TestCase):
                                         path=path)
         DRIVER.coord(binary, db, 'recruit', player, 'root', 'omp', route['model'],
                      route['effort'], repo, branch, f'wt-{player}', base)
+        DRIVER.coord(binary, db, 'connect', player, session, json.dumps(['/usr/bin/true', player]))
         worktree = repo / f'wt-{player}'
         if guided:
             self.assertEqual(session, 'controlled-' + player)

@@ -456,7 +456,7 @@ def scenario_conflict_recovery(config, out, binary):
                           "onto main, resolve data/shared.txt so its single line is: three and "
                           "four, and commit the rebase.")
     say(f"  {json.dumps(guidance)}")
-    say(f"  the Player's inbox: {coord(binary, db, 'inbox', 'w4')[0]}")
+    say(f"  the Player's inbox: {coord(binary, db, 'inbox', 'w4', '--index')[0]}")
     session = json.loads(coord(binary, db, "player", "w4")[0]).get("native")
     if not session:
         raise Failed("the Player has no recorded native session")

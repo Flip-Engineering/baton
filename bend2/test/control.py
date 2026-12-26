@@ -17,6 +17,7 @@ import time
 import traceback
 import unittest
 
+import harness_commands
 import receive as receive_fixture
 from receive import install_public_queue_codex
 
@@ -222,6 +223,8 @@ class Control(unittest.TestCase):
         self.home = self.directory / 'isolated-home'
         self.home.mkdir()
         self.environment = dict(os.environ, HOME=str(self.home),
+                                PATH=harness_commands.path(self.directory),
+                                GIT_CEILING_DIRECTORIES=str(self.directory),
                                 GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
                                 OPENAI_API_KEY='fixture-unused', CODEX_API_KEY='fixture-unused')
         self.environment.pop('BATON2_GIT_REGISTRY', None)
@@ -310,8 +313,12 @@ class Control(unittest.TestCase):
         return json.loads(outcomes[0]['stdout'])
 
     def recruit(self, session, harness='omp', parent='root'):
-        return self.call('recruit', session, parent, harness, session, 'low',
-                         self.repo, session + '-branch', self.checkouts / session, self.base)
+        """Recruit a Player and disconnect the receiver of its recruitment, which runs the
+        harness command on PATH. These cases record their own receiver."""
+        assignment = self.call('recruit', session, parent, harness, session, 'low',
+                               self.repo, session + '-branch', self.checkouts / session, self.base)
+        self.call('connect', session, '', '')
+        return assignment
 
     def receiver(self, session):
         log = self.directory / (session + '.jsonl')
@@ -935,8 +942,14 @@ class Control(unittest.TestCase):
         stream, started = self.accept(session, resumed)
         self.assertEqual(started['session'], session)
         self.assertEqual(started['resume'], '')
-        self.assertIn(failed_id, started['prompt'])
-        self.assertIn('Continue unfinished work', started['prompt'])
+        references = re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: (resume:[^\]]+)\] retained',
+                                started['prompt'], re.M)
+        self.assertEqual(len(references), 1, started['prompt'])
+        instruction = self.rows('SELECT body FROM messages WHERE id=?', (references[0],))[0]['body']
+        self.assertIn(failed_id, instruction)
+        self.assertIn('Continue unfinished work', instruction)
+        self.eventually(lambda: self.call('session', session)['native'] == started['native'])
+        self.assertEqual(self.action(stream, read_message=references[0]), {'read': references[0]})
         self.finish(stream, 'The recovered assignment completed.')
         stdout, stderr = self.child_communication(resumed)
         self.assertEqual(resumed.returncode, 0, stdout + stderr)
@@ -955,6 +968,9 @@ class Control(unittest.TestCase):
         session = 'project-active-muse'
         self.recruit(session, 'muse')
         self.call('project', self.repo)
+        # The fixture has no usage helper. Baton reports that once for an account, here before
+        # the turn whose report this test reads.
+        self.call('usage-window-refresh', session)
         log = self.receiver(session)
         self.dispatch('dispatch-turn', session, 'project-history-turn',
                       self.fixture, log, self.task)
@@ -978,7 +994,8 @@ class Control(unittest.TestCase):
         self.assertEqual(queued['latestReport'], 'Historical project report.')
         self.assertEqual(self.rows('SELECT phase FROM executions WHERE session=?',
                                    (session,))[0]['phase'], 'running')
-        self.finish(active, 'The active project task completed.')
+        # The queued task is the Player's current assignment, so the active turn does not complete it.
+        self.finish(active, 'The active project task completed.', complete_task=False)
         continued, later = self.accept(session)
         self.assertEqual(later['native'], first['native'])
         self.assertEqual(later['resume'], first['native'])
@@ -1637,14 +1654,8 @@ else:
                 if registration == 'receiver':
                     self.receiver(session)
                 else:
-                    model = session + '-configured'
-                    configuration = self.directory / 'fixture.json'
-                    configured = json.loads(configuration.read_text())
-                    configured.setdefault('sessions', {})[model] = session
-                    configuration.write_text(json.dumps(configured))
-                    saved = self.call('configure', session, 'muse', model, 'low', self.fixture, log,
-                                      'muse', session, 'low')
-                    self.assertEqual(saved['model'], model)
+                    self.call('configure', session, 'muse', session, 'low', self.fixture, log,
+                              'muse', session, 'low')
                 registered = self.call('session', session)
                 self.assertTrue(registered['endpointArgv'], json.dumps(registered))
                 stream, start = self.accept(session)
