@@ -119,7 +119,7 @@ sh bend2/scripts/build-native.sh bend2/harness/api-key-exec.bend .scratch/bend2/
 sh bend2/scripts/build-native.sh bend2/test/api-key-spec.bend .scratch/bend2/api-key-spec
 BATON2_API_KEY_SPEC="$root/.scratch/bend2/api-key-spec" "$PYTHON3" bend2/test/api-key-spec.py
 sh bend2/scripts/build-native.sh bend2/test/account-credits-entry.bend .scratch/bend2/account-credits-entry
-BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-credits-entry" "$PYTHON3" bend2/test/account-credits-focused.py
+BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-credits-entry" BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" "$PYTHON3" bend2/test/account-credits-focused.py
 sh bend2/scripts/build-native.sh bend2/test/account-order-entry.bend .scratch/bend2/account-order-entry
 BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-order-entry" "$PYTHON3" bend2/test/account-order-fallback.py
 BATON2_ACCOUNT_PROVIDER_FIXTURE="$root/.scratch/bend2/account-order-entry" "$PYTHON3" bend2/test/account-provider-reference.py

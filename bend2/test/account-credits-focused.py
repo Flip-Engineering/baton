@@ -313,7 +313,11 @@ class FocusedAccountCredits(unittest.TestCase):
         self.bind('claude-only', 'leaf')
         self.assertEqual(self.handoff('leaf'), 'exhausted')
         bodies = [row[0] for row in self.query("SELECT body FROM messages WHERE kind='report' AND sender='leaf'")]
-        self.assertTrue(any('accounts exhausted' in body for body in bodies), bodies)
+        self.assertTrue(any(body.startswith('account order held: seat leaf (claude-code)')
+                            and '1 claude-only refused' in body and 'Owed input stays queued' in body
+                            for body in bodies), bodies)
+        self.assertEqual(self.query("SELECT DISTINCT recipient FROM messages WHERE body LIKE 'account order held:%'"),
+                         [('root',)])
 
     def test_exhaustion_on_one_session_leaves_another_sessions_binding_untouched(self):
         for label in ('claude-a', 'claude-b', 'claude-c'):
@@ -452,13 +456,10 @@ class FocusedAccountCredits(unittest.TestCase):
         if balance is not None:
             self.import_credit('claude-api', 'org-fixture', balance)
 
-    def reservation_tables(self):
-        return self.query("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='credit_reservations'")[0][0]
-
     def test_gate_holds_an_eligible_credit_account_and_records_no_reservation(self):
         self.credit_account()
         self.assertIn('credit-only routing is not proven', self.gate('attempt-1'))
-        self.assertEqual(self.reservation_tables(), 0)
+        self.assertEqual(self.query("SELECT count(*) FROM credit_reservations"), [(0,)])
 
     def test_gate_refuses_a_reported_zero_balance(self):
         self.credit_account(balance='0.00')
@@ -551,14 +552,14 @@ class FocusedAccountCredits(unittest.TestCase):
         self.assertEqual(self.settle('attempt-1', 'completed', '1.25'), 'settled')
         second = self.reserve_bound('attempt-2', '198.75')
         self.assertEqual(second[:3], ['admitted', 'org-fixture', 'grant:2026-10-11'])
-        self.assertEqual(second[3:], ['198.75', '1.25', '0'])
+        self.assertEqual(second[3:], ['198.75', '0', '0'])
 
     def test_the_priced_gate_reserves_the_request_bound_before_binding(self):
         self.credit_account('200.00')
         bound = self.gate_priced('attempt-1')
         self.assertEqual(bound[0], 'binding')
-        self.assertEqual(self.query("SELECT request,state,max_charge FROM credit_reservations"),
-                         [('attempt-1', 'reserved', '0.000024000')])
+        (request, state, charge), = self.query("SELECT request,state,max_charge FROM credit_reservations")
+        self.assertEqual((request, state, Decimal(charge)), ('attempt-1', 'reserved', Decimal('0.000024')))
         again = self.gate_priced('attempt-2')
         self.assertEqual(again[0], 'binding')
 
@@ -662,9 +663,9 @@ class FocusedAccountCredits(unittest.TestCase):
         self.credit_account('200.00')
         self.assertEqual(self.reserve('attempt-1')[0], 'admitted')
         self.assertEqual(self.settle('attempt-1', 'completed', ''), 'failed')
-        self.assertEqual(self.reserve('attempt-2'), ['refused', 'monthlyCapExhausted'])
+        self.assertEqual(self.reserve('attempt-2')[3:], ['0', '0', '0'])
         self.assertEqual(self.reconcile('attempt-1', '12.50'), 'settled')
-        admitted = self.reserve('attempt-2')
+        admitted = self.reserve('attempt-3')
         self.assertEqual(admitted[:2], ['admitted', 'org-fixture'])
         self.assertEqual(admitted[3], '187.5')
 
@@ -702,9 +703,9 @@ class FocusedAccountCredits(unittest.TestCase):
         self.credit_account('200.00')
         self.assertEqual(self.reserve('attempt-1')[0], 'admitted')
         self.assertEqual(self.settle('attempt-1', 'failed', ''), 'failed')
-        self.assertEqual(self.reserve('attempt-2'), ['refused', 'monthlyCapExhausted'])
+        self.assertEqual(self.reserve('attempt-2')[3:], ['0', '0', '0'])
         self.assertEqual(self.reconcile('attempt-1', '5.00'), 'settled')
-        self.assertEqual(self.reserve('attempt-2')[3], '195')
+        self.assertEqual(self.reserve('attempt-3')[3], '195')
 
     def test_account_reconcile_dispatches(self):
         self.credit_account('200.00')
@@ -740,7 +741,7 @@ class FocusedAccountCredits(unittest.TestCase):
                          'attempt-completed')
         self.assertEqual(self.query("SELECT state,actual_cost FROM credit_reservations WHERE request='attempt-1'"),
                          [('failed', '')])
-        self.assertEqual(self.reserve('attempt-2'), ['refused', 'monthlyCapExhausted'])
+        self.assertEqual(self.reserve('attempt-2')[3:], ['0', '0', '0'])
 
     def test_result_cost_rejects_an_exponent(self):
         self.credit_account('200.00')

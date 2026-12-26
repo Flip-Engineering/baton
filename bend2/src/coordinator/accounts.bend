@@ -1928,8 +1928,10 @@ def observe(+db: String, +authority: String, +account: String, +detail: String) 
 def import_fields_sql(+detail: String) -> String:
   "SELECT (CASE WHEN json_valid(" ++ C.q(detail) ++ ") THEN 1 ELSE 0 END)||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),'')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.balance'),'')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.unit'),'')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.source'),'');"
 
+# The identity carries the amount, so a repeated import of one reading adds
+# nothing and a different amount for the same time is kept as a conflict.
 def import_id_sql(+account: String, +detail: String) -> String:
-  C.q(account) ++ "||':import:'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),'')||':'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported')||':'||" ++ observe_observed_at(detail)
+  C.q(account) ++ "||':import:'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),'')||':'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported')||':'||" ++ observe_observed_at(detail) ++ "||':'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.balance'),'')"
 
 def import_insert_sql(+authority: String, +account: String, +organization: String, +detail: String) -> String:
   "INSERT OR IGNORE INTO credit_observations(id,organization,fact,state,balance,unit,expires,cycle,source,detail,observed_at,authority) SELECT " ++ import_id_sql(account,detail) ++ "," ++ C.q(organization) ++ ",coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported'),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.balance'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.unit'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.expires'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.cycle'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.source'),'')," ++ C.q(detail) ++ "," ++ observe_observed_at(detail) ++ "," ++ C.q(authority) ++ " FROM accounts WHERE id=" ++ C.q(account) ++ " AND organization=" ++ C.q(organization) ++ ";"
