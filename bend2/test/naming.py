@@ -212,9 +212,25 @@ class Naming(unittest.TestCase):
         self.call('section-member', 'team', 'review', self.principal, self.player, 'add')
         self.call('message', 'pending', self.principal, self.player, 'task', 'Retained task λ\n')
         before = self.stored()
-        row = self.call('orchestra')
-        self.assertEqual(self.stored(), before)
-        self.assertEqual(row['players'], self.call('players'))
+        with closing(sqlite3.connect(self.db)) as reader:
+            catalog_sql = 'SELECT * FROM sqlite_master ORDER BY type, name'
+            catalog = reader.execute(catalog_sql).fetchall()
+            schema_version, = reader.execute('PRAGMA schema_version').fetchone()
+            data_version = reader.execute('PRAGMA data_version').fetchone()
+            self.assertEqual(before['baton_projection_state'][0][2], schema_version)
+            snapshots = []
+            for command in ('orchestra', 'players', 'orchestra', 'players'):
+                with self.subTest(command=command):
+                    snapshots.append(self.call(command))
+                    self.assertEqual(reader.execute(catalog_sql).fetchall(), catalog)
+                    self.assertEqual(reader.execute('PRAGMA schema_version').fetchone(),
+                                     (schema_version,))
+                    self.assertEqual(reader.execute('PRAGMA data_version').fetchone(), data_version)
+                    self.assertEqual(self.stored(), before)
+        row, players, repeated_row, repeated_players = snapshots
+        self.assertEqual(row['players'], players)
+        self.assertEqual(repeated_row, row)
+        self.assertEqual(repeated_players, players)
         self.assertEqual([r['id'] for r in row['operators']], ['human'])
         self.assertEqual(row['ensembles'], [self.call('ensemble', 'team')])
         self.assertEqual(row['ensembles'][0]['sections'], [self.call('section', 'team', 'review')])
@@ -242,15 +258,23 @@ class Naming(unittest.TestCase):
             db.execute('DROP TABLE sections')
             db.commit()
         before = self.stored()
+        _, fingerprint, schema_version = before.pop('baton_projection_state')[0]
         refs = self.git('show-ref')
         work = {p: (tree / p).read_bytes() for p in ['committed', 'seed', 'untracked']}
-        self.call('role', self.associate, 'associate-conductor')
         orchestra = self.call('orchestra')
         self.assertTrue(orchestra['players'])
         after = self.stored()
         self.assertEqual({k: after[k] for k in before}, before)
         self.assertEqual(after['sections'], [])
         self.assertEqual(after['section_members'], [])
+        with closing(sqlite3.connect(self.db)) as reader:
+            repaired_version, = reader.execute('PRAGMA schema_version').fetchone()
+        self.assertGreater(repaired_version, schema_version)
+        self.assertEqual(after['baton_projection_state'], [(1, fingerprint, repaired_version)])
+        self.call('role', self.associate, 'associate-conductor')
+        self.assertEqual(self.call('players'), orchestra['players'])
+        self.assertEqual(self.call('orchestra'), orchestra)
+        self.assertEqual(self.stored(), after)
         self.assertEqual(self.git('show-ref'), refs)
         self.assertEqual({p: (tree / p).read_bytes() for p in work}, work)
         turns = self.call('turns', self.player)
