@@ -33,7 +33,7 @@ def prepared(result: Result<&1,&1,U32 & String,Turn.RetainedLaunch>) -> IO(Unit)
 def setup(+db: String, +directory: String) -> IO(Unit):
   do IO<Unit>:
     ensured : Unit <- Accounts.ensure(db)
-    made : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"BEGIN;" ++ C.schema() ++ "COMMIT;")
+    made : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
     seated : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"INSERT INTO sessions(id,parent,harness,model,effort,workspace) VALUES('account-fixture',NULL,'claude-code','deepseek-flash','high','/fixture/workspace');INSERT INTO executions(session,id,mode,directory,phase,status) VALUES('account-fixture','receive:account-fixture:1','retained'," ++ C.q(directory) ++ ",'starting','');")
     account : Unit <- Accounts.record(db,"claude-sub","anthropic","claude-code","subscription","/fixture/store")
     bound : Unit <- Accounts.bind(db,"claude-sub","account-fixture")
