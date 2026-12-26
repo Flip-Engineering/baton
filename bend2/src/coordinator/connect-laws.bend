@@ -33,7 +33,7 @@ law connect_updates_and_answers_only_after_admission:
   for +id: String
   for native: String
   for +endpoint: String
-  {C.connect_sql(id,native,endpoint) == "UPDATE sessions SET native=" ++ C.q(native) ++ ",endpoint=" ++ C.q(endpoint) ++ " WHERE id=" ++ C.q(id) ++ " AND " ++ C.endpoint_admitted(endpoint) ++ ";"
+  {C.connect_sql(id,native,endpoint) == "UPDATE sessions SET native=" ++ C.launch_native_sql(C.q(id),C.q(native)) ++ ",endpoint=" ++ C.q(endpoint) ++ " WHERE id=" ++ C.q(id) ++ " AND " ++ C.endpoint_admitted(endpoint) ++ ";"
   ++ "SELECT json_object('error','invalid-endpoint','session'," ++ C.q(id) ++ ",'condition','Use an empty endpoint to disconnect, or a nonempty JSON array of text arguments with a nonempty executable and no NUL characters.','next','Pass the JSON argv array itself as one ENDPOINT argument; inspect session and inbox, then retry retained input after connecting.') WHERE NOT " ++ C.endpoint_admitted(endpoint) ++ ";"
   ++ C.session_result_where("id=" ++ C.q(id) ++ " AND " ++ C.endpoint_admitted(endpoint)) : String}
 

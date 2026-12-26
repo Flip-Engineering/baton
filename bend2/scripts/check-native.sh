@@ -15,9 +15,12 @@ if [ ! -x "$compiler" ]; then
 fi
 . "$root/bend2/scripts/queue-entry.sh"
 (
-  ulimit -s unlimited 2>/dev/null || true
+  # Bun gives a thread about 8 MB when the limit is unlimited, so the limit is
+  # the number of bytes that the compiler may use, in KiB.
+  stack=${BUN_JSC_maxPerThreadStackUsage:-67108864}
+  ulimit -s "$((stack / 1024))" 2>/dev/null || true
   BEND="$compiler" BEND_NO_TELEMETRY=1 \
-    BUN_JSC_maxPerThreadStackUsage="${BUN_JSC_maxPerThreadStackUsage:-67108864}" \
+    BUN_JSC_maxPerThreadStackUsage="$stack" \
     sh bend2/scripts/check-entry.sh bend2/src/coordinator/laws.bend
 )
 sh bend2/scripts/build-native.sh bend2/test/stop-hook-entry.bend .scratch/bend2/stop-hook-entry
