@@ -1,9 +1,11 @@
 # Held-seat continuation fixture for the #1025 usage hold. A held wake starts a
 # detached continuation at a future provider reset and enters the wake driver.
 # Passed and absent reset times produce no delay. The fixture also exercises owed
-# input, repeated continuations and the live read decision at wake.
+# input, repeated continuations and the live read decision at wake. SELF is this
+# executable: a continuation runs SELF --wake-message DB MESSAGE, which reads the
+# production gate and records a delivery or a held check.
 #
-# usage: usage-windows-wake DB SELF_SCRIPT
+# usage: usage-windows-wake DB SELF
 import Base
 import ../src/coordinator/commands.bend as C
 import ../src/coordinator/usage-windows.bend as UW
@@ -47,7 +49,7 @@ def setup(+db: String) -> IO(Unit):
   do IO<Unit>:
     made : String <- IO.try(String,DB.Sql.query(db,C.schema()))
     root : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('root',NULL,'omp','','','','');")
-    seats : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('wa','root','omp','kimi-code/kimi-for-coding','high','',''),('wb','root','omp','kimi-code/kimi-for-coding','high','',''),('ws','root','omp','kimi-code/kimi-for-coding','high','',''),('wf','root','omp','kimi-code/kimi-for-coding','high','','');")
+    seats : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('wa','root','omp','kimi-code/kimi-for-coding','high','',''),('wb','root','omp','kimi-code/kimi-for-coding','high','',''),('ws','root','omp','kimi-code/kimi-for-coding','high','',''),('wf','root','omp','kimi-code/kimi-for-coding','high','',''),('wp','root','omp','kimi-code/kimi-for-coding','high','','');")
     deliveries : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_deliveries(message TEXT PRIMARY KEY NOT NULL, receipt TEXT NOT NULL);")
     reports : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_reports(id TEXT PRIMARY KEY NOT NULL);")
     checks : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_held_checks(id TEXT PRIMARY KEY NOT NULL);")
@@ -75,7 +77,7 @@ def message(+db: String, +session: String, +message: String, +receipt: String) -
       query(db,"INSERT OR IGNORE INTO message_reads(attempt,message,recipient,native,identity) VALUES('legacy'," ++ C.q(message) ++ "," ++ C.q(session) ++ ",'','receipt');"))
     IO.pure(Unit,Unit{})
 
-def run_marker(+db: String, +self: String, +message: String) -> IO(Unit):
+def run_wake(+db: String, +self: String, +message: String) -> IO(Unit):
   do IO<Unit>:
     ran : Result<&1,&1,U32 & String,String> <- Proc.Process.run(Tx.enc_argv([self,"--wake-message",db,message]),".")
     IO.pure(Unit,Unit{})
@@ -106,19 +108,27 @@ def stale_case(+db: String, +self: String) -> IO(Unit):
     owed : Unit <- message(db,"ws","m-ws","")
     held : Unit <- expect_gate(db,"ws","ws","held","stale-case-held")
     before : Unit <- expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-ws';","0\n","stale-held-no-delivery-before")
-    ran : Unit <- run_marker(db,self,"m-ws")
+    ran : Unit <- run_wake(db,self,"m-ws")
     checked : Unit <- expect_read(db,"SELECT count(*) FROM wake_held_checks WHERE id='m-ws';","1\n","stale-held-check-recorded")
     blocked : Unit <- expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-ws';","0\n","stale-held-no-delivery")
-    passed : String <- held_read(db,"ws","-1000")
-    still : Unit <- expect_gate(db,"ws","ws","held","passed-reset-without-open-read-held")
-    rerun : Unit <- run_marker(db,self,"m-ws")
-    waiting : Unit <- expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-ws';","0\n","passed-reset-no-delivery")
     opened : Unit <- open_read(db,"ws")
     admitted_gate : UW.Gate <- UW.window_gate(db,"ws","ws")
     admitted : Unit <- expect("open-read-admits",Bool.not(UW.gate_held(admitted_gate)))
-    delivered_run : Unit <- run_marker(db,self,"m-ws")
+    delivered_run : Unit <- run_wake(db,self,"m-ws")
     delivered : Unit <- expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-ws';","1\n","open-read-delivery-once")
     expect_read(db,"SELECT count(*) FROM messages WHERE id='m-ws' AND receipt IS NOT NULL;","0\n","open-read-keeps-stored-receipt-empty")
+
+# The provider's reset time ends the hold it named (#1020): the owed input is
+# admitted once, without waiting for a read that reports the window open.
+def passed_case(+db: String, +self: String) -> IO(Unit):
+  do IO<Unit>:
+    owed : Unit <- message(db,"wp","m-wp","")
+    passed : String <- held_read(db,"wp","-1000")
+    gate : UW.Gate <- UW.window_gate(db,"wp","wp")
+    admitted : Unit <- expect("passed-reset-admits",Bool.not(UW.gate_held(gate)))
+    first : Unit <- run_wake(db,self,"m-wp")
+    second : Unit <- run_wake(db,self,"m-wp")
+    expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-wp';","1\n","passed-reset-delivery-once")
 
 # A continuation that fires while the read is exhausted keeps its input owed.
 # The delay is determined by a future provider reset.
@@ -162,6 +172,7 @@ def main_args(args: List<String>) -> IO(Unit):
       handled : Unit <- handled_case(path,self)
       duplicate : Unit <- duplicate_case(path,self)
       stale : Unit <- stale_case(path,self)
+      passed : Unit <- passed_case(path,self)
       far : Unit <- far_case(path,self)
       waited : Result<&1,&1,U32 & String,String> <- Proc.Process.run(Tx.enc_argv(["/bin/sh","-c","sleep 5"]),".")
       handled_delivery : Unit <- expect_read(path,"SELECT count(*) FROM wake_deliveries WHERE message='m-wa';","0\n","handled-no-second-delivery")
@@ -169,7 +180,7 @@ def main_args(args: List<String>) -> IO(Unit):
       duplicate_delivery : Unit <- expect_read(path,"SELECT count(*) FROM wake_deliveries WHERE message='m-wb';","1\n","duplicate-single-delivery")
       duplicate_report : Unit <- expect_read(path,"SELECT count(*) FROM wake_reports WHERE id='m-wb:wake-delivered-report';","1\n","duplicate-single-delivery-report")
       IO.print("fixture-windows-wake-ok")
-    case other: IO.die(Unit,2,"usage: usage-windows-wake DB SELF_SCRIPT")
+    case other: IO.die(Unit,2,"usage: usage-windows-wake DB SELF")
 
 def main() -> IO(Unit):
   do IO<Unit>:
