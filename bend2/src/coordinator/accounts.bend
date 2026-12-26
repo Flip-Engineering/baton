@@ -327,15 +327,14 @@ def select_account(accounts: List<&2,AccountRecord>, +blocked: String, +harness:
 
 # A subscription account binds the credential directory the harness reads. The
 # API-key helper binding carries only a resolver path and secret reference. The
-# coordinator applies the credit-admission hold before returning that binding.
+# coordinator records the credit authorization before returning that binding.
 def api_key_binding(+secret_ref: String, helper: Maybe<String>) -> Maybe<List<String>>:
   match helper:
     case None{}: None{}
     case Some{+script}: Some{Con{script,Con{secret_ref,Nil{}}}}
 
-# Anthropic Claude API-key funding is held until every request can reserve its
-# maximum charge before it reaches the provider. A CLI spend threshold does not
-# bound a request that is already in flight.
+# The reason an API-key launch without a binding did not start. The Anthropic text
+# applies only while credit_guard_qualified is false.
 def credit_api_key_refusal(account: AccountRecord) -> String:
   match account:
     case Ac{id,provider,harness,funding,secret_ref,organization,verified_at}:
@@ -417,12 +416,10 @@ def credit_admission_cap_after(admission: CreditAdmission) -> String:
     case CAdmitted{organization,cycle,reserved_total,balance_after_reserve,cap_after_reserve}: cap_after_reserve
     case CRefused{reason}: ""
 
-# Fail-closed admission for one provider request. Every fact must be present
-# and current for its own clock before the bounded charge is reserved against
-# both the promotional balance and the monthly cap. An admitted result carries
-# the reservation totals the caller records; it does not start a request. The
-# launch hold stays in account_binding until a caller wires this decision into
-# the request path and that wiring is qualified.
+# The reservation decision for one request. Every fact must be present and current
+# for its own clock before a charge is reserved against the promotional balance and
+# the monthly cap. An admitted result carries the totals the caller records. A
+# refused result records no reservation; the launch gate starts the launch either way.
 # A local estimate of what is left after a charge. It floors at zero and is never a
 # gate: admission follows the provider's response, and this value is recorded only.
 def estimate_left(+available: String, +spent: String) -> String:
@@ -665,9 +662,9 @@ def ensure(+db: String) -> IO(Unit):
 # reserves the whole lower bound that launch could consume: the smaller of the
 # newest reported promotional balance and the unspent monthly ceiling after
 # every recorded reservation for the organization. Settlement replaces the
-# reserved bound with the actual cost when one is reported. A unique active
-# reservation per organization, cycle and cap period serializes launches, and a
-# repeated request returns its recorded decision without reserving again.
+# reserved bound with the actual cost when one is reported. Launches of one
+# organization run side by side, each with its own row, and a repeated request
+# returns its recorded decision without reserving again.
 def credit_cycle_ceiling() -> String:
   "200"
 
@@ -1399,9 +1396,7 @@ def handoff_label_io(+db: String, +session: String) -> IO(String):
 # recorded account (observed 2026-10-24: Riff seats bound by profile records to
 # claude-credit-primary, which the profile list did not contain, were reported
 # exhausted with two Max accounts listed), and an account that a live read reopens
-# regains its place. An Anthropic API-key account is not launchable while the
-# promotional-credit guard is false. The order states no availability; each
-# entry's live read does.
+# regains its place. The order states no availability; each entry's live read does.
 def harness_accounts(accounts: List<&2,AccountRecord>, +harness: String) -> List<&2,AccountRecord>:
   match accounts:
     case Nil{}: Nil{}
@@ -2103,8 +2098,7 @@ def record_current_attempt(+db: String, +session: String, +attempt: String, +pre
 # does not prove that the provider will refuse billed usage. No charge bound is
 # derived and no reservation or settled amount is recorded from a launch.
 # Actual provider cost enters through external_spend observations from the
-# Admin cost report. Credit-only routing stays held until a per-request
-# accounting route is proven; the status names the actual reason.
+# Admin cost report.
 def credit_meter_sql(+organization: String) -> String:
   "SELECT state||char(31)||balance||char(31)||unit||char(31)||cycle FROM credit_observations WHERE organization=" ++ C.q(organization) ++ " AND fact='promotional_credit' ORDER BY observed_at DESC,rowid DESC LIMIT 1;"
 
@@ -2164,10 +2158,8 @@ def credit_launch_binding(+db: String, +session: String, +attempt: String, +harn
 # --- the qualified launch gate ------------------------------------------------
 # The launch gate is the production caller before send. It records a reservation
 # from a usable observation, records the credential authorization and returns
-# the packaged resolver binding. Unknown funding permits a qualified launch.
-# The source keeps the gate held until the release
-# qualification records the request-level guard as proven; a held gate creates
-# no reservation, writes no authorization and starts no launch.
+# the packaged resolver binding. Unknown funding permits the launch. While
+# credit_guard_qualified is false the gate records nothing and starts no launch.
 def credit_guard_route_account(+account: AccountRecord) -> Bool:
   Bool.and(String.eq(account_provider(account),"anthropic"),Bool.and(String.eq(account_harness(account),"claude-code"),String.eq(account_funding(account),"api_key")))
 
