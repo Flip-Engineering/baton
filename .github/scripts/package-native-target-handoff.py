@@ -42,8 +42,9 @@ def main():
     if len(builds) != 1:
         raise RuntimeError('Expected one exact target build result')
     record = builds[0]
+    build = [str(pathlib.Path(__file__).resolve().with_name('reuse-native-target.py')), str(source), str(evidence)]
     if (record.get('exit_code') != 0
-            or record.get('argv') != ['sh', 'bend2/scripts/build-native.sh']
+            or record.get('argv', [])[1:] != build
             or record.get('cwd') != str(source)):
         raise RuntimeError('The exact target build did not complete with the maintained command')
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip() != args.target_commit:

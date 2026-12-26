@@ -9,6 +9,7 @@ name: bend2-native-development
       - '.github/scripts/queue-native-checks.py'
       - '.github/scripts/reuse-native-target.py'
       - '.github/scripts/package-native-target-handoff.py'
+      - '.github/scripts/test-package-native-target-handoff.py'
       - '.github/scripts/reuse-native-main.py'
       - '.github/scripts/reuse-native-recovery.py'
       - '.github/scripts/test-reuse-native-recovery.py'
@@ -543,6 +544,13 @@ jobs:
           python3 .github/scripts/test-reuse-native-main-cgen.py \
             > "$BATON2_QUALIFICATION_RUN/evidence/main-cgen-reuse-tests.stdout" \
             2> "$BATON2_QUALIFICATION_RUN/evidence/main-cgen-reuse-tests.stderr"
+      - name: Check that a completed target build is retained
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test-package-native-target-handoff.py \
+            > "$BATON2_QUALIFICATION_RUN/evidence/target-handoff-tests.stdout" \
+            2> "$BATON2_QUALIFICATION_RUN/evidence/target-handoff-tests.stderr"
       - name: Check compiler selection against the candidate verifier
         shell: bash
         run: |
