@@ -192,6 +192,14 @@ class Configure(unittest.TestCase):
                              'current-native')
         self.assertEqual(self.call('connect', 'leaf', '', '')['native'], '')
 
+    def test_the_first_model_of_an_attached_conversation_keeps_the_conversation(self):
+        self.root()
+        self.call('attach', 'leaf', 'omp', 'running-native', '')
+        named = self.route('leaf', 'omp', 'kimi-code/k3', 'low', ('omp', '', ''))
+        self.assertEqual((named['model'], named['native']), ('kimi-code/k3', 'running-native'))
+        moved = self.route('leaf', 'omp', 'gpt-6-astra', 'low', ('omp', 'kimi-code/k3', 'low'))
+        self.assertEqual((moved['model'], moved['native']), ('gpt-6-astra', ''))
+
     def test_same_route_command_and_log_rebinds_the_endpoint(self):
         self.root()
         self.recruit('leaf')
