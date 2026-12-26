@@ -69,7 +69,8 @@ class Commands:
                     for stream in ('stdout', 'stderr')})
         save(prefix.with_suffix('.json'), row)
         self.last_record, self.last_record_path = row, prefix.with_suffix('.json')
-        reported = prefix.with_suffix('.stderr').read_text(errors='replace').strip()
+        reported = '\n'.join(prefix.with_suffix(suffix).read_text(errors='replace').strip()
+                             for suffix in ('.stderr', '.stdout')).strip()
         require(row['exit_code'] in expected if isinstance(expected, tuple) else row['exit_code'] == expected,
                 f'{name} exited {row["exit_code"]}: {reported}\ncomplete streams: {prefix}.stdout and {prefix}.stderr')
         return prefix.with_suffix('.stdout').read_text()
