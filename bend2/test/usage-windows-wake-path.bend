@@ -76,7 +76,7 @@ def session(+db: String, +id: String) -> IO(Unit):
 
 def setup(+db: String) -> IO(Unit):
   do IO<Unit>:
-    made : String <- IO.try(String,DB.Sql.query(db,C.schema()))
+    made : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
     root : Unit <- query(db,"INSERT OR IGNORE INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('root',NULL,'omp','','','','');")
     deliveries : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_deliveries(message TEXT PRIMARY KEY NOT NULL, receipt TEXT NOT NULL);")
     checks : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_held_checks(id TEXT PRIMARY KEY NOT NULL);")

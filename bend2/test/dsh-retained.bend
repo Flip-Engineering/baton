@@ -101,7 +101,7 @@ def admission_mode(selected: Bool, db: String, directory: String, cmd: String, m
 def prepare_retained(+db: String, +directory: String, +cmd: String, +model: String, +effort: String) -> IO(Unit):
   do IO<Unit>:
     ensured : Unit <- Accounts.ensure(db)
-    schema : String <- IO.try(String,DB.Sql.query(db,C.schema()))
+    schema : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
     seated : String <- IO.try(String,DB.Sql.query(db,"INSERT INTO executions(session,id,mode,directory,phase,status) VALUES('dsh-fixture','receive:dsh-fixture:1','retained'," ++ C.q(directory) ++ ",'starting','');"))
     launch : Result<&1,&1,U32 & String,Turn.RetainedLaunch> <- Turn.retained_prepare_checked(db,"dsh-fixture",directory,cmd,model,effort,"", "dsh\n",db ++ ".sessions","fixture task","default",False{},"",Done{Unit{}})
     launch_value(launch)

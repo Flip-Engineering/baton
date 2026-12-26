@@ -35,7 +35,7 @@ def fixture_command(+harness: String) -> String:
 def setup(+db: String, +directory: String, +harness: String) -> IO(Unit):
   do IO<Unit>:
     ensured : Unit <- Accounts.ensure(db)
-    made : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"BEGIN;" ++ C.schema() ++ "COMMIT;")
+    made : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
     seated : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"INSERT INTO sessions(id,parent,harness,model,effort,workspace) VALUES('store-fixture',NULL," ++ C.q(harness) ++ ",'deepseek/deepseek-flash','max','/fixture/workspace');INSERT INTO executions(session,id,mode,directory,phase,status) VALUES('store-fixture','receive:store-fixture:1','retained'," ++ C.q(directory) ++ ",'starting','');")
     IO.pure(Unit,Unit{})
 
