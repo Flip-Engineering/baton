@@ -5,6 +5,7 @@
 # fixtures and prove no live account, balance or availability.
 import Base
 import ../src/coordinator/accounts.bend as A
+import ../src/coordinator/credential-reference.bend as Reference
 
 def check(label: String, is_ok: Bool) -> IO(Unit):
   match is_ok:
@@ -135,9 +136,9 @@ def vocabulary_checks() -> IO(Unit):
     label : Unit <- check("label-word",A.label_ok("claude-max"))
     spaced : Unit <- check("label-space-refused",Bool.not(A.label_ok("claude max")))
     blank : Unit <- check("label-empty-refused",Bool.not(A.label_ok("")))
-    reference : Unit <- check("reference-with-space",A.ref_ok("file:/fixture/secrets/max key"))
-    no_reference : Unit <- check("reference-empty-refused",Bool.not(A.ref_ok("")))
-    newline : Unit <- check("reference-newline-refused",Bool.not(A.ref_ok("file:/secrets\n")))
+    reference : Unit <- check("reference-with-space",Reference.accepted_account("claude-code","api_key","file:/fixture/secrets/max key"))
+    no_reference : Unit <- check("reference-empty-refused",Bool.not(Reference.accepted_account("claude-code","api_key","")))
+    newline : Unit <- check("reference-newline-refused",Bool.not(Reference.accepted_account("claude-code","api_key","file:/secrets\n")))
     IO.pure(Unit,Unit{})
 def state_checks() -> IO(Unit):
   do IO<Unit>:
