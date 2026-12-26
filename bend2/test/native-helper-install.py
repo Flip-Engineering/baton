@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Install the two native helpers into a temporary prefix and exercise them.
 
-This checks the installed path, owner-executable mode, api-key child environment,
+This checks the installed path, owner-executable mode, the api-key launch that a
+recorded authorization admits, the child environment it gives the harness,
 and the credit observer request without compiling Main. The source helpers are
 built by the caller; this fixture only copies and runs the installed binaries.
 """
@@ -11,6 +12,7 @@ import json
 import os
 import pathlib
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -53,10 +55,26 @@ def main():
             secret = root / 'secret'
             secret.write_text('sk-install-fixture\n')
             secret.chmod(0o600)
-            key = subprocess.run(
-                [str(installed_key), 'file:' + str(secret), '/bin/sh', '-c',
-                 'printf %s "$ANTHROPIC_API_KEY"'],
-                capture_output=True, text=True, check=False)
+            # A launch names its attempt in the environment and records one
+            # authorization for it. Without that row the helper starts nothing.
+            attempt = root / 'attempt'
+            database = root / 'state.db'
+            launch = {**os.environ, 'BATON_DATABASE': str(database),
+                      'BATON_ATTEMPT_DIRECTORY': str(attempt),
+                      'BATON2_CREDIT_RESERVATION': str(attempt)}
+            command = [str(installed_key), 'file:' + str(secret), '/bin/sh', '-c',
+                       'printf %s "$ANTHROPIC_API_KEY"']
+            with sqlite3.connect(database) as state:
+                state.execute('CREATE TABLE credit_authorizations(attempt TEXT PRIMARY KEY, '
+                              'secret_ref TEXT, state TEXT, consumed TEXT)')
+            refused = subprocess.run(command, env=launch, capture_output=True, text=True, check=False)
+            assert refused.returncode == 2, (refused.returncode, refused.stderr)
+            assert 'creditAdmissionUnavailable' in refused.stderr, refused.stderr
+            assert 'sk-install-fixture' not in refused.stdout + refused.stderr
+            with sqlite3.connect(database) as state:
+                state.execute("INSERT INTO credit_authorizations(attempt,secret_ref,state) "
+                              "VALUES(?,?,'authorized')", (str(attempt), 'file:' + str(secret)))
+            key = subprocess.run(command, env=launch, capture_output=True, text=True, check=False)
             assert key.returncode == 0, (key.returncode, key.stderr)
             assert key.stdout == 'sk-install-fixture'
             assert 'sk-install-fixture' not in key.stderr
@@ -71,8 +89,9 @@ def main():
             assert record['document']['id'] == 'org-install-fixture'
             assert 'sk-install-fixture' not in observed.stdout + observed.stderr
 
-            # The usage-read helper answers an explicit unreadable read for a provider
-            # it has no reader for, and refuses a bad invocation.
+            # The usage-read helper reads a provider without its own usage endpoint
+            # through an OMP store. A key file for one answers an unreadable read
+            # that names the store it needs, and a bad invocation is refused.
             installed_usage = prefix / 'usage-read'
             shutil.copyfile(usage_read, installed_usage)
             installed_usage.chmod(0o755)
@@ -82,7 +101,7 @@ def main():
             document = json.loads(unread.stdout)
             assert document['schema'] == 'baton2-usage-read-v1'
             assert (document['provider'], document['state']) == ('fixture-provider', 'unreadable')
-            assert document['reason'] == 'no usage reader for provider fixture-provider is in this build'
+            assert document['reason'] == 'select an OMP account store for the fixture-provider usage read'
             assert 'sk-install-fixture' not in unread.stdout + unread.stderr
             refused = subprocess.run([str(installed_usage)], capture_output=True, text=True, check=False)
             assert refused.returncode == 2, (refused.returncode, refused.stdout)
