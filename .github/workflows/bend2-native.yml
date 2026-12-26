@@ -354,6 +354,9 @@ jobs:
           checks.append(build_check)
           (evidence / 'producer-checks.json').write_text(json.dumps(checks, indent=2) + '\n')
           if result.returncode:
+              # The job log shows why the build failed. The files are only in the artifact.
+              for name in (build_check['stdout'], build_check['stderr']):
+                  print((evidence / name).read_text(errors='replace'), flush=True)
               raise SystemExit(result.returncode)
           assert not git('status', '--porcelain', '--untracked-files=no'), 'Main build changed tracked source'
           paths = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode().split('\0')
@@ -580,6 +583,9 @@ jobs:
               records.append(row)
               (evidence / 'results.json').write_text(json.dumps(records, indent=2) + '\n')
               if result.returncode:
+                  # The job log shows why the check failed. The files are only in the artifact.
+                  for name in (row['stdout'], row['stderr']):
+                      print((evidence / name).read_text(errors='replace'), flush=True)
                   raise SystemExit(result.returncode)
           record('complete-native', ['sh', 'bend2/scripts/check-native.sh'])
           selected_results = {name: json.loads((evidence / 'selected' / (name + '.json')).read_text()) for name in selected}
@@ -680,6 +686,7 @@ jobs:
             --archive-sha256 "$BATON2_RETAINED_COMPILER_SHA256" --runner homelab "${selection[@]}" \
             > "$run/evidence/compiler-selection.stdout" 2> "$run/evidence/compiler-selection.stderr"
           export BEND="$run/toolchain-home/bin/bend"
+          printf 'BEND=%s\n' "$BEND" >> "$GITHUB_ENV"
           sha256sum "$BEND" > "$run/evidence/compiler.sha256"
           export BATON2_TARGET_RUN="$run"
           unset BEND_GENERATED_C
@@ -775,7 +782,8 @@ jobs:
             --compiler "$BEND" --compiler-archive "$BATON2_TARGET_RUN/bend-2.0.25-linux-x64.tar.gz" \
             --cc "$CC" \
             > "$BATON2_TARGET_RUN/evidence/target-handoff.stdout" \
-            2> "$BATON2_TARGET_RUN/evidence/target-handoff.stderr"
+            2> "$BATON2_TARGET_RUN/evidence/target-handoff.stderr" ||
+            { cat "$BATON2_TARGET_RUN/evidence/target-handoff.stderr"; exit 1; }
       - name: Cancel target compile queue requests
         if: cancelled() && env.BATON2_TARGET_RUN != ''
         shell: bash
@@ -1234,12 +1242,14 @@ jobs:
           python3 "$GITHUB_WORKSPACE/bend2/scripts/smoke-native-artifact.py" \
             --archive "$package/$archive_name" --sha256 "$sha" \
             --manifest "$package/manifest.json" --unavailable-source "$unavailable" \
-            --output "$package/smoke" > "$package/smoke.stdout" 2> "$package/smoke.stderr"
+            --output "$package/smoke" > "$package/smoke.stdout" 2> "$package/smoke.stderr" ||
+            { cat "$package/smoke.stderr"; exit 1; }
           installed_prefix=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["extracted_prefix"])' "$package/smoke/summary.json")
           python3 "$GITHUB_WORKSPACE/bend2/scripts/check-install.py" \
             --prefix "$installed_prefix" --skip-native-compiler-probe \
             --output "$package/install-check" > "$package/install-check.stdout" \
-            2> "$package/install-check.stderr"
+            2> "$package/install-check.stderr" ||
+            { cat "$package/install-check.stderr"; exit 1; }
 
       - name: Retain Darwin installation evidence
         if: always()

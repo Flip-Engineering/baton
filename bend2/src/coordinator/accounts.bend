@@ -500,6 +500,13 @@ def accounts_present(db: String) -> IO(Bool):
     found : String <- IO.try(String,DB.Sql.read(db,"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts');"))
     IO.pure(Bool,String.eq(Tx.trim_nl(found),"1"))
 
+# A database whose account tables were never installed has no recorded account,
+# so its account rows are empty and the read leaves the database as it is.
+def recorded_rows(+db: String, +sql: String) -> IO(String):
+  do IO<String>:
+    present : Bool <- accounts_present(db)
+    Bool.pick(IO(String),present,IO.try(String,DB.Sql.read(db,sql)),IO.pure(String,""))
+
 # Attempt fact columns added after the first landing: a database whose
 # account_attempts table predates them gains the columns here, once per
 # process, driven by the table's own column list.
@@ -1245,7 +1252,7 @@ def label_inactive_sql(+label: String) -> String:
 
 def label_inactive(+db: String, +label: String) -> IO(Bool):
   do IO<Bool>:
-    found : String <- IO.try(String,DB.Sql.read(db,label_inactive_sql(label)))
+    found : String <- recorded_rows(db,label_inactive_sql(label))
     IO.pure(Bool,String.eq(Tx.trim_nl(found),"1"))
 
 def bind(+db: String, +id: String, +session: String) -> IO(Unit):
@@ -1412,7 +1419,7 @@ def accounts_empty(accounts: List<&2,AccountRecord>) -> Bool:
 
 def ordered_accounts(+db: String, +session: String, +harness: String) -> IO(List<&2,AccountRecord>):
   do IO<List<&2,AccountRecord>>:
-    rows : String <- IO.try(String,DB.Sql.read(db,selectable_account_sql()))
+    rows : String <- recorded_rows(db,selectable_account_sql())
     provider : String <- UW.seat_provider_io(db,session)
     IO.pure(List<&2,AccountRecord>,provider_accounts(harness_accounts(account_lines(Tx.split_lines(rows),Nil{}),harness),provider))
 
@@ -1725,7 +1732,7 @@ def order_move_with(+db: String, +session: String, +native: String, +cmd: String
   do IO<Bool>:
     +harness_text : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +harness : String <- IO.pure(String,Tx.trim_nl(harness_text))
-    # Resolving the binding initializes and migrates the account tables.
+    # Resolving the binding migrates account tables that an older version made.
     +label : String <- handoff_label_io(db,session)
     +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
     +provider : String <- UW.seat_provider_io(db,session)
@@ -1765,7 +1772,7 @@ def handoff_with(+db: String, +session: String, +id: String, +event: String, nat
     recorded : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),UW.record_cause(db,session,id,label,cause))
     read : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),UW.read_refused_with(db,session,label,id,helper))
     +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
-    registered : String <- IO.try(String,DB.Sql.query(db,"SELECT EXISTS(SELECT 1 FROM accounts WHERE harness=" ++ C.q(harness) ++ ");"))
+    registered : String <- recorded_rows(db,"SELECT EXISTS(SELECT 1 FROM accounts WHERE harness=" ++ C.q(harness) ++ ");")
     advanced : Bool <- handoff_ordered(db,session,id,event,native,cmd,cwd,cause,harness,label,helper,bound,ordered,String.eq(registered,"1\n"))
     +next_label : String <- handoff_label_io(db,session)
     gate : UW.Gate <- UW.window_state(db,session,next_label)

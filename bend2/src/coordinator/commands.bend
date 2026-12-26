@@ -569,8 +569,10 @@ def configure_admitted(+session: String, +harness: String, +model: String, +endp
   ++ " AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ q(session) ++ " AND phase<>'exited')"
   ++ " AND " ++ endpoint_admitted(endpoint) ++ ")))"
 
+# `attach` records a running conversation without its model. Naming that model for
+# the first time does not move the conversation to another one, so it stays.
 def route_changed(+harness: String, +model: String, +previous_harness: String, +previous_model: String) -> String:
-  "(" ++ q(harness) ++ "<>" ++ q(previous_harness) ++ " OR " ++ q(model) ++ "<>" ++ q(previous_model) ++ ")"
+  "(" ++ q(harness) ++ "<>" ++ q(previous_harness) ++ " OR (" ++ q(previous_model) ++ "<>'' AND " ++ q(model) ++ "<>" ++ q(previous_model) ++ "))"
 
 def configure_route_handoff_sql(+session: String, +harness: String, +model: String, +previous_harness: String, +previous_model: String, +admitted: String) -> String:
   +attempt : String = "(SELECT id FROM executions WHERE session=sessions.id)"
