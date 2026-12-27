@@ -1165,7 +1165,7 @@ class Receive(unittest.TestCase):
         captured = getattr(child, 'fixture_output', None)
         if captured is None:
             return child.communicate()
-        streams = [child.stdout, child.stderr]
+        streams = [stream for stream in (child.stdout, child.stderr) if stream]
         while streams:
             ready, _, _ = select.select(streams, [], [])
             for stream in ready:
@@ -3693,11 +3693,13 @@ class Receive(unittest.TestCase):
     def test_omp_recovery_after_input_closes_defers_guidance_until_native_exit(self):
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
         self.player(harness='omp')
-        # The next turn of a session starts its registered receiver (the fixture).
-        self.connect('parent')
+        # This endpoint starts no receiver, so the original task reaches the observer below.
+        self.coord('connect', 'parent', '', json.dumps(['/usr/bin/true']))
         self.prepare_input('original', 'parent', 'Original work.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         original, started = self.accept_child(observer, 'parent')
+        # The next turn of a session starts its registered receiver (the fixture).
+        self.connect('parent')
         original_body = ('Original OMP result before observer loss.\n'
                          'The second line must reach the parent unchanged.')
         self.action(original, body=original_body, hold_exit=True, report_input=True,
@@ -4450,10 +4452,11 @@ class Receive(unittest.TestCase):
     def test_busy_direct_receive_drains_new_input_and_preserves_native_session(self):
         write_public_queue_codex(self.directory, self.codex_calls, native=self.fixture)
         self.player()
-        self.connect('parent')
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
         control, started = self.accept_child(first, 'parent')
+        # A connected endpoint would start a receiver of its own for the first input.
+        self.connect('parent')
         self.message('second', 'parent', 'Second guiding input for this native.')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
         self.assert_no_start()
@@ -6496,10 +6499,11 @@ class Receive(unittest.TestCase):
         turn, and no third turn or second native process appears."""
         write_public_queue_codex(self.directory, self.codex_calls, native=self.fixture)
         self.player()
-        self.connect('parent')
         self.prepare_input('first', 'parent')
         first = self.spawn(*self.receive_args('parent'))
         control, started = self.accept_child(first, 'parent')
+        # A connected endpoint would start a receiver of its own for the first input.
+        self.connect('parent')
         self.message('second', 'parent')
         self.message('third', 'parent')
         self.assert_receive_has_no_attempt(self.coord(*self.receive_args('parent')))
