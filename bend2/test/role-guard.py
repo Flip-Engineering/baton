@@ -140,6 +140,11 @@ class PhysicalRoleGuard(unittest.TestCase):
         replacement = subprocess.run([EXE, 'shutdown', str(self.db)], text=True,
                                      capture_output=True, env=env)
         self.assertEqual(replacement.returncode, 0, replacement.stderr)
+        # The refused start began another owner. shutdown answers while that owner leaves, and
+        # the owner still writes beside the database.
+        while str(self.db) in subprocess.run(['ps', '-axww', '-o', 'args='], text=True,
+                                             capture_output=True, check=True).stdout:
+            time.sleep(0.03)
         owner.stdout.close()
         owner.stderr.close()
         observer.stdout.close()
