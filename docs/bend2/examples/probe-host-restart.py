@@ -299,7 +299,7 @@ def main():
                                 'promptHasPending': '[id: pending-%s]' % name in row['prompt'],
                                 'prompt': row['prompt']}
                                for row in starts.get(name, [])]
-            entry['inboxAfter'] = fixture.coord('inbox', name)
+            entry['inboxAfter'] = [row['id'] for row in fixture.coord('inbox', name, '--index')]
             entry['turnsAfter'] = fixture.coord('turns', name)
             if not entry.get('restartPromptHasPending'):
                 failures.append('%s: pending input was not resumed' % name)
@@ -307,7 +307,8 @@ def main():
                 failures.append('%s: a second native turn was admitted' % name)
             if entry.get('restartResume') != 'native-' + name:
                 failures.append('%s: resumed another identity: %s' % (name, entry.get('restartResume')))
-            if entry['inboxAfter']:
+            # Reports about the killed worker can reach the lead after its last turn began.
+            if 'pending-' + name in entry['inboxAfter']:
                 failures.append('%s: input stayed pending after the turn' % name)
 
         evidence['startsPerSession'] = {name: len(starts.get(name, [])) for name in NAMES}
