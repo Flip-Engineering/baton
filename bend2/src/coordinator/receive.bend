@@ -539,6 +539,13 @@ def wake_if_kept(+db: String, +session: String, cursor: String, superseded: Bool
         starting : Bool <- wake_starting(db,session)
         failed_wake(starting,db,session,cursor,error)
 
+# An adopted monitor handle refuses release; its custody stays open so a later
+# retry can restore the same attempt. Every other handle releases normally.
+def release_native(db: String, +handle: U32) -> IO(Unit):
+  do IO<Unit>:
+    +monitor : Bool <- Observer.monitor_handle(db,handle)
+    Bool.pick(IO(Unit),monitor,IO.pure(Unit,Unit{}),IO.try(Unit,P.ProcessChild.release(handle)))
+
 # Record an ended adopted attempt with unknown status, preserve its stdout,
 # and retire its capability before continuing with the pending inbox.
 def completed_orphan_final(+db: String, +session: String, +id: String, +log: String, attempt: String, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: String -> IO(Result<&1,&1,U32 & String,Unit>), combined: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -551,6 +558,7 @@ def completed_orphan_final(+db: String, +session: String, +id: String, +log: Str
 def completed_orphan(+db: String, +session: String, +id: String, +log: String, +attempt: String, stderr: String, +handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: String -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     prepared : Unit <- Turn.prepare(db,session,id,log,stderr,outcome)
+    native_released : Unit <- release_native(db,handle)
     combined : Result<&1,&1,U32 & String,Unit> <- ack_then_retire(db,session,attempt,handle)
     observer_released : Unit <- release_observer(lock)
     completed_orphan_final(db,session,id,log,attempt,outcome,deliveries,again,combined)
@@ -558,13 +566,6 @@ def completed_orphan(+db: String, +session: String, +id: String, +log: String, +
 # Successful observations and complete recoverable provider errors resume all owed
 # input. Other failures retain the attempt cursor. A recorded profile advance runs
 # its own continuation, and completion operations preserve their results.
-# An adopted monitor handle refuses release; its custody stays open so a later
-# retry can restore the same attempt. Every other handle releases normally.
-def release_native(db: String, +handle: U32) -> IO(Unit):
-  do IO<Unit>:
-    +monitor : Bool <- Observer.monitor_handle(db,handle)
-    Bool.pick(IO(Unit),monitor,IO.pure(Unit,Unit{}),IO.try(Unit,P.ProcessChild.release(handle)))
-
 def completed(+db: String, +session: String, +id: String, +log: String, +attempt: String, stderr: String, +cursor: String, +handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: String -> IO(Result<&1,&1,U32 & String,Unit>), +superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     +failed : Bool <- outcome_failed(db,outcome)
