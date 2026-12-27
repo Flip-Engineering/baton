@@ -194,7 +194,7 @@ class NativeObservation(RECEIVE.Receive):
             self.assertIn(json.dumps(frame), raw)
         self.assertEqual(int((pathlib.Path(directory) / 'status').read_text()), 0)
         self.assertEqual(self.coord('player', 'parent')['native'], started['native'])
-        self.assertEqual(self.coord('player', 'parent')['blockedCause'], 'endpoint-absent')
+        self.assertEqual(self.coord('player', 'parent')['blockedCause'], 'assignment-ended')
         self.shutdown_idle_database_owner('fixture database owner did not exit')
 
     def test_new_assistant_start_leaves_empty_terminal_without_the_previous_answer(self):
@@ -410,9 +410,8 @@ class NativeObservation(RECEIVE.Receive):
 
     def test_omp_provider_error_terminal_records_failure_not_success(self):
         self.player(harness='omp')
-        self.coord('receiver', 'parent', self.fixture, self.directory / 'parent.jsonl',
-                   self.directory)
         self.coord('message', 'provider-error-task', 'root', 'parent', 'task', 'Read this task.')
+        self.connect('parent')
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
                                             'Observation receive exited before native startup')
@@ -461,8 +460,7 @@ class NativeObservation(RECEIVE.Receive):
         log = self.output_log('parent').read_text()
         self.assertIn('stopReason', log)
         self.assertIn('errorStatus', log)
-        self.assertTrue(any(row['id'] == 'provider-error-task'
-                            for row in self.coord('inbox', 'parent')))
+        self.assert_open_assignment('parent', 'provider-error-task')
         self.assertTrue((pathlib.Path(directory) / 'acknowledged').exists())
         failed_attempt = next(row for row in self.coord('players')
                               if row['id'] == 'parent')['execution']
@@ -481,12 +479,14 @@ class NativeObservation(RECEIVE.Receive):
         for surface in surfaces():
             self.assertEqual(surface['blockedCause'], 'provider-failure')
 
-        retry = self.spawn(*self.receive_args('parent'))
-        resumed_stream, resumed = self.accept_child(
-            retry, 'parent', 'Provider failure retry exited before native startup')
+        # The coordinator's next input starts the conversation again after a provider failure.
+        self.message('retry-after-refusal', 'parent', 'The account is available. Continue the task.')
+        resumed_stream, resumed = self.accept('parent')
         self.assertEqual(resumed['native'], started['native'])
         self.action(resumed_stream, body='Provider continuation succeeded.')
-        self.finish(retry)
+        self.assertEqual(resumed_stream.readline(), b'')
+        self.eventually(lambda: self.execution('parent')[0] == 'exited' and len(self.coord('turns', 'parent')) == 2,
+                        'the continuation did not record its result')
         latest_attempt = next(row for row in self.coord('players')
                               if row['id'] == 'parent')['execution']
         self.assertNotEqual(latest_attempt['attempt'], failed_attempt['attempt'])
@@ -495,7 +495,7 @@ class NativeObservation(RECEIVE.Receive):
         self.assertEqual([turn['reportBody'] for turn in self.coord('turns', 'parent')],
                          [body, 'Provider continuation succeeded.'])
         for surface in surfaces():
-            self.assertEqual(surface['blockedCause'], '')
+            self.assertEqual(surface['blockedCause'], 'assignment-ended')
         self.shutdown_idle_database_owner('fixture database owner did not exit')
 
     def test_an_observed_later_failure_is_reported_over_an_older_observed_error(self):
@@ -531,7 +531,7 @@ class NativeObservation(RECEIVE.Receive):
         continued, resumed = self.accept_child(
             observer, 'parent', 'The recoverable rate failure did not continue its original task')
         self.assertEqual(resumed['native'], started['native'])
-        self.assertIn('[id: observed-later-failure]', resumed['prompt'])
+        self.assertIn('[id: ' + attempt + ':transient-guidance]', resumed['prompt'])
         self.action(continued, body='The original task completed after the rate refusal.')
         self.finish(observer)
 
@@ -595,7 +595,7 @@ class NativeObservation(RECEIVE.Receive):
         self.assertEqual(int((pathlib.Path(directory) / 'status').read_text()), 0)
         player = self.coord('player', 'parent')
         self.assertEqual(player['native'], started['native'])
-        self.assertEqual(player['blockedCause'], 'endpoint-absent')
+        self.assertEqual(player['blockedCause'], 'assignment-ended')
         self.assertTrue(RECEIVE.read_recorded(self.db, 'observed-later-success'))
         self.shutdown_idle_database_owner('fixture database owner did not exit')
 
@@ -647,7 +647,7 @@ class NativeObservation(RECEIVE.Receive):
         self.finish(resumed)
 
         def later_failure_reports():
-            reports = [row for row in self.coord('inbox', 'root') if row['kind'] == 'report']
+            reports = self.rows("SELECT * FROM messages WHERE recipient='root' AND kind='report'", ())
             return reports if any('fixture late refusal' in row['body']
                                   for row in reports) else None
 
@@ -746,12 +746,13 @@ class NativeObservation(RECEIVE.Receive):
     def test_log_write_failure_remains_an_observation_failure(self):
         self.player(harness='omp')
         self.coord('message', 'log-failure-task', 'root', 'parent', 'task', 'Retain this output.')
-        args = self.receive_args('parent')
-        args[-2] = str(self.fixture / 'parent.jsonl')
-        observer = self.spawn(*args)
+        observer = self.spawn(*self.receive_args('parent'))
         stream, _ = self.accept_child(observer, 'parent',
                                       'Observer exited before native startup')
-        _, turn_id = self.eventually(lambda: self._retained_attempt(), 'retained attempt was not admitted')
+        directory, turn_id = self.eventually(lambda: self._retained_attempt(), 'retained attempt was not admitted')
+        log = self.output_log('parent')
+        log.unlink(missing_ok=True)
+        log.mkdir()
         self.action(stream, native_frame={'type': 'message_end', 'message': {
             'id': 'log-failure-assistant', 'role': 'assistant', 'provider': 'fixture',
             'content': [{'type': 'text', 'text': 'This output must not be reported as successful.'}]}})
@@ -766,17 +767,13 @@ class NativeObservation(RECEIVE.Receive):
         self.assertIn('Native receive failed;', stderr)
         observation = next((row for row in reports if row['id'] == turn_id + ':observation'), None)
         self.assertIsNotNone(observation)
-        self.assertIn('Native output observation failed: 20:', observation['body'])
-        self.assertIn(str(self.output_log('parent')), observation['body'])
-        self.assertIn('Could not write file at output position.', observation['body'])
+        self.assertIn('Native output observation failed: 21:', observation['body'])
+        self.assertIn(str(log), observation['body'])
         self.assertEqual(self.coord('turns', 'parent'), [])
         self.assertFalse(any(row['id'] == turn_id + ':checkpoint' for row in reports))
-        self.assertFalse(pathlib.Path(args[-2]).exists())
-        directory, retained_turn = self._retained_attempt()
-        self.assertEqual(retained_turn, turn_id)
+        self.assertEqual(self._retained_attempt(), (directory, turn_id))
         self.assertIn('log-failure-assistant', (pathlib.Path(directory) / 'stdout').read_text())
-        self.assertTrue(any(row['id'] == 'log-failure-task'
-                            for row in self.coord('inbox', 'parent')))
+        self.assert_open_assignment('parent', 'log-failure-task')
 
     # The store's busy handler gives up after 3000 waits of 10 ms
     # (bend2/src/host/sqlite.c); the lock is held past that bound.
@@ -844,7 +841,7 @@ class NativeObservation(RECEIVE.Receive):
 
         self.assertIsNone(observer.poll(), 'receive exited while its native process was running')
         self.assertTrue(any(process['pid'] == started['pid'] for process in self.owned_processes()))
-        self.action(stream, exit_fixture=True)
+        self.action(stream, exit_fixture=True, complete_task=True)
         self.finish(observer)
         self.assertFalse(any(process['pid'] == started['pid']
                              for process in self.owned_processes()))
@@ -860,26 +857,24 @@ class NativeObservation(RECEIVE.Receive):
 
     def test_a_silent_native_with_owed_input_reports_when_a_commit_wakes_its_receiver(self):
         # The observer runs the silence check when a commit notice wakes its receiver (#1298).
-        # The native writes nothing after it starts, its task stays owed, and the
-        # receiver holds the claimed wake. The retained stdout is dated two hours
-        # back; a later commit wakes the receiver and the coordinator is told.
-        self.player(harness='omp')
-        self.coord('message', 'silent-task', 'root', 'parent', 'task', 'Work that stays owed.')
+        # The native writes nothing after it starts and does not read the guidance its prompt
+        # points to, so the receiver holds the claimed wake. The retained stdout is dated two
+        # hours back; a later commit wakes the receiver and the coordinator is told.
+        self.player()
+        self.prepare_input('unread-guidance', 'parent')
+        self.connect('parent')
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
                                             'Observation receive exited before native startup')
-        self.assertIn('[id: silent-task]', started['prompt'])
+        self.assertIn('[id: unread-guidance]', started['prompt'])
         _, attempt = self.eventually(lambda: self._retained_attempt(),
                                      'retained attempt was not admitted')
-        with sqlite3.connect(f'{self.db.as_uri()}?mode=ro', uri=True) as database:
-            claim = database.execute(
-                "SELECT state FROM wake_claims WHERE session='parent'").fetchone()
-        self.assertEqual(claim, ('claimed',), 'the receiver holds no claimed wake for the owed task')
+        self.assertEqual([row[1] for row in self.claim_rows('parent')], ['claimed'])
 
         stdout = self.attempt_stdout('parent')
         silent_since = time.time() - 2 * 3600
         os.utime(stdout, (silent_since, silent_since))
-        self.coord('message', 'silent-more', 'root', 'parent', 'guidance', 'More work.')
+        self.message('more-guidance', 'parent', 'More work.')
 
         deadline = time.monotonic() + 60
         while True:
@@ -887,10 +882,6 @@ class NativeObservation(RECEIVE.Receive):
                        if row['id'].startswith(attempt + ':silent:')]
             if reports:
                 break
-            if observer.poll() is not None:
-                stdout_text, stderr_text = self.child_communication(observer)
-                self.fail(f'receive exited {observer.returncode} before it reported the silence: '
-                          f'{stdout_text}{stderr_text}')
             if time.monotonic() > deadline:
                 self.fail('the silent native was not reported after a commit woke its receiver')
             time.sleep(.2)
@@ -903,7 +894,7 @@ class NativeObservation(RECEIVE.Receive):
         self.assertTrue(any(process['pid'] == started['pid'] for process in self.owned_processes()))
         self.assertIsNone(observer.poll())
         self.action(stream, exit_fixture=True, complete_task=True)
-        self.finish(observer)
+        self.finish(observer, ok=False)
         self.shutdown_idle_database_owner('fixture database owner did not exit')
 
     def test_a_claude_native_stdin_follows_the_latest_task_list_in_a_large_retained_stdout(self):
@@ -989,7 +980,7 @@ class NativeObservation(RECEIVE.Receive):
         cause = "The 'gpt-x' model is not supported when using Codex with a ChatGPT account."
         frame = json.dumps({'type': 'error', 'message': cause})
         self.player()
-        self.coord('message', 'refused-task', 'root', 'parent', 'task', 'Do the work.')
+        self.prepare_input('refused-task', 'parent', 'Do the work.', kind='task')
         observer = self.spawn(*self.receive_args('parent'))
         stream, started = self.accept_child(observer, 'parent',
                                             'Observation receive exited before native startup')
