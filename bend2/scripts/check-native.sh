@@ -7,6 +7,11 @@ if python3 --version 2>/dev/null; then
 else
   PYTHON3=/usr/bin/python3
 fi
+# Recruitment looks harness commands up on PATH. The checks bring their own: no check
+# depends on the clients installed on the host, and none starts one.
+mkdir -p "$root/.scratch/bend2/harness-commands"
+PATH=$("$PYTHON3" bend2/test/harness_commands.py "$root/.scratch/bend2/harness-commands")
+export PATH
 "$PYTHON3" bend2/test/queue-native-checks.py
 "$PYTHON3" bend2/test/bootstrap-compile-queue-cancel.py
 compiler=${BEND:-"$root/.bend/bin/bend"}
