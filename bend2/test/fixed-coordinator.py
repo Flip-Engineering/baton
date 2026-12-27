@@ -1323,8 +1323,8 @@ finally:
             messages if any('Held work completed after another session failed'
                             in message['body'] for message in messages) else None),
             'the unrelated native lost its completion observer')
-        self.assertEqual(self.owed('held'), [])
-        self.assertEqual(self.owed('late'), [])
+        self.eventually(lambda: self.owed('held') == self.owed('late') == [],
+                        'a finished session never read its confirmation')
         self.assertEqual(self.query("SELECT count(*) FROM session_stops"), [(0,)])
         print('failed-session continuation: shutting down the fixture owner', flush=True)
         self.shutdown(expect_serve=1)
