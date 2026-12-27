@@ -6412,6 +6412,58 @@ class Receive(unittest.TestCase):
         self.assert_no_start()
         self.assertEqual([row['id'] for row in self.owed_messages('worker')], ['usage-read:0:unreadable'])
 
+    def test_input_that_two_turns_leave_unread_waits_for_something_new(self):
+        """A turn that ends well with input unread is continued once. A second turn that leaves
+        the same input unread changes nothing, so no third one starts for it: the input stays
+        owed, the coordinator learns of it once, and a new message brings all of it back.
+        """
+        def turn(observer, session, body, read):
+            control, started = self.accept_child(observer, session)
+            self.action(control, body=body, read=read, complete_task=False)
+            return re.findall(r'\[id: ([^\]]+)\]', started['prompt'])
+
+        def reports(session):
+            return self.rows("SELECT * FROM messages WHERE sender=? AND id LIKE '%:input-unread'", (session,))
+
+        self.player('worker')
+        self.prepare_input('unread', 'worker')
+        observer = self.spawn(*self.receive_args('worker'))
+        self.assertEqual(turn(observer, 'worker', 'The first turn read nothing.', []), ['unread'])
+        self.assertEqual(turn(observer, 'worker', 'The second turn read nothing.', []), ['unread'])
+        self.finish(observer)
+        self.assert_no_start()
+        self.assertEqual([row['id'] for row in self.owed_messages('worker')], ['unread'])
+        report, = reports('worker')
+        self.assertEqual((report['recipient'], report['kind']), ('root', 'report'))
+        self.assertIn('unread (guidance from root)', report['body'])
+
+        with self.subTest('an explicit start runs one turn'):
+            observer = self.spawn(*self.receive_args('worker'))
+            self.assertEqual(turn(observer, 'worker', 'The third turn read nothing.', []), ['unread'])
+            self.finish(observer)
+            self.assert_no_start()
+            self.assertEqual(reports('worker'), [report])
+
+        with self.subTest('new input brings all owed input'):
+            self.prepare_input('later', 'worker')
+            observer = self.spawn(*self.receive_args('worker'))
+            self.assertEqual(turn(observer, 'worker', 'Both are read.', ['unread', 'later']), ['unread', 'later'])
+            self.finish(observer)
+            self.assert_no_start()
+            self.assertFalse({'unread', 'later'} & {row['id'] for row in self.owed_messages('worker')})
+            self.assertEqual(reports('worker'), [report])
+
+        with self.subTest('a turn that read a part is continued'):
+            self.player('reader')
+            self.prepare_input('read', 'reader')
+            self.prepare_input('left', 'reader')
+            observer = self.spawn(*self.receive_args('reader'))
+            self.assertEqual(turn(observer, 'reader', 'One of two is read.', ['read']), ['read', 'left'])
+            self.assertEqual(turn(observer, 'reader', 'Nothing more is read.', []), ['left'])
+            self.finish(observer)
+            self.assert_no_start()
+            self.assertIn('left (guidance from root)', reports('reader')[0]['body'])
+
     def test_retry_after_a_failed_turn_repeats_only_unread_input(self):
         """A provider failure leaves the input that the native did not read for the
         same conversation's retry. Input that the native read is not given again.
