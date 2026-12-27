@@ -83,6 +83,8 @@ class Stop(unittest.TestCase):
     receive_args = receive.Receive.receive_args
     endpoint = receive.Receive.endpoint
     connect = receive.Receive.connect
+    stored_message = receive.Receive.stored_message
+    owed_messages = receive.Receive.owed_messages
     prepare_input = receive.Receive.prepare_input
     message = receive.Receive.message
     accept_any = receive.Receive.accept_any
@@ -486,9 +488,10 @@ class Stop(unittest.TestCase):
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
         deliveries = self.directory / 'parent-deliveries.jsonl'
 
+        # The report to a parent without an endpoint names that condition to root on its own.
         def delivered():
-            return [json.loads(line)['id'] for line in deliveries.read_text().splitlines()] \
-                if deliveries.exists() else []
+            return [ident for ident in (json.loads(line)['id'] for line in deliveries.read_text().splitlines())
+                    if not ident.startswith('endpointless:')] if deliveries.exists() else []
         # The stop reports the parent's live child and its unresolved input to
         # root once; the child's report itself stays with the stopped parent.
         ended = self.eventually(lambda: delivered() == ['ended:operator-stop'] or None,
@@ -506,7 +509,7 @@ class Stop(unittest.TestCase):
         self.coord('report', 'child-report', 'child', before['body'])
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
         notices = self.rows("SELECT * FROM messages WHERE sender='parent' AND recipient='root' "
-                            "AND id<>'ended:operator-stop'")
+                            "AND id<>'ended:operator-stop' AND id NOT GLOB 'endpointless:*'")
         self.assertEqual([notice['id'] for notice in notices], [notice_id])
         body = json.loads(notices[0]['body'])
         self.assertEqual(body['originalMessage'], 'child-report')
@@ -583,10 +586,12 @@ class Stop(unittest.TestCase):
     def test_clear_only_removes_terminal_stop_preserves_state_and_keeps_usage_hold(self):
         observer, stream, started = self.begin(harness='omp')
         self.connect('parent')
-        self.message('queued', 'parent', 'This retained input must not execute.')
         self.stop()
         self.finish(observer, ok=False)
         self.assertEqual(self.completed()['nativeStatus'], 'signal 15')
+        with sqlite3.connect(self.db) as database:
+            database.execute("INSERT INTO messages(id,sender,recipient,kind,body) "
+                             "VALUES('queued','root','parent','guidance','This retained input must not execute.')")
         held_document = json.dumps({
             'schema': 'baton2-usage-read-v1', 'provider': 'kimi-code', 'source': 'fixture',
             'observedAt': 1, 'state': 'read',
