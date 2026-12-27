@@ -22,9 +22,6 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FOCUSED = pathlib.Path(os.environ["BATON2_STORAGE_FOCUSED_BINARY"]).resolve()
 SETUP = pathlib.Path(os.environ["BATON2_SETUP_BINARY"]).resolve()
-RUNTIME = pathlib.Path(os.environ.get(
-    "BATON2_INTEGRATION_RUNTIME",
-    "/mnt/nvme4tb/ci-runners/baton2-native-homelab/rt"))
 
 
 FAKE_OMP = '''#!/usr/bin/env python3
@@ -104,10 +101,10 @@ class StorageWriterIntegration(unittest.TestCase):
         self.db = self.storage / "state.db"
         self.log = self.storage / "logs" / "writer.jsonl"
         self.lease = self.storage / ".baton-writer-lease"
-        self.runtime = RUNTIME
-        shutil.rmtree(self.runtime, ignore_errors=True)
-        (self.runtime / "baton2").mkdir(parents=True)
-        self.addCleanup(shutil.rmtree, self.runtime, True)
+        # A socket path is short, so the runtime directory is not below the checkout.
+        runtime = tempfile.TemporaryDirectory(prefix="b2-writer-")
+        self.addCleanup(runtime.cleanup)
+        self.runtime = pathlib.Path(runtime.name)
         self.fixture = base / "fake-omp"
         self.fixture.write_text(FAKE_OMP)
         self.fixture.chmod(0o700)
