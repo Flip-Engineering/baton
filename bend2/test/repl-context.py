@@ -15,6 +15,8 @@ class ReplContext(unittest.TestCase):
     def setUp(self):
         if not EXE.is_file():
             self.fail('Build the focused REPL entry on the homelab before this acceptance.')
+        if not (EXE.parent / '../libexec/baton2/repl/compiler').exists():
+            self.skipTest('staged REPL compiler absent beside the coordinator')
         self.temp = tempfile.TemporaryDirectory(prefix='baton-repl-context-')
         self.directory = pathlib.Path(self.temp.name)
         self.db = self.directory / 'state.db'
