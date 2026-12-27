@@ -6,6 +6,7 @@ not depend on the clients installed on the host, and no installed client runs.
 """
 import os
 import pathlib
+import sys
 
 NAMES = ('claude', 'codex', 'omp', 'muse', 'dsh')
 
@@ -32,3 +33,7 @@ def path(directory):
             command.write_text(f'#!/bin/sh\necho "The {name} command of this fixture runs no model." >&2\nexit 1\n')
             command.chmod(0o755)
     return str(directory) + os.pathsep + os.environ.get('PATH', os.defpath)
+
+
+if __name__ == '__main__':
+    print(path(sys.argv[1]))
