@@ -268,8 +268,10 @@ class AgentInput(unittest.TestCase):
         before = self.reads()
         self.assertEqual(before[0]['native'], started['native'])
         self.fx.coord('connect', 'parent', 'replacement-native', '')
+        # The original native reads its input again after the session has another conversation.
+        self.assertEqual(self.action(stream, 'read', 'owned-input')['code'], 0)
         self.fx.action(stream, body='Controlled native result.', ack=False,
-                       complete_task=False)
+                       complete_task=False, read=[])
         self.fx.finish_without_start(child)
         calls = [json.loads(line) for line in self.fx.codex_calls.read_text().splitlines()]
         replacement = [call for call in calls
