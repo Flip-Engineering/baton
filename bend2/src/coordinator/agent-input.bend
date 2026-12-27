@@ -241,16 +241,20 @@ def forward_read(+db: String, +session: String, +next: String) -> IO(Unit):
     fields : String <- IO.try(String,DB.Sql.read(db,Status.forward_scope_sql(session)))
     forward_read_fields(db,session,next,Tx.split_tabs(Tx.trim_nl(fields)))
 
+# The app server names the turn it runs. A conversation that another Codex process
+# writes is not loaded there, so no turn can be named and the read stays a CLI read.
+# A loaded conversation without a turn has ended the turn this command came from.
 def codex_witness(+db: String, +session: String, +native: String, +saved: String, +read: Bool, +witness: String) -> IO(Unit):
   do IO<Unit>:
-    +bound : String <- IO.try(String,DB.Sql.read(db,"SELECT CASE WHEN json_valid(" ++ C.q(witness) ++ ") THEN CASE WHEN json_extract(" ++ C.q(witness) ++ ",'$.threadId')=" ++ C.q(native) ++ " AND json_extract(" ++ C.q(witness) ++ ",'$.active')=1 AND json_type(" ++ C.q(witness) ++ ",'$.turnId')='text' AND json_extract(" ++ C.q(witness) ++ ",'$.turnId')<>'' THEN hex(json_extract(" ++ C.q(witness) ++ ",'$.turnId')) ELSE '' END ELSE '' END;"))
+    +bound : String <- IO.try(String,DB.Sql.read(db,"SELECT CASE WHEN json_valid(" ++ C.q(witness) ++ ") THEN CASE WHEN json_extract(" ++ C.q(witness) ++ ",'$.threadId')=" ++ C.q(native) ++ " AND json_type(" ++ C.q(witness) ++ ",'$.active')='null' THEN 'unloaded' WHEN json_extract(" ++ C.q(witness) ++ ",'$.threadId')=" ++ C.q(native) ++ " AND json_extract(" ++ C.q(witness) ++ ",'$.active')=1 AND json_type(" ++ C.q(witness) ++ ",'$.turnId')='text' AND json_extract(" ++ C.q(witness) ++ ",'$.turnId')<>'' THEN hex(json_extract(" ++ C.q(witness) ++ ",'$.turnId')) ELSE '' END ELSE '' END;"))
     Bool.pick(IO(Unit),String.is_empty(Tx.trim_nl(bound)),
       IO.die(Unit,2,"The complete input output has no matching active native turn witness. Read status remains unrecorded."),
+      Bool.pick(IO(Unit),String.eq(Tx.trim_nl(bound),"unloaded"),IO.pure(Unit,Unit{}),
       (do IO<Unit>:
         turn : String <- field(bound)
         ensured : Unit <- Store.ensure_before_begin(db)
         stored : String <- IO.try(String,Store.transact_through_busy(db,Status.codex_record_sql(session,native,turn,saved,read)))
-        IO.pure(Unit,Unit{})))
+        IO.pure(Unit,Unit{}))))
 
 def codex_witness_result(db: String, session: String, native: String, saved: String, read: Bool, result: G.RunRes) -> IO(Unit):
   match result:

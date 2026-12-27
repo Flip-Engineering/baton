@@ -732,18 +732,21 @@ def deliver(+db: String, +thread: String, +pointer: String) -> Outcome.Checked(U
     notice : Notice <- pointer_notice(thread,pointer)
     open(0,+link => opened(link,True{},pending => delivery_run(link,thread,notice,pending)))
 
-def witnessed(+thread: String, +active: Bool, result: State & String) -> Outcome.Checked(Unit):
+# active is null for a conversation that the app server does not load: another Codex
+# process writes it, and the app server knows no state of it.
+def witnessed(+thread: String, +active: String, result: State & String) -> Outcome.Checked(Unit):
   match result:
     case (state,turn): do Outcome.Checked<Unit>:
       +id : String <- Proxy.value(turn,"$.id")
-      Outcome.Checked.lift(Unit,IO.write("{\"threadId\":" ++ J.string_literal(thread) ++ ",\"turnId\":" ++ id ++ ",\"active\":" ++ Bool.pick(String,active,"true","false") ++ "}\n"))
+      Outcome.Checked.lift(Unit,IO.write("{\"threadId\":" ++ J.string_literal(thread) ++ ",\"turnId\":" ++ id ++ ",\"active\":" ++ active ++ "}\n"))
 
 def witness_read(+link: Proxy.Link, +thread: String, result: State & String) -> Outcome.Checked(Unit):
   match result:
     case (+state,+response): do Outcome.Checked<Unit>:
       +active : Bool <- Proxy.truth(response,"json_extract(value,'$.thread.status.type')='active'")
       turn : State & String <- Bool.pick(Outcome.Checked(State & String),active,current_turn(link,state,thread,""),Outcome.Checked.pure(State & String,(state,"null")))
-      witnessed(thread,active,turn)
+      unloaded : Bool <- Proxy.truth(response,"json_extract(value,'$.thread.status.type')='notLoaded'")
+      witnessed(thread,Bool.pick(String,active,"true",Bool.pick(String,unloaded,"null","false")),turn)
 
 def witness_run(+link: Proxy.Link, +thread: String, +pending: Proxy.Pending) -> Outcome.Checked(Unit):
   do Outcome.Checked<Unit>:
