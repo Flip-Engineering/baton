@@ -202,6 +202,8 @@ class McpRoot(unittest.TestCase):
         self.coord('attach', 'operator', 'terminal', '', '')
         self.coord('role', 'operator', 'operator')
         self.register('foreign', 'root', 'omp', 'model', 'low')
+        # This endpoint accepts its input and leaves it unread.
+        self.coord('connect', 'foreign', '', json.dumps(['/usr/bin/true', 'foreign']))
         self.coord('message', 'connected-owned', 'operator', 'root', 'guidance',
                    '\ufeffComplete connected input.\nλ🙂\nFinal spaces  \n')
         self.coord('message', 'connected-foreign', 'root', 'foreign', 'guidance',
@@ -396,10 +398,10 @@ class McpRoot(unittest.TestCase):
         self.assertEqual((terminal['recipient'], terminal['attempt'], terminal['identity']),
                          ('root', 'cli', 'cli'))
 
-    def test_restarted_claude_connection_rereads_before_the_read_state_applies(self):
+    def test_restarted_claude_connection_keeps_the_recorded_read(self):
         first = self.connected_claude()
         self.tool(first, 'baton2_inbox')
-        original = self.native_reads()[0]
+        original, = self.native_reads()
         original_endpoint = json.loads(self.coord('session', 'root'))['endpoint']
         first.terminate()
         first.wait()
@@ -407,26 +409,15 @@ class McpRoot(unittest.TestCase):
         self.initialize(second)
         self.activate(second)
         self.assertNotEqual(json.loads(self.coord('session', 'root'))['endpoint'], original_endpoint)
-        self.assertIsNone(json.loads(self.coord('delivery', 'connected-owned'))['receipt'])
         pending = self.without_usage_announcements(self.tool(second, 'baton2_pending', {'pretty': True}))
         # connected-owned was committed while root had no endpoint, so root's
         # report of that to the operator is pending too.
         self.assertEqual({row['id'] for row in pending}, {'connected-foreign', 'endpointless:root:1'})
-        # Activation re-reads the owed input under the new attempt; the earlier
-        # attempt's read row is preserved unchanged.
-        reads = self.native_reads()
-        self.assertEqual({row['message'] for row in reads}, {'connected-owned'})
-        self.assertEqual(len(reads), 2, reads)
-        reread = self.tool(second, 'baton2_delivery', {'id': 'connected-owned'})
-        self.assertEqual(reread['id'], 'connected-owned')
-        reads = self.native_reads()
-        self.assertEqual(len(reads), 2, reads)
-        current = next(row for row in reads if row['attempt'] != original['attempt'])
-        self.assertNotEqual(current['identity'], original['identity'])
-        self.assertIsNone(current['handled'])
-        self.assertEqual(next(row for row in self.native_reads()
-                              if row['attempt'] == original['attempt']), original)
-        self.assertIsNone(json.loads(self.coord('delivery', 'connected-foreign'))['receipt'])
+        # The new connection is handed no input that the conversation already read.
+        self.assertEqual(self.tool(second, 'baton2_inbox'), [])
+        stored = self.tool(second, 'baton2_input', {'id': 'connected-owned'})
+        self.assertEqual(stored['message']['id'], 'connected-owned')
+        self.assertEqual(self.native_reads(), [original])
 
     def test_connected_claude_preserves_native_endpoint_and_stop_authority(self):
         proc = self.connected_claude()
