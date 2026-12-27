@@ -49,9 +49,10 @@ def main():
         raise RuntimeError('The exact target build did not complete with the maintained command')
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip() != args.target_commit:
         raise RuntimeError('The target source commit differs from the requested commit')
-    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
-                               cwd=source, text=True).strip():
-        raise RuntimeError('The target source has tracked changes')
+    # The target job puts the candidate's tests into the target once the build is done.
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no',
+                                '--', '.', ':!bend2/test'], cwd=source, text=True).strip():
+        raise RuntimeError('The target source has tracked changes outside its tests')
     if selected.get('compiler_archive_sha256') != digest(args.compiler_archive):
         raise RuntimeError('The selected compiler archive differs from the build compiler')
 

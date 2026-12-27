@@ -26,9 +26,13 @@ class TargetHandoff(unittest.TestCase):
         output.mkdir(parents=True)
         self.evidence.mkdir()
         (self.run_directory / 'generated').mkdir()
-        (self.source / 'tracked').write_text('target\n')
+        self.production = self.source / 'bend2/src/main.bend'
+        self.contract = self.source / 'bend2/test/turn.py'
+        for tracked in (self.production, self.contract):
+            tracked.parent.mkdir(parents=True)
+            tracked.write_text('target\n')
         git = ['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@localhost', '-c', 'commit.gpgsign=false']
-        for command in (['init', '-q'], ['add', 'tracked'], ['commit', '-qm', 'target']):
+        for command in (['init', '-q'], ['add', 'bend2'], ['commit', '-qm', 'target']):
             subprocess.run([*git, *command], cwd=self.source, check=True)
         self.commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.source, text=True).strip()
         (output / 'baton2.c').write_text('int main(void){return 0;}\n')
@@ -55,7 +59,8 @@ class TargetHandoff(unittest.TestCase):
              '--compiler-archive', str(self.archive), '--cc', shutil.which('git')],
             text=True, capture_output=True)
 
-    def test_the_recorded_build_is_retained(self):
+    def test_the_recorded_build_is_retained_after_the_candidate_tests_ran_in_its_source(self):
+        self.contract.write_text('candidate\n')
         result = self.retain(self.argv)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['target_commit'], self.commit)
@@ -67,6 +72,12 @@ class TargetHandoff(unittest.TestCase):
                 result = self.retain(argv, exit_code)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.evidence / 'baseline-build').exists())
+
+    def test_a_source_with_changed_production_code_is_refused(self):
+        self.production.write_text('changed\n')
+        result = self.retain(self.argv)
+        self.assertIn('The target source has tracked changes outside its tests', result.stderr)
+        self.assertFalse((self.evidence / 'baseline-build').exists())
 
 
 if __name__ == '__main__':
