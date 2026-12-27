@@ -6399,6 +6399,19 @@ class Receive(unittest.TestCase):
         self.assertEqual([row['reportBody'] for row in self.coord('turns', 'worker')],
                          [report, 'The work is complete.'])
 
+    def test_a_usage_notice_to_itself_starts_no_turn(self):
+        """A session without a coordinator sends itself the notice that its usage could not be
+        read. The notice waits for the session's next turn and starts none."""
+        self.player('worker')
+        self.prepare_input('work', 'worker')
+        observer = self.spawn(*self.receive_args('worker'))
+        control, _ = self.accept_child(observer, 'worker')
+        self.seed_input('usage-read:0:unreadable', 'worker', 'worker', 'report', 'usage read unreadable.')
+        self.action(control, body='The work is read.', read=['work'], complete_task=False)
+        self.finish(observer)
+        self.assert_no_start()
+        self.assertEqual([row['id'] for row in self.owed_messages('worker')], ['usage-read:0:unreadable'])
+
     def test_retry_after_a_failed_turn_repeats_only_unread_input(self):
         """A provider failure leaves the input that the native did not read for the
         same conversation's retry. Input that the native read is not given again.

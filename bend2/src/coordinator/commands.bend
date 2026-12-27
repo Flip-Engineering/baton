@@ -265,6 +265,11 @@ def owed_sql(+row: String) -> String:
 def read_sql(+row: String) -> String:
   MessageStatus.read_sql(row)
 
+# Owed input that starts a turn. A confirmation closes work. A usage notice that
+# a session sends to itself is information for its next turn.
+def turn_input_sql(+row: String) -> String:
+  "(" ++ row ++ ".kind<>'completion-confirmed' AND NOT (" ++ row ++ ".sender=" ++ row ++ ".recipient AND substr(" ++ row ++ ".id,1,11)='usage-read:') AND " ++ owed_sql(row) ++ ")"
+
 def execution_input_sql(kind: String) -> String:
   kind ++ " IN ('task','guidance','recovery','task-assignment','task-continuation','completion-confirmed')"
 
