@@ -38,7 +38,7 @@ class SpoolLineSpan(unittest.TestCase):
             if result.returncode:
                 raise AssertionError(result.stdout + result.stderr)
         result = subprocess.run([
-            os.environ.get('CC', 'clang'), '-O1', '-pthread',
+            os.environ.get('CC', 'clang'), '-O1', '-pthread', '-I' + str(ROOT / 'bend2/src/host'),
             '-DBATON2_PROCESS_SOURCE=' + json.dumps(str(PROCESS_C)),
             str(SOURCE), '-lsqlite3', '-lm', '-o', str(FIXTURE),
         ], capture_output=True, text=True)
