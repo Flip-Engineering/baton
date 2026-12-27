@@ -19,9 +19,12 @@ import tempfile
 import time
 import unittest
 
+import fixture_teardown
+import native_prefix
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-FOCUSED = pathlib.Path(os.environ["BATON2_STORAGE_FOCUSED_BINARY"]).resolve()
-SETUP = pathlib.Path(os.environ["BATON2_SETUP_BINARY"]).resolve()
+FOCUSED = pathlib.Path(os.environ.get("BATON2_STORAGE_FOCUSED_BINARY", native_prefix.BUILT / "receive-focused")).resolve()
+SETUP = pathlib.Path(os.environ.get("BATON2_SETUP_BINARY", native_prefix.BUILT / "baton2")).resolve()
 
 
 FAKE_OMP = '''#!/usr/bin/env python3
@@ -109,12 +112,10 @@ class StorageWriterIntegration(unittest.TestCase):
         self.fixture.write_text(FAKE_OMP)
         self.fixture.chmod(0o700)
         self.children = []
+        self.addCleanup(lambda: fixture_teardown.shut_down(SETUP, self.db, base, self.env))
         self.addCleanup(self.close_children)
-        for helper in ("baton-full", "baton-recovery"):
-            link = FOCUSED.parent / helper
-            if not link.exists():
-                link.symlink_to(FOCUSED.name)
-                self.addCleanup(link.unlink)
+        # The focused receiver hands recovery and the complete commands to its siblings.
+        self.focused = native_prefix.stage(base / "installed", FOCUSED, SETUP) / "bin/baton-focused"
         self.env = dict(os.environ)
         self.env["XDG_RUNTIME_DIR"] = str(self.runtime)
         self.env["BATON_STORAGE_ROOTS"] = f"log-evidence={self.storage}"
@@ -149,7 +150,7 @@ class StorageWriterIntegration(unittest.TestCase):
 
     def receive(self):
         child = subprocess.Popen(
-            [str(FOCUSED), str(self.db), "receive", "writer", str(self.fixture),
+            [str(self.focused), str(self.db), "receive", "writer", str(self.fixture),
              "writer", "low", str(self.repo), str(self.log), ""],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True)
@@ -158,8 +159,13 @@ class StorageWriterIntegration(unittest.TestCase):
 
     def apply(self):
         return subprocess.run(
-            [str(FOCUSED), str(self.db), "storage-apply", "writer"],
+            [str(self.focused), str(self.db), "storage-apply", "writer"],
             env=self.env, capture_output=True, text=True)
+
+    def lease_held(self):
+        inode = str(self.lease.stat().st_ino)
+        locks = [line.split() for line in pathlib.Path("/proc/locks").read_text().splitlines()]
+        return any("FLOCK" in row and row[-3].endswith(":" + inode) for row in locks)
 
     def attempt(self):
         found = sorted(self.storage.glob("state.db.attempt-*"))
@@ -222,7 +228,7 @@ class StorageWriterIntegration(unittest.TestCase):
 
     def test_paused_direct_blocks_apply_and_completes(self):
         receive = subprocess.Popen(
-            [str(FOCUSED), str(self.db), "turn-text", "writer", "direct-id",
+            [str(self.focused), str(self.db), "turn-text", "writer", "direct-id",
              str(self.fixture), "writer", "low", str(self.repo),
              "direct task body", str(self.log), ""],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -261,23 +267,14 @@ class StorageWriterIntegration(unittest.TestCase):
             lambda: next(self.storage.rglob("fixture-frame1"), None),
             "recovery first retained frame")
         attempt = marker.parent
-        with sqlite3.connect(self.db) as database:
-            ident, directory = database.execute(
-                "SELECT id,directory FROM executions WHERE session='writer' "
-                "AND mode='retained'").fetchone()
+        # The database owner starts the recovery when the observer has ended. The recovery
+        # must hold the lease before the first apply: an apply that takes it first refuses it.
         receive.kill()
         receive.wait(timeout=10)
-        recovery = subprocess.Popen(
-            [str(FOCUSED), str(self.db), "--recover-receive", str(self.db),
-             "writer", ident, "1", str(self.fixture), "writer", "low",
-             str(self.repo), str(self.log), "omp", directory, ""],
-            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True)
-        self.children.append(recovery)
-        self.wait_for(
-            lambda: "cooperative root writer lease unavailable" in self.apply().stderr,
-            "recovery shared lease")
-        self.assertTrue(recovery.poll() is None or recovery.returncode == 0)
+        self.wait_for(self.lease_held, "recovery shared lease")
+        refused = self.apply()
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn("cooperative root writer lease unavailable", refused.stderr)
         (attempt / "fixture-continue").write_text("go")
         self.wait_for(
             lambda: "agent_end" in self.log_text(), "recovery terminal frame")
@@ -291,7 +288,7 @@ class StorageWriterIntegration(unittest.TestCase):
         fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.addCleanup(holder.close)
         receive = subprocess.run(
-            [str(FOCUSED), str(self.db), "receive", "writer", str(self.fixture),
+            [str(self.focused), str(self.db), "receive", "writer", str(self.fixture),
              "writer", "low", str(self.repo), str(self.log), ""],
             env=self.env, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(receive.returncode, 0)
