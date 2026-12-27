@@ -927,12 +927,13 @@ class Receive(unittest.TestCase):
                 if ' --instance-owner ' in command and database in command:
                     return (processes,)
             return None
-        processes, = self.eventually(idle_processes, description)
-        if processes:
+        # A delivery that ends late can start another owner after the first has left.
+        while (processes := self.eventually(idle_processes, description)[0]):
             stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
                                      capture_output=True, text=True)
             self.assertEqual(stopped.returncode, 0, stopped.stderr)
-            self.eventually(lambda: not self.owned_processes(), description)
+            self.eventually(lambda: processes[0]['pid'] not in
+                            [process['pid'] for process in self.owned_processes()], description)
 
     def coord(self, *args, ok=True, executable=None, environment=None):
         selected = self.environment if environment is None else environment

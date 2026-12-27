@@ -86,17 +86,24 @@ class AgentActions(unittest.TestCase):
         database = self.db if database is None else database
         if not database.exists():
             return
-        receive_fixture.Receive.eventually(self, lambda: all(
-            self.instance_owner(process)
-            for process in receive_fixture.Receive.owned_processes(self)),
-            'Asynchronous fixture work did not finish before owner shutdown.')
-        result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        receive_fixture.Receive.eventually(self, lambda: not any(
-            self.instance_owner(process, database)
-            for process in receive_fixture.Receive.owned_processes(self)),
-            'The fixture database owner did not exit after shutdown.')
+        def owners():
+            return {process['pid'] for process in receive_fixture.Receive.owned_processes(self)
+                    if self.instance_owner(process, database)}
+
+        # A delivery that ends late can start another owner after the first has left.
+        while True:
+            receive_fixture.Receive.eventually(self, lambda: all(
+                self.instance_owner(process)
+                for process in receive_fixture.Receive.owned_processes(self)),
+                'Asynchronous fixture work did not finish before owner shutdown.')
+            before = owners()
+            if not before:
+                return
+            result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            receive_fixture.Receive.eventually(self, lambda: not before & owners(),
+                                               'The fixture database owner did not exit after shutdown.')
 
     def invoke(self, *args, cwd=None, success=True, environment=None, exe=None):
         env = os.environ.copy()
