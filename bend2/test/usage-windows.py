@@ -66,11 +66,7 @@ class UsageWindowHandoff(receive.Receive):
         self.assertNotEqual(self.coord('usage-windows', 'parent')['hold'], 'held')
 
 
-class UsageWindows(unittest.TestCase):
-    setUp = control.Control.setUp
-    call = control.Control.call
-    root = control.Control.root
-
+class UsageWindows(control.Control):
     def recruit(self, name='leaf', model='kimi-code/kimi-for-coding'):
         self.root()
         return self.call('recruit', name, 'root', 'omp', model, 'high',
@@ -123,10 +119,12 @@ class UsageWindows(unittest.TestCase):
         released = self.messages('usage-read:*:release:leaf')
         self.assertEqual([(sender, recipient) for _, sender, recipient, _ in released], [('leaf', 'root')])
 
-    def test_full_used_percent_holds_without_the_provider_flag(self):
+    def test_full_used_percent_without_the_provider_flag_does_not_hold(self):
+        # The provider's reader decides whether a window is exhausted. Codex can permit
+        # ordinary usage while it displays a full percentage.
         self.recruit()
         self.read(read_document(100, False))
-        self.assertEqual(self.windows()['hold'], 'held')
+        self.assertEqual(self.windows()['hold'], 'open')
 
     def test_unreadable_read_keeps_the_hold(self):
         self.recruit()
@@ -164,6 +162,12 @@ class UsageWindows(unittest.TestCase):
         self.assertEqual((answer['provider'], answer['hold']), ('', 'open'))
         refused = self.call('usage-window-refresh', 'bare', ok=False)
         self.assertIn('no provider with a usage API', refused['stderr'])
+
+
+def load_tests(loader, tests, pattern):
+    # Both classes use the fixtures of another suite, whose own tests run in that suite.
+    return unittest.TestSuite(case(name) for case in (UsageWindowHandoff, UsageWindows)
+                              for name in sorted(vars(case)) if name.startswith('test_'))
 
 
 if __name__ == '__main__':
