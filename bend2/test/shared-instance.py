@@ -1006,6 +1006,26 @@ class SharedInstance(unittest.TestCase):
         print('evidence subscription ready', ready, 'resuming', resuming,
               'delayed publication', unchanged, 'replaced', replaced)
 
+    def test_a_subscription_waiting_at_an_owner_that_dies_is_served_by_its_successor(self):
+        first = self.spawn('subscribe', self.db, '0', '0')
+        self.subscription_line(first, 'ready:')
+        socket_path = str(self.election_paths()[4])
+
+        def connections():
+            return sum(line.endswith(' ' + socket_path)
+                       for line in pathlib.Path('/proc/net/unix').read_text().splitlines())
+
+        owner = self.owner_pid()
+        os.kill(owner, signal.SIGSTOP)
+        served = connections()
+        waiting = self.spawn('subscribe', self.db, '0', '0')
+        while connections() == served:
+            self.assertIsNone(waiting.poll(), ''.join(waiting.output))
+            time.sleep(.02)
+        os.kill(owner, signal.SIGKILL)
+        self.assertTrue(self.subscription_line(waiting, 'ready:')['gap'])
+        self.assertNotEqual(self.owner_pid(), owner)
+
     def test_legacy_keeper_replies_ready_before_initial_output_and_exit(self):
         probe = self.home / 'legacy-ready'
         compiled = subprocess.run([

@@ -5913,13 +5913,13 @@ static int br_parse_u64(const char *text,size_t length,uint64_t *value) {
 static int br_instance_subscription(BatonProcessCall *call,uint64_t generation,uint64_t after_cursor,
                                     BrInstanceReady *ready,int *socket_out) {
   BrInstanceSubscribe request={.generation=generation,.after_cursor=after_cursor};
-  int first=1;
+  int elect=1;
   for(;;) {
     BrOwnerRecord record={0};
     int socket_fd=-1;
     BrInstanceFrame reply={0};
-    int error=br_instance_connect(call->database,first?call:NULL,&record,&socket_fd);
-    first=0;
+    int error=br_instance_connect(call->database,elect?call:NULL,&record,&socket_fd);
+    elect=0;
     if(error)return error;
     BrInstanceFrame frame={.op=BI_SUBSCRIBE,.owner=record.token,.epoch=record.epoch,
       .length=sizeof(request)};
@@ -5937,6 +5937,9 @@ static int br_instance_subscription(BatonProcessCall *call,uint64_t generation,u
     }
     if(!error)error=br_read_all(socket_fd,ready,sizeof(*ready));
     if(error) {if(socket_fd>=0)close(socket_fd);socket_fd=-1;}
+    /* The owner that accepted this connection left before it answered. The next
+       connection elects its successor. */
+    if(error==ECONNRESET || error==EPIPE) {elect=1;continue;}
     *socket_out=socket_fd;
     return error;
   }
