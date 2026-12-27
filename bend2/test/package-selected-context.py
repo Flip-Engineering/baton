@@ -66,7 +66,8 @@ assert modules['bend2']['enabled'] and modules['bend2']['preferred'],inventory
 assert modules['runtime']['enabled'] is False,inventory
 retained=tool('baton2_context_result',{'query':config['query']})
 assert retained['state']=='complete',retained
-for ident in re.findall(r'^Message \([^\n]*\) from [^\n]* \[id: (.*?)\]:$',prompt,re.M):
+# The prompt holds a task whole and names the other messages, each with the command that reads it.
+for ident in re.findall(r'^Message \([^\n]*\) from [^\n]* \[id: (.*?)\](?::| retained [^\n]*)$',prompt,re.M):
     subprocess.run([config['exe'],config['db'],'as',session,'read',ident],check=True,stdout=subprocess.DEVNULL)
 body=json.dumps({'session':session,'native':native,'resume':resume,'prompt':prompt,
                  'retained':retained,'discoveryScope':inventory['scope']},ensure_ascii=False)
@@ -808,6 +809,8 @@ void handler(const char *dynamic) {
             actor_workspace = self.root / actor
             checked('recruit', actor, 'validation-root', 'muse', actor, 'low',
                     str(project), actor, str(actor_workspace), 'HEAD')
+            # Recruit registers the installed muse as the receiver; the fixture runs here.
+            checked('connect', actor, '', '')
             turned = invoke('turn', actor, actor + '-first', str(native_fixture), actor,
                             'low', str(actor_workspace), str(handoff_task),
                             str(self.root / (actor + '.jsonl')), '')
@@ -832,7 +835,7 @@ void handler(const char *dynamic) {
                 self.assertIn(terminal, producer_continuation['prompt'])
                 self.assertEqual(notification['recipient'], producer)
                 self.assertIsNone(notification['receipt'])
-                self.assertGreater(self.read_count(terminal, producer), 0)
+                self.assertGreater(read_count(terminal, producer), 0)
                 self.assertEqual(player['pendingCount'], 0)
         shared = checked('context-result', handoff_query)
         self.assertEqual(shared['owner'], producer)
@@ -867,7 +870,7 @@ void handler(const char *dynamic) {
         continued = json.loads(answer['latestReport'])
         self.assertEqual((answer['session'], answer['message']), (consumer, message))
         self.assertIsNone(answer['delivery']['receipt'])
-        self.assertGreater(self.read_count(message, consumer), 0)
+        self.assertGreater(read_count(message, consumer), 0)
         self.assertEqual((continued['native'], continued['resume']),
                          (original['native'], original['native']))
         self.assertIn(body, continued['prompt'])
@@ -1139,14 +1142,14 @@ void handler(const char *dynamic) {
             self.assertEqual((evaluated['intent'], evaluated['runtime']),
                              ('evaluate', runtime), json.dumps(evaluated))
             self.assertIn(evaluated['state'], ('running', 'paused'), json.dumps(evaluated))
-            self.assertEqual(evaluated['result']['value'], 2, json.dumps(evaluated))
+            self.assertEqual(evaluated['result']['result']['value'], 2, json.dumps(evaluated))
             runtime_invoke('as', 'validation-owner', 'context', 'eval',
                            '--session', runtime, '--expression', '2 + 2',
                            '--id', 'installed-runtime-evaluate-context')
             contextual_eval = runtime_result('installed-runtime-evaluate-context')
             self.assertEqual((contextual_eval['intent'], contextual_eval['runtime']),
                              ('evaluate', runtime), json.dumps(contextual_eval))
-            self.assertEqual(contextual_eval['result']['value'], 4, json.dumps(contextual_eval))
+            self.assertEqual(contextual_eval['result']['result']['value'], 4, json.dumps(contextual_eval))
             source_map.unlink()
             runtime_submit('installed-runtime-missing-map',
                            {'intent': 'observe', 'session': runtime}, ['frames'], [])
