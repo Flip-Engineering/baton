@@ -1397,14 +1397,16 @@ def answer_result(+db: String, +session: String, +message: String, +admitted: St
 # A completed receive prints its result. A refused admission prints the same
 # shape and then exits nonzero, so a caller can parse the result and still
 # treat a pre-dispatch failure as a failure. The outcome is consumed once.
+# A caller that has closed the output still reads the failure on standard error.
 def report(+db: String, +session: String, +message: String, +admitted: String, outcome: Result<&1,&1,U32 & String,Unit>) -> IO(Unit):
   match outcome:
     case Done{unit}: do IO<Unit>:
       answer : String <- answer_result(db,session,message,admitted,"")
-      IO.print(answer)
+      written : Result<&1,&1,U32 & String,Unit> <- Text.Text.control_output(answer)
+      IO.pass(Unit,written)
     case Fail{(code,text)}: do IO<Unit>:
       +answer : String <- answer_result(db,session,message,admitted,U32.show(code) ++ ": " ++ text)
-      printed : Unit <- IO.print(answer)
+      written : Result<&1,&1,U32 & String,Unit> <- Text.Text.control_output(answer)
       IO.die(Unit,2,answer)
 
 def report_result(+db: String, +session: String, +message: String, result: Result<&1,&1,U32 & String,Unit> & String) -> IO(Unit):

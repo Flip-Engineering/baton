@@ -1837,7 +1837,7 @@ def attempt_completed_event(+db: String, +attempt: String, +outcome: String, +er
     cost : String <- credit_result_cost_io(db,event)
     saved : String <- IO.try(String,commit_read(db,attempt_completed_sql(attempt,outcome,error_text)))
     settled : String <- credit_settle_for(db,attempt,outcome,cost,False{})
-    IO.print(Tx.trim_nl(saved))
+    IO.pure(Unit,Unit{})
 
 
 # The launch records the selected account beside the attempt. A failed record
