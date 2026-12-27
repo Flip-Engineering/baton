@@ -504,7 +504,7 @@ class Stop(unittest.TestCase):
         # Each retry hands the retained report to root through the delivery
         # path; the first retry's notice is read before the second retry.
         self.coord('report', 'child-report', 'child', before['body'])
-        self.eventually(lambda: receive.read_recorded(self.db, notice_id, 'root'),
+        self.eventually(lambda: receive.read_recorded(self.db, notice_id, 'root') and notice_id in delivered(),
                         'root did not read the stopped-recipient notice')
         self.coord('report', 'child-report', 'child', before['body'])
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
