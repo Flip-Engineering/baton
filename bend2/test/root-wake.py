@@ -1525,7 +1525,7 @@ while True:
         self.assertEqual(drained[0]['args'][drained[0]['args'].index('--session-id') + 1], 'native-lead')
         self.assertIn('late-lead', self.prompt_ids(drained[0]))
         self.assertEqual(self.complete_reads('lead', 2)['late-lead'], self.late_lead.read_text())
-        self.assertNotIn('Task for the OMP child.', drained[0]['prompt'])
+        self.assertNotIn('child-task', self.prompt_ids(drained[0]))
 
         # A report committed while the root's turn is live waits for the root.
         self.dispatch('dispatch-file', 'late-root', 'lead', 'root', 'report', str(self.late_root))
@@ -1548,12 +1548,12 @@ while True:
         self.release('root', 3)
         self.completed('root', 3)
 
-        for session, turn in (('lead', 3), ('child', 2)):
-            [continued] = self.rows("SELECT id FROM messages WHERE recipient=? AND kind='task-continuation'",
-                                    (session,))
-            reads = self.complete_reads(session, turn)
-            self.assertIn(continued['id'], reads)
-        self.assertEqual([len(self.calls(session)) for session in ('root', 'lead', 'child')], [3, 3, 2])
+        # The child has open work, so its turn end queues its continuation. The lead waits
+        # for that child, and the child's next message resumes it.
+        [continued] = self.rows("SELECT id,recipient FROM messages WHERE kind='task-continuation'")
+        self.assertEqual(continued['recipient'], 'child')
+        self.assertIn(continued['id'], self.complete_reads('child', 2))
+        self.assertEqual([len(self.calls(session)) for session in ('root', 'lead', 'child')], [3, 2, 2])
         self.assertEqual([len(json.loads(self.coord('turns', session)))
                           for session in ('root', 'lead', 'child')], [3, 2, 1])
         self.assertEqual([call['resume'] for call in self.calls('root')[1:]], ['native-root'] * 2)
