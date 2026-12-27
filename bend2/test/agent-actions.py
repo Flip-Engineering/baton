@@ -20,6 +20,10 @@ EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 FOCUSED = pathlib.Path(os.environ['BATON2_FOCUSED_BINARY']) if 'BATON2_FOCUSED_BINARY' in os.environ else EXE
 
 
+def without_seconds(value):
+    return json.loads(json.dumps(value), object_hook=lambda row: {k: v for k, v in row.items() if k != 'seconds'})
+
+
 class AgentActions(unittest.TestCase):
     def setUp(self):
         if not receive_fixture.require_candidate():
@@ -435,7 +439,8 @@ class AgentActions(unittest.TestCase):
             with self.subTest(action=action):
                 plain = self.legacy(action)
                 pretty = self.legacy(action, '--pretty')
-                self.assertEqual(pretty, plain)
+                # The orchestra answer counts the seconds since an event.
+                self.assertEqual(without_seconds(pretty), without_seconds(plain))
 
     def test_database_prefixed_decisions_infer_actor_and_preserve_full_report(self):
         worker_env = {'BATON_DATABASE': str(self.directory / 'absent.db'),
