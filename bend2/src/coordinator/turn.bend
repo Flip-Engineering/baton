@@ -173,7 +173,7 @@ def prepare_parent(db: String, player: String, id: String, log: String, stderr: 
 def settlement_success(db: String, outcome: Outcome) -> IO(Bool):
   match outcome:
     case Ended{status,+event,error,incomplete}: do IO<Bool>:
-      semantic_error : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN coalesce(json_extract(" ++ C.q(event) ++ ",'$.is_error'),0)=1 OR " ++ C.omp_terminal_error_sql(event) ++ " OR (coalesce(json_extract(" ++ C.q(event) ++ ",'$.payload.kind'),'')='run_terminal' AND coalesce(json_extract(" ++ C.q(event) ++ ",'$.payload.terminal'),'')<>'completed') ELSE 1 END;"))
+      semantic_error : String <- IO.try(String,DB.Sql.query(db,C.native_frame_sql(event,"CASE WHEN json_valid(native_frame.value) THEN coalesce(json_extract(native_frame.value,'$.is_error'),0)=1 OR " ++ C.omp_terminal_error_sql_expr("native_frame.value") ++ " OR (coalesce(json_extract(native_frame.value,'$.payload.kind'),'')='run_terminal' AND coalesce(json_extract(native_frame.value,'$.payload.terminal'),'')<>'completed') ELSE 1 END") ++ ";"))
       IO.pure(Bool,Bool.and(Bool.not(incomplete),Bool.and(Bool.not(failed(status,event,error)),String.eq(semantic_error,"0\n"))))
 
 # A failed Direct turn retains its original input for supported recovery.

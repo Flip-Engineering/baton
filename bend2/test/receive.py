@@ -6383,6 +6383,22 @@ class Receive(unittest.TestCase):
                 self.assertTrue((directory / 'acknowledged').exists())
                 self.assert_no_start()
 
+    def test_a_turn_with_a_large_last_frame_is_followed_by_the_next_one(self):
+        """OMP's last frame carries the messages of the whole run, so it is largest after a long
+        run. The report is stored and the continuation of the open assignment starts."""
+        self.player('worker', 'omp')
+        self.prepare_input('work', 'worker')
+        observer = self.spawn(*self.receive_args('worker'))
+        control, _ = self.accept_child(observer, 'worker')
+        report = 'long run ' * (4 * 1024 * 1024 // 9)
+        self.action(control, body=report, read=['work'], complete_task=False)
+        control, started = self.accept_child(observer, 'worker')
+        self.assertIn('Message (task-continuation) from worker', started['prompt'])
+        self.action(control, body='The work is complete.')
+        self.finish(observer)
+        self.assertEqual([row['reportBody'] for row in self.coord('turns', 'worker')],
+                         [report, 'The work is complete.'])
+
     def test_retry_after_a_failed_turn_repeats_only_unread_input(self):
         """A provider failure leaves the input that the native did not read for the
         same conversation's retry. Input that the native read is not given again.

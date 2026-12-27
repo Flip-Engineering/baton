@@ -715,11 +715,16 @@ def open_assignment_report_sql(+id: String, +session: String) -> String:
 def task_settlement_sql(+session: String, +id: String) -> String:
   "BEGIN IMMEDIATE;" ++ turn_continuation_sql(session,id) ++ open_assignment_report_sql(id,session) ++ "COMMIT;"
 
+# The frame enters the query once, as native_frame.value. A terminal frame can
+# carry the whole run.
+def native_frame_sql(+event: String, expression: String) -> String:
+  "SELECT " ++ expression ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame"
+
 def last_assistant_sql(+event: String) -> String:
-  "(SELECT " ++ last_assistant_sql_expr("native_frame.value") ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame)"
+  "(" ++ native_frame_sql(event,last_assistant_sql_expr("native_frame.value")) ++ ")"
 
 def omp_terminal_error_sql(+event: String) -> String:
-  "(SELECT " ++ omp_terminal_error_sql_expr("native_frame.value") ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame)"
+  "(" ++ native_frame_sql(event,omp_terminal_error_sql_expr("native_frame.value")) ++ ")"
 
 # The report carries the observed provider status and diagnostic. The native
 # log retains the complete terminal frame.
@@ -727,7 +732,7 @@ def omp_terminal_error_text_sql_expr(+event: String) -> String:
   "CASE WHEN json_valid(" ++ event ++ ") THEN CASE WHEN json_extract(" ++ event ++ ",'$.type')='agent_end' THEN (SELECT 'OMP provider failure: stopReason=error, errorStatus=' || coalesce(CAST(json_extract(m.value,'$.errorStatus') AS TEXT),'unknown') || '; ' || coalesce(json_extract(m.value,'$.errorMessage'),'the retained frame carries no provider diagnostic') FROM (SELECT " ++ last_assistant_sql_expr(event) ++ " AS value) m WHERE json_extract(m.value,'$.stopReason')='error') END END"
 
 def omp_terminal_error_text_sql(+event: String) -> String:
-  "(SELECT " ++ omp_terminal_error_text_sql_expr("native_frame.value") ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame)"
+  "(" ++ native_frame_sql(event,omp_terminal_error_text_sql_expr("native_frame.value")) ++ ")"
 
 def assistant_text_sql_expr(+event: String) -> String:
   "(SELECT group_concat(CASE WHEN c.type='object' THEN json_extract(c.value,'$.text') END,char(10)) FROM json_each(CASE WHEN json_type(" ++ last_assistant_sql_expr(event) ++ ",'$.content')='array' THEN json_extract(" ++ last_assistant_sql_expr(event) ++ ",'$.content') ELSE '[]' END) c WHERE CASE WHEN c.type='object' THEN json_extract(c.value,'$.type') END='text')"
