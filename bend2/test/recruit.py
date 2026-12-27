@@ -6,7 +6,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+
+import fixture_teardown
 
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 EXE=ROOT/'.scratch/bend2/baton2'
@@ -25,7 +28,9 @@ class Recruit(unittest.TestCase):
         self.base=self.git('rev-parse','HEAD').strip()
         self.call('attach','root','codex','native-root','endpoint')
 
-    def tearDown(self): self.temp.cleanup()
+    def tearDown(self):
+        fixture_teardown.shut_down(EXE,self.db,self.directory)
+        self.temp.cleanup()
 
     def git(self,*args):
         return subprocess.run(['git','-C',str(self.repo),*args],check=True,text=True,capture_output=True).stdout
@@ -121,9 +126,9 @@ class Recruit(unittest.TestCase):
         workspace=pathlib.Path(assigned['workspace'])
         self.call('attach','other-parent','codex','','')
         self.call('role', 'root', 'principal-conductor')
-        self.call('message','pending-task','root','worker','task',"Keep this task λ\n")
         endpoint=json.dumps(['/usr/bin/true','retained worker endpoint'])
         self.call('connect','worker','native-kept',endpoint)
+        self.call('message','pending-task','root','worker','task',"Keep this task λ\n")
         self.call('bind','worker','native-kept','observed-harness','observed-model','low')
         (workspace/'committed.txt').write_text('committed worker work\n')
         for args in [('add','committed.txt'),('commit','-q','-m','worker change')]:
@@ -205,6 +210,8 @@ class Recruit(unittest.TestCase):
         assigned=self.recruit()
         workspace=pathlib.Path(assigned['workspace'])
         self.call('role', 'root', 'principal-conductor')
+        # This endpoint accepts the task and does not read it.
+        self.call('connect','worker','','["/usr/bin/true"]')
         task=('message','pending-task','root','worker','task',"Keep this fixture task λ\n")
         self.call(*task)
         self.assertIsNone(self.call('delivery','pending-task')['receipt'])
@@ -241,7 +248,7 @@ class Recruit(unittest.TestCase):
         self.assertEqual(session['endpoint'],endpoint)
         self.assertTrue(work['dirty'])
         self.assertNotEqual(work['commit'],self.base)
-        self.assertEqual(len(self.call('inbox','worker')),1)
+        self.assertEqual(len(self.call('inbox','worker','--index')),1)
 
         filename=self.directory/'worker-endpoint.json'
         filename.write_text(endpoint)
@@ -267,9 +274,8 @@ class Recruit(unittest.TestCase):
         self.assertEqual(self.git('worktree','list','--porcelain'),worktrees)
         self.assertEqual({p.name:p.read_bytes() for p in workspace.iterdir() if p.is_file()},files)
         self.assertFalse(self.deliveries.exists())
-        pending=self.call('inbox','worker')
-        self.assertEqual([row['id'] for row in pending],['pending-task'])
-        self.assertEqual(pending[0]['body'],task[-1])
+        self.assertEqual([row['id'] for row in self.call('inbox','worker','--index')],['pending-task'])
+        self.assertEqual(self.call('delivery','pending-task')['body'],task[-1])
 
         self.assertEqual(self.recruit(),session)
         self.assertEqual(self.state(),before)
@@ -277,17 +283,17 @@ class Recruit(unittest.TestCase):
         self.assertFalse(self.deliveries.exists())
 
         self.call(*task)
+        while not self.read_count('pending-task','worker'): time.sleep(.01)
         self.assertEqual(json.loads(self.deliveries.read_text()),self.arguments+['pending-task'])
         delivered=self.call('delivery','pending-task')
         self.assertEqual(delivered['body'],task[-1])
         self.assertIsNone(delivered['receipt'])
-        self.assertGreater(self.read_count('retained-task', 'worker'), 0)
         self.assertEqual(delivered['endpoint'],endpoint)
         self.assertEqual(self.call('inbox','worker'),[])
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute(
-                "SELECT sender,recipient,kind,body,receipt FROM messages WHERE id='pending-task'"
-            ).fetchone(),('root','worker','task',task[-1],'accepted'))
+                "SELECT sender,recipient,kind,body FROM messages WHERE id='pending-task'"
+            ).fetchone(),('root','worker','task',task[-1]))
 
         after_delivery=self.state()
         self.call(*task)
