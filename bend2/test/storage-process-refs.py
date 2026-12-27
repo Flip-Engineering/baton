@@ -50,10 +50,11 @@ class StorageProcessRefs(unittest.TestCase):
         self.root = pathlib.Path(self.temp.name)
         self.candidate = self.root / 'released'
         self.candidate.mkdir()
-        proc = self.root / 'proc'
-        proc.mkdir()
+        self.proc = self.root / 'proc'
+        # A complete process view always holds process 1.
+        (self.proc / '1').mkdir(parents=True)
         self.previous_proc = os.environ.get('BATON_STORAGE_TEST_PROC')
-        os.environ['BATON_STORAGE_TEST_PROC'] = str(proc)
+        os.environ['BATON_STORAGE_TEST_PROC'] = str(self.proc)
         self.addCleanup(self.restore_proc)
 
     def restore_proc(self):
@@ -106,13 +107,36 @@ sys.stdin.read()
 
     @unittest.skipUnless(LINUX, 'unreadable proc evidence is Linux only')
     def test_unreadable_live_peer_keeps_unknown_and_names_the_read(self):
-        script = "import ctypes,sys; assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0; print('ready'); sys.stdin.read()"
-        with peer(script, self.root) as child:
+        child = subprocess.Popen([sys.executable, str(ROOT / 'bend2/test/storage-peer.py'), '', '1'],
+                                 cwd=self.root, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), 'ready')
             run = self.scan()
             self.assertTrue(run.stdout.startswith('unknown:'), run.stdout)
             self.assertIn(f'/proc/{child.pid}/', run.stderr)
             self.assertIn('error=13', run.stderr)
+        finally:
+            child.terminate()
+            child.communicate()
         self.assertEqual(self.scan().stdout.strip(), 'absent')
+
+    @unittest.skipUnless(LINUX, 'proc scan is Linux only')
+    def test_view_that_hides_processes_keeps_unknown(self):
+        (self.proc / '1').rmdir()
+        run = self.scan()
+        self.assertTrue(run.stdout.startswith('unknown:'), run.stdout + run.stderr)
+        self.assertIn(f'path={self.proc}/1 error=2', run.stderr)
+        with peer("import sys; print('ready'); sys.stdin.read()", self.candidate) as child:
+            self.assertEqual(self.scan().stdout.strip(), f'present:{child.pid}')
+
+    @unittest.skipIf(not LINUX or os.access('/proc/1/cwd', os.F_OK),
+                     'this account can inspect every process')
+    def test_host_view_is_unknown_to_an_account_that_cannot_inspect_every_process(self):
+        # An ordinary /proc refuses the reads and one mounted with hidepid
+        # leaves the processes out. Neither shows that the folder is free.
+        os.environ['BATON_STORAGE_TEST_PROC'] = '/proc'
+        run = self.scan()
+        self.assertTrue(run.stdout.startswith('unknown:'), run.stdout + run.stderr[-2000:])
 
     @unittest.skipUnless(LINUX and os.geteuid() == 0,
                          'foreign uid process fixture requires Linux root')

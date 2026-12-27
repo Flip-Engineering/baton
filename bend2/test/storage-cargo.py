@@ -39,7 +39,8 @@ class CargoRelease(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
         self.proc = self.root / 'proc'
-        self.proc.mkdir()
+        # A complete process view always holds process 1.
+        (self.proc / '1').mkdir(parents=True)
         self.source = self.root / 'source'
         (self.source / 'src').mkdir(parents=True)
         (self.source / 'Cargo.toml').write_text(
