@@ -1,7 +1,7 @@
 """Qualify the installed DSH worker bridge against the production native pair.
 
-BATON2_NATIVE_DELIVERY_PREFIX selects the staged installation. The DSH process
-is controlled by the test and uses a private database without a provider.
+BATON2_NATIVE_DELIVERY_PREFIX selects an installation, as in native-hook-lifecycle.py.
+The DSH process is controlled by the test and uses a private database without a provider.
 """
 import importlib.util
 import json
@@ -65,6 +65,7 @@ print(json.dumps({'type':'final','text':'Worker qualification finished.'}),flush
 class NativeWorkerContext(unittest.TestCase):
     setUp = LIFECYCLE.NativeHookLifecycle.setUp
     cli = LIFECYCLE.NativeHookLifecycle.cli
+    turn = LIFECYCLE.NativeHookLifecycle.turn
     shutdown = LIFECYCLE.NativeHookLifecycle.shutdown
 
     def test_worker_admission_reads_and_reports_through_the_installed_pair(self):
@@ -78,8 +79,8 @@ class NativeWorkerContext(unittest.TestCase):
         config = {'native': LIFECYCLE.NATIVE, 'body': body, 'evidence': str(evidence_path),
                   'node': os.environ.get('NODE', 'node')}
         agent.with_suffix('.json').write_text(json.dumps(config))
-        self.cli('turn-text', 'worker', 'worker-turn', agent, 'deepseek-flash', 'max',
-                 self.directory, 'Worker context qualification.', self.directory / 'native.jsonl', LIFECYCLE.NATIVE)
+        self.turn('worker', 'worker-turn', agent, 'deepseek-flash', 'max',
+                  self.directory, 'Worker context qualification.', self.directory / 'native.jsonl', LIFECYCLE.NATIVE)
         evidence = json.loads(evidence_path.read_text())
         self.assertEqual(evidence['coordinator'], str(self.focused))
         self.assertEqual(evidence['context']['model'], 'deepseek-flash')

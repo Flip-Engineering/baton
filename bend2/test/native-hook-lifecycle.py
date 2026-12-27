@@ -1,6 +1,7 @@
 """Exercise installed native hook routes, complete reads and turn settlement.
 
-BATON2_NATIVE_DELIVERY_PREFIX selects the staged production installation.
+BATON2_NATIVE_DELIVERY_PREFIX selects a production installation. Without it the
+suite stages one from the programs check-native.sh builds.
 The harness and database belong to this test. No provider is contacted.
 """
 import hashlib
@@ -13,6 +14,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+import fixture_teardown
+import native_prefix
 
 
 NATIVE = '019a174b-1234-7123-8123-123456789abc'
@@ -42,9 +46,9 @@ for message, in query("SELECT id FROM messages WHERE recipient='worker'"):
 with sqlite3.connect(database) as db:
     assert db.execute("SELECT phase FROM executions WHERE session='worker'").fetchone() == ('running',)
     db.execute("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('during-turn','parent','worker','guidance',?)", (body,))
-pointer = json.loads(hook('PostToolUse'))['hookSpecificOutput']['additionalContext']
-assert 'baton read during-turn' in pointer
-assert config['tail'] not in pointer
+context = json.loads(hook('PostToolUse'))['hookSpecificOutput']['additionalContext']
+assert 'Message (guidance) from parent [id: during-turn]:\n' + body in context
+# The hook hands the body over; the read is recorded once the native's own evidence shows it.
 assert read_rows() == []
 for active in (False, True):
     assert json.loads(hook('Stop',active))['decision'] == 'block'
@@ -70,9 +74,12 @@ class NativeHookLifecycle(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.prefix = self.directory / 'prefix'
-        retained = Path(os.environ['BATON2_NATIVE_DELIVERY_PREFIX'])
-        shutil.copytree(retained / 'bin', self.prefix / 'bin')
-        shutil.copytree(retained / 'libexec', self.prefix / 'libexec', symlinks=True)
+        installed = os.environ.get('BATON2_NATIVE_DELIVERY_PREFIX')
+        if installed:
+            shutil.copytree(Path(installed) / 'bin', self.prefix / 'bin')
+            shutil.copytree(Path(installed) / 'libexec', self.prefix / 'libexec', symlinks=True)
+        else:
+            native_prefix.stage(self.prefix)
         self.full = self.prefix / 'bin/baton-full'
         self.focused = self.prefix / 'bin/baton-focused'
         self.database = self.directory / 'fixture.sqlite'
@@ -89,16 +96,18 @@ class NativeHookLifecycle(unittest.TestCase):
         with sqlite3.connect(self.database) as database:
             database.execute("UPDATE sessions SET parent='parent' WHERE id='worker'")
 
-    def cli(self, *arguments):
-        result = subprocess.run([str(self.full), str(self.database), *map(str, arguments)],
+    def cli(self, *arguments, program=None):
+        result = subprocess.run([str(program or self.full), str(self.database), *map(str, arguments)],
                                 env=self.environment, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def turn(self, *arguments):
+        # The packaged CLI hands turn-text to this program (native-hook-routes.py checks that).
+        return self.cli('turn-text', *arguments, program=self.focused)
+
     def shutdown(self):
-        result = subprocess.run([str(self.focused), '--instance-shutdown', str(self.database)],
-                                env=self.environment, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        fixture_teardown.shut_down(self.focused, self.database, self.directory, self.environment)
 
     def lifecycle(self, body):
         agent = self.directory / 'fake-claude'
@@ -110,9 +119,9 @@ class NativeHookLifecycle(unittest.TestCase):
         config = {'native': NATIVE, 'full': str(self.full), 'body': str(body_path),
                   'tail': 'COMPLETE-TAIL', 'evidence': str(evidence_path)}
         agent.with_suffix('.json').write_text(json.dumps(config))
-        self.cli('turn-text', 'worker', 'lifecycle', agent, 'fixture-model', 'high',
-                 self.directory, 'Complete the assignment and read new input.',
-                 self.directory / 'native.jsonl', NATIVE)
+        self.turn('worker', 'lifecycle', agent, 'fixture-model', 'high',
+                  self.directory, 'Complete the assignment and read new input.',
+                  self.directory / 'native.jsonl', NATIVE)
         evidence = json.loads(evidence_path.read_text())
         self.assertEqual(evidence['bodySha256'], hashlib.sha256(body.encode()).hexdigest())
         with sqlite3.connect(self.database) as database:
