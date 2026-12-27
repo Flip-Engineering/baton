@@ -27,6 +27,8 @@ import threading
 import time
 import unittest
 
+from fixture_database import wait_for_fixture_database_writers
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_INSTANCE_TEST', ROOT / '.scratch/bend2/instance-test')).resolve()
 
@@ -1645,6 +1647,11 @@ class SharedInstance(unittest.TestCase):
         directory, attempt = self.begin('retiring', program=[sys.executable, '-c', GATED_EXIT, gate, 0])
         self.hold(directory / 'stdout', 'native-started', child=attempt)
 
+        # The old file's log leaves with it. The first sweep can still have the
+        # database open after it has counted itself, and can leave the log behind.
+        wait_for_fixture_database_writers(self.db, operations=('--drain-sweep',))
+        for suffix in ('-wal', '-shm'):
+            pathlib.Path(f'{self.db}{suffix}').unlink(missing_ok=True)
         replacement = self.home / 'replacement.db'
         replacement.touch()
         replacement.replace(self.db)

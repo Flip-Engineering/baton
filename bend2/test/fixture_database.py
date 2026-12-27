@@ -10,9 +10,9 @@ def shutdown_fixture_database(executable, database, env=None):
     wait_for_fixture_database_writers(database)
 
 
-def wait_for_fixture_database_writers(database):
+def wait_for_fixture_database_writers(database, operations=('--instance-owner', '--drain-sweep')):
     # The program is named by its path, /proc/self/exe or /proc/PID/exe.
-    writers = tuple(f' {operation} {database.resolve()}' for operation in ('--instance-owner', '--drain-sweep'))
+    writers = tuple(f' {operation} {database.resolve()}' for operation in operations)
     while True:
         processes = subprocess.run(['ps', '-axo', 'stat=,command='], check=True,
                                    capture_output=True, text=True)
