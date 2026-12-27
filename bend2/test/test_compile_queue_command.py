@@ -55,10 +55,9 @@ class QueueCommandTests(unittest.TestCase):
         import sys
 
         native = os.environ.get('BATON2_COMPILE_QUEUE_BIN')
-        launcher = os.environ.get('BATON2_COMPILE_QUEUE')
         self.assertTrue(native, 'BATON2_COMPILE_QUEUE_BIN is required')
-        self.assertTrue(launcher, 'BATON2_COMPILE_QUEUE is required')
         repo = pathlib.Path(__file__).resolve().parents[2]
+        launcher = os.environ.get('BATON2_COMPILE_QUEUE') or str(repo / 'bend2/scripts/compile-queue.sh')
         adapter_path = repo / '.github/scripts/queue-native-checks.py'
         spec = importlib.util.spec_from_file_location('maintained_queue_adapter', adapter_path)
         adapter = importlib.util.module_from_spec(spec)

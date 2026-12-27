@@ -156,7 +156,8 @@ def main():
                                XDG_RUNTIME_DIR=str(runtime / 'runtime'),
                                BATON2_STOP_HOOK_FIXTURE=str(source / '.scratch/bend2/stop-hook-entry'),
                                FINAL_NATIVE_CONTEXT_EVIDENCE=str(native_evidence))
-            if spec['label'] in ('test_compile_queue_history_group.py', 'test_compile_queue_history_fallback.py'):
+            # Only the suites that test the queue use the queue program of this build.
+            if 'BATON2_COMPILE_QUEUE_BIN' in (source / spec['argv'][1]).read_text():
                 environment['BATON2_COMPILE_QUEUE_BIN'] = str(source / '.scratch/bend2/compile-queue-test')
             # The inherited Python shim records each selected suite in its original output directory.
             with (evidence / 'stdout').open('wb') as stdout, (evidence / 'stderr').open('wb') as stderr:
