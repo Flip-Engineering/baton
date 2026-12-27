@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+from fixture_database import wait_for_fixture_database_writers
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/instance-test'
@@ -142,9 +144,7 @@ class PhysicalRoleGuard(unittest.TestCase):
         self.assertEqual(replacement.returncode, 0, replacement.stderr)
         # The refused start began another owner. shutdown answers while that owner leaves, and
         # the owner still writes beside the database.
-        while str(self.db) in subprocess.run(['ps', '-axww', '-o', 'args='], text=True,
-                                             capture_output=True, check=True).stdout:
-            time.sleep(0.03)
+        wait_for_fixture_database_writers(self.db)
         owner.stdout.close()
         owner.stderr.close()
         observer.stdout.close()

@@ -116,7 +116,7 @@ class HarnessUpdate(unittest.TestCase):
         exited = owner('--instance-wait')
         self.assertEqual(exited.returncode, 0, drained.stderr + exited.stderr)
         self.assertEqual(json.loads(exited.stdout)['state'], 'absent', drained.stderr)
-        wait_for_fixture_database_writers(EXE, self.db)
+        wait_for_fixture_database_writers(self.db)
 
     def call(self, *args):
         result = subprocess.run([str(EXE), str(self.db), *map(str, args)],
