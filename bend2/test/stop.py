@@ -136,6 +136,19 @@ class Stop(unittest.TestCase):
             self.assertEqual(json.loads(stream.readline()), {'resists_term': True})
         return observer, stream, started
 
+    def hold_observer(self, observer, stream, attempt_dir):
+        # An observer opens the spool again for every change and exits when the
+        # folder is away. A test that moves the folder first lets the observer
+        # read everything, and holds it until the folder is back.
+        marker = 'read before the folder moves'
+        self.action(stream, emit_checkpoint_message=marker)
+        self.assertEqual(json.loads(stream.readline()), {'checkpoint_message_written': marker})
+        checkpoint = attempt_dir / 'checkpoint'
+        self.eventually(lambda: checkpoint.exists() and marker.encode() in checkpoint.read_bytes(),
+                        'the observer did not record its place in the output')
+        self.addCleanup(observer.send_signal, signal.SIGCONT)
+        self.signal_selected(self.selected_process(observer.pid), signal.SIGSTOP)
+
     def stop(self, **options):
         return self.coord('stop', 'parent', 'operator-stop', 'The parent ended this task.', **options)
 
@@ -206,16 +219,7 @@ class Stop(unittest.TestCase):
         observer, stream, started = self.begin()
         attempt_dir = pathlib.Path(self.rows(
             "SELECT directory FROM executions WHERE session='parent'")[0]['directory'])
-        marker = 'read before the folder moves'
-        self.action(stream, emit_checkpoint_message=marker)
-        self.assertEqual(json.loads(stream.readline()), {'checkpoint_message_written': marker})
-        checkpoint = attempt_dir / 'checkpoint'
-        self.eventually(lambda: checkpoint.exists() and marker.encode() in checkpoint.read_bytes(),
-                        'the observer did not record its place in the output')
-        # An observer opens the spool again for every change and exits when the
-        # folder is away. It stays attached here, and is held until the folder is back.
-        self.addCleanup(observer.send_signal, signal.SIGCONT)
-        self.signal_selected(self.selected_process(observer.pid), signal.SIGSTOP)
+        self.hold_observer(observer, stream, attempt_dir)
         hidden = self.directory / 'held-stop-attempt'
         shutil.move(str(attempt_dir), str(hidden))
         stopped = self.stop()
@@ -273,6 +277,7 @@ class Stop(unittest.TestCase):
         self.assertFalse(self.session_guard_available('parent'))
         attempt_dir = pathlib.Path(self.rows(
             "SELECT directory FROM executions WHERE session='parent'")[0]['directory'])
+        self.hold_observer(observer, stream, attempt_dir)
         hidden = self.directory / 'launch-window-attempt'
         with sqlite3.connect(self.db) as database:
             database.execute("UPDATE executions SET phase='starting',status='' WHERE session='parent'")
@@ -285,6 +290,7 @@ class Stop(unittest.TestCase):
                                    "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
 
         shutil.move(str(hidden), str(attempt_dir))
+        observer.send_signal(signal.SIGCONT)
         restored = self.stop()
         self.assertEqual(restored['status'], 'requested')
         self.assertEqual(restored['submittedSignal'], 15)
