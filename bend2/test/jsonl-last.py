@@ -1,6 +1,6 @@
 """Actual file I/O of the backward JSONL reader that decides Claude Code stdin closure (#1298).
 
-BATON2_JSONL_LAST_FIXTURE names the queue-built jsonl-last.c fixture. It reads a
+The suite compiles the jsonl-last.c fixture. It reads a
 real file with pread and reports the bytes read on stderr. The predicate and needle
 are the text guidance.bend passes, so the coordinator's selection is the one tested.
 """
@@ -34,11 +34,18 @@ NEEDLE = re.search(r'JsonlLast\.Jsonl\.read_last\(spool,"([^"]*)",spool_list_sql
 
 
 class LastTaskList(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        built = tempfile.TemporaryDirectory(prefix='baton-jsonl-last-')
+        cls.addClassCleanup(built.cleanup)
+        cls.binary = str(pathlib.Path(built.name) / 'jsonl-last')
+        subprocess.run([os.environ.get('CC', 'clang'), '-O1', str(pathlib.Path(__file__).with_suffix('.c')),
+                        '-lsqlite3', '-o', cls.binary], check=True)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix='baton-jsonl-last-')
         self.addCleanup(self.directory.cleanup)
         self.path = pathlib.Path(self.directory.name) / 'stdout'
-        self.binary = os.environ['BATON2_JSONL_LAST_FIXTURE']
 
     def read(self, lines, predicate=None, action=None):
         data = lines if isinstance(lines, bytes) else ''.join(line + '\n' for line in lines).encode()

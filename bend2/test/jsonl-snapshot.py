@@ -1,4 +1,4 @@
-"""Actual JSONL snapshot I/O using the queue-built C fixture."""
+"""Actual JSONL snapshot I/O using the C fixture that this suite compiles."""
 import errno
 import json
 import os
@@ -9,11 +9,18 @@ import unittest
 
 
 class JsonlSnapshot(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        built = tempfile.TemporaryDirectory(prefix="baton-jsonl-")
+        cls.addClassCleanup(built.cleanup)
+        cls.binary = str(pathlib.Path(built.name) / "jsonl-snapshot")
+        subprocess.run([os.environ.get("CC", "clang"), "-O1", str(pathlib.Path(__file__).with_suffix(".c")),
+                        "-lsqlite3", "-o", cls.binary], check=True)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="baton-jsonl-")
         self.addCleanup(self.directory.cleanup)
         self.path = pathlib.Path(self.directory.name) / "frames.jsonl"
-        self.binary = os.environ["BATON2_JSONL_SNAPSHOT_FIXTURE"]
         self.predicate = "SELECT CASE WHEN json_extract(?1,'$.keep')=1 THEN 1 ELSE 0 END"
 
     def read(self, data, predicate=None, action=None):
