@@ -241,13 +241,13 @@ static int native_help_request(int argc,char **argv) {
 }
 #endif
 
+#if defined(BATON2_RECEIVE_FOCUSED) || defined(BATON2_NATIVE_RECEIVER_ROUTER)
 static int recruitment_args(int argc,char **argv) {
   if(argc<4 || argv[3][0]=='-') return 0;
   return (argc==12 && !strcmp(argv[2],"recruit")) ||
          (argc==9 && !strcmp(argv[2],"join"));
 }
 
-#if defined(BATON2_RECEIVE_FOCUSED) || defined(BATON2_NATIVE_RECEIVER_ROUTER)
 static int codex_inbox_args(int argc,char **argv) {
   return argc>2 && (!strcmp(argv[2],"codex-inbox-session") ||
     !strcmp(argv[2],"codex-inbox-follow") || !strcmp(argv[2],"codex-inbox-deliver") ||
