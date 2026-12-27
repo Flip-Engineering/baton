@@ -247,6 +247,7 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(delivery['body'], 'work available')
         self.assertEqual(self.call('player', 'root')['native'], 'new-native-session')
         self.assertEqual(pending, delivery)
+        self.call('as', 'root', 'read', 'turn-1')
         self.assertEqual(self.call('pending'), [])
         self.assertIsNone(self.call('delivery', 'turn-1')['receipt'])
         self.assertEqual(self.read_count('turn-1', 'root'), 1)
@@ -318,7 +319,7 @@ class Coordinator(unittest.TestCase):
         wide = 9007199254740993
         rows = [
             ('first-report', 'worker', 'root', 'report', 'First retained body.', None),
-            ('handled-report', 'worker', 'root', 'report', 'Handled body.', ''),
+            ('handled-report', 'worker', 'root', 'report', 'Handled body.', None),
             ('worker-guidance', 'root', 'worker', 'guidance', 'Worker guidance.', None),
             ('literal-options', '--index', 'root', '--pretty', 'Literal option names.', None),
             ('empty-fields', '', 'root', '', 'Literal empty fields.', None),
@@ -333,12 +334,12 @@ class Coordinator(unittest.TestCase):
                             'Wide sequence body ' + str(offset)))
             before = db.execute('SELECT * FROM messages ORDER BY seq').fetchall()
 
+        self.call('as', 'root', 'read', 'handled-report')
         index = self.call('inbox', 'root', '--index', '--state', 'all')
         self.assertEqual([row['seq'] for row in index], sorted(row['seq'] for row in index))
         self.assertTrue(all('body' not in row for row in index))
         handled = self.call('inbox', 'root', '--index', '--state', 'read')
         self.assertEqual([row['id'] for row in handled], ['handled-report'])
-        self.assertEqual(handled[0]['receipt'], '')
         self.assertGreater(self.read_count('handled-report', 'root'), 0)
         reports = self.call('pending', '--pretty', '--recipient', 'root', '--index',
                             '--sender', 'worker', '--kind', 'report', '--state', 'all')

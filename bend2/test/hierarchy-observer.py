@@ -254,6 +254,8 @@ else:
         DRIVER.save(self.out / 'native-deepseek.process.json', row)
         inspection = DRIVER.inspect_processes(self.out, [row], {})
         self.assertFalse(DRIVER.close_failed_run(self.out, COMPLETE, [row], inspection))
+        with sqlite3.connect(self.out / 'state.db') as connection:
+            connection.execute('CREATE TABLE message_reads(message TEXT)')
         with self.assertRaises(AssertionError):
             DRIVER.verify(self.out, {'sessions': [], 'messages': []}, {}, None)
         self.assertFalse((self.out / 'failure-closure.json').exists())
