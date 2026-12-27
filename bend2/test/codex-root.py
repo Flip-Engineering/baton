@@ -10,23 +10,13 @@ import time
 import unittest
 
 import fixture_teardown
+from harness_commands import WAIT_FOR_OWNED_TURN
 from receive import install_public_queue_codex
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 CODEX_CONDUCTOR_SCRIPT = ROOT / 'bend2/scripts/codex-conductor.mjs'
 NOTICE_ENDPOINT = json.dumps(['/usr/bin/true'])
-# An owned read needs this attempt's running execution and its native recorded for the session (#1412).
-WAIT_FOR_OWNED_TURN = '''def wait_for_owned_turn(native):
-    import os,sqlite3,time
-    from urllib.parse import quote
-    while True:
-        with sqlite3.connect("file:"+quote(os.environ["BATON_DATABASE"])+"?mode=ro",uri=True) as database:
-            if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
-                                "WHERE s.id=? AND s.native=? AND e.directory=? AND e.phase='running'",
-                                (os.environ["BATON_SESSION"],native,os.environ["BATON_ATTEMPT_DIRECTORY"])).fetchone(): return
-        time.sleep(.01)
-'''
 
 
 class CodexRootAdapter(unittest.TestCase):

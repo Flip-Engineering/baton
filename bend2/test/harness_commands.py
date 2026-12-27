@@ -9,6 +9,19 @@ import pathlib
 
 NAMES = ('claude', 'codex', 'omp', 'muse', 'dsh')
 
+# A fixture's native calls this before it reads a message as its session: an owned read
+# needs this attempt's running execution and its native recorded for the session (#1412).
+WAIT_FOR_OWNED_TURN = '''def wait_for_owned_turn(native):
+    import os,sqlite3,time
+    from urllib.parse import quote
+    while True:
+        with sqlite3.connect("file:"+quote(os.environ["BATON_DATABASE"])+"?mode=ro",uri=True) as database:
+            if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                                "WHERE s.id=? AND s.native=? AND e.directory=? AND e.phase='running'",
+                                (os.environ["BATON_SESSION"],native,os.environ["BATON_ATTEMPT_DIRECTORY"])).fetchone(): return
+        time.sleep(.01)
+'''
+
 
 def path(directory):
     """Write a command for each harness into DIRECTORY, except where the fixture has
