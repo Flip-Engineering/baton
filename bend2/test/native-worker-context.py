@@ -16,7 +16,7 @@ import unittest
 SPEC = importlib.util.spec_from_file_location('native_lifecycle', Path(__file__).with_name('native-hook-lifecycle.py'))
 LIFECYCLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(LIFECYCLE)
-AGENT = r'''import json, os, pathlib, sqlite3, subprocess, sys
+AGENT = r'''import json, os, pathlib, sqlite3, subprocess, sys, time
 config=json.loads(pathlib.Path(sys.argv[0]).with_suffix('.json').read_text())
 assert 'Worker context qualification.' in sys.stdin.read()
 print(json.dumps({'type':'session','sessionId':config['native'],'cwd':os.getcwd()}),flush=True)
@@ -25,6 +25,11 @@ database=os.environ['BATON_DATABASE']
 def context(changed=None):
     result=subprocess.run([coordinator,database,'agent-worker-context'],env={**os.environ,**(changed or {})},capture_output=True,text=True)
     return {'code':result.returncode,'stdout':result.stdout,'stderr':result.stderr}
+# Baton records the running execution and its conversation beside this process; a real DSH calls its first tool later.
+while True:
+    with sqlite3.connect(database) as db:
+        if db.execute("SELECT 1 FROM executions e JOIN sessions s ON s.id=e.session WHERE s.id='worker' AND e.phase='running' AND s.native=?",(config['native'],)).fetchone(): break
+    time.sleep(.02)
 current=context()
 assert current['code']==0,current
 value=json.loads(current['stdout'])
