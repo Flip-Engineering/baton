@@ -12,8 +12,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SWEEP_EXE = Path(os.environ['BATON2_DRAIN_SWEEP_EXE']).resolve()
-STORE_EXE = Path(os.environ['BATON2_DRAIN_SWEEP_STORE']).resolve()
+BUILT = Path(__file__).resolve().parents[2] / '.scratch/bend2'
+SWEEP_EXE = Path(os.environ.get('BATON2_DRAIN_SWEEP_EXE', BUILT / 'receive-focused')).resolve()
+STORE_EXE = Path(os.environ.get('BATON2_DRAIN_SWEEP_STORE', BUILT / 'drain-sweep-store')).resolve()
 
 ENDPOINT = r'''import json,os,sqlite3,sys,time
 db,session,calls,gate,message=sys.argv[1:]

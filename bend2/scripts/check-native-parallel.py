@@ -20,7 +20,9 @@ harness_path = runpy.run_path(str(ROOT / 'bend2/test/harness_commands.py'))['pat
 BUILT_ARTIFACTS = ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test',
                    'instance-test', 'git-test', 'land-test', 'stop-hook-entry',
                    'prompt-status-entry', 'usage-read',
-                   'compile-queue-test', 'claude-credit-observe', 'api-key-exec')
+                   'compile-queue-test', 'claude-credit-observe', 'api-key-exec',
+                   'receive-focused', 'focused-codex-inbox', 'drain-sweep-store', 'stall-evidence',
+                   'sqlite-failure-text-fixture', 'native-initial-sql-fixture')
 
 
 def write(path, value):
