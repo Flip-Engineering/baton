@@ -107,7 +107,7 @@ sys.stdin.read()
 
     @unittest.skipUnless(LINUX, 'unreadable proc evidence is Linux only')
     def test_unreadable_live_peer_keeps_unknown_and_names_the_read(self):
-        child = subprocess.Popen([sys.executable, str(ROOT / 'bend2/test/storage-peer.py'), '', '1'],
+        child = subprocess.Popen([sys.executable, str(ROOT / 'bend2/tests/storage-peer.py'), '', '1'],
                                  cwd=self.root, stdout=subprocess.PIPE, text=True)
         try:
             self.assertEqual(child.stdout.readline().strip(), 'ready')

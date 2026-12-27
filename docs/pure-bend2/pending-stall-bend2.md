@@ -180,7 +180,7 @@ without coordinator Main. The wake driver launches that same executable with
 `--dispatch-message DB ID`; the entry handles that mode by calling
 `Delivery.deliver`, so the wake path reaches the recorded endpoint.
 
-`bend2/test/stall-evidence-fixture.py` inserts the same six states for the
+`bend2/tests/stall-evidence-fixture.py` inserts the same six states for the
 standalone entry.
 
 `bend2/test/stall-silent.py` runs the silence check on a binary built from

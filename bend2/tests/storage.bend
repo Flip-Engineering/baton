@@ -314,7 +314,7 @@ def peer_ready(result: Result<&1,&1,U32 & String,U32>) -> IO(Result<&1,&1,U32 & 
 
 def fixture_peer(+dir: String, +stderr: String, +file: String, +unreadable: String) -> IO(Result<&1,&1,U32 & String,U32>):
   do IO<Result<&1,&1,U32 & String,U32>>:
-    script : String <- command_output(["/bin/realpath", "bend2/test/storage-peer.py"])
+    script : String <- command_output(["/bin/realpath", "bend2/tests/storage-peer.py"])
     child : Result<&1,&1,U32 & String,U32> <- Proc.ProcessChild.spawn(Proc.argv(["/usr/bin/env", "python3", script, file, unreadable]), dir, stderr)
     peer_ready(child)
 
