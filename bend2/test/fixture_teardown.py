@@ -147,8 +147,3 @@ def shut_down(executable, database, directory, environment=None):
             raise AssertionError(f'--instance-wait answered state {state} for {database}')
         if step() is not None:
             return
-
-
-if __name__ == '__main__':
-    # The Node checks call this as a command: fixture_teardown.py EXECUTABLE DATABASE DIRECTORY
-    shut_down(*sys.argv[1:])
