@@ -16,21 +16,14 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRATCH = ROOT / '.scratch/bend2'
 ATTEMPT = 'receive:worker:7:feed'
-SCHEMA = '''
-CREATE TABLE sessions (id TEXT PRIMARY KEY NOT NULL, parent TEXT, harness TEXT NOT NULL DEFAULT 'claude-code');
-CREATE TABLE session_roles (session TEXT NOT NULL, role TEXT NOT NULL);
-CREATE TABLE session_stops (session TEXT PRIMARY KEY NOT NULL, id TEXT UNIQUE NOT NULL, reason TEXT NOT NULL, attempt TEXT NOT NULL DEFAULT '', directory TEXT NOT NULL DEFAULT '', signal INTEGER NOT NULL DEFAULT 15, applied_signal INTEGER NOT NULL DEFAULT 0, control_error TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL, native_status TEXT NOT NULL DEFAULT '', report_id TEXT NOT NULL DEFAULT '');
-CREATE TABLE message_reads(attempt TEXT NOT NULL,message TEXT NOT NULL,recipient TEXT NOT NULL,native TEXT NOT NULL,identity TEXT NOT NULL,handled TEXT,PRIMARY KEY(attempt,identity,message));
-CREATE TABLE refusal_recoveries (id TEXT PRIMARY KEY, source TEXT NOT NULL, status TEXT);
-CREATE TABLE refusal_attempts (id TEXT PRIMARY KEY, recovery TEXT NOT NULL, session TEXT NOT NULL);
-CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, receipt TEXT);
-INSERT INTO sessions(id,parent) VALUES('coordinator',NULL),('worker','coordinator');
+SEATS = '''
+INSERT INTO sessions(id,parent,harness) VALUES('coordinator',NULL,'claude-code'),('worker','coordinator','claude-code');
 INSERT INTO messages(id,sender,recipient,kind,body,receipt) VALUES('dispatch:assignment','coordinator','worker','task','Do the work.',NULL);
 INSERT INTO message_reads(attempt,message,recipient,native,identity) VALUES('fixture','dispatch:assignment','worker','','fixture');
 '''
 
 
-def statement():
+def fixture():
     binary = os.environ.get('BATON2_OPEN_ASSIGNMENT_FIXTURE')
     if not binary:
         SCRATCH.mkdir(parents=True, exist_ok=True)
@@ -40,23 +33,25 @@ def statement():
                                cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True)
         if build.returncode:
             raise AssertionError(build.stdout + build.stderr)
-    run = subprocess.run([binary], capture_output=True, text=True)
-    if run.returncode:
-        raise AssertionError(run.stdout + run.stderr)
-    return run.stdout
+    def printed(*args):
+        run = subprocess.run([binary, *args], capture_output=True, text=True)
+        if run.returncode:
+            raise AssertionError(run.stdout + run.stderr)
+        return run.stdout
+    return printed('schema'), printed()
 
 
 class OpenAssignmentReport(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.sql = statement()
+        cls.schema, cls.sql = fixture()
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.db = sqlite3.connect(str(pathlib.Path(self.temp.name) / 'orchestra.db'))
         self.addCleanup(self.db.close)
-        self.db.executescript(SCHEMA)
+        self.db.executescript(self.schema + SEATS)
 
     def turn_ends(self):
         self.db.executescript(self.sql)
