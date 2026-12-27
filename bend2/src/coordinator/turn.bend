@@ -2207,6 +2207,17 @@ def outcome_event(outcome: Outcome) -> String:
     case Ended{status,+event,error,incomplete}: event
     case other: ""
 
+# A failed observation keeps the attempt unacknowledged, as in a receive: acknowledgement
+# removes the native's output, and the turn has not stored it anywhere else.
+def direct_acknowledge_observed(keep: Bool, +handle: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match keep:
+    case True{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+    case False{}: direct_acknowledge(handle)
+
+def direct_observation_failed(outcome: Outcome) -> Bool:
+  match outcome:
+    case Ended{status,event,error,incomplete}: incomplete
+
 def direct_completed(+db: String, +player: String, +id: String, +log: String, +directory: String, +handle: U32, lock: Maybe<U32>, observation: Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>) -> IO(Unit):
   (+outcome,deliveries)=observation
   do IO<Unit>:
@@ -2219,7 +2230,8 @@ def direct_completed(+db: String, +player: String, +id: String, +log: String, +d
     native_released : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.release(handle)
     finished : Result<&1,&1,U32 & String,Unit> <- finish(db,player,id,log,outcome,False{})
     questions : Result<&1,&1,U32 & String,Unit> <- NativeRequests.settle(deliveries)
-    acknowledged : Result<&1,&1,U32 & String,Unit> <- direct_acknowledge(handle)
+    stopped : Bool <- Stop.stopped(db,player)
+    acknowledged : Result<&1,&1,U32 & String,Unit> <- direct_acknowledge_observed(Bool.and(direct_observation_failed(outcome),Bool.not(stopped)),handle)
     settled : Result<&1,&1,U32 & String,Unit> <- IO.pure(Result<&1,&1,U32 & String,Unit>,combine(native_released,combine(finished,combine(questions,acknowledged))))
     wake : Result<&1,&1,U32 & String,Unit> <- direct_settled_wake(db,player,id,log,outcome,settled)
     IO.pass(Unit,wake)

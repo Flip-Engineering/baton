@@ -8,10 +8,16 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
+
+import fixture_teardown
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_TEST_EXE', ROOT / '.scratch/bend2/baton2'))
 BULK_EXE = os.environ.get('BATON2_LOGS_CLEAN_ALL')
+# Baton writes the interrupt mode, the event filter, a state request and the prompt to OMP.
+OMP_REQUESTS = 'sys.stdin.readline()\n' * 4
+# After them a live OMP native receives each owed input as a steer frame and nothing else.
 
 class Logs(unittest.TestCase):
     def setUp(self):
@@ -46,30 +52,7 @@ class Logs(unittest.TestCase):
                          name + '-branch', str(self.checkouts / name), self.base)
 
     def tearDown(self):
-        self.temp._finalizer.detach()
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        processes = subprocess.run(['ps', '-axo', 'pid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        owners = []
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 2)
-            if len(fields) == 3 and fields[2] == expected and not fields[1].startswith('Z'):
-                owners.append(int(fields[0]))
-        self.assertLessEqual(len(owners), 1, owners)
-        stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                 capture_output=True, text=True)
-        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
-        for pid in owners:
-            while True:
-                owner = subprocess.run(['ps', '-p', str(pid), '-o', 'stat=,command='],
-                                       capture_output=True, text=True)
-                if owner.returncode == 1 and not owner.stdout.strip():
-                    break
-                self.assertEqual(owner.returncode, 0, owner.stderr)
-                fields = owner.stdout.strip().split(None, 1)
-                if not fields or fields[0].startswith('Z') or fields[1] != expected:
-                    break
-                time.sleep(.01)
+        fixture_teardown.shut_down(EXE, self.db, self.cwd)
         self.temp.cleanup()
 
     def call(self, *args):
@@ -134,7 +117,7 @@ if message['kind']=='completion-request':
 """)
         self.call('connect', parent, parent_state['native'],
                   json.dumps([sys.executable, str(reviewer)]))
-        code = ('import json,subprocess\n'
+        code = ('import json,subprocess,time\n'
                 + 'prefix=' + repr(prefix) + '\n'
                 + 'worker=' + repr(player) + '\n'
                 + 'parent=' + repr(parent) + '\n'
@@ -154,6 +137,8 @@ assert coordinator('inbox',worker)==[]
 coordinator('message',request,worker,parent,'completion-request',result_body)
 reviewed=coordinator('delivery',request)
 assert (reviewed['sender'],reviewed['recipient'],reviewed['kind'],reviewed['body'])==(worker,parent,'completion-request',result_body),reviewed
+# The coordinator's endpoint answers in a process of its own.
+while not coordinator('session',worker)['taskCompletion']['confirmed']: time.sleep(.01)
 confirmation=coordinator('delivery',request+':confirmed')
 assert (confirmation['sender'],confirmation['recipient'],confirmation['kind'],confirmation['body'])==(parent,worker,'completion-confirmed',request),confirmation
 coordinator('as',worker,'read',confirmation['id'])
@@ -184,12 +169,9 @@ assert completion['assignmentId']==expected_assignment and completion['requestId
         """Write one native OMP stream, then run the turn over it."""
         self.events.write_text('\n'.join(frames) + '\n')
         completion, parent_state = self.completion_code(player, turn, frames) if exit_code == 0 else ('', None)
-        self.harness('''import pathlib,sys
-sys.stdin.readline()
-sys.stdin.readline()
-sys.stdin.readline()
-''' + completion + ('''print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
-assert sys.stdin.read()==''
+        self.harness('''import json,pathlib,sys
+''' + OMP_REQUESTS + completion + ('''print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
+for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
 sys.exit(%d)
 ''' % exit_code))
         self.active_turn = turn
@@ -672,14 +654,11 @@ sys.exit(%d)
         self.events.write_text('\n'.join(frames) + '\n')
         completion, parent_state = self.completion_code(
             'omp-worker', 'turn-1', frames + [self.terminal('Concurrent answer')])
-        self.harness('''import pathlib,sys,time
-sys.stdin.readline()
-sys.stdin.readline()
-sys.stdin.readline()
-pathlib.Path('events.jsonl').read_text() and print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
+        self.harness('''import json,pathlib,sys,time
+''' + OMP_REQUESTS + '''pathlib.Path('events.jsonl').read_text() and print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
 while not pathlib.Path('release').exists(): time.sleep(.05)
 ''' + completion + ('''print(%r,flush=True)
-assert sys.stdin.read()==''
+for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
 ''' % self.terminal('Concurrent answer')))
         self.log = self.generation(self.base_log, 'turn-1')
         turn = subprocess.Popen([str(EXE), str(self.db), 'turn', 'omp-worker', 'turn-1', str(self.player),
@@ -742,14 +721,11 @@ assert sys.stdin.read()==''
         completion, parent_state = self.completion_code(
             'omp-worker', 'abrupt-turn', updates + [terminal])
         release = self.cwd / 'resume-native'
-        self.harness("""import os,pathlib,sys,time
-sys.stdin.readline()
-sys.stdin.readline()
-sys.stdin.readline()
-pathlib.Path('harness.pid').write_text(str(os.getpid()))
+        self.harness("""import json,os,pathlib,sys,time
+""" + OMP_REQUESTS + """pathlib.Path('harness.pid').write_text(str(os.getpid()))
 print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
 while not pathlib.Path('resume-native').exists(): time.sleep(.01)
-""" + completion + 'print(' + repr(terminal) + ",flush=True)\nassert sys.stdin.read()==''\n")
+""" + completion + 'print(' + repr(terminal) + ",flush=True)\nfor frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame\n")
         self.log = self.generation(self.base_log, 'abrupt-turn')
         turn = subprocess.Popen([str(EXE), str(self.db), 'turn', 'omp-worker', 'abrupt-turn',
                                  str(self.player), 'model', 'low', str(self.cwd), str(self.task),
@@ -1248,17 +1224,14 @@ while not pathlib.Path('resume-native').exists(): time.sleep(.01)
         self.assertEqual((self.cwd / (first.name + ".stderr")).read_text(), "native diagnostics stay" + chr(10))
         self.assertTrue(second.exists())
 
-    def test_unwritable_log_retains_the_terminal_in_the_failure_report(self):
+    def test_a_turn_whose_log_cannot_be_written_keeps_its_answer_in_the_attempt(self):
         unwritable = self.cwd / 'log-directory'
         unwritable.mkdir()
         self.events.write_text(json.dumps({'type': 'response', 'id': 'r1', 'command': 'probe'}) + '\n'
                                + self.terminal('Answer despite an unwritable log') + '\n')
-        self.harness('''import pathlib,sys
-sys.stdin.readline()
-sys.stdin.readline()
-sys.stdin.readline()
-print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
-assert sys.stdin.read()==''
+        self.harness('''import json,pathlib,sys
+''' + OMP_REQUESTS + '''print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
+for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
 ''')
         blocked_generation = pathlib.Path(str(unwritable) + '.attempt-turn-1')
         blocked_generation.mkdir()
@@ -1271,11 +1244,12 @@ assert sys.stdin.read()==''
         self.assertEqual(len(failures), 1, bodies)
         self.assertIn(str(blocked_generation), failures[0])
         diagnostic = ('Native output observation failed: 21: Log ' + str(blocked_generation)
-                      + ': Could not write file at output position.')
-        self.assertEqual(failures[0].split('\nNative event: ', 1)[0], diagnostic)
+                      + ': Could not write the retained log batch.')
+        self.assertEqual(failures[0].splitlines()[0], diagnostic)
         self.assertEqual(failures[0].count(diagnostic), 1)
-        event = json.loads(failures[0].split('\nNative event: ', 1)[1])
-        self.assertEqual(event, json.loads(self.terminal('Answer despite an unwritable log')))
+        attempt, = self.cwd.glob('state.db.direct-*')
+        self.assertFalse((attempt / 'acknowledged').exists())
+        self.assertIn(self.terminal('Answer despite an unwritable log'), (attempt / 'stdout').read_text().splitlines())
         self.assertEqual(json.loads(self.call('turns', 'omp-worker')), [])
         self.assertTrue(any('Player process ended without a native result' in body for body in bodies), bodies)
 
