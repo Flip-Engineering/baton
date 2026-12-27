@@ -32,6 +32,9 @@ are used as they are.
 
 The election key is `owner-<st_dev hex>-<st_ino hex>` of the physical database
 file, so a hard link or a symlink alias of the same file elects the same owner.
+Open a database through a symbolic link or its own name only. SQLite keeps the
+write-ahead log beside the name a database was opened by, so two hard-linked
+names have two logs, and writes through both damage the file.
 
 ## Binding
 
