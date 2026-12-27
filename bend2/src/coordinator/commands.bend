@@ -878,12 +878,13 @@ def message_guarded_sql(+id: String, +sender: String, +recipient: String, +kind:
 def native_request_table_sql() -> String:
   "CREATE TABLE IF NOT EXISTS native_requests (id TEXT PRIMARY KEY NOT NULL,worker TEXT NOT NULL REFERENCES sessions(id),parent TEXT NOT NULL REFERENCES sessions(id),attempt TEXT NOT NULL,native_id TEXT NOT NULL,method TEXT NOT NULL,event TEXT NOT NULL,reply TEXT,written INTEGER NOT NULL DEFAULT 0,closed TEXT,UNIQUE(attempt,native_id));"
 
-# Input the session owes or has not resolved: unread messages addressed to it,
-# the current completion request of a worker that was read but not confirmed, and
-# a native question that was read but has no stored reply and is not closed. The owner and the successor are SQL values; the row names a
-# messages alias.
+# Input the session owes or has not resolved: a worker's completion request while
+# it is current and unconfirmed, whether or not it was read; every other unread
+# message addressed to it; and a native question that was read but has no stored
+# reply and is not closed. The owner and the successor are SQL values; the row
+# names a messages alias.
 def unresolved_input_sql(+row: String, +owner: String, +successor: String) -> String:
-  "(" ++ row ++ ".recipient=" ++ owner ++ " AND " ++ row ++ ".sender<>" ++ row ++ ".recipient AND " ++ row ++ ".sender<>" ++ successor ++ " AND " ++ row ++ ".kind NOT IN ('succession','completion-confirmed','task-continuation') AND (" ++ owed_sql(row) ++ " OR (" ++ row ++ ".kind='completion-request' AND " ++ row ++ ".id=coalesce(" ++ task_request_sql(row ++ ".sender") ++ ",'') AND NOT " ++ task_confirmed_sql(row ++ ".sender") ++ ") OR (" ++ row ++ ".kind='question' AND EXISTS(SELECT 1 FROM native_requests unanswered WHERE unanswered.id=" ++ row ++ ".id AND unanswered.reply IS NULL AND unanswered.closed IS NULL))))"
+  "(" ++ row ++ ".recipient=" ++ owner ++ " AND " ++ row ++ ".sender<>" ++ row ++ ".recipient AND " ++ row ++ ".sender<>" ++ successor ++ " AND " ++ row ++ ".kind NOT IN ('succession','completion-confirmed','task-continuation') AND CASE WHEN " ++ row ++ ".kind='completion-request' THEN " ++ row ++ ".id=coalesce(" ++ task_request_sql(row ++ ".sender") ++ ",'') AND NOT " ++ task_confirmed_sql(row ++ ".sender") ++ " ELSE " ++ owed_sql(row) ++ " OR (" ++ row ++ ".kind='question' AND EXISTS(SELECT 1 FROM native_requests unanswered WHERE unanswered.id=" ++ row ++ ".id AND unanswered.reply IS NULL AND unanswered.closed IS NULL)) END)"
 
 # A session that ended with live children, or with unresolved input from its
 # children, is reported to its current coordinator. The report identity follows the ending action, so a

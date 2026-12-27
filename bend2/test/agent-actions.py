@@ -1442,14 +1442,19 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(retained, [('retained-report', 'child-a', 'cond-a', 'report')])
         self.stop_session('cond-a', 'stop-cond-a')
         self.invoke(self.db, 'as', 'cond-b', 'succeed', '--from', 'cond-a')
-        # The stop's detached delivery work commits its notices before the replay.
         self.endpoint_output()
-        before = self.stored_messages()
+
+        def stored():
+            # The delivery that first meets the stopped cond-a reports that to root: the
+            # first report's own delivery, or the one the replay starts.
+            return [row for row in self.stored_messages() if not row[0].startswith('stopped-input:')]
+
+        before = stored()
         self.legacy('report', 'retained-report', 'child-a', 'First body.')
         self.endpoint_output()
-        self.assertEqual(self.stored_messages(), before)
+        self.assertEqual(stored(), before)
         self.legacy('report', 'retained-report', 'child-a', 'Changed body.', success=False)
-        self.assertEqual(self.stored_messages(), before)
+        self.assertEqual(stored(), before)
         self.legacy('report', 'new-report', 'child-a', 'Second body.')
         latest = [row[:4] for row in self.stored_messages() if row[0] == 'new-report']
         self.assertEqual(latest, [('new-report', 'child-a', 'cond-b', 'report')])
@@ -1679,7 +1684,9 @@ class AgentActions(unittest.TestCase):
                     'report', 'Retained Codex report.')
         env = {'BATON_DATABASE': str(self.db), 'CODEX_THREAD_ID': native}
         inbox = self.invoke('inbox', cwd=self.directory, environment=env)
-        self.assertEqual([row['id'] for row in inbox], ['context-report'])
+        # Baton also reports the usage helper that a source tree does not hold (#1629).
+        self.assertEqual([row['id'] for row in inbox if not row['id'].startswith('usage-read:')],
+                         ['context-report'])
         read = self.invoke('read', 'context-report', cwd=self.directory,
                            environment=env)
         self.assertEqual(read[0]['delivery']['body'], 'Retained Codex report.')
