@@ -228,7 +228,13 @@ class RetainedControl(unittest.TestCase):
         self.wait_for_path(self.attempt / 'released')
         self.wait_for_path(self.attempt / 'acknowledged')
         self.assertEqual((self.attempt / 'status').read_text().strip(), '0')
-        recovery_log = (self.attempt / 'observer.log').read_text()
+        # The recovery prints its last line after it acknowledges the attempt.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            recovery_log = (self.attempt / 'observer.log').read_text()
+            if 'retained-complete' in recovery_log:
+                break
+            time.sleep(.01)
         self.assertIn('fixture-terminal-output', recovery_log)
         self.assertIn('retained-complete', recovery_log)
         self.assertEqual((self.attempt / 'released').read_text().strip(), 'released')
@@ -306,6 +312,7 @@ class RetainedControl(unittest.TestCase):
         probe = self.home / 'process-disconnected-recovery'
         compiled = subprocess.run([
             os.environ.get('CC', 'clang'), '-O1', '-pthread',
+            '-I' + str(ROOT / 'bend2/src/host'),
             '-DBATON2_PROCESS_SOURCE=' + json.dumps(str(EXE.with_suffix('.c'))),
             str(source), '-lsqlite3', '-lm', '-o', str(probe),
         ], capture_output=True, text=True)
@@ -315,6 +322,7 @@ class RetainedControl(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {
             'liveDisconnectedRecoveredOnce': True,
             'exitedDisconnectRecoveredOnceNoRetry': True,
+            'retiredAttemptsDoNotRecover': True,
             'terminalStatusPreserved': True,
             'failedStatusWriteRetainedAndRetried': True,
             'unknownWaitStatusNeverReportedOrPersisted': True,
@@ -471,6 +479,7 @@ class RetainedControl(unittest.TestCase):
         probe = self.home / 'orphan-first-wait'
         compiled = subprocess.run([
             os.environ.get('CC', 'clang'), '-O1', '-pthread',
+            '-I' + str(ROOT / 'bend2/src/host'),
             '-DBATON2_PROCESS_SOURCE=' + json.dumps(str(EXE.with_suffix('.c'))),
             str(ROOT / 'bend2/test/orphan-first-wait.c'),
             '-lsqlite3', '-lm', '-o', str(probe),
@@ -527,8 +536,8 @@ int main(void) {
   return 0;
 }
 ''')
-        compiled = subprocess.run([os.environ.get('CC', 'clang'), '-O1', '-pthread', str(source),
-                                   '-lsqlite3', '-lm', '-o', str(probe)],
+        compiled = subprocess.run([os.environ.get('CC', 'clang'), '-O1', '-pthread',
+                                   '-I' + str(ROOT / 'bend2/src/host'), str(source), '-lsqlite3', '-lm', '-o', str(probe)],
                                   capture_output=True, text=True)
         self.assertEqual(compiled.returncode, 0, compiled.stderr)
         result = subprocess.run([str(probe)], capture_output=True, text=True)

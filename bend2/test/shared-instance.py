@@ -1008,6 +1008,7 @@ class SharedInstance(unittest.TestCase):
         probe = self.home / 'legacy-ready'
         compiled = subprocess.run([
             os.environ.get('CC', 'clang'), '-O1', '-pthread',
+            '-I' + str(ROOT / 'bend2/src/host'),
             '-DBATON2_PROCESS_SOURCE=' + json.dumps(str(ROOT / '.scratch/bend2/process-test.c')),
             str(ROOT / 'bend2/test/legacy-ready.c'),
             '-lsqlite3', '-lm', '-o', str(probe),
