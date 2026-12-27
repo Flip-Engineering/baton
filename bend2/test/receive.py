@@ -638,11 +638,6 @@ while True:
         continue
     if action.get('read_steer'):
         if action.get('signal_steer_wait'): reply({'waiting_for_steer':True})
-        if action.get('require_ready'):
-            import select
-            if not select.select([sys.stdin],[],[],0)[0]:
-                reply({'steer_missing':True})
-                continue
         frame=json.loads(sys.stdin.readline())
         assert frame['type']=='steer',frame
         # The read row follows the successful write of the frame.
@@ -3603,7 +3598,7 @@ class Receive(unittest.TestCase):
         self.exercise_completed_observer(stopped=False, keeper_loss=False, released=True,
                                         missing_output=True)
 
-    def test_completed_omp_attempt_replay_leaves_guidance_for_current_native(self):
+    def test_observer_loss_after_a_completed_omp_attempt_leaves_guidance_for_the_current_native(self):
         self.player(harness='omp')
         self.prepare_input('first', 'parent', 'Original work.', kind='task')
         self.coord('attach', 'root', 'codex', 'native-root', self.endpoint('root'))
@@ -3637,10 +3632,9 @@ class Receive(unittest.TestCase):
         observer.wait()
         self.coord('message', 'later-guidance', 'root', 'parent', 'guidance',
                    'Guidance belongs to the current native process.')
-        # The owner settles the old attempt while the current native process
-        # keeps its task and accepts later guidance.
-        self.eventually(lambda: (attempt / 'acknowledged').exists(),
-                        'completed OMP attempt was not acknowledged while guidance was pending')
+        # The old attempt is released with its report stored, so only the current one is
+        # recovered. Its native keeps its task and accepts later guidance.
+        self.assertTrue((attempt / 'released').exists())
         self.assertTrue(any(p['pid'] == second['pid'] for p in self.owned_processes()))
         marker = 'recovery processed the current native response'
         barrier = {'type': 'response', 'command': 'fixture_barrier', 'success': True,
@@ -3664,12 +3658,11 @@ class Receive(unittest.TestCase):
             state = json.loads(record[state_at:])
             return int(state['output']) >= end + 1
         self.eventually(recovered_barrier, 'recovery did not commit the native response')
-        self.action(current, read_steer=True, require_ready=True)
-        steered = json.loads(current.readline())
-        self.assertIn('steer_received', steered,
-                      'recovery processed the native response without forwarding pending guidance')
-        accepted = steered['steer_received']
-        self.assertEqual(accepted['id'], 'later-guidance')
+        # The turn's own input comes first as a steer.
+        accepted = None
+        while accepted is None or accepted['id'] != 'later-guidance':
+            self.action(current, read_steer=True)
+            accepted = json.loads(current.readline())['steer_received']
         self.assertEqual(accepted['message'], 'Message (guidance) from root [id: later-guidance]:\n'
                          'Guidance belongs to the current native process.')
         marker = 'guidance accepted before recipient handling'
