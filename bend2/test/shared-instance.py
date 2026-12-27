@@ -1006,9 +1006,8 @@ class SharedInstance(unittest.TestCase):
         print('evidence subscription ready', ready, 'resuming', resuming,
               'delayed publication', unchanged, 'replaced', replaced)
 
-    def test_a_subscription_waiting_at_an_owner_that_dies_is_served_by_its_successor(self):
-        first = self.spawn('subscribe', self.db, '0', '0')
-        self.subscription_line(first, 'ready:')
+    def waiting_at_a_dying_owner(self, *args):
+        """Runs a command whose connection the owner accepts and never answers."""
         socket_path = str(self.election_paths()[4])
 
         def connections():
@@ -1018,13 +1017,28 @@ class SharedInstance(unittest.TestCase):
         owner = self.owner_pid()
         os.kill(owner, signal.SIGSTOP)
         served = connections()
-        waiting = self.spawn('subscribe', self.db, '0', '0')
+        waiting = self.spawn(*args)
         while connections() == served:
             self.assertIsNone(waiting.poll(), ''.join(waiting.output))
             time.sleep(.02)
         os.kill(owner, signal.SIGKILL)
+        return owner, waiting
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the waiting connection is read from /proc')
+    def test_a_subscription_at_an_owner_that_dies_is_served_by_its_successor(self):
+        first = self.spawn('subscribe', self.db, '0', '0')
+        self.subscription_line(first, 'ready:')
+        owner, waiting = self.waiting_at_a_dying_owner('subscribe', self.db, '0', '0')
         self.assertTrue(self.subscription_line(waiting, 'ready:')['gap'])
         self.assertNotEqual(self.owner_pid(), owner)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the waiting connection is read from /proc')
+    def test_a_shutdown_request_at_an_owner_that_dies_finds_it_gone(self):
+        first = self.spawn('subscribe', self.db, '0', '0')
+        self.subscription_line(first, 'ready:')
+        _, waiting = self.waiting_at_a_dying_owner('drain', self.db)
+        waiting.wait()
+        self.assertEqual(waiting.returncode, 0, waiting.stderr.read())
 
     def test_legacy_keeper_replies_ready_before_initial_output_and_exit(self):
         probe = self.home / 'legacy-ready'

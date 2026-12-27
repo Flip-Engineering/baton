@@ -5786,6 +5786,8 @@ static int br_instance_resume(BatonProcessCall *call) {
       (BrInstanceFrame){.op=BI_RESUME,.owner=record.token,.epoch=record.epoch},
       NULL,-1,&reply);
     close(socket_fd);
+    /* The owner left before it answered. */
+    if(error==ECONNRESET || error==EPIPE)continue;
     if(error)return error;
     if(reply.owner && (reply.owner!=record.token || reply.epoch!=record.epoch))error=ESTALE;
     if(!error && reply.error==EINVAL) {
@@ -5825,6 +5827,8 @@ static int br_instance_shutdown(BatonProcessCall *call) {
       (BrInstanceFrame){.op=BI_SHUTDOWN,.owner=record.token,.epoch=record.epoch},
       NULL,-1,&reply);
     close(socket_fd);
+    /* The owner left before it answered. */
+    if(error==ECONNRESET || error==EPIPE)continue;
     if(error)return error;
     if(reply.owner && (reply.owner!=record.token || reply.epoch!=record.epoch))error=ESTALE;
     if(!error && !reply.error)return 0;
