@@ -44,7 +44,8 @@ home=pathlib.Path(__file__).resolve().parent
 config=json.loads((home/'fixture.json').read_text())
 args=sys.argv[1:]
 model=args[args.index('--model')+1]
-session=config.get('sessions',{}).get(model,model)
+# Receiver registration runs the command for its ready frame without a session.
+session=os.environ.get('BATON_SESSION') or config.get('sessions',{}).get(model,model)
 omp='--mode' in args
 muse='--prompt-file' in args
 claude='--input-format' in args
@@ -52,7 +53,7 @@ native_args=args[2:] if args[:2]==['-c','forced_login_method="chatgpt"'] else ar
 resume=args[args.index('--resume')+1] if '--resume' in args else (
     args[args.index('--session-id')+1] if '--session-id' in args else (
     native_args[2] if native_args[:2]==['exec','resume'] else ''))
-native=resume or ('native-'+session)
+native=resume or config.get('native') or ('native-'+session)
 if muse and resume:
     original_workspace=config.get('muse_workspace_roots',{}).get(native)
     if original_workspace and os.getcwd()!=original_workspace and '--allow-workspace-switch' not in args:

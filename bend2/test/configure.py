@@ -527,8 +527,12 @@ class Configure(unittest.TestCase):
         self.root()
         self.recruit('leaf')
         expected = ('omp', 'kimi-code/k3', 'low')
+        fixture = self.directory / 'fixture.json'
         for harness in ('muse', 'claude-code'):
             with self.subTest(harness=harness):
+                # Each harness opens a conversation of its own; the previous one is retired.
+                fixture.write_text(json.dumps({**json.loads(fixture.read_text()),
+                                               'native': harness + '-conversation'}))
                 log = self.directory / (harness + '-configured.jsonl')
                 changed = self.route('leaf', harness, 'gpt-6-astra', 'high', expected, log=log)
                 self.assertEqual((changed['harness'], changed['model'], changed['effort']),
