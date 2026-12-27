@@ -14,7 +14,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,7 +30,7 @@ BRIDGE_TOOLS = ['mcp__baton-worker__' + name
 DSH_TOOLS = ['bash', 'list_mcp_resource_templates', 'list_mcp_resources', 'read_image',
              'read_mcp_resource', 'working_directory']
 FIXTURE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/dsh-player-test'))
-DSH = os.environ.get('DSH_CLI') or shutil.which('dsh')
+DSH = os.environ.get('DSH_CLI')
 
 
 def sse(text, stop='end_turn', tool=None):

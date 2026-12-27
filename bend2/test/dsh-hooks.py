@@ -9,7 +9,6 @@ requests the stub receives. It needs DSH_CLI and the DSH fixture
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -19,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PLUGIN = ROOT / 'bend2/scripts/dsh-baton-hooks.mjs'
 NODE = os.environ.get('NODE', 'node')
-DSH = os.environ.get('DSH_CLI') or shutil.which('dsh')
+DSH = os.environ.get('DSH_CLI')
 FIXTURE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/dsh-player-test'))
 
 # The fake retained entry answers by hook event from files in its directory and

@@ -7,8 +7,11 @@ if python3 --version 2>/dev/null; then
 else
   PYTHON3=/usr/bin/python3
 fi
-# Recruitment looks harness commands up on PATH. The checks bring their own: no check
-# depends on the clients installed on the host, and none starts one.
+# The live DSH checks run the official dsh against a local model stub, if the host has it.
+DSH_CLI=${DSH_CLI:-$(command -v dsh || :)}
+export DSH_CLI
+# Recruitment looks harness commands up on PATH. The checks bring their own: no other
+# check depends on the clients installed on the host, and none starts one.
 mkdir -p "$root/.scratch/bend2/harness-commands"
 PATH=$("$PYTHON3" bend2/test/harness_commands.py "$root/.scratch/bend2/harness-commands")
 export PATH
@@ -243,7 +246,7 @@ BATON2_EXE="$root/.scratch/bend2/launch-store-retained-test" BATON2_API_KEY_EXEC
 "$PYTHON3" bend2/test/check-install-dispatch-runtime.py
 sh bend2/scripts/build-native.sh bend2/test/dsh-player.bend .scratch/bend2/dsh-player-test
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-player.py
-# The canary and the hook test use the official dsh when DSH_CLI names it or dsh is on PATH.
+# The canary and the hook test use the official dsh that DSH_CLI names.
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-canary.py
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-hooks.py
 sh bend2/scripts/build-native.sh bend2/test/dsh-retained.bend .scratch/bend2/dsh-retained-test
