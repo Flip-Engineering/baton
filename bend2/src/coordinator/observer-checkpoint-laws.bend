@@ -30,7 +30,7 @@ law reducer_schema_version_is_explicit:
 
 law held_prefix_progress_keeps_the_prior_replay_offset:
   for +prefix: String
-  {Observer.checkpoint_due(Observer.empty(),Observer.make("0\n","","","","","","",prefix)) == False{} : Bool}
+  {Observer.checkpoint_due(Observer.empty(),Observer.make("","","","","","","",prefix)) == False{} : Bool}
 
 law output_cursor_progress_keeps_the_prior_replay_offset:
   for +offset: String
@@ -42,11 +42,11 @@ law terminal_change_advances_reducer_checkpoint:
 
 law omp_completed_message_advances_reducer_checkpoint:
   for +message: String
-  {Observer.checkpoint_due(Observer.empty(),Observer.make("0\n",message,"","","","","","")) == Bool.or(Bool.not(String.eq("",message)),False{}) : Bool}
+  {Observer.checkpoint_due(Observer.empty(),Observer.make("",message,"","","","","","")) == Bool.or(Bool.not(String.eq("",message)),False{}) : Bool}
 
 law muse_primary_identity_advances_reducer_checkpoint:
   for +command: String
-  {Observer.checkpoint_due(Observer.empty(),Observer.make("0\n","",command,"","","","","")) == Bool.or(Bool.not(String.eq("",command)),False{}) : Bool}
+  {Observer.checkpoint_due(Observer.empty(),Observer.make("","",command,"","","","","")) == Bool.or(Bool.not(String.eq("",command)),False{}) : Bool}
 
 law first_spanned_output_advances_checkpoint:
   {Observer.checkpoint_due_span(Observer.empty(),Observer.with_output(Observer.empty(),"1"),True{},True{},True{},True{}) == True{} : Bool}

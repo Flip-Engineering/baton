@@ -51,6 +51,24 @@ def replay_cursor(+db: String, +attempt: String, +cursor: String) -> IO(String):
     value : String <- IO.try(String,DB.Sql.query(db,"SELECT CAST(max(CAST(" ++ C.q(cursor) ++ " AS INTEGER),CAST(" ++ C.q(high) ++ " AS INTEGER)) AS TEXT);"))
     IO.pure(String,Tx.trim_nl(value))
 
+# An OMP native answers the launch's set-up requests before it names its
+# conversation. Until it has named it, the messages of the launch prompt are not
+# recorded as read (AgentInput.initial_observed) and no read can be recorded for
+# a forwarded one. Its cursor is empty for that time, and an empty cursor
+# forwards nothing.
+def start_cursor(+db: String, +attempt: String, +cursor: String, omp: Bool) -> IO(String):
+  Bool.pick(IO(String),Bool.and(omp,String.is_empty(cursor)),IO.pure(String,""),replay_cursor(db,attempt,cursor))
+
+def named_sql(+event: String) -> String:
+  C.native_frame_sql(event,"CASE WHEN json_valid(native_frame.value) THEN coalesce(" ++ C.observe_native_sql_expr("native_frame.value") ++ ",'')<>'' ELSE 0 END") ++ ";"
+
+def named_cursor(+db: String, +attempt: String, +event: String, cursor: String) -> IO(String):
+  match cursor:
+    case "": do IO<String>:
+      named : String <- IO.try(String,DB.Sql.read(db,named_sql(event)))
+      Bool.pick(IO(String),String.eq(named,"1\n"),replay_cursor(db,attempt,"0"),IO.pure(String,""))
+    case known: IO.pure(String,known)
+
 def record_forwarded(+attempt: String, +next: String) -> IO(Unit):
   Bool.pick(IO(Unit),String.is_empty(attempt),IO.pure(Unit,Unit{}),
     (do IO<Unit>:
@@ -91,12 +109,16 @@ def outstanding_sql(+player: String) -> String:
 def pending_sql(+player: String, +cursor: String) -> String:
   "SELECT coalesce((SELECT seq FROM messages WHERE recipient=" ++ C.q(player) ++ " AND " ++ C.owed_sql("messages") ++ " AND NOT " ++ C.stopped_session_sql(C.q(player)) ++ " AND seq>CAST(" ++ C.q(cursor) ++ " AS INTEGER) ORDER BY seq LIMIT 1),CAST(" ++ C.q(cursor) ++ " AS INTEGER));"
 
-def pending(+db: String, +player: String, handle: U32, +attempt: String, +cursor: String) -> IO(String):
+def pending_after(+db: String, +player: String, handle: U32, +attempt: String, +current: String) -> IO(String):
   do IO<String>:
-    +current : String <- IO.pure(String,Tx.trim_nl(cursor))
     selected : String <- IO.try(String,DB.Sql.query(db,pending_sql(player,current)))
     +next : String <- IO.pure(String,Tx.trim_nl(selected))
     send(db,player,handle,attempt,current,next,String.eq(current,next))
+
+def pending(+db: String, +player: String, handle: U32, +attempt: String, cursor: String) -> IO(String):
+  match cursor:
+    case "": IO.pure(String,"")
+    case +known: pending_after(db,player,handle,attempt,Tx.trim_nl(known))
 
 # An attempt with closed input keeps its current forwarding cursor.
 def pending_live(db: String, player: String, handle: U32, attempt: String, cursor: String, closed: U32) -> IO(String):

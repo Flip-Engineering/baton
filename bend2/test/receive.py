@@ -495,6 +495,9 @@ if omp:
         native=json.loads(selected.read_text().splitlines()[0])['id']
     else:
         (storage/('2026-09-28_'+native+'.jsonl')).write_text(json.dumps({'type':'session','id':native})+'\n')
+    print(json.dumps({'type':'response','command':'set_interrupt_mode','success':True,'id':interrupt['id']}),flush=True)
+    print(json.dumps({'type':'response','command':'set_event_filter','success':True,'id':event_filter['id'],
+                      'data':{key:event_filter[key] for key in ('events','messageUpdates')}}),flush=True)
     print(json.dumps({'type':'response','command':'get_state','success':True,'id':state['id'],'data':{'sessionId':native,'model':{'provider':'fixture','id':model}}}),flush=True)
 elif dsh:
     # DSH reads the task from stdin to EOF and keeps each conversation under

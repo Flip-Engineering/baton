@@ -366,7 +366,7 @@ print(json.dumps({'type':'message_start','message':{'role':'assistant','content'
 print(json.dumps({"type":"message_end","message":{"role":"assistant","provider":"provider","model":"actual-model","content":[]}}))
 print(json.dumps({"type":"agent_end","isTerminal":False,"messages":[]}))
 print(json.dumps({"type":"agent_end","isTerminal":True,"messages":[{"role":"assistant","content":[{"type":"text","text":"First answer"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"Full final answer λ"}]}]}),flush=True)
-for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','omp-turn',str(self.player),'requested-model','high',str(self.cwd),str(self.task),str(self.log),'')
         self.assertIn(self.task.read_text(),(self.cwd/'received.txt').read_text())
@@ -435,7 +435,7 @@ sys.stdin.readline()
 print(json.dumps({'type':'response','id':state['id'],'command':'get_state',
                   'success':True,'data':{'sessionId':'omp-retained-native'}}),flush=True)
 print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
-for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','retained-turn',str(self.player),'model','low',str(self.cwd),str(self.task),str(self.log),'')
         note='{"type":"baton_event_filter","requested":"array+delta","active":false,"outcome":"unacknowledged"}'
@@ -484,7 +484,7 @@ sys.stdin.readline()
 print(json.dumps({'type':'response','id':state['id'],'command':'get_state',
                   'success':True,'data':{'sessionId':'omp-trial-native'}}),flush=True)
 print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
-for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','trial-report',str(self.player),'deepseek/deepseek-flash','low',str(self.cwd),str(self.task),str(self.log),'')
         self.assertEqual(json.loads(self.call('delivery','trial-report'))['body'], expected)
@@ -529,7 +529,7 @@ response={'type':'response','command':'steer','success':True,'id':guide['id']}
 print(json.dumps(response),flush=True)
 subprocess.run([BATON_EXE,db,'as','omp-worker','read',guide['id']],check=True,stdout=subprocess.DEVNULL)
 print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':guide['message']}]}]}),flush=True)
-for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 '''.replace('BATON_EXE',repr(str(EXE))))
         self.call('turn','omp-worker','guided-turn',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'')
         self.assertEqual(json.loads((self.cwd/'guidance.json').read_text())['message'],
@@ -538,6 +538,33 @@ for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
         self.assertGreater(self.read_count('guidance-1','omp-worker'),0)
         self.assertTrue(json.loads(self.call('delivery','guided-turn'))['body'].endswith(body))
         self.assertEqual(json.loads(self.call('inbox','omp-worker')),[])
+
+    def test_omp_receives_its_task_once_and_later_input_after_it_names_its_conversation(self):
+        # OMP answers the two set-up requests before it names its conversation.
+        self.register('omp-worker','root','omp','requested-model','low',str(self.cwd),'omp-branch','base')
+        self.player.write_text('#!'+sys.executable+'\n'+'''import json,sys,pathlib,subprocess
+requests=[json.loads(sys.stdin.readline()) for _ in range(4)]
+assert [request['type'] for request in requests]==['set_interrupt_mode','set_event_filter','get_state','prompt'],requests
+def answer(request,**data):
+    print(json.dumps({'type':'response','id':request['id'],'command':request['type'],'success':True,**data}),flush=True)
+answer(requests[0])
+answer(requests[1],data={key:requests[1][key] for key in ('events','messageUpdates')})
+db=sys.argv[sys.argv.index('--session-dir')+1].removesuffix('.sessions')
+subprocess.run([BATON_EXE,db,'message','early-input','root','omp-worker','report','Early words.'],check=True,stdout=subprocess.DEVNULL)
+answer(requests[2],data={'sessionId':'omp-named','model':{'provider':'deepseek','id':'deepseek-flash'}})
+answer(requests[3])
+steer=json.loads(sys.stdin.readline())
+pathlib.Path('first-steer.json').write_text(json.dumps(steer))
+answer(steer)
+print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':'Done.'}]}]}),flush=True)
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
+'''.replace('BATON_EXE',repr(str(EXE))))
+        self.call('turn','omp-worker','named-turn',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'')
+        self.assertEqual(json.loads((self.cwd/'first-steer.json').read_text())['message'],
+                         'Message (report) from root [id: early-input]:\nEarly words.')
+        with sqlite3.connect(self.db) as database:
+            self.assertIn(('named-turn',), database.execute(
+                "SELECT attempt FROM message_reads WHERE message='early-input'").fetchall())
 
     def test_omp_delta_filter_echo_activates_the_projection(self):
         self.register('omp-worker','root','omp','requested-model','low',str(self.cwd),'omp-branch','base')
@@ -859,7 +886,7 @@ prompt=json.loads(sys.stdin.readline())['message']
 pathlib.Path('fresh-prompt.txt').write_text(prompt)
 print(json.dumps({'type':'response','command':'get_state','success':True,'id':state['id'],'data':{'sessionId':'omp-fresh','model':{'provider':'deepseek','id':'deepseek-flash'}}}),flush=True)
 print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':'fresh answer'}]}]}),flush=True)
-for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','omp-resume-gone',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'omp-native-gone')
         self.assertEqual(json.loads(self.call('player','omp-worker'))['native'],'omp-fresh')

@@ -1304,7 +1304,8 @@ def consume_frame(+db: String, +player: String, +id: String, +log: String, +poli
       +episode : String <- deferred_note(db,player,id,event,terminal,next_primary,next_current,Observer.episode(checkpoint_state),Bool.and(sealed,terminal_frame),String.eq(harness,"muse\n"),Tx.trim_nl(harness))
       +observed : Result<&2,&2,Sigma<&2,&2,U32,_ => String>,String> <- shared_result_io(String,observe_event(db,player,id,event,relevant,Bool.or(observation_sealed,failed),Tx.trim_nl(harness)))
       # Record the input carried by the launch frame before forwarding queued guidance.
-      +forwarded_cursor : String <- Guidance.observe(db,player,handle,attempt,decoded,line,drained,spool,Bool.and(String.eq(harness,"omp\n"),relevant),"",monitor)
+      +open_cursor : String <- Guidance.named_cursor(db,attempt,event,drained)
+      +forwarded_cursor : String <- Guidance.observe(db,player,handle,attempt,decoded,line,open_cursor,spool,Bool.and(String.eq(harness,"omp\n"),relevant),"",monitor)
       +next_cursor : String <- Guidance.observe(db,player,handle,attempt,decoded,line,forwarded_cursor,spool,Bool.and(claude,settled),claude_mode,monitor)
       +terminal_selected : Bool <- IO.pure(Bool,Bool.and(relevant,Bool.and(admitted,Bool.not(sealed))))
       +ended : String <- terminal_event(event,terminal,terminal_selected)
@@ -1393,7 +1394,7 @@ def started(+db: String, +player: String, +id: String, +log: String, prompt: Str
         with_restore_result(Outcome,restored,restore_error => restore_failed => do IO<Outcome>:
           sender : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,send_prompt(handle,prompt,harness,level))
           first : Result<&1,&1,U32 & String,WakeRead> <- plain_wake_line(handle)
-          observation : Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- consume(db,player,id,generation,policy,"",False{},handle,harness,"",False{},"0\n","","","","","",requested,"",restore_error,sender,"",Observer.empty(),restore_failed,False{},0,False{},Nil{},first)
+          observation : Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- consume(db,player,id,generation,policy,"",False{},handle,harness,"",False{},Bool.pick(String,String.eq(harness,"omp\n"),"","0\n"),"","","","","",requested,"",restore_error,sender,"",Observer.empty(),restore_failed,False{},0,False{},Nil{},first)
           direct_observed(observation))
 
 # Monitor custody cannot report native completion because the keeper has no
@@ -1424,7 +1425,7 @@ def retained_output_state(+db: String, +player: String, +id: String, +log: Strin
     +spool : String <- IO.pure(String,directory ++ "/stdout")
     +spanned : Bool <- IO.pure(Bool,Bool.and(Bool.not(String.is_empty(attempt)),Bool.or(String.eq(harness,"omp\n"),String.eq(harness,"codex\n"))))
     first : Result<&1,&1,U32 & String,WakeRead> <- next_wake(spool,handle,wake_sub,wake_on,spanned)
-    cursor : String <- Guidance.replay_cursor(db,attempt,Observer.cursor(checkpoint_state))
+    cursor : String <- Guidance.start_cursor(db,attempt,Observer.cursor(checkpoint_state),String.eq(harness,"omp\n"))
     last_message : String <- IO.pure(String,Observer.last_message(checkpoint_state))
     primary : String <- IO.pure(String,Observer.muse_primary(checkpoint_state))
     current : String <- IO.pure(String,Observer.muse_current(checkpoint_state))
