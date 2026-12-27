@@ -227,18 +227,33 @@ class EqualPriorityTests(unittest.TestCase):
             out, err = child.communicate(timeout=60)
             self.assertEqual(child.returncode, 0, out + err)
 
+    def note_admissions(self, names, admitted):
+        """Record when the queue wrote the claim of each request that holds one."""
+        for path in (self.state / "admission" / "running").iterdir():
+            key = fields(path).get("key")
+            for name in names:
+                if key and name not in admitted and (self.state / "keys" / key / "owners" / name).exists():
+                    admitted[name] = path.stat().st_mtime_ns
+
     def drain_in_start_order(self, names):
-        """Release each request as it starts; returns the start order."""
-        order = []
-        while len(order) < len(names):
-            count = len(order)
-            self.until("the next of %s started" % names,
-                       lambda: len([name for name in self.started() if name in names]) > count)
-            order = [name for name in self.started() if name in names]
+        """Release each request once it runs; returns the order in which the queue admitted them.
+
+        The queue can admit two requests one directly after the other. Their compilers then
+        write to the log in either order, so the claims tell the order and not the log."""
+        admitted = {}
+        released = set()
+        while len(released) < len(names):
+            def running():
+                return [name for name in self.started() if name in names and name not in released]
+            self.until("the next of %s started" % names, running)
             # The sampler needs a moment to observe the peak before the claim may end.
             time.sleep(1.5)
-            self.holds[order[-1]].touch()
-        return order
+            # A request keeps its claim until its hold is released.
+            self.note_admissions(names, admitted)
+            name = running()[0]
+            self.holds[name].touch()
+            released.add(name)
+        return sorted(names, key=admitted.__getitem__)
 
     def wait_for_sampler(self, name):
         # The retained watcher publishes its observation before releasing the heavy descriptor.
