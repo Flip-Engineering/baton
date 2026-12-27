@@ -206,6 +206,16 @@ class Stop(unittest.TestCase):
         observer, stream, started = self.begin()
         attempt_dir = pathlib.Path(self.rows(
             "SELECT directory FROM executions WHERE session='parent'")[0]['directory'])
+        marker = 'read before the folder moves'
+        self.action(stream, emit_checkpoint_message=marker)
+        self.assertEqual(json.loads(stream.readline()), {'checkpoint_message_written': marker})
+        checkpoint = attempt_dir / 'checkpoint'
+        self.eventually(lambda: checkpoint.exists() and marker.encode() in checkpoint.read_bytes(),
+                        'the observer did not record its place in the output')
+        # An observer opens the spool again for every change and exits when the
+        # folder is away. It stays attached here, and is held until the folder is back.
+        self.addCleanup(observer.send_signal, signal.SIGCONT)
+        self.signal_selected(self.selected_process(observer.pid), signal.SIGSTOP)
         hidden = self.directory / 'held-stop-attempt'
         shutil.move(str(attempt_dir), str(hidden))
         stopped = self.stop()
@@ -213,15 +223,9 @@ class Stop(unittest.TestCase):
         self.assertEqual(stopped['submittedSignal'], 15)
         self.assertTrue(hidden.is_dir())
         self.assertFalse(attempt_dir.exists())
-        # The native exits on the first signal, so its owner may settle the stop
-        # before the repeated request. The repeat names the same stop and signal.
-        repeated = self.stop()
-        self.assertIn((repeated['status'], repeated['nativeStatus']),
-                      {('requested', None), ('stopped', 'signal 15')})
-        unsettled = lambda state: {key: value for key, value in state.items()
-                                   if key not in ('status', 'nativeStatus')}
-        self.assertEqual(unsettled(repeated), unsettled(stopped))
+        self.assertEqual(self.stop(), stopped)
         shutil.move(str(hidden), str(attempt_dir))
+        observer.send_signal(signal.SIGCONT)
         self.finish(observer, ok=False)
         completed = self.completed()
         self.assertEqual(completed['nativeStatus'], 'signal 15')
