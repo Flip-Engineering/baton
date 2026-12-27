@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import time
 import traceback
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+harness_path = runpy.run_path(str(ROOT / 'bend2/test/harness_commands.py'))['path']
 BUILT_ARTIFACTS = ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test',
                    'instance-test', 'git-test', 'land-test', 'stop-hook-entry',
                    'prompt-status-entry', 'usage-read',
@@ -148,16 +150,19 @@ def main():
         try:
             with (evidence / 'prepare.log').open('wb') as log:
                 copy_tree(seed, source, log)
-            for name in ('tmp', 'runtime'):
+            for name in ('tmp', 'runtime', 'harness'):
                 (runtime / name).mkdir(mode=0o700)
             native_evidence = evidence / 'native-context'
             native_evidence.mkdir(mode=0o700)
-            environment = dict(os.environ, TMPDIR=str(runtime / 'tmp'),
+            # Recruitment looks harness commands up on PATH. No suite reaches a client of the host.
+            environment = dict(os.environ, PATH=harness_path(runtime / 'harness'),
+                               TMPDIR=str(runtime / 'tmp'),
                                XDG_RUNTIME_DIR=str(runtime / 'runtime'),
                                BATON2_STOP_HOOK_FIXTURE=str(source / '.scratch/bend2/stop-hook-entry'),
                                FINAL_NATIVE_CONTEXT_EVIDENCE=str(native_evidence))
             # Only the suites that test the queue use the queue program of this build.
-            if 'BATON2_COMPILE_QUEUE_BIN' in (source / spec['argv'][1]).read_text():
+            suite = source / spec['argv'][1]
+            if suite.suffix == '.py' and 'BATON2_COMPILE_QUEUE_BIN' in suite.read_text():
                 environment['BATON2_COMPILE_QUEUE_BIN'] = str(source / '.scratch/bend2/compile-queue-test')
             # The inherited Python shim records each selected suite in its original output directory.
             with (evidence / 'stdout').open('wb') as stdout, (evidence / 'stderr').open('wb') as stderr:
