@@ -726,6 +726,12 @@ process.stdout.write(JSON.stringify(decision));
         assert brief['recipient']==session,brief
         body=brief['body']+' Previous result: '+messages[prior_report]['body']
         read_inputs=[record['id'] for record in messages.values() if record['owed']]
+    # An owned read needs the running execution and this native recorded for the session (#1412).
+    while read_inputs:
+        with sqlite3.connect(pathlib.Path(config['db']).as_uri()+'?mode=ro',uri=True) as database:
+            if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                                "WHERE s.id=? AND s.native=? AND e.phase='running'",(session,native)).fetchone(): break
+        time.sleep(.01)
     for ident in dict.fromkeys(read_inputs):
         read=coordinator('read',ident)
         with (home/'native-reads.jsonl').open('a') as reads:
@@ -3005,7 +3011,8 @@ class Receive(unittest.TestCase):
             'native': [str(self.fixture), '--mode', 'rpc', '--model', 'parent',
                        '--session-dir', str(self.db) + '.sessions'],
             'initial': '\n'.join(json.dumps(value) for value in [
-                {'type': 'set_interrupt_mode'}, {'type': 'set_event_filter'},
+                {'type': 'set_interrupt_mode', 'id': 'baton:interrupt-mode', 'mode': 'wait'},
+                {'type': 'set_event_filter', 'id': 'baton:filter', 'events': None, 'messageUpdates': 'full'},
                 {'type': 'get_state', 'id': 'baton:session'},
                 {'type': 'prompt', 'message': prompt}]) + '\n',
         })
@@ -3479,10 +3486,12 @@ class Receive(unittest.TestCase):
         self.assertTrue((attempt / 'released').exists())
         self.assertTrue((attempt / 'acknowledged').exists())
         if original_output is not None:
-            # The recovered observer did not send the event filter request, so its marker names no
-            # requested selection. Every other line is the original one.
-            self.assertEqual(generation.read_bytes(),
-                             original_output.replace(b'"requested":"array+delta"', b'"requested":"unknown"'))
+            # The recovered observer did not send the event filter request, so OMP's answer confirms
+            # no selection that it knows. Every other line is the original one.
+            self.assertIn(b'"selection":"array+delta","active":true', original_output)
+            self.assertEqual(generation.read_bytes(), original_output.replace(
+                b'"selection":"array+delta","active":true',
+                b'"requested":"unknown","active":false,"outcome":"unconfirmed"'))
         if released:
             launches = (self.directory / 'native-launches.jsonl').read_bytes()
             self.assertEqual(len(launches.splitlines()), 2)
