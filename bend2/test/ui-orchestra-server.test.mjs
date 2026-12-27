@@ -822,6 +822,12 @@ test('old-cursor replay yields to HTTP and SQLite commits and drains every chang
   assert.equal(transitions.at(-1).data.entityId, '');
 });
 
+// A delivery that a command started can still write into the fixture.
+function removeFixture(binary, databasePath, directory) {
+  execFileSync('python3', [join(process.cwd(), 'bend2/test/fixture_teardown.py'), binary, databasePath, directory]);
+  rmSync(directory, { recursive: true, force: true });
+}
+
 test('native coordinator commit is replayed through an injected owner notification contract', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'baton-orchestra-native-'));
   const databasePath = join(directory, 'orchestra.db');
@@ -853,7 +859,7 @@ test('native coordinator commit is replayed through an injected owner notificati
     execFileSync(binary, ['--instance-shutdown', databasePath], { encoding: 'utf8' });
     const stopped = await ownerClosed;
     assert.deepEqual(stopped, { code: 0, signal: null }, ownerErrors.join(''));
-    rmSync(directory, { recursive: true, force: true });
+    removeFixture(binary, databasePath, directory);
   });
   let ownerReadiness;
   while (!ownerReadiness) {
@@ -968,8 +974,7 @@ test('view CLI streams native commits and returns to the original project sessio
       try { process.kill(-view.pid, 'SIGTERM'); } catch {}
       await viewClosed;
     }
-    try { execFileSync(binary, ['--instance-shutdown', databasePath]); } catch {}
-    rmSync(directory, { recursive: true, force: true });
+    removeFixture(binary, databasePath, directory);
   });
 
   let ownerReadiness;

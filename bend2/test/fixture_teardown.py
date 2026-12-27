@@ -105,7 +105,7 @@ def shut_down(executable, database, directory, environment=None):
     def step():
         before = own() if linux else set()
         processes = [process for process in receive_fixture.process_table(names=names())
-                     if any(text in process['command'] for text in texts)
+                     if process['pid'] != os.getpid() and any(text in process['command'] for text in texts)
                      and not process['status'].startswith('Z')]
         # A process of any name whose working directory is inside the fixture.
         listed = {process['pid'] for process in processes}
@@ -147,3 +147,8 @@ def shut_down(executable, database, directory, environment=None):
             raise AssertionError(f'--instance-wait answered state {state} for {database}')
         if step() is not None:
             return
+
+
+if __name__ == '__main__':
+    # The Node checks call this as a command: fixture_teardown.py EXECUTABLE DATABASE DIRECTORY
+    shut_down(*sys.argv[1:])
