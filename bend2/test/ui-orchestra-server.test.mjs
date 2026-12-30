@@ -825,7 +825,7 @@ test('old-cursor replay yields to HTTP and SQLite commits and drains every chang
 // A delivery that a command started can still write into the fixture.
 function removeFixture(binary, databasePath, directory) {
   execFileSync('python3', ['-c', 'import sys, fixture_teardown; fixture_teardown.shut_down(*sys.argv[1:])',
-    binary, databasePath, directory], { env: { ...process.env, PYTHONPATH: join(process.cwd(), 'bend2/test') } });
+    binary, databasePath, directory], { env: { ...process.env, PYTHONPATH: dirname(fileURLToPath(import.meta.url)) } });
   rmSync(directory, { recursive: true, force: true });
 }
 
