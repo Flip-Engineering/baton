@@ -334,7 +334,7 @@ def rpc_next(+provider: String) -> String:
     "; verify the selected CODEX_HOME with codex login status and run codex login if needed")
 
 def rpc_initialize(+provider: String) -> String:
-  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"baton2-usage-read\",\"version\":\"1.0\"}"
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"baton2_usage_read\",\"version\":\"1.0\"}"
     ++ Bool.pick(String,String.eq(provider,"muse"),",\"capabilities\":{\"experimentalApi\":true}","") ++ "}}\n"
 
 def rpc_read_request(+provider: String) -> String:
