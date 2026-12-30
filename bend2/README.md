@@ -431,6 +431,17 @@ use the agy command recorded for the first of those seats by session ID,
 or the installed `agy` when no seat records a command. `models --session
 SESSION` does not read an agy seat's catalog and reports `unsupportedHarness`.
 
+Install Baton's agy plugin once for each home that runs agy seats:
+
+```sh
+agy plugin install RELEASE/libexec/baton2/agy-plugin
+```
+
+Its hooks give a working seat the messages that arrive during its turn, and
+keep a seat at work until it has sent a completion request. Without the plugin,
+a message waits until the turn ends. An agy session that Baton did not start
+runs the hooks without effect. `agy plugin list` shows whether it is installed.
+
 `models --session SESSION` reads the recorded session's native catalog in its
 workspace. The positional form `baton DATABASE models SESSION` also selects
 this inspection.

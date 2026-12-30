@@ -3,13 +3,13 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "\"$BATON_COORDINATOR\" --stop-hook"
+        "command": "[ -z \"$BATON_COORDINATOR\" ] || \"$BATON_COORDINATOR\" --stop-hook"
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "\"$BATON_COORDINATOR\" --stop-hook"
+        "command": "[ -z \"$BATON_COORDINATOR\" ] || \"$BATON_COORDINATOR\" --stop-hook"
       }
     ]
   }
