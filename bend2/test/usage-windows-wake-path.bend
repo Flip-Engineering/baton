@@ -62,7 +62,7 @@ def deliver_record(+db: String, +target: String) -> IO(Result<&1,&1,U32 & String
   do IO<Result<&1,&1,U32 & String,Unit>>:
     +pending : String <- read(db,"SELECT count(*) FROM messages WHERE id=" ++ C.q(target) ++ " AND " ++ C.owed_sql("messages") ++ ";")
     delivered : Unit <- Bool.pick(IO(Unit),String.eq(pending,"1\n"),query(db,"INSERT OR IGNORE INTO wake_deliveries(message,receipt) VALUES(" ++ C.q(target) ++ ",'delivered');"),IO.pure(Unit,Unit{}))
-    signaled : Unit <- Bool.pick(IO(Unit),Bool.and(String.eq(pending,"1\n"),String.eq(target,"m-early")),signal_delivery(db,target),IO.pure(Unit,Unit{}))
+    signaled : Unit <- Bool.pick(IO(Unit),Bool.and(String.eq(pending,"1\n"),Bool.or(String.eq(target,"m-early"),String.eq(target,"m-later"))),signal_delivery(db,target),IO.pure(Unit,Unit{}))
     IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
 
 def deliver_test(+db: String) -> String -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -82,6 +82,8 @@ def setup(+db: String) -> IO(Unit):
     checks : Unit <- query(db,"CREATE TABLE IF NOT EXISTS wake_held_checks(id TEXT PRIMARY KEY NOT NULL);")
     signal : Result<&1,&1,U32 & String,String> <- Proc.Process.run(Tx.enc_argv(["/usr/bin/mkfifo",db ++ ".delivery-complete"]),".")
     ready : Unit <- expect("delivery-completion-channel-created",run_ok(Tx.run_res(signal)))
+    gate : Result<&1,&1,U32 & String,String> <- Proc.Process.run(Tx.enc_argv(["/usr/bin/mkfifo",db ++ ".reset-gate"]),".")
+    opened : Unit <- expect("reset-gate-created",run_ok(Tx.run_res(gate)))
     IO.pure(Unit,Unit{})
 
 # One live read of a provider's 5-hour window for the default account.
@@ -111,16 +113,22 @@ def unqualified_session(+db: String, +id: String) -> IO(Unit):
 def unqualified_case(+db: String) -> IO(Unit):
   do IO<Unit>:
     created : Unit <- unqualified_session(db,"muse-unqualified")
-    window : Unit <- query(db,read_row_sql("muse","100","CAST(strftime('%s','now') AS INTEGER)*1000+2000","true"))
+    window : Unit <- query(db,read_row_sql("muse","100","CAST(strftime('%s','now') AS INTEGER)*1000+3600000","true"))
     owed : Unit <- message(db,"muse-unqualified","m-muse-unqualified","")
     held : Result<&1,&1,U32 & String,Unit> <- drive(db,"muse-unqualified")
     none : Unit <- expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-muse-unqualified';","0\n","unqualified-seat-held-no-delivery")
     expect_read(db,hold_reports_sql("muse-unqualified","hold"),"1\n","unqualified-seat-hold-reported")
 
-def sleep_ms(ms: String) -> IO(Unit):
+# Releases the one continuation that waits for a two-hour reset. The write
+# returns when that waiter has opened the gate.
+def pass_reset(+db: String) -> IO(Unit):
   do IO<Unit>:
-    waited : Result<&1,&1,U32 & String,String> <- Proc.Process.run(Tx.enc_argv(["/bin/sh","-c","sleep " ++ ms]),".")
-    IO.pure(Unit,Unit{})
+    sent : Result<&1,&1,U32 & String,String> <- Proc.Process.run(Tx.enc_argv(["/bin/sh","-c","printf 'passed\\n' > \"$1\"","sh",db ++ ".reset-gate"]),".")
+    expect("reset-released",run_ok(Tx.run_res(sent)))
+
+# Moves the recorded reset of a seat's held read into the past.
+def elapse_read(+db: String, +session: String) -> IO(Unit):
+  query(db,"UPDATE usage_reads SET document=json_set(document,'$.windows[0].resetsAt',CAST(strftime('%s','now') AS INTEGER)*1000-1000) WHERE provider=" ++ C.q(session ++ "-kimi") ++ " AND trigger='fixture';")
 
 # The provider reset passes: the continuation re-enters the wake path and reads
 # the provider again. The elapsed recorded reset releases the old hold, so an
@@ -128,10 +136,12 @@ def sleep_ms(ms: String) -> IO(Unit):
 def passed_case(+db: String) -> IO(Unit):
   do IO<Unit>:
     created : Unit <- session(db,"later")
-    window : Unit <- held_read(db,"later","2000")
+    window : Unit <- held_read(db,"later","7200000")
     owed : Unit <- message(db,"later","m-later","")
     held : Result<&1,&1,U32 & String,Unit> <- drive(db,"later")
-    waited : Unit <- sleep_ms("3")
+    elapsed : Unit <- elapse_read(db,"later")
+    released_gate : Unit <- pass_reset(db)
+    waited : Unit <- await_delivery(db,"m-later")
     delivered : Unit <- expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-later';","1\n","passed-reset-admits-owed-input")
     reread : Unit <- expect_read(db,"SELECT count(*)||'|'||min(state) FROM usage_reads WHERE provider='later-kimi' AND trigger='admission';","2|unreadable\n","passed-reset-reads-the-provider-again")
     released : Unit <- expect_read(db,hold_reports_sql("later","release"),"1\n","passed-reset-reports-release")
@@ -142,10 +152,11 @@ def passed_case(+db: String) -> IO(Unit):
 def open_case(+db: String) -> IO(Unit):
   do IO<Unit>:
     created : Unit <- session(db,"early")
-    window : Unit <- held_read(db,"early","2000")
+    window : Unit <- held_read(db,"early","7200000")
     owed : Unit <- message(db,"early","m-early","")
     held : Result<&1,&1,U32 & String,Unit> <- drive(db,"early")
     opened : Unit <- open_read(db,"early")
+    released_gate : Unit <- pass_reset(db)
     waited : Unit <- await_delivery(db,"m-early")
     once : Unit <- expect_read(db,"SELECT count(*) FROM wake_deliveries WHERE message='m-early';","1\n","open-read-delivery-once")
     released : Unit <- expect_read(db,hold_reports_sql("early","release"),"1\n","open-read-release-reported")
@@ -177,7 +188,7 @@ def duplicate_case(+db: String) -> IO(Unit):
 def held_start(+db: String, +id: String, +attempt: String, +msg: String) -> IO(Bool):
   do IO<Bool>:
     created : Unit <- session(db,id)
-    win : Unit <- held_read(db,id,"2000")
+    win : Unit <- held_read(db,id,"3600000")
     owed : Unit <- message(db,id,msg,"")
     gate : UW.Gate <- UW.window_gate(db,id,"")
     admitted : Bool <- Stop.admit(db,id,attempt,"retained",id ++ "-dir")

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stands in for sleep(1) while usage-windows-wake-path runs. The continuation
+# of a held wake waits for the provider reset with sleep; here the fixture
+# decides when that reset has passed, so no case depends on how fast the host
+# is. Every other wait is the real one.
+if [ -n "${BATON2_WAKE_GATE:-}" ]; then
+  # Resets two hours ahead: the fixture releases these continuations.
+  if [ "$1" -gt 5000 ]; then IFS= read -r _ < "$BATON2_WAKE_GATE"; exit 0; fi
+  # Resets one hour ahead: these holds are never released, so end the waiter.
+  if [ "$1" -gt 1000 ]; then kill "$PPID"; exit 0; fi
+fi
+exec /bin/sleep "$@"
