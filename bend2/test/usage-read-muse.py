@@ -18,12 +18,14 @@ class MuseUsage(unittest.TestCase):
             profile = Path(work) / "profile"
             fake = Path(work) / "muse"
             fake.write_text("""#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 assert sys.argv[1:] == ["serve", "--no-session-log"]
 assert os.environ["XDG_CONFIG_HOME"] == os.environ["EXPECTED_PROFILE"]
 initialize = json.loads(sys.stdin.readline())
 assert initialize["method"] == "initialize"
 assert initialize["params"]["capabilities"]["experimentalApi"] is True
+# Muse Code 1.5.5 refuses a client name outside this form with error -32602.
+assert re.fullmatch("[a-z0-9_]+", initialize["params"]["clientInfo"]["name"])
 print(json.dumps({"id": 1, "result": {}}), flush=True)
 assert json.loads(sys.stdin.readline())["method"] == "initialized"
 assert json.loads(sys.stdin.readline())["method"] == "usage/refresh"
