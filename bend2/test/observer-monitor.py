@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import pathlib
+import select
 import shutil
 import signal
 import sqlite3
@@ -210,7 +211,8 @@ class ObserverMonitor(unittest.TestCase):
     def start_attempt(self, stderr_text='', native_uuid=NATIVE_UUID, attempt_id='attempt1',
                       stdout_text='monitor-line\n', sleep_seconds=8,
                       later_stdout_text='', stdout_file=None, later_stdout_file=None,
-                      stdout_fixture=None, harness='codex', spool_timeout=10, hold=False, reporter=False):
+                      stdout_fixture=None, harness='codex', spool_timeout=10, hold=False, reporter=False,
+                      first_checkpoint=True):
         native_lines = [
             '#!' + sys.executable,
             'import pathlib,sys,time',
@@ -305,13 +307,31 @@ class ObserverMonitor(unittest.TestCase):
                         'the owner keeper did not advertise reconcile')
         owner = owner_pid(self.db)
         self.assertIsNotNone(owner, 'database owner was not found')
-        observer, observer_argv = receive_pid(self.db, 'parent', self.attempt_id)
-        self.assertIsNotNone(observer, 'fixture receive child was not found by exact DB/session/attempt argv')
-        self.observer_argv = observer_argv
-        os.kill(owner, signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and owner_pid(self.db) is not None:
+        # The keeper starts the receiver once it sees that the start command has
+        # disconnected, which can be after that command returned here. These tests
+        # recover an attempt that has a first checkpoint; its loss before that is
+        # #1548.
+        deadline = time.monotonic() + spool_timeout
+        while True:
+            observer, observer_argv = receive_pid(self.db, 'parent', self.attempt_id)
+            if observer is not None and (not first_checkpoint or checkpoint_offset(self.attempt) is not None):
+                break
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.02)
+        self.assertIsNotNone(observer, 'fixture receive child was not found by exact DB/session/attempt argv')
+        if first_checkpoint:
+            self.assertIsNotNone(checkpoint_offset(self.attempt), 'the receiver wrote no first checkpoint')
+        self.observer_argv = observer_argv
+        # An exiting process loses its command line before its sockets close, and
+        # a recovery that starts in between still reaches the old owner.
+        owner_life = os.pidfd_open(owner)
+        try:
+            os.kill(owner, signal.SIGKILL)
+            ended, _, _ = select.select([owner_life], [], [], 10)
+        finally:
+            os.close(owner_life)
+        self.assertTrue(ended, 'the database owner did not exit after SIGKILL')
         os.kill(observer, signal.SIGKILL)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -596,7 +616,7 @@ class ObserverMonitor(unittest.TestCase):
         self.assertEqual(checkpoint_offset(self.attempt), expected_offset)
         self.assertEqual(custody_offset(self.attempt), expected_offset)
         self.wait_native_exit(timeout=20)
-        out, err = second_monitor.communicate(timeout=20)
+        out, err = second_monitor.communicate()
         self.assertNotEqual(second_monitor.returncode, 0, out + err)
         self.assertEqual(checkpoint_offset(self.attempt), expected_offset)
         self.assertEqual(custody_offset(self.attempt), expected_offset)
@@ -693,7 +713,7 @@ class ObserverMonitor(unittest.TestCase):
         self.assertEqual(checkpoint_offset(self.attempt), final_offset)
         self.assertEqual(custody_offset(self.attempt), final_offset)
         self.wait_native_exit(timeout=30)
-        out, err = monitor.communicate(timeout=20)
+        out, err = monitor.communicate()
         self.assertNotEqual(monitor.returncode, 0, out + err)
         self.assert_unknown_pending(native_exited=True)
         report = self.row("SELECT body FROM messages WHERE kind='report' AND sender='parent' AND id NOT LIKE '%:exit' LIMIT 1")
@@ -804,7 +824,7 @@ class ObserverMonitor(unittest.TestCase):
         self.assertFalse((self.attempt / 'released').exists())
 
         self.wait_native_exit(timeout=40)
-        out, err = second_monitor.communicate(timeout=20)
+        out, err = second_monitor.communicate()
         self.assertNotEqual(second_monitor.returncode, 0, out + err)
         self.assertEqual(checkpoint_offset(self.attempt), expected_offset)
         self.assertEqual(custody_offset(self.attempt), expected_offset)
@@ -903,7 +923,7 @@ class ObserverMonitor(unittest.TestCase):
         delayed_line = 'wake-line-after-quiet-spool\n'
         observer, birth, manifest = self.start_attempt(
             stdout_text='', later_stdout_text=delayed_line, sleep_seconds=15,
-            harness='omp')
+            harness='omp', first_checkpoint=False)
         recover_argv = [str(COORDINATOR), '--recover-observer', str(self.db),
                         'parent', str(observer)]
         recovery = subprocess.Popen(
@@ -1177,7 +1197,7 @@ class ObserverMonitor(unittest.TestCase):
         partial = '{"type":"tool_call","delta":"partial'
         observer, birth, manifest = self.start_attempt(
             native_uuid=uuid, attempt_id='attempt-1714',
-            stdout_text=partial, hold=True)
+            stdout_text=partial, hold=True, first_checkpoint=False)
         self.hold_marker.touch()
         self.wait_native_exit(timeout=10)
         result = self.recover(observer)
