@@ -325,6 +325,8 @@ class ObserverMonitor(unittest.TestCase):
         self.observer_argv = observer_argv
         # An exiting process loses its command line before its sockets close, and
         # a recovery that starts in between still reaches the old owner.
+        # The receiver is held meanwhile, or it goes on without its owner.
+        os.kill(observer, signal.SIGSTOP)
         owner_life = os.pidfd_open(owner)
         try:
             os.kill(owner, signal.SIGKILL)
@@ -332,7 +334,10 @@ class ObserverMonitor(unittest.TestCase):
         finally:
             os.close(owner_life)
         self.assertTrue(ended, 'the database owner did not exit after SIGKILL')
-        os.kill(observer, signal.SIGKILL)
+        try:
+            os.kill(observer, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # The system hangs up a held process whose parent ends.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             try:
@@ -448,7 +453,8 @@ class ObserverMonitor(unittest.TestCase):
         self.assertEqual((self.attempt / 'stdout').read_bytes(), stdout.encode())
         self.assertEqual((self.attempt / 'native.birth').read_bytes(), birth)
         self.assertEqual((self.attempt / 'manifest').read_bytes(), manifest)
-        self.assertEqual(checkpoint_offset(self.attempt), len(stdout.encode()))
+        self.assertEqual(checkpoint_offset(self.attempt), len(stdout.encode()),
+                         recovered.stdout + recovered.stderr)
         self.assertEqual(custody_offset(self.attempt), len(stdout.encode()))
         self.assert_unknown_pending(native_exited=True)
         expected_event = {'type': 'result', 'is_error': int(terminal['type'] == 'turn.failed'),
@@ -1052,9 +1058,12 @@ class ObserverMonitor(unittest.TestCase):
             if first.poll() is not None:
                 break
             time.sleep(0.02)
+        ended = first.poll()
         self.stop_owned_process(first)
-        self.assertEqual(checkpoint_offset(self.attempt), len(first_line.encode()),
-                         'first monitor recovery did not persist a valid cursor')
+        self.assertEqual((checkpoint_offset(self.attempt), custody_offset(self.attempt)),
+                         (len(first_line.encode()),) * 2,
+                         'first monitor recovery did not persist a valid cursor; exit=%r output=%r' %
+                         (ended, first.communicate()))
         self.wait_native_exit(timeout=20)
         return observer, birth, manifest
 
