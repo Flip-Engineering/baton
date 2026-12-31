@@ -229,6 +229,12 @@ def main():
             write(output / 'results.json', results)
             print(json.dumps({'completed': spec['label'], 'exit_code': row['exit_code'],
                               'elapsed_seconds': row['elapsed_seconds'], 'evidence': str(evidence)}), flush=True)
+        if row['exit_code']:
+            # `evidence` can be in a runner's workspace, which goes with the job. The log stays.
+            with lock:
+                for name in ('stdout', 'stderr'):
+                    text = (evidence / name).read_text(errors='replace') if (evidence / name).exists() else ''
+                    print(f'--- {spec["label"]} {name}\n{text}', file=sys.stderr, flush=True)
         # A passed suite's results are in `evidence`. Its source copy goes at once, so a run
         # with a failed suite, or a stopped run, does not leave a copy for every suite.
         cleanup_successful_run(directory, runtime, row['exit_code'] == 0)
