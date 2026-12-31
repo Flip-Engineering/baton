@@ -8,6 +8,7 @@ import pathlib
 import re
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,35 @@ BUILT_ARTIFACTS = ('baton2', 'process-test', 'process-test.c', 'codex-proxy-test
                    'compile-queue-test', 'claude-credit-observe', 'api-key-exec',
                    'receive-focused', 'focused-codex-inbox', 'drain-sweep-store', 'stall-evidence',
                    'sqlite-failure-text-fixture', 'native-initial-sql-fixture')
+
+
+# Several suites wait for a condition for as long as it takes, so a condition that can no longer come
+# true held a runner for eight hours. The limit covers every suite here: five times the longest one
+# measured on a loaded host (accept-kimi-hierarchy.py, 1,092 seconds on 30 December 2026).
+SUITE_LIMIT_SECONDS = 5 * 1092
+
+
+def suite_limit():
+    return float(os.environ.get('BATON2_NATIVE_SUITE_LIMIT_SECONDS', SUITE_LIMIT_SECONDS))
+
+
+def wait_for_suite(child, limit):
+    """Return the suite's exit code and whether the limit ended it. A Python suite that is ended writes
+    the place where each of its threads waited to its stderr (PYTHONFAULTHANDLER)."""
+    try:
+        return child.wait(timeout=limit), False
+    except subprocess.TimeoutExpired:
+        pass
+    os.killpg(child.pid, signal.SIGABRT)
+    try:
+        child.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return child.wait(), True
 
 
 def write(path, value):
@@ -160,6 +190,7 @@ def main():
             environment = dict(os.environ, PATH=harness_path(runtime / 'harness'),
                                TMPDIR=str(runtime / 'tmp'),
                                XDG_RUNTIME_DIR=str(runtime / 'runtime'),
+                               PYTHONFAULTHANDLER='1',
                                BATON2_STOP_HOOK_FIXTURE=str(source / '.scratch/bend2/stop-hook-entry'),
                                FINAL_NATIVE_CONTEXT_EVIDENCE=str(native_evidence))
             # Only the suites that test the queue use the queue program of this build.
@@ -176,11 +207,15 @@ def main():
                 with lock:
                     print(json.dumps({'started': spec['label'], 'pid': child.pid,
                                       'evidence': str(evidence)}), flush=True)
-                child_code = child.wait()
+                limit = suite_limit()
+                child_code, limit_reached = wait_for_suite(child, limit)
+                if limit_reached:
+                    stderr.write(f'The suite did not end within {limit:g} seconds and was stopped.\n'.encode())
                 has_remaining_processes = process_group_exists(child.pid)
                 row.update(exit_code=1 if has_remaining_processes else child_code,
                            child_exit_code=child_code,
-                           natural_wait_completed=True,
+                           limit_reached=limit_reached,
+                           natural_wait_completed=not limit_reached,
                            process_group_empty=not has_remaining_processes)
         except Exception:
             with (evidence / 'stderr').open('ab') as stderr:

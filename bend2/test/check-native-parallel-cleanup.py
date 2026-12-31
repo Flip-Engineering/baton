@@ -28,6 +28,23 @@ class NativeSuiteCleanupTest(unittest.TestCase):
         with patch.object(MODULE.os, 'killpg', side_effect=PermissionError):
             self.assertTrue(MODULE.process_group_exists(123))
 
+    def test_a_suite_that_never_ends_is_stopped_and_names_its_wait(self):
+        with tempfile.TemporaryDirectory() as name:
+            stderr = Path(name) / 'stderr'
+            waiting = 'import time\ndef eventually():\n    while True: time.sleep(.01)\neventually()\n'
+            with stderr.open('wb') as output:
+                child = subprocess.Popen([sys.executable, '-c', waiting], stderr=output, start_new_session=True,
+                                         env=dict(os.environ, PYTHONFAULTHANDLER='1'))
+                code, limit_reached = MODULE.wait_for_suite(child, 1)
+            self.assertTrue(limit_reached)
+            self.assertNotEqual(code, 0)
+            self.assertFalse(MODULE.process_group_exists(child.pid))
+            self.assertIn('in eventually', stderr.read_text())
+
+    def test_a_suite_that_ends_keeps_its_own_exit_code(self):
+        child = subprocess.Popen([sys.executable, '-c', 'raise SystemExit(3)'], start_new_session=True)
+        self.assertEqual(MODULE.wait_for_suite(child, 60), (3, False))
+
     def test_success_removes_only_owned_scratch_and_keeps_results(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -95,7 +112,7 @@ class NativeSuiteCleanupTest(unittest.TestCase):
             def __init__(self, argv):
                 self.argv = argv
 
-            def wait(self):
+            def wait(self, timeout=None):
                 return return_code(self.argv) if callable(return_code) else return_code
 
         def fake_popen(argv, *args, **kwargs):

@@ -53,6 +53,18 @@ class OwnerStartup(unittest.TestCase):
             return []
         return [int(pid) for pid in self.launches.read_text().splitlines()]
 
+    def processes(self):
+        """The processes of this test: each one inherits the test's folder as its HOME."""
+        home = b'HOME=' + os.fsencode(self.root)
+        found = []
+        for environ in Path('/proc').glob('[0-9]*/environ'):
+            try:
+                if home in environ.read_bytes().split(b'\0'):
+                    found.append(int(environ.parent.name))
+            except (ProcessLookupError, FileNotFoundError, PermissionError):
+                continue
+        return found
+
     def stop_owner(self):
         env = dict(self.env, BATON_SERVICE_PLACEMENT='off')
         try:
@@ -68,6 +80,10 @@ class OwnerStartup(unittest.TestCase):
                         os.kill(pid, signal.SIGTERM)
                 except (ProcessLookupError, FileNotFoundError):
                     continue
+            # The folder is removed next. The owner, or a program it started, can still write into it.
+            deadline = time.monotonic() + TIMEOUT
+            while self.processes() and time.monotonic() < deadline:
+                time.sleep(0.02)
 
     def attach(self, name, outcome):
         process = subprocess.Popen([EXE, self.db, 'attach', name, 'codex', f'native-{name}', ''],
