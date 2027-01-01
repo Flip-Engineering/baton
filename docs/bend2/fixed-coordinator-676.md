@@ -59,7 +59,7 @@ stopped session exclusion with input preserved, killed-serve adoption with
 one retained attempt and one report, owner loss with surviving native and
 preserved receipted input, killed-client atomic commit with full service,
 owner-status with MCP parity, late commit served while the first task is
-held, second serve on a hard-link alias refused short with one resident
+held, second serve on a symbolic-link alias refused short with one resident
 serve and one owner, Muse session refused with its Turn route and input
 preserved, and post-completion redispatch served for the same session.
 

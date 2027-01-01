@@ -105,7 +105,7 @@ def shut_down(executable, database, directory, environment=None):
     def step():
         before = own() if linux else set()
         processes = [process for process in receive_fixture.process_table(names=names())
-                     if any(text in process['command'] for text in texts)
+                     if process['pid'] != os.getpid() and any(text in process['command'] for text in texts)
                      and not process['status'].startswith('Z')]
         # A process of any name whose working directory is inside the fixture.
         listed = {process['pid'] for process in processes}
@@ -121,6 +121,18 @@ def shut_down(executable, database, directory, environment=None):
             answer = owner(['--instance-shutdown'])
             if answer.get('state') == 'draining':
                 drained.add(answer['pid'])
+        if not os.path.exists(database):
+            # An owner whose database is gone cannot be reached by a command on
+            # that database, and it does not end by itself: it stays, reading for
+            # a file that no longer exists. In storage-writer-integration.py such
+            # an owner kept this scan waiting for three days (#1713, run of
+            # 27 Dec 2026). It is a process of this fixture, so it is ended here.
+            for pid in owners - ended:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                ended.add(pid)
         for process in processes:
             if process['ppid'] in owners and not coordinator(process) and process['pid'] not in ended:
                 try:

@@ -28,6 +28,8 @@ class WorkloadAdmission(unittest.TestCase):
         self.state = self.root / 'state'
         self.state.mkdir(mode=0o2770)
         self.environment = dict(os.environ, BATON_COMPILE_QUEUE_ROOT=str(self.state))
+        # The launcher needs the user manager of the host, not the run's own runtime directory.
+        self.environment.pop('XDG_RUNTIME_DIR', None)
         self.worker = self.root / 'worker.py'
         self.worker.write_text(
             'import os,subprocess,sys,time\n'

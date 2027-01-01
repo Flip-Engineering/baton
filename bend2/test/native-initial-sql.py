@@ -14,15 +14,13 @@ coordinator rules give the worker now.
 """
 import json
 import os
+import pathlib
 import sqlite3
 import subprocess
-import sys
 import unittest
 
-FIXTURE = os.environ.get('BATON2_NATIVE_INITIAL_SQL_FIXTURE')
-if not FIXTURE:
-    print('Set BATON2_NATIVE_INITIAL_SQL_FIXTURE to the built native-initial-sql-fixture', file=sys.stderr)
-    sys.exit(2)
+FIXTURE = os.environ.get('BATON2_NATIVE_INITIAL_SQL_FIXTURE',
+                         str(pathlib.Path(__file__).resolve().parents[2] / '.scratch/bend2/native-initial-sql-fixture'))
 
 # The failing statement came from a session of this length.
 WORKER = 'whole-baton-cgen-opus-max-secondary-isolated-20261029'

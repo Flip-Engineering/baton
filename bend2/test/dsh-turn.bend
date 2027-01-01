@@ -12,7 +12,7 @@ import ../src/git/text.bend as Tx
 
 def setup(+db: String) -> IO(Unit):
   do IO<Unit>:
-    made : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"BEGIN;" ++ C.schema() ++ "COMMIT;")
+    made : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
     seated : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"INSERT INTO sessions(id,parent,harness) VALUES('operator',NULL,'operator');INSERT INTO sessions(id,parent,harness,model,effort) VALUES('dsh-player','operator','dsh','deepseek-flash','max');")
     IO.pure(Unit,Unit{})
 

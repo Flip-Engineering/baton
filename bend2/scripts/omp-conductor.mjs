@@ -16,7 +16,7 @@
 // No npm dependencies; node stdlib only.
 
 import { spawnSync, execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -118,15 +118,27 @@ function pendingConductorMessages() {
   }
 }
 
-function resultText(value) {
-  if (value?.sender === sessionId && value?.kind === 'report') return value.body;
-  if (value?.session !== sessionId || !value.event) return null;
-  if (typeof value.event.result === 'string') return value.event.result;
-  const message = Array.isArray(value.event.messages)
-    ? value.event.messages.findLast(item => item?.role === 'assistant') : value.event.message;
-  const content = message?.content;
-  return Array.isArray(content)
-    ? content.filter(item => item.type === 'text').map(item => item.text).join('\n') : null;
+function frameText(frame) {
+  if (frame.type !== 'message_end' || frame.message?.role !== 'assistant') return undefined;
+  const text = (frame.message.content || []).filter(item => item.type === 'text').map(item => item.text).join('\n');
+  return text || frame.message.errorMessage;
+}
+
+// receive answers with one JSON object that names the attempt it admitted. That attempt's log
+// holds the native frames, and with them the agent's last text or the provider's failure.
+async function turnText(output) {
+  let attempt;
+  try { ({ attempt } = JSON.parse(output)); } catch { return null; }
+  await openDb();
+  const row = db.prepare('SELECT log FROM log_generations WHERE session=? AND attempt=?').get(sessionId, attempt);
+  closeDb();
+  let text = null;
+  for (const line of row ? readFileSync(row.log, 'utf8').split('\n') : []) {
+    let frame;
+    try { frame = JSON.parse(line); } catch { continue; }
+    text = frameText(frame) ?? text;
+  }
+  return text;
 }
 
 // One invocation uses the shared receiver without changing the registered endpoint.
@@ -150,13 +162,7 @@ async function runOnce() {
   if (result.stderr) process.stderr.write(result.stderr);
   if (result.error) process.stderr.write(`omp-conductor: ${result.error.message}\n`);
   if (result.signal) process.stderr.write(`omp-conductor: receiver ended by ${result.signal}\n`);
-  let text = null;
-  for (const line of (result.stdout || '').split('\n')) {
-    let value;
-    try { value = JSON.parse(line); } catch { continue; }
-    const body = resultText(value);
-    if (typeof body === 'string') text = body;
-  }
+  const text = await turnText(result.stdout);
   if (text !== null) process.stdout.write(text + '\n');
   process.exitCode = result.status ?? 1;
   process.stderr.write(`omp-conductor: turn completed (exit ${process.exitCode})\n`);

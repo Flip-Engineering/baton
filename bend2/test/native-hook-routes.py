@@ -1,9 +1,7 @@
 """Exercise production C routing with a runtime argv fixture and private siblings.
 
-The caller queues two C-only builds of native-entry.c and native-route-runtime.c:
-BATON2_ROUTE_FOCUSED uses BATON2_RECEIVE_FOCUSED;
-BATON2_ROUTE_FULL uses BATON2_NATIVE_RECEIVER_ROUTER.
-The fixture binaries are used only by these routing tests.
+The suite compiles native-entry.c with native-route-runtime.c twice, as the
+focused receiver and as the full command.
 """
 import os
 from pathlib import Path
@@ -13,15 +11,28 @@ import tempfile
 import unittest
 
 
+ROOT = Path(__file__).resolve().parents[2]
+
+
 class NativeHookRoutes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        built = tempfile.TemporaryDirectory(prefix='native-hook-routes-')
+        cls.addClassCleanup(built.cleanup)
+        cls.built = Path(built.name)
+        for name, role in (('baton-focused', 'BATON2_RECEIVE_FOCUSED'), ('baton-full', 'BATON2_NATIVE_RECEIVER_ROUTER')):
+            subprocess.run([os.environ.get('CC', 'clang'), '-O1', '-D' + role,
+                            str(ROOT / 'bend2/src/host/native-entry.c'),
+                            str(ROOT / 'bend2/test/native-route-runtime.c'), '-o', str(cls.built / name)], check=True)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='native-hook-routes-')
         self.addCleanup(temporary.cleanup)
         self.prefix = Path(temporary.name)
-        self.focused = self.prefix / 'baton'
+        self.focused = self.prefix / 'baton-focused'
         self.full = self.prefix / 'baton-full'
-        shutil.copy2(os.environ['BATON2_ROUTE_FOCUSED'], self.focused)
-        shutil.copy2(os.environ['BATON2_ROUTE_FULL'], self.full)
+        shutil.copy2(self.built / 'baton-focused', self.focused)
+        shutil.copy2(self.built / 'baton-full', self.full)
 
     def route(self, executable, args, expected, data=''):
         result = subprocess.run([str(executable), *args], input=data,

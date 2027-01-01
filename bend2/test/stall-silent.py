@@ -5,7 +5,8 @@ a claimed wake, an attempt that has not exited, a retained `stdout` file whose
 modification time is set per case, and one owed input. `wake` on the focused
 stall evidence entry runs the silence check; the report reaches the parent
 seat's inbox through the report path. BATON2_STALL_EVIDENCE names a binary
-built from bend2/test/stall-evidence-entry.bend.
+built from bend2/test/stall-evidence-entry.bend; without it the suite takes the one
+check-native.sh builds.
 """
 import json
 import os
@@ -17,15 +18,14 @@ import tempfile
 import time
 import unittest
 
-BINARY = os.environ.get('BATON2_STALL_EVIDENCE', '')
+BINARY = os.environ.get('BATON2_STALL_EVIDENCE',
+                        str(pathlib.Path(__file__).resolve().parents[2] / '.scratch/bend2/stall-evidence'))
 SILENT_SECONDS = 2 * 3600
 # Elapsed silence at the start of a further silence period (900 s each).
 PERIOD_START_SECONDS = 1800
 NATIVE_PID = '4242'
 
 
-@unittest.skipUnless(BINARY and pathlib.Path(BINARY).exists(),
-                     'BATON2_STALL_EVIDENCE names no built stall evidence entry')
 class StallSilent(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

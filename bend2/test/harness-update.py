@@ -72,6 +72,12 @@ else:
 """
 
 
+def recorded(path):
+    """The spelling Baton records: persistent-path.h rewrites the runner's bind mount."""
+    mounted, persistent = Path('/run/baton2-native-homelab'), '/mnt/nvme4tb/ci-runners/baton2-native-homelab'
+    return str(Path(persistent) / path.relative_to(mounted) if path.is_relative_to(mounted) else path)
+
+
 @unittest.skipUnless(sys.platform == 'linux', 'Managed harness updates run on Linux')
 class HarnessUpdate(unittest.TestCase):
     def setUp(self):
@@ -110,7 +116,7 @@ class HarnessUpdate(unittest.TestCase):
         exited = owner('--instance-wait')
         self.assertEqual(exited.returncode, 0, drained.stderr + exited.stderr)
         self.assertEqual(json.loads(exited.stdout)['state'], 'absent', drained.stderr)
-        wait_for_fixture_database_writers(EXE, self.db)
+        wait_for_fixture_database_writers(self.db)
 
     def call(self, *args):
         result = subprocess.run([str(EXE), str(self.db), *map(str, args)],
@@ -296,10 +302,10 @@ class HarnessUpdate(unittest.TestCase):
 
         started = json.loads(self.call('start-setup', 'worker', 'claude-code', 'claude',
                                        'fixture-model', 'low', self.root, log))
-        self.assertEqual(started['endpointArgv'][-5], str(launcher))
+        self.assertEqual(started['endpointArgv'][-5], recorded(launcher))
         self.call('connect', 'worker', 'native-fixture', json.dumps(started['endpointArgv']))
         registered = json.loads(self.call('receiver', 'worker', launcher, log))
-        self.assertEqual(registered['endpoint'][-5], str(launcher))
+        self.assertEqual(registered['endpoint'][-5], recorded(launcher))
         self.call('start-setup', 'custom', 'claude-code', custom, 'fixture-model',
                   'low', self.root, self.root / 'custom.log')
 
@@ -318,10 +324,10 @@ class HarnessUpdate(unittest.TestCase):
 
         worker = json.loads(self.call('session', 'worker'))
         self.assertEqual((worker['harness'], worker['model'], worker['native'], worker['workspace']),
-                         ('claude-code', 'fixture-model', 'native-fixture', str(self.root)))
+                         ('claude-code', 'fixture-model', 'native-fixture', recorded(self.root)))
         self.assertEqual(worker['endpointArgv'], registered['endpoint'])
         pinned = json.loads(self.call('session', 'custom'))
-        self.assertEqual(pinned['endpointArgv'][-5], str(custom))
+        self.assertEqual(pinned['endpointArgv'][-5], recorded(custom))
         self.assertEqual(subprocess.check_output([custom, '--version'], text=True).strip(),
                          'claude-code 1.0.0')
 

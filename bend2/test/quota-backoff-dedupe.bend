@@ -55,11 +55,6 @@ def expect_admitted(+db: String, +session: String, +account: String, +label: Str
     gate : UW.Gate <- UW.window_gate(db,session,account)
     expect(label,Bool.not(UW.gate_held(gate)))
 
-def expect_route_harness(selected: Maybe<&2,Subs.Route>, expected: String, label: String) -> IO(Unit):
-  match selected:
-    case None{}: IO.die(Unit,1,"fixture-quota-backoff " ++ label ++ ": no route selected")
-    case Some{route}: expect(label,String.eq(Subs.route_harness(route),expected))
-
 def expect_route_model(selected: Maybe<&2,Subs.Route>, expected: String, label: String) -> IO(Unit):
   match selected:
     case None{}: IO.die(Unit,1,"fixture-quota-backoff " ++ label ++ ": no route selected")
@@ -100,7 +95,7 @@ def setup(+db: String) -> IO(Unit):
     wonder_first : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint,workspace,branch,base) VALUES('wonder-first',NULL,'muse-first','muse-wonder-1.0','high','01a1549a-4b05-78c1-982a-ebda86e8b069','','/wonder-first','wonder-first-branch','base-sha');")
     wonder_gate : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint,workspace,branch,base) VALUES('wonder-gate',NULL,'muse','muse-wonder-1.0','high','01a1549a-4b05-78c1-982a-ebda86e8b070','','/wonder-gate','wonder-gate-branch','base-sha');")
     fallback_sessions : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('route-forward','operator','omp','kimi-code/kimi-for-coding','high','native-forward',''),('route-all-held','operator','omp','kimi-code/kimi-for-coding','high','native-all-held','');")
-    legacy_sessions : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('legacy-forward','operator','omp','profile-test/model','high','native-legacy-forward',''),('legacy-all-held','operator','omp','profile-test/model','high','native-legacy-all-held',''),('legacy-elapsed','operator','omp','profile-test/model','high','native-legacy-elapsed','');")
+    legacy_sessions : Unit <- query(db,"INSERT INTO sessions(id,parent,harness,model,effort,native,endpoint) VALUES('legacy-forward','operator','vibe','profile-test/model','high','native-legacy-forward',''),('legacy-all-held','operator','vibe','profile-test/model','high','native-legacy-all-held',''),('legacy-elapsed','operator','vibe','profile-test/model','high','native-legacy-elapsed','');")
     roles : Unit <- query(db,"INSERT INTO session_roles(session,role) VALUES('operator','operator'),('wonder','conductor'),('wonder2','conductor'),('wonder-first','conductor'),('wonder-gate','conductor');")
     attempt : Unit <- query(db,"INSERT INTO executions(session,id,mode,directory,phase,status) VALUES('wonder','attempt-prod','retained','/wonder','exited','exit 1');")
     stop : Unit <- query(db,"INSERT INTO session_stops(session,id,reason,attempt,directory,signal,applied_signal,outcome,native_status,report_id) VALUES('wonder','stop-prod','provider exhaustion retained','attempt-prod','/wonder',15,15,'stopped','exit 1','stop-result:stop-prod');")
@@ -114,8 +109,9 @@ def setup(+db: String) -> IO(Unit):
     IO.pure(Unit,Unit{})
 
 # A refuses, B is held by an exhausted live read, and C has a partly used live
-# read. Handoff must reach C. When C also refuses, all remaining holds keep
-# the all-accounts-exhausted report and cross-harness route selection available.
+# read. Handoff must reach C. When C is held too, the account order holds the
+# seat on its account with its input owed and announces it, and the configured
+# alternate routes are left alone until a live read opens an account (#1059).
 def account_fallback_cases(+db: String) -> IO(Unit):
   do IO<Unit>:
     bound : Unit <- Accounts.bind(db,"route-a","route-forward")
@@ -135,24 +131,23 @@ def account_fallback_cases(+db: String) -> IO(Unit):
     expect("all-held-accounts-do-not-continue",Bool.not(exhausted))
     +unchanged : String <- Accounts.handoff_label_io(db,"route-all-held")
     expect("all-held-preserves-original-binding",String.eq(unchanged,"route-a"))
+    announced : Unit <- expect_read(db,"SELECT group_concat(recipient) FROM messages WHERE sender='route-all-held' AND kind='report' AND body LIKE 'account order held:%';","operator\n","all-held-announces-the-hold-once")
     triggered : Bool <- Subs.route_trigger(db,"route-all-held","all-held-a-refusal",quota_event("all-held-a-request"))
-    expect("all-held-retains-alternate-route-trigger",triggered)
-    +routes_path : String <- Subs.route_list_path(db)
-    configured : Unit <- IO.try(Unit,Text.Text.append(routes_path,"omp kimi-code/kimi-for-coding /not-executed/current\ncodex gpt-6 /not-executed/codex\n"))
-    selected : Maybe<&2,Subs.Route> <- Subs.select_route(db,"route-all-held","all-held-a-refusal")
-    expect_route_harness(selected,"codex","all-held-selects-configured-alternate-route")
+    expect("all-held-leaves-alternate-routes-alone",Bool.not(triggered))
     expect_read(db,"SELECT count(*) FROM executions WHERE session IN ('route-forward','route-all-held');","0\n","account-selection-starts-no-execution")
 
-# The legacy profile path uses the same live-read holds. Only the selected profile
+# A harness without recorded accounts keeps the operator's profile list (#1059),
+# with the same live-read holds. Only the selected profile
 # receives a binding and handoff report. Repeated held labels preserve traversal
 # progress. Refusal text recorded for a profile does not hold it. The original
 # refusal remains the cause when a later profile is selected or the list is
-# exhausted.
+# exhausted. An exhausted list selects the first configured alternate route that
+# is not the seat's own.
 def profile_fallback_cases(+db: String) -> IO(Unit):
   do IO<Unit>:
     +listed_path : String <- Subs.profile_list_path(db)
-    listed : Unit <- IO.try(Unit,Text.Text.append(listed_path,"omp legacy-a /profiles/legacy-a\nomp legacy-b /profiles/legacy-b\nomp legacy-b /profiles/legacy-b-duplicate\nomp legacy-c /profiles/legacy-c\n"))
-    bound : Unit <- Subs.bind_profile(db,"legacy-forward","omp","legacy-a","/profiles/legacy-a")
+    listed : Unit <- IO.try(Unit,Text.Text.append(listed_path,"vibe legacy-a /profiles/legacy-a\nvibe legacy-b /profiles/legacy-b\nvibe legacy-b /profiles/legacy-b-duplicate\nvibe legacy-c /profiles/legacy-c\n"))
+    bound : Unit <- Subs.bind_profile(db,"legacy-forward","vibe","legacy-a","/profiles/legacy-a")
     held_b : Unit <- held_read(db,"profile-test","legacy-b")
     refused_c : Unit <- UW.record_cause(db,"legacy-forward","legacy-c-refusal","legacy-c","provider-reported usage exhaustion: API error 429: Subscription quota exhausted. (rate_limit_error)")
     text_gate : Unit <- expect_admitted(db,"legacy-forward","legacy-c","legacy-refusal-text-does-not-hold-profile")
@@ -164,7 +159,7 @@ def profile_fallback_cases(+db: String) -> IO(Unit):
     +recorded : String <- Subs.file_text(record_path)
     expect("legacy-held-profile-never-bound",Bool.not(String.contains(recorded,"legacy-b")))
     held_stays : Unit <- expect_gate(db,"legacy-forward","legacy-b","held","legacy-skipped-profile-hold-preserved")
-    bound_all : Unit <- Subs.bind_profile(db,"legacy-all-held","omp","legacy-a","/profiles/legacy-a")
+    bound_all : Unit <- Subs.bind_profile(db,"legacy-all-held","vibe","legacy-a","/profiles/legacy-a")
     held_c : Unit <- held_read(db,"profile-test","legacy-c")
     exhausted : Bool <- Accounts.handoff(db,"legacy-all-held","legacy-all-held-refusal",quota_event("legacy-all-held-request"),"native-legacy-all-held","","/legacy-all-held")
     expect("legacy-all-held-profiles-do-not-continue",Bool.not(exhausted))
@@ -172,11 +167,13 @@ def profile_fallback_cases(+db: String) -> IO(Unit):
     expect("legacy-all-held-preserves-original-binding",String.eq(unchanged,"legacy-a"))
     triggered : Bool <- Subs.route_trigger(db,"legacy-all-held","legacy-all-held-refusal",quota_event("legacy-all-held-request"))
     expect("legacy-all-held-retains-alternate-route-trigger",triggered)
+    +routes_path : String <- Subs.route_list_path(db)
+    configured : Unit <- IO.try(Unit,Text.Text.append(routes_path,"vibe profile-test/model /not-executed/current\nomp kimi-code/kimi-for-coding /not-executed/kimi\n"))
     selected : Maybe<&2,Subs.Route> <- Subs.select_route(db,"legacy-all-held","legacy-all-held-refusal")
     expect_route_model(selected,"kimi-code/kimi-for-coding","legacy-all-held-selects-configured-alternate-route")
     opened_b : Unit <- open_read(db,"profile-test","legacy-b","3")
     open_gate : Unit <- expect_admitted(db,"legacy-forward","legacy-b","legacy-open-read-profile-selectable")
-    bound_elapsed : Unit <- Subs.bind_profile(db,"legacy-elapsed","omp","legacy-a","/profiles/legacy-a")
+    bound_elapsed : Unit <- Subs.bind_profile(db,"legacy-elapsed","vibe","legacy-a","/profiles/legacy-a")
     advanced_elapsed : Bool <- Accounts.handoff(db,"legacy-elapsed","legacy-elapsed-refusal",quota_event("legacy-elapsed-request"),"native-legacy-elapsed","","/legacy-elapsed")
     expect("legacy-handoff-selects-reopened-profile",advanced_elapsed)
     +elapsed_chosen : String <- Subs.profile_label_io(db,"legacy-elapsed")
@@ -264,10 +261,12 @@ def first_exit_cases(+db: String) -> IO(Unit):
     +after : String <- Subs.exit_report_id(db,"wonder-first","first-native",event)
     expect("first-exit-id-stable-before-usage-row",String.eq(before,after))
 
-# A refusal with no remaining profile stays retained on its recorded route.
+# A refusal with every recorded account held stays retained on its recorded route.
 # The direct-start path reads the same provider observation before launch.
 def handoff_cases(+db: String) -> IO(Unit):
   do IO<Unit>:
+    held_a : Unit <- held_read(db,"muse","acct-a")
+    held_b : Unit <- held_read(db,"muse","acct-b")
     advanced : Bool <- Accounts.handoff(db,"wonder-gate","held-handoff",quota_event("held-request"),"native-gate","","/wonder-gate")
     expect("held-handoff-does-not-continue",Bool.not(advanced))
     +gate : UW.Gate <- Turn.direct_window_gate(db,"wonder-gate")

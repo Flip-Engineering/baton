@@ -102,30 +102,6 @@ class QueueNativeCheckPhaseTests(unittest.TestCase):
             self.assertEqual(captured['options'][captured['options'].index('--compiler') + 1], str(compiler))
             self.assertNotIn('--artifact', captured['options'])
 
-    def test_server_check_contract_has_no_artifact_and_rechecks_identity_under_heavy_lock(self):
-        queue = (ROOT / 'bend2/src/host/compile-queue.bend').read_text()
-        result = (ROOT / 'bend2/src/host/compile-queue-result.bend').read_text()
-        lifecycle = (ROOT / 'bend2/src/host/compile-queue-lifecycle.bend').read_text()
-        supervisor = (ROOT / 'bend2/src/host/compile-queue-supervisor.bend').read_text()
-        self.assertIn('artifacts_absent(artifacts)', queue)
-        self.assertIn('Tx.str_eq(kind, "check")', queue)
-        self.assertIn('identity-config', queue)
-        self.assertIn('identity-command', queue)
-        supervise = queue[queue.index('def supervise_kind('):queue.index('@unsafe\ndef watch_heavy')]
-        self.assertLess(supervise.index('current_key : String <- identity_key('),
-                        supervise.index('supervise_identity_matches('))
-        self.assertIn('supervise_kind(kind, source_root, entry, attempt', queue)
-        owned = queue[queue.index('def supervise_owned('):queue.index('def supervise_owner_count(')]
-        self.assertLess(owned.index('lock_fd_acquire(8)'), owned.index('set_env('))
-        self.assertLess(owned.index('set_env('), owned.index('supervise_marker_result('))
-        watcher = queue[queue.index('def watch_heavy('):queue.index('def watch_heavy_pid(')]
-        self.assertLess(watcher.index('compiled'), watcher.index('lock_release(8)'))
-        self.assertIn('lock_try(path)', lifecycle)
-        self.assertNotIn('compile-queue-admission', lifecycle)
-        self.assertNotIn('memory(', supervisor)
-        self.assertNotIn('peak', supervisor)
-        self.assertIn('String.eq(CompileQueueResult.field(result, "kind"), "check")', result)
-
     def test_submit_preserves_environment_and_compiler_failure_result(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

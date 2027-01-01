@@ -28,12 +28,13 @@ def output(value: String, empty: Bool) -> IO(Unit):
 def print_result(+result: String) -> IO(Unit):
   output(result, String.is_empty(result))
 
-# The single statement a commit runs, as the store composes it.
+# The store installs the schema with its change projection before it commits.
 def commit_sql(command: C.Command) -> String:
-  "BEGIN IMMEDIATE;" ++ C.schema() ++ C.sql(command) ++ "COMMIT;"
+  "BEGIN IMMEDIATE;" ++ C.sql(command) ++ "COMMIT;"
 
 def apply_command(+db: String, +command: C.Command) -> IO(Unit):
   do IO<Unit>:
+    ensured : String <- IO.try(String,DB.Sql.ensure_projection(db,C.schema()))
     result : String <- IO.try(String, DB.Sql.query(db,commit_sql(command)))
     print_result(result)
 

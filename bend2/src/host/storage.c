@@ -1622,6 +1622,13 @@ static void baton_storage_refs_call(IoWork *w) {
   }
   BatonStoragePids pids = {NULL, 0, 0};
   int unknown = 0;
+  /* A proc filesystem mounted with hidepid leaves out every process this
+     account may not inspect. Process 1 always runs, so a view without it hides
+     processes, and one of them may use the target. */
+  char first[PATH_MAX];
+  struct stat info;
+  snprintf(first, sizeof(first), "%s/1", proc_root);
+  if (lstat(first, &info)) baton_storage_refs_unknown(1, "lstat", first, errno, &unknown);
   for (;;) {
     errno = 0;
     struct dirent *entry = readdir(proc);

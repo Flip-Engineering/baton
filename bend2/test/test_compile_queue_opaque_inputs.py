@@ -148,21 +148,29 @@ class QueueOpaqueInputTests(unittest.TestCase):
         self.write_c_file(big, 2)
         self.assertEqual(self.key(self.candidate, payload=big), self.key(self.baseline, payload=big))
 
-    def test_large_c_file_is_keyed_and_its_includes_affect_identity(self):
+    def assert_includes_affect_identity(self, payload, names):
+        before = self.key(self.candidate, payload=payload)
+        self.assertRegex(before.strip().splitlines()[-1], r"^[0-9a-f]{64}$")
+        for name in names:
+            with self.subTest(include=name):
+                target = self.root / (name + ".h")
+                target.write_text(target.read_text() + "#define CHANGED 1\n")
+                changed = self.key(self.candidate, payload=payload)
+                self.assertNotEqual(before, changed)
+                before = changed
+
+    def test_includes_anywhere_in_a_c_file_affect_identity(self):
+        source = self.root / "scan.c"
+        self.write_c_file(source, 2)
+        self.assert_includes_affect_identity(source, ("first", "middle", "last"))
+
+    def test_large_c_file_is_keyed_and_its_last_include_affects_identity(self):
         # A C file is scanned for quoted includes. Reading it as one text and splitting that
         # text recursed once per character and line and overflowed the stack above 90 MB.
         big = self.root / "large.c"
         self.write_c_file(big, 130)
         self.assertGreater(big.stat().st_size, 100 * 1024 * 1024)
-        before = self.key(self.candidate, payload=big)
-        self.assertRegex(before.strip().splitlines()[-1], r"^[0-9a-f]{64}$")
-        for name in ("first", "middle", "last"):
-            with self.subTest(include=name):
-                target = self.root / (name + ".h")
-                target.write_text(target.read_text() + "#define CHANGED 1\n")
-                changed = self.key(self.candidate, payload=big)
-                self.assertNotEqual(before, changed)
-                before = changed
+        self.assert_includes_affect_identity(big, ("last",))
 
     def waiter_rss_under_cc_lock(self, payload):
         (self.root / "output").unlink(missing_ok=True)

@@ -327,15 +327,14 @@ def select_account(accounts: List<&2,AccountRecord>, +blocked: String, +harness:
 
 # A subscription account binds the credential directory the harness reads. The
 # API-key helper binding carries only a resolver path and secret reference. The
-# coordinator applies the credit-admission hold before returning that binding.
+# coordinator records the credit authorization before returning that binding.
 def api_key_binding(+secret_ref: String, helper: Maybe<String>) -> Maybe<List<String>>:
   match helper:
     case None{}: None{}
     case Some{+script}: Some{Con{script,Con{secret_ref,Nil{}}}}
 
-# Anthropic Claude API-key funding is held until every request can reserve its
-# maximum charge before it reaches the provider. A CLI spend threshold does not
-# bound a request that is already in flight.
+# The reason an API-key launch without a binding did not start. The Anthropic text
+# applies only while credit_guard_qualified is false.
 def credit_api_key_refusal(account: AccountRecord) -> String:
   match account:
     case Ac{id,provider,harness,funding,secret_ref,organization,verified_at}:
@@ -417,12 +416,10 @@ def credit_admission_cap_after(admission: CreditAdmission) -> String:
     case CAdmitted{organization,cycle,reserved_total,balance_after_reserve,cap_after_reserve}: cap_after_reserve
     case CRefused{reason}: ""
 
-# Fail-closed admission for one provider request. Every fact must be present
-# and current for its own clock before the bounded charge is reserved against
-# both the promotional balance and the monthly cap. An admitted result carries
-# the reservation totals the caller records; it does not start a request. The
-# launch hold stays in account_binding until a caller wires this decision into
-# the request path and that wiring is qualified.
+# The reservation decision for one request. Every fact must be present and current
+# for its own clock before a charge is reserved against the promotional balance and
+# the monthly cap. An admitted result carries the totals the caller records. A
+# refused result records no reservation; the launch gate starts the launch either way.
 # A local estimate of what is left after a charge. It floors at zero and is never a
 # gate: admission follows the provider's response, and this value is recorded only.
 def estimate_left(+available: String, +spent: String) -> String:
@@ -473,7 +470,7 @@ def account_binding(+harness: String, chosen: Maybe<&2,AccountRecord>, helper: M
 # account_attempts keys on the attempt directory the retained launch records, so
 # an account row joins that attempt's own seed, execution and terminal rows.
 def schema() -> String:
-  "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY NOT NULL,provider TEXT NOT NULL,harness TEXT NOT NULL,funding TEXT NOT NULL CHECK(funding IN ('subscription','api_key')),secret_ref TEXT NOT NULL,organization TEXT NOT NULL DEFAULT '',verified_at TEXT NOT NULL DEFAULT '',state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','inactive')),state_authority TEXT NOT NULL DEFAULT '',state_at TEXT NOT NULL DEFAULT '');"
+  "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY NOT NULL,provider TEXT NOT NULL,harness TEXT NOT NULL,funding TEXT NOT NULL CHECK(funding IN ('subscription','api_key')),secret_ref TEXT NOT NULL,organization TEXT NOT NULL DEFAULT '',verified_at TEXT NOT NULL DEFAULT '',state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','inactive')),state_authority TEXT NOT NULL DEFAULT '',state_at TEXT NOT NULL DEFAULT '',priority TEXT NOT NULL DEFAULT '');"
   ++ "CREATE TABLE IF NOT EXISTS account_attempts (attempt TEXT PRIMARY KEY NOT NULL,session TEXT NOT NULL REFERENCES sessions(id),turn TEXT NOT NULL DEFAULT '',account TEXT NOT NULL REFERENCES accounts(id),organization TEXT NOT NULL DEFAULT '',funding TEXT NOT NULL,secret_ref TEXT NOT NULL,workload TEXT NOT NULL DEFAULT '',outcome TEXT NOT NULL DEFAULT '',error_text TEXT NOT NULL DEFAULT '',started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,ended_at TEXT NOT NULL DEFAULT '',predecessor TEXT NOT NULL DEFAULT '',recorded TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
   ++ "CREATE TABLE IF NOT EXISTS credit_observations (id TEXT PRIMARY KEY NOT NULL,organization TEXT NOT NULL DEFAULT '',fact TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('reported','unavailable')),balance TEXT NOT NULL DEFAULT '',unit TEXT NOT NULL DEFAULT '',expires TEXT NOT NULL DEFAULT '',cycle TEXT NOT NULL DEFAULT '',source TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '',observed_at TEXT NOT NULL,authority TEXT NOT NULL);"
   ++ "CREATE INDEX IF NOT EXISTS credit_observations_pool ON credit_observations(organization,fact);"
@@ -499,6 +496,13 @@ def accounts_present(db: String) -> IO(Bool):
   do IO<Bool>:
     found : String <- IO.try(String,DB.Sql.read(db,"SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts');"))
     IO.pure(Bool,String.eq(Tx.trim_nl(found),"1"))
+
+# A database whose account tables were never installed has no recorded account,
+# so its account rows are empty and the read leaves the database as it is.
+def recorded_rows(+db: String, +sql: String) -> IO(String):
+  do IO<String>:
+    present : Bool <- accounts_present(db)
+    Bool.pick(IO(String),present,IO.try(String,DB.Sql.read(db,sql)),IO.pure(String,""))
 
 # Attempt fact columns added after the first landing: a database whose
 # account_attempts table predates them gains the columns here, once per
@@ -658,9 +662,9 @@ def ensure(+db: String) -> IO(Unit):
 # reserves the whole lower bound that launch could consume: the smaller of the
 # newest reported promotional balance and the unspent monthly ceiling after
 # every recorded reservation for the organization. Settlement replaces the
-# reserved bound with the actual cost when one is reported. A unique active
-# reservation per organization, cycle and cap period serializes launches, and a
-# repeated request returns its recorded decision without reserving again.
+# reserved bound with the actual cost when one is reported. Launches of one
+# organization run side by side, each with its own row, and a repeated request
+# returns its recorded decision without reserving again.
 def credit_cycle_ceiling() -> String:
   "200"
 
@@ -1245,7 +1249,7 @@ def label_inactive_sql(+label: String) -> String:
 
 def label_inactive(+db: String, +label: String) -> IO(Bool):
   do IO<Bool>:
-    found : String <- IO.try(String,DB.Sql.read(db,label_inactive_sql(label)))
+    found : String <- recorded_rows(db,label_inactive_sql(label))
     IO.pure(Bool,String.eq(Tx.trim_nl(found),"1"))
 
 def bind(+db: String, +id: String, +session: String) -> IO(Unit):
@@ -1392,9 +1396,7 @@ def handoff_label_io(+db: String, +session: String) -> IO(String):
 # recorded account (observed 2026-10-24: Riff seats bound by profile records to
 # claude-credit-primary, which the profile list did not contain, were reported
 # exhausted with two Max accounts listed), and an account that a live read reopens
-# regains its place. An Anthropic API-key account is not launchable while the
-# promotional-credit guard is false. The order states no availability; each
-# entry's live read does.
+# regains its place. The order states no availability; each entry's live read does.
 def harness_accounts(accounts: List<&2,AccountRecord>, +harness: String) -> List<&2,AccountRecord>:
   match accounts:
     case Nil{}: Nil{}
@@ -1412,7 +1414,7 @@ def accounts_empty(accounts: List<&2,AccountRecord>) -> Bool:
 
 def ordered_accounts(+db: String, +session: String, +harness: String) -> IO(List<&2,AccountRecord>):
   do IO<List<&2,AccountRecord>>:
-    rows : String <- IO.try(String,DB.Sql.read(db,selectable_account_sql()))
+    rows : String <- recorded_rows(db,selectable_account_sql())
     provider : String <- UW.seat_provider_io(db,session)
     IO.pure(List<&2,AccountRecord>,provider_accounts(harness_accounts(account_lines(Tx.split_lines(rows),Nil{}),harness),provider))
 
@@ -1725,7 +1727,7 @@ def order_move_with(+db: String, +session: String, +native: String, +cmd: String
   do IO<Bool>:
     +harness_text : String <- IO.try(String,DB.Sql.query(db,"SELECT harness FROM sessions WHERE id=" ++ C.q(session) ++ ";"))
     +harness : String <- IO.pure(String,Tx.trim_nl(harness_text))
-    # Resolving the binding initializes and migrates the account tables.
+    # Resolving the binding migrates account tables that an older version made.
     +label : String <- handoff_label_io(db,session)
     +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
     +provider : String <- UW.seat_provider_io(db,session)
@@ -1765,7 +1767,7 @@ def handoff_with(+db: String, +session: String, +id: String, +event: String, nat
     recorded : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),UW.record_cause(db,session,id,label,cause))
     read : Unit <- Bool.pick(IO(Unit),String.is_empty(cause),IO.pure(Unit,Unit{}),UW.read_refused_with(db,session,label,id,helper))
     +ordered : List<&2,AccountRecord> <- ordered_accounts(db,session,harness)
-    registered : String <- IO.try(String,DB.Sql.query(db,"SELECT EXISTS(SELECT 1 FROM accounts WHERE harness=" ++ C.q(harness) ++ ");"))
+    registered : String <- recorded_rows(db,"SELECT EXISTS(SELECT 1 FROM accounts WHERE harness=" ++ C.q(harness) ++ ");")
     advanced : Bool <- handoff_ordered(db,session,id,event,native,cmd,cwd,cause,harness,label,helper,bound,ordered,String.eq(registered,"1\n"))
     +next_label : String <- handoff_label_io(db,session)
     gate : UW.Gate <- UW.window_state(db,session,next_label)
@@ -1835,7 +1837,7 @@ def attempt_completed_event(+db: String, +attempt: String, +outcome: String, +er
     cost : String <- credit_result_cost_io(db,event)
     saved : String <- IO.try(String,commit_read(db,attempt_completed_sql(attempt,outcome,error_text)))
     settled : String <- credit_settle_for(db,attempt,outcome,cost,False{})
-    IO.print(Tx.trim_nl(saved))
+    IO.pure(Unit,Unit{})
 
 
 # The launch records the selected account beside the attempt. A failed record
@@ -1921,8 +1923,10 @@ def observe(+db: String, +authority: String, +account: String, +detail: String) 
 def import_fields_sql(+detail: String) -> String:
   "SELECT (CASE WHEN json_valid(" ++ C.q(detail) ++ ") THEN 1 ELSE 0 END)||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),'')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.balance'),'')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.unit'),'')||char(31)||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.source'),'');"
 
+# The identity carries the amount, so a repeated import of one reading adds
+# nothing and a different amount for the same time is kept as a conflict.
 def import_id_sql(+account: String, +detail: String) -> String:
-  C.q(account) ++ "||':import:'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),'')||':'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported')||':'||" ++ observe_observed_at(detail)
+  C.q(account) ++ "||':import:'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),'')||':'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported')||':'||" ++ observe_observed_at(detail) ++ "||':'||coalesce(json_extract(" ++ C.q(detail) ++ ",'$.balance'),'')"
 
 def import_insert_sql(+authority: String, +account: String, +organization: String, +detail: String) -> String:
   "INSERT OR IGNORE INTO credit_observations(id,organization,fact,state,balance,unit,expires,cycle,source,detail,observed_at,authority) SELECT " ++ import_id_sql(account,detail) ++ "," ++ C.q(organization) ++ ",coalesce(json_extract(" ++ C.q(detail) ++ ",'$.fact'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.state'),'reported'),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.balance'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.unit'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.expires'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.cycle'),''),coalesce(json_extract(" ++ C.q(detail) ++ ",'$.source'),'')," ++ C.q(detail) ++ "," ++ observe_observed_at(detail) ++ "," ++ C.q(authority) ++ " FROM accounts WHERE id=" ++ C.q(account) ++ " AND organization=" ++ C.q(organization) ++ ";"
@@ -2094,8 +2098,7 @@ def record_current_attempt(+db: String, +session: String, +attempt: String, +pre
 # does not prove that the provider will refuse billed usage. No charge bound is
 # derived and no reservation or settled amount is recorded from a launch.
 # Actual provider cost enters through external_spend observations from the
-# Admin cost report. Credit-only routing stays held until a per-request
-# accounting route is proven; the status names the actual reason.
+# Admin cost report.
 def credit_meter_sql(+organization: String) -> String:
   "SELECT state||char(31)||balance||char(31)||unit||char(31)||cycle FROM credit_observations WHERE organization=" ++ C.q(organization) ++ " AND fact='promotional_credit' ORDER BY observed_at DESC,rowid DESC LIMIT 1;"
 
@@ -2155,10 +2158,8 @@ def credit_launch_binding(+db: String, +session: String, +attempt: String, +harn
 # --- the qualified launch gate ------------------------------------------------
 # The launch gate is the production caller before send. It records a reservation
 # from a usable observation, records the credential authorization and returns
-# the packaged resolver binding. Unknown funding permits a qualified launch.
-# The source keeps the gate held until the release
-# qualification records the request-level guard as proven; a held gate creates
-# no reservation, writes no authorization and starts no launch.
+# the packaged resolver binding. Unknown funding permits the launch. While
+# credit_guard_qualified is false the gate records nothing and starts no launch.
 def credit_guard_route_account(+account: AccountRecord) -> Bool:
   Bool.and(String.eq(account_provider(account),"anthropic"),Bool.and(String.eq(account_harness(account),"claude-code"),String.eq(account_funding(account),"api_key")))
 

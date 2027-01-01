@@ -8,8 +8,10 @@ import subprocess
 import tempfile
 import unittest
 
+from fixture_database import shutdown_fixture_database
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-BINARY = pathlib.Path(os.environ['BATON2_RECRUIT_BINARY']).resolve()
+BINARY = ROOT / '.scratch/bend2/baton2'
 
 
 class RecruitReceiver(unittest.TestCase):
@@ -61,8 +63,7 @@ class RecruitReceiver(unittest.TestCase):
         self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                  'commit', '-qm', 'Initial fixture', '--allow-empty')
         self.base = self.git('rev-parse', 'HEAD').strip()
-        self.call('--ensure-schema', self.db)
-        self.addCleanup(self.call, '--instance-shutdown', self.db)
+        self.addCleanup(shutdown_fixture_database, self.exe, self.db, self.environment)
         self.call(self.db, 'attach', 'parent', 'codex', 'fixture-native', '[]')
 
     def save(self, path, value):
@@ -166,7 +167,7 @@ class RecruitReceiver(unittest.TestCase):
         row = json.loads(self.recruit('receiver-comparison').stdout)
         expected = row['endpointArgv']
         self.sql("UPDATE sessions SET endpoint='' WHERE id='receiver-comparison'")
-        self.call(self.db, 'register-receiver', row['id'], self.bin / 'codex', expected[-1])
+        self.call(self.db, 'receiver', row['id'], self.bin / 'codex', expected[-1])
         self.assertEqual(self.session(row['id'])['endpointArgv'], expected)
 
     def test_parent_receiver_log_supplies_the_directory_before_first_turn(self):

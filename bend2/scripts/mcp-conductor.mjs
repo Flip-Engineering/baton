@@ -336,10 +336,10 @@ function messageInstructions() {
     return `Use ${dispatchInput ? 'baton2_dispatch' : 'baton2_task'} for complete task text or an existing UTF-8 file; to or session selects an existing conversation. Baton stores complete dispatch input and setup outcomes and preserves the assignment. Use baton2_action with action inbox to read pending input, report or ask with one text argument to reach your coordinator, send or guide with Player and text arguments, finish with one summary argument, and confirm with the selected Player. The attached session supplies actor identity. One baton2_action call supplies a top-level action. Use action help with the action name in arguments for usage; named arguments support and or --and batch clauses. Branch and REPL operations use their own subcommand arguments in a separate call. ${replInput ? 'Use baton2_repl for Bend2 expressions, checked definitions and retained results; help repl describes multiline interactive input and the bundled compiler.' : ''} Baton records each complete read internally whatever the turn outcome; unread input remains pending. Baton generates action identities and selects the current assignment, coordinator and completion request. Continue the assignment until your coordinator confirms completion. Explicit stops remain effective.`;
   }
   const messaging = batchMessaging
-    ? 'Use baton2_inbox or baton2_pending to read complete pending input, and baton2_outbox to inspect authored messages and their read state. Their optional index:true argument returns metadata; baton2_delivery and baton2_delivery_batch read selected complete messages. Baton records each complete read internally whatever the turn outcome; unread input remains pending. Use baton2_guide or baton2_message_batch to direct recipients. Each batch item retains its admission, wake, message and receipt.'
-    : 'Use baton2_inbox or baton2_pending to read complete pending input. Their optional index:true argument returns metadata. baton2_delivery reads one complete stored message and its delivered/read state. Baton records each complete read internally whatever the turn outcome; unread input remains pending. Use baton2_guide to direct one recipient.';
+    ? 'Use baton2_inbox or baton2_pending to read complete pending input, and baton2_outbox to inspect authored messages and their read state. Their optional index:true argument returns metadata; baton2_delivery_batch reads selected complete messages, and baton2_delivery reads the message that a channel notice names. Baton records each complete read internally whatever the turn outcome; unread input remains pending. Use baton2_guide or baton2_message_batch to direct recipients. Each batch item retains its admission, wake, message and receipt.'
+    : 'Use baton2_inbox or baton2_pending to read complete pending input. Their optional index:true argument returns metadata. baton2_delivery reads the message that a channel notice names. Baton records each complete read internally whatever the turn outcome; unread input remains pending. Use baton2_guide to direct one recipient.';
   return messaging + (inputDetail
-    ? ' baton2_input relates one stored message to its admission, delivered/read state, current recipient state and available attempt evidence.'
+    ? ' baton2_input reads any one stored message with its admission, delivered/read state, current recipient state and available attempt evidence.'
     : '');
 }
 
@@ -764,7 +764,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_inbox',
-    description: 'Show a session inbox. The default returns unread complete messages; index or optional metadata filters return ordered metadata. baton2_delivery reads a complete stored message.',
+    description: 'Show a session inbox. The default returns unread complete messages; index or optional metadata filters return ordered metadata. baton2_input reads a complete stored message.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -776,7 +776,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_delivery',
-    description: 'Read one complete stored message and its delivered/read state by ID.',
+    description: 'Read the complete message that this connection\'s channel notice names, and record that read. baton2_input reads any other stored message.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } },
       required: ['id'], additionalProperties: false },
   },
@@ -902,7 +902,7 @@ const TOOLS = [
   },
   {
     name: 'baton2_pending',
-    description: 'List pending messages. The default includes complete bodies; index or optional metadata filters return ordered metadata. baton2_delivery reads a complete stored message.',
+    description: 'List pending messages. The default includes complete bodies; index or optional metadata filters return ordered metadata. baton2_input reads a complete stored message.',
     inputSchema: { type: 'object', properties: {
       recipient: { type: 'string', description: 'Match a literal recipient ID' },
       ...messageIndexProperties,
@@ -1445,7 +1445,7 @@ function handleToolCall(msg) {
   const args = msg.params.arguments ?? {};
   const player = args?.player ?? args?.worker;
   if (unavailableTools.has(name)) {
-    sendError(msg.id, -32601, `The recorded coordinator executable does not advertise ${name}. Use baton2_delivery or baton2_guide until that executable is updated.`);
+    sendError(msg.id, -32601, `The recorded coordinator executable does not advertise ${name}. Use baton2_inbox or baton2_guide until that executable is updated.`);
     return;
   }
   if (name === 'baton2_root_delivery') {
@@ -1678,7 +1678,7 @@ function handleToolCall(msg) {
         if (rootHarness === 'codex' || !connectionCustody || !inputNotice
             || inputNotice.id !== args.id || inputNotice.connection !== connectionCustody.connection
             || inputNotice.native !== connectionCustody.native) {
-          throw new Error('The complete input was not returned by this active root channel.');
+          throw new Error(`Message ${args.id} was not returned by this active root channel. baton2_input reads any stored message.`);
         }
         activeReadMessage = args.id;
         try { result = coord('delivery', args.id); }

@@ -303,10 +303,10 @@ static void baton_control_call(IoWork *w) {
   else if(!S_ISDIR(info.st_mode)) call->error=ENOTDIR;
 }
 
-/* The failure text of a command lookup (kind 5) names the command that is absent
-   or not executable (#1645). The caller frees the text. */
+/* The failure text of a command lookup (kinds 5 and 7) names the command that is
+   absent or not executable (#1645). The caller frees the text. */
 static char *baton_control_command_failure(const BatonControl *call) {
-  if(call->kind!=5 || !call->input || (call->error!=ENOENT && call->error!=EACCES)) return NULL;
+  if((call->kind!=5 && call->kind!=7) || !call->input || (call->error!=ENOENT && call->error!=EACCES)) return NULL;
   char *subject=baton_control_join("The native command ",call->input);
   char *text=subject?baton_control_join(subject,strchr(call->input,'/')
     ?" is not an executable file.":" is not an executable file on PATH."):NULL;

@@ -65,7 +65,8 @@ class AccountRetained(unittest.TestCase):
         output = result.stdout
         self.assertIn('CLAUDE_CONFIG_DIR=/fixture/store', output)
         self.assertIn('attempt\tclaude-sub\tsubscription\t/fixture/store', output)
-        self.assertIn('keep\t0', output)
+        # Claude Code's input stays open for owed input while background tasks run (#1298).
+        self.assertIn('keep\t1', output)
         self.assertIn('fixture prompt', output)
         self.assertNotIn('forced_login_method', output)
 

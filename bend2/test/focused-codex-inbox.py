@@ -2,7 +2,8 @@
 
 BATON2_CODEX_FOCUSED_BINARY names a native test entry that calls the production
 Codex inbox handlers. Build it from focused-codex-inbox-entry.bend.
-BATON2_CODEX_BACKEND_PREFIX names a retained native installation with its helpers.
+BATON2_CODEX_BACKEND_PREFIX names a native installation with its helpers. Without it
+the suite stages one from the programs check-native.sh builds.
 No provider, user daemon or live database is used.
 """
 import importlib.util
@@ -15,6 +16,9 @@ import subprocess
 import tempfile
 import time
 import unittest
+
+import native_prefix
+from fixture_database import shutdown_fixture_database
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,13 +34,15 @@ class FocusedCodexInbox(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
         prefix = self.home / 'prefix'
-        (prefix / 'bin').mkdir(parents=True)
-        retained = Path(os.environ['BATON2_CODEX_BACKEND_PREFIX'])
+        installed = os.environ.get('BATON2_CODEX_BACKEND_PREFIX')
+        if installed:
+            shutil.copytree(Path(installed) / 'bin', prefix / 'bin')
+            shutil.copytree(Path(installed) / 'libexec', prefix / 'libexec', symlinks=True)
+        else:
+            native_prefix.stage(prefix)
         self.focused, self.full = prefix / 'bin/baton-focused', prefix / 'bin/baton-full'
-        shutil.copy2(os.environ['BATON2_CODEX_FOCUSED_BINARY'], self.focused)
-        for name in ('baton-full', 'baton2', 'baton-recovery'):
-            shutil.copy2(retained / 'bin' / name, prefix / 'bin' / name)
-        shutil.copytree(retained / 'libexec', prefix / 'libexec', symlinks=True)
+        shutil.copy2(os.environ.get('BATON2_CODEX_FOCUSED_BINARY',
+                                    native_prefix.BUILT / 'focused-codex-inbox'), self.focused)
         self.calls = self.home / 'proxy-calls.jsonl'
         SUPPORT.write_public_queue_codex(self.home, self.calls)
         self.env = {key: value for key, value in os.environ.items()
@@ -44,7 +50,7 @@ class FocusedCodexInbox(unittest.TestCase):
         self.env.update(PATH=str(self.home) + os.pathsep + self.env['PATH'],
                         HOME=str(self.home / 'home'), CODEX_HOME=str(self.home / 'codex-home'))
         self.db = self.home / 'fixture.sqlite'
-        self.addCleanup(self.shutdown)
+        self.addCleanup(shutdown_fixture_database, self.focused, self.db, self.env)
         self.run_cli(self.full, 'attach', 'operator', 'operator', '', '')
         self.run_cli(self.full, 'role', 'operator', 'operator')
         self.run_cli(self.full, 'attach', 'worker', 'codex', NATIVE, '')
@@ -53,11 +59,6 @@ class FocusedCodexInbox(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('owed','operator','worker','guidance',?)",
                        (self.body,))
-
-    def shutdown(self):
-        result = subprocess.run([str(self.focused), '--instance-shutdown', str(self.db)],
-                                env=self.env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def run_cli(self, executable, *args, expected=0, env=None):
         result = subprocess.run([str(executable), str(self.db), *args], env=env or self.env,
@@ -70,7 +71,7 @@ class FocusedCodexInbox(unittest.TestCase):
 
     def reads(self):
         with sqlite3.connect(self.db) as db:
-            return db.execute('SELECT message,native,identity,handled FROM message_reads').fetchall()
+            return db.execute('SELECT message,native,identity,handled FROM message_reads ORDER BY attempt').fetchall()
 
     def test_session_pointer_complete_read_and_next_input_with_retained_backend(self):
         self.run_cli(self.focused, 'codex-inbox-session', 'worker', NATIVE, 'owed', '')
@@ -84,8 +85,8 @@ class FocusedCodexInbox(unittest.TestCase):
                                       env={**self.env, 'CODEX_THREAD_ID': NATIVE}))
         self.assertEqual(read[0]['delivery']['body'], self.body)
         rows = self.reads()
-        self.assertEqual([(row[0], row[1], json.loads(row[2]), row[3]) for row in rows],
-                         [('owed', NATIVE, ['codex', NATIVE, 'fixture-turn'], None)])
+        self.assertEqual(rows, [('owed', NATIVE, 'cli', None),
+                                ('owed', NATIVE, json.dumps(['codex', NATIVE, 'fixture-turn'], separators=(',', ':')), None)])
         with sqlite3.connect(self.db) as db:
             db.execute("INSERT INTO messages(id,sender,recipient,kind,body) VALUES('later','operator','worker','guidance','Next complete input.')")
         self.run_cli(self.focused, 'codex-inbox-session', 'worker', NATIVE, 'later')
@@ -121,7 +122,7 @@ class FocusedCodexInbox(unittest.TestCase):
         self.assertEqual([call['method'] for call in calls],
                          ['thread/read', 'thread/resume', 'codex queue'])
         self.assertEqual(calls[-1]['threadId'], NATIVE)
-        self.assertIn('owed', calls[-1]['message'])
+        self.assertIn('Run baton inbox', calls[-1]['message'])
         self.assertNotIn(self.body, calls[-1]['message'])
         self.assertEqual(self.reads(), [])
 
@@ -179,9 +180,8 @@ class FocusedCodexInbox(unittest.TestCase):
                             and event.get('threadId') == NATIVE
                             and event.get('messageId') == 'owed'
                             for event in events), stdout)
-        rows = self.reads()
-        self.assertEqual([(row[0], row[1], json.loads(row[2]), row[3]) for row in rows],
-                         [('owed', NATIVE, ['codex', NATIVE, 'fixture-turn'], None)])
+        # The app server does not load this conversation, so no turn is named.
+        self.assertEqual(self.reads(), [('owed', NATIVE, 'cli', None)])
 
 
 if __name__ == '__main__':

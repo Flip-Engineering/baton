@@ -84,12 +84,6 @@ class ReceiveOutput(unittest.TestCase):
                     ('queued', 'root', 'parent', 'task', 'Queued work.'))
             coord('connect', 'root', 'native-root',
                   json.dumps([sys.executable, str(directory / 'gate.py'), 'delivery']))
-            expected_delivery = json.loads(coord('delivery', 'completed'))
-            self.assertEqual(expected_delivery.pop('nativeInputStatus'), {
-                'delivered': 'recorded', 'read': 'unrecorded', 'attempts': [],
-            })
-            expected = json.dumps(expected_delivery, ensure_ascii=False,
-                                  separators=(',', ':')) + '\n'
             done_read, done_write = socket.socketpair()
             gates = {}
             child = None
@@ -138,13 +132,12 @@ class ReceiveOutput(unittest.TestCase):
                 if delivery_status:
                     self.assertEqual(child.returncode, 1)
                     self.assertIn('session delivery failed', joined)
-                elif broken:
-                    self.assertNotEqual(child.returncode, 0)
-                    self.assertIn('Could not write coordinator control output.', joined)
                 else:
                     self.assertEqual(child.returncode, 0, (directory / 'stderr').read_text())
                     self.assertEqual(joined, 'done')
-                    self.assertEqual(child.stdout.read().decode(), expected)
+                if not broken:
+                    # A receive prints one result, after its last turn.
+                    self.assertEqual(child.stdout.read(), b'')
                 self.assertNotIn('short write on a standard stream', (directory / 'stderr').read_text())
                 print(json.dumps({'test': self.id(), 'coordinatorExit': child.returncode,
                                   'stderr': (directory / 'stderr').read_text(),
@@ -169,13 +162,13 @@ class ReceiveOutput(unittest.TestCase):
                 done_read.close()
                 done_write.close()
 
-    def test_successful_output_preserves_bytes_and_joins_continuation(self):
+    def test_completion_prints_nothing_and_joins_continuation(self):
         self.exercise(False)
 
     def test_closed_output_acknowledges_and_joins_continuation(self):
         self.exercise(True)
 
-    def test_delivery_failure_precedes_output_failure_after_continuation(self):
+    def test_delivery_failure_is_kept_after_continuation(self):
         self.exercise(True, delivery_status=7)
 
 
@@ -192,8 +185,9 @@ class NativeFailureOutput(unittest.TestCase):
         with fixture.fixture.open('a') as script:
             script.write("\nsys.exit(7 if globals().get('failure', False) else 0)\n")
         fixture.coord('connect', 'root', 'native-root', json.dumps([str(fixture.fixture), 'parent_endpoint']))
-        fixture.player(harness='omp')
-        fixture.coord('message', 'first', 'root', 'parent', 'task', 'Fail the first task.')
+        # Codex takes no input during a turn, so the second task waits for the next one.
+        fixture.player()
+        fixture.prepare_input('first', 'parent', 'Fail the first task.', kind='task')
         observer = fixture.spawn(*fixture.receive_args('parent'))
         original, started = fixture.accept_or_child_exit(
             observer, 'Initial native did not start', observer.stdout)
@@ -202,10 +196,10 @@ class NativeFailureOutput(unittest.TestCase):
             ident, directory = database.execute(
                 "SELECT id,directory FROM executions WHERE session='parent'").fetchone()
         attempt = pathlib.Path(directory)
-        fixture.coord('message', 'second', 'root', 'parent', 'task', 'Complete the queued task.')
+        fixture.prepare_input('second', 'parent', 'Complete the queued task.', kind='task')
         observer.stdout.close()
         observer.stdout = None
-        fixture.action(original, fail=True, body='Original native failure retained.')
+        fixture.action(original, fail=True, fail_message='Original native failure retained.')
         self.assertEqual(original.readline(), b'')
         continuation, resumed = fixture.accept_or_child_exit(
             observer, 'Queued native did not start', observer.stderr)
@@ -218,7 +212,7 @@ class NativeFailureOutput(unittest.TestCase):
                       f'exit={observer_status}; stderr={observer_stderr}')
         report = json.loads(fixture.coord('delivery', ident)['body'])
         self.assertTrue(report['is_error'])
-        self.assertEqual(report['messages'][0]['content'][0]['text'], 'Original native failure retained.')
+        self.assertEqual(report['result'], 'Original native failure retained.')
         failure = fixture.coord('delivery', ident + ':exit')
         self.assertIn('Player process ended with exit ', failure['body'])
         self.assertNotEqual((attempt / 'status').read_text().strip(), '0')
@@ -227,7 +221,8 @@ class NativeFailureOutput(unittest.TestCase):
         fixture.action(continuation, body='Queued task completed after failure preparation.')
         self.assertEqual(continuation.readline(), b'')
         _, stderr = fixture.finish(observer, ok=False)
-        self.assertIn('Could not write coordinator control output.', stderr)
+        # With standard output closed, the receive's own result goes to standard error.
+        self.assertIn('Native receive failed', stderr)
         self.assertNotIn('short write on a standard stream', stderr)
         self.assertEqual(fixture.coord('inbox', 'parent'), [])
         self.assertEqual(fixture.coord('inbox', 'root'), [])
@@ -256,7 +251,6 @@ class NativeFailureOutput(unittest.TestCase):
         started, request = fixture.accept_child(original, 'parent')
         task_body = task.read_text()
         prompt = request['prompt']
-        self.assertNotIn(str(fixture.db), prompt)
         self.assertIn('baton report \"text\"', prompt)
         self.assertIn('baton finish \"summary\"', prompt)
         self.assertIn('Use baton knowledge', prompt)

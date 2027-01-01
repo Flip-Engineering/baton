@@ -60,7 +60,7 @@ static int legacy_owner_control(void) {
   if(client<0)return 1;
   if(!client) {
     BrInstanceFrame reply={0};
-    int result=br_instance_request_witness(database,(BrInstanceFrame){.op=BI_ENSURE},NULL,-1,&reply,0,0);
+    int result=br_instance_request_witness(database,(BrInstanceFrame){.op=BI_ENSURE},NULL,-1,&reply,0,0,NULL);
     _exit(result || reply.op!=BI_HELLO || reply.owner!=7 || reply.epoch!=9);
   }
   struct pollfd wait={.fd=listener,.events=POLLIN};

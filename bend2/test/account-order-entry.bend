@@ -3,6 +3,9 @@ import ../src/host/instance.bend as Custody
 import ../src/json/canonical.bend as J
 import ../harness/usage-read.bend as Reader
 import ../src/coordinator/claude-usage.bend as Claude
+import ../src/coordinator/deepseek-usage.bend as Deepseek
+import ../src/coordinator/kimi-usage.bend as Kimi
+import ../src/coordinator/zai-quota.bend as Zai
 import ../src/coordinator/accounts.bend as A
 import ../src/coordinator/usage-windows.bend as UW
 import ../src/coordinator/commands.bend as C
@@ -129,11 +132,24 @@ def provider_binding(+db: String, +session: String, +harness: String) -> IO(Unit
 def expected_request(key: String, expected: String, status: String, body: String) -> IO(Result<&1,&1,U32 & String,String & String>):
   IO.pure(Result<&1,&1,U32 & String,String & String>,Bool.pick(Result<&1,&1,U32 & String,String & String>,String.eq(key,expected),Done{(status,body)},Fail{(1,"The fixture received another credential.")}))
 
-def read_reference(provider: String, reference: String, expected: String, status: String, body: String) -> IO(Unit):
+# The production window and problem parsers of the provider read the response.
+def reference_windows(provider: String, response: String) -> String:
+  match provider:
+    case "zai": Zai.zai_windows_sql(response)
+    case "deepseek": Deepseek.deepseek_windows_sql(response)
+    case other: Kimi.kimi_windows_sql(response)
+
+def reference_problem(provider: String, response: String) -> String:
+  match provider:
+    case "zai": Zai.zai_problem_sql(response)
+    case "deepseek": Deepseek.deepseek_problem_sql(response)
+    case other: Kimi.kimi_problem_sql(response)
+
+def read_reference(+provider: String, reference: String, expected: String, status: String, body: String) -> IO(Unit):
   Reader.read_http(provider,"fixture provider usage","1794600000000",reference,
     key => expected_request(key,expected,status,body),
-    response => "SELECT json_extract(" ++ C.q(response) ++ ",'$.windows')",
-    response => "SELECT ''")
+    response => reference_windows(provider,response),
+    response => reference_problem(provider,response))
 
 # The command word is matched in the first column only; the release wake's flag is
 # tested before the database argument is read.

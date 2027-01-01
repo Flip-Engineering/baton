@@ -265,6 +265,11 @@ def owed_sql(+row: String) -> String:
 def read_sql(+row: String) -> String:
   MessageStatus.read_sql(row)
 
+# Owed input that starts a turn. A confirmation closes work. A usage notice that
+# a session sends to itself is information for its next turn.
+def turn_input_sql(+row: String) -> String:
+  "(" ++ row ++ ".kind<>'completion-confirmed' AND NOT (" ++ row ++ ".sender=" ++ row ++ ".recipient AND substr(" ++ row ++ ".id,1,11)='usage-read:') AND " ++ owed_sql(row) ++ ")"
+
 def execution_input_sql(kind: String) -> String:
   kind ++ " IN ('task','guidance','recovery','task-assignment','task-continuation','completion-confirmed')"
 
@@ -569,8 +574,10 @@ def configure_admitted(+session: String, +harness: String, +model: String, +endp
   ++ " AND NOT EXISTS(SELECT 1 FROM executions WHERE session=" ++ q(session) ++ " AND phase<>'exited')"
   ++ " AND " ++ endpoint_admitted(endpoint) ++ ")))"
 
+# `attach` records a running conversation without its model. Naming that model for
+# the first time does not move the conversation to another one, so it stays.
 def route_changed(+harness: String, +model: String, +previous_harness: String, +previous_model: String) -> String:
-  "(" ++ q(harness) ++ "<>" ++ q(previous_harness) ++ " OR " ++ q(model) ++ "<>" ++ q(previous_model) ++ ")"
+  "(" ++ q(harness) ++ "<>" ++ q(previous_harness) ++ " OR (" ++ q(previous_model) ++ "<>'' AND " ++ q(model) ++ "<>" ++ q(previous_model) ++ "))"
 
 def configure_route_handoff_sql(+session: String, +harness: String, +model: String, +previous_harness: String, +previous_model: String, +admitted: String) -> String:
   +attempt : String = "(SELECT id FROM executions WHERE session=sessions.id)"
@@ -713,11 +720,16 @@ def open_assignment_report_sql(+id: String, +session: String) -> String:
 def task_settlement_sql(+session: String, +id: String) -> String:
   "BEGIN IMMEDIATE;" ++ turn_continuation_sql(session,id) ++ open_assignment_report_sql(id,session) ++ "COMMIT;"
 
+# The frame enters the query once, as native_frame.value. A terminal frame can
+# carry the whole run.
+def native_frame_sql(+event: String, expression: String) -> String:
+  "SELECT " ++ expression ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame"
+
 def last_assistant_sql(+event: String) -> String:
-  "(SELECT " ++ last_assistant_sql_expr("native_frame.value") ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame)"
+  "(" ++ native_frame_sql(event,last_assistant_sql_expr("native_frame.value")) ++ ")"
 
 def omp_terminal_error_sql(+event: String) -> String:
-  "(SELECT " ++ omp_terminal_error_sql_expr("native_frame.value") ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame)"
+  "(" ++ native_frame_sql(event,omp_terminal_error_sql_expr("native_frame.value")) ++ ")"
 
 # The report carries the observed provider status and diagnostic. The native
 # log retains the complete terminal frame.
@@ -725,7 +737,7 @@ def omp_terminal_error_text_sql_expr(+event: String) -> String:
   "CASE WHEN json_valid(" ++ event ++ ") THEN CASE WHEN json_extract(" ++ event ++ ",'$.type')='agent_end' THEN (SELECT 'OMP provider failure: stopReason=error, errorStatus=' || coalesce(CAST(json_extract(m.value,'$.errorStatus') AS TEXT),'unknown') || '; ' || coalesce(json_extract(m.value,'$.errorMessage'),'the retained frame carries no provider diagnostic') FROM (SELECT " ++ last_assistant_sql_expr(event) ++ " AS value) m WHERE json_extract(m.value,'$.stopReason')='error') END END"
 
 def omp_terminal_error_text_sql(+event: String) -> String:
-  "(SELECT " ++ omp_terminal_error_text_sql_expr("native_frame.value") ++ " FROM (SELECT " ++ q(event) ++ " AS value) native_frame)"
+  "(" ++ native_frame_sql(event,omp_terminal_error_text_sql_expr("native_frame.value")) ++ ")"
 
 def assistant_text_sql_expr(+event: String) -> String:
   "(SELECT group_concat(CASE WHEN c.type='object' THEN json_extract(c.value,'$.text') END,char(10)) FROM json_each(CASE WHEN json_type(" ++ last_assistant_sql_expr(event) ++ ",'$.content')='array' THEN json_extract(" ++ last_assistant_sql_expr(event) ++ ",'$.content') ELSE '[]' END) c WHERE CASE WHEN c.type='object' THEN json_extract(c.value,'$.type') END='text')"
@@ -876,12 +888,13 @@ def message_guarded_sql(+id: String, +sender: String, +recipient: String, +kind:
 def native_request_table_sql() -> String:
   "CREATE TABLE IF NOT EXISTS native_requests (id TEXT PRIMARY KEY NOT NULL,worker TEXT NOT NULL REFERENCES sessions(id),parent TEXT NOT NULL REFERENCES sessions(id),attempt TEXT NOT NULL,native_id TEXT NOT NULL,method TEXT NOT NULL,event TEXT NOT NULL,reply TEXT,written INTEGER NOT NULL DEFAULT 0,closed TEXT,UNIQUE(attempt,native_id));"
 
-# Input the session owes or has not resolved: unread messages addressed to it,
-# the current completion request of a worker that was read but not confirmed, and
-# a native question that was read but has no stored reply and is not closed. The owner and the successor are SQL values; the row names a
-# messages alias.
+# Input the session owes or has not resolved: a worker's completion request while
+# it is current and unconfirmed, whether or not it was read; every other unread
+# message addressed to it; and a native question that was read but has no stored
+# reply and is not closed. The owner and the successor are SQL values; the row
+# names a messages alias.
 def unresolved_input_sql(+row: String, +owner: String, +successor: String) -> String:
-  "(" ++ row ++ ".recipient=" ++ owner ++ " AND " ++ row ++ ".sender<>" ++ row ++ ".recipient AND " ++ row ++ ".sender<>" ++ successor ++ " AND " ++ row ++ ".kind NOT IN ('succession','completion-confirmed','task-continuation') AND (" ++ owed_sql(row) ++ " OR (" ++ row ++ ".kind='completion-request' AND " ++ row ++ ".id=coalesce(" ++ task_request_sql(row ++ ".sender") ++ ",'') AND NOT " ++ task_confirmed_sql(row ++ ".sender") ++ ") OR (" ++ row ++ ".kind='question' AND EXISTS(SELECT 1 FROM native_requests unanswered WHERE unanswered.id=" ++ row ++ ".id AND unanswered.reply IS NULL AND unanswered.closed IS NULL))))"
+  "(" ++ row ++ ".recipient=" ++ owner ++ " AND " ++ row ++ ".sender<>" ++ row ++ ".recipient AND " ++ row ++ ".sender<>" ++ successor ++ " AND " ++ row ++ ".kind NOT IN ('succession','completion-confirmed','task-continuation') AND CASE WHEN " ++ row ++ ".kind='completion-request' THEN " ++ row ++ ".id=coalesce(" ++ task_request_sql(row ++ ".sender") ++ ",'') AND NOT " ++ task_confirmed_sql(row ++ ".sender") ++ " ELSE " ++ owed_sql(row) ++ " OR (" ++ row ++ ".kind='question' AND EXISTS(SELECT 1 FROM native_requests unanswered WHERE unanswered.id=" ++ row ++ ".id AND unanswered.reply IS NULL AND unanswered.closed IS NULL)) END)"
 
 # A session that ended with live children, or with unresolved input from its
 # children, is reported to its current coordinator. The report identity follows the ending action, so a

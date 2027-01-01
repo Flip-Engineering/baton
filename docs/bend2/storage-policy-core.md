@@ -141,7 +141,9 @@ host or a truncated scan, and the policy preserves the candidate.
 The scan covers active owner and keeper processes outside the cleanup process
 tree. An unreadable live process, including a foreign user's process when
 `/proc` permissions restrict inspection, makes the answer unknown and preserves
-the candidate.
+the candidate. A `/proc` mounted with `hidepid`, as systemd's
+`ProtectProc=invisible` does, leaves such processes out. Process 1 always runs,
+so a view without it is unknown too.
 
 ## Preview and apply
 
@@ -246,13 +248,13 @@ The focused native test builds its own database and fixture tree:
 
 ```sh
 sh bend2/scripts/build-native.sh bend2/tests/storage.bend .scratch/bend2/storage-test
-mkdir -p .scratch/bend2-storage-proc
+mkdir -p .scratch/bend2-storage-proc/1
 BATON_STORAGE_TEST_PROC="$PWD/.scratch/bend2-storage-proc" .scratch/bend2/storage-test
 ```
 
 The test build reads its process view from `BATON_STORAGE_TEST_PROC`.
-Fixture peers register their process ids there; use a fresh directory per
-run so stale registrations cannot preserve a candidate.
+Fixture peers register their process ids there beside the entry for process 1;
+use a fresh directory per run so stale registrations cannot preserve a candidate.
 
 It covers owner, database-path, lease, process, dirty, unpublished,
 runtime-input, ref, retained-generation and pending-attempt preservation; descendant cwd and

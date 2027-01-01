@@ -1,12 +1,13 @@
 # Provider usage holds decided by live reads of the provider's usage API (#1025).
 #
 # A seat is held when the newest readable live read for its provider and account
-# reports an exhausted window, and it is released only by a later live read that
-# reports every window open. The read is the only decision input. Provider refusal
-# text is recorded in usage_windows as evidence and starts a read; a reset time in
-# that text, a window length, an operator-entered time or a successful attempt does
-# not hold or release a seat. The observed failure: a z.ai UTC+8 reset clock parsed
-# from 429 text held four GLM seats about 8 hours after a live read showed 3% of the
+# reports an exhausted window. The hold ends when a later live read reports every
+# window open, or when the reset time that the read gave for the window has passed;
+# the input admitted then starts a new read (#1020). Provider refusal text is
+# recorded in usage_windows as evidence and starts a read; a reset time in that
+# text, a window length, an operator-entered time or a successful attempt does not
+# hold or release a seat. The observed failure: a z.ai UTC+8 reset clock parsed from
+# 429 text held four GLM seats about 8 hours after a live read showed 3% of the
 # 5-hour window used.
 #
 # A read runs on these events: a provider exhaustion terminal, an input addressed to

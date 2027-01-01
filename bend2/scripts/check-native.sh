@@ -7,6 +7,14 @@ if python3 --version 2>/dev/null; then
 else
   PYTHON3=/usr/bin/python3
 fi
+# The live DSH checks run the official dsh against a local model stub, if the host has it.
+DSH_CLI=${DSH_CLI:-$(command -v dsh || :)}
+export DSH_CLI
+# Recruitment looks harness commands up on PATH. The checks bring their own: no other
+# check depends on the clients installed on the host, and none starts one.
+mkdir -p "$root/.scratch/bend2/harness-commands"
+PATH=$("$PYTHON3" bend2/test/harness_commands.py "$root/.scratch/bend2/harness-commands")
+export PATH
 "$PYTHON3" bend2/test/queue-native-checks.py
 "$PYTHON3" bend2/test/bootstrap-compile-queue-cancel.py
 compiler=${BEND:-"$root/.bend/bin/bend"}
@@ -15,9 +23,12 @@ if [ ! -x "$compiler" ]; then
 fi
 . "$root/bend2/scripts/queue-entry.sh"
 (
-  ulimit -s unlimited 2>/dev/null || true
+  # Bun gives a thread about 8 MB when the limit is unlimited, so the limit is
+  # the number of bytes that the compiler may use, in KiB.
+  stack=${BUN_JSC_maxPerThreadStackUsage:-67108864}
+  ulimit -s "$((stack / 1024))" 2>/dev/null || true
   BEND="$compiler" BEND_NO_TELEMETRY=1 \
-    BUN_JSC_maxPerThreadStackUsage="${BUN_JSC_maxPerThreadStackUsage:-67108864}" \
+    BUN_JSC_maxPerThreadStackUsage="$stack" \
     sh bend2/scripts/check-entry.sh bend2/src/coordinator/laws.bend
 )
 sh bend2/scripts/build-native.sh bend2/test/stop-hook-entry.bend .scratch/bend2/stop-hook-entry
@@ -47,6 +58,7 @@ BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/seats.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/mcp-seat-home.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/blocked-report.py
 BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/start-setup-remote.py
+BATON2_EXE="$root/.scratch/bend2/baton2" "$PYTHON3" bend2/test/recruit-command-absent.py
 sh bend2/scripts/build-native.sh bend2/test/sqlite-stack-entry.bend .scratch/bend2/sqlite-stack-entry
 BATON2_EXE="$root/.scratch/bend2/baton2" BATON2_SQLITE_STACK_FIXTURE="$root/.scratch/bend2/sqlite-stack-entry" "$PYTHON3" bend2/test/sqlite-old-parser.py
 "$PYTHON3" bend2/test/sqlite-read-reuse.py
@@ -115,7 +127,7 @@ sh bend2/scripts/build-native.sh bend2/harness/api-key-exec.bend .scratch/bend2/
 sh bend2/scripts/build-native.sh bend2/test/api-key-spec.bend .scratch/bend2/api-key-spec
 BATON2_API_KEY_SPEC="$root/.scratch/bend2/api-key-spec" "$PYTHON3" bend2/test/api-key-spec.py
 sh bend2/scripts/build-native.sh bend2/test/account-credits-entry.bend .scratch/bend2/account-credits-entry
-BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-credits-entry" "$PYTHON3" bend2/test/account-credits-focused.py
+BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-credits-entry" BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" "$PYTHON3" bend2/test/account-credits-focused.py
 sh bend2/scripts/build-native.sh bend2/test/account-order-entry.bend .scratch/bend2/account-order-entry
 BATON2_ACCOUNT_ENTRY="$root/.scratch/bend2/account-order-entry" "$PYTHON3" bend2/test/account-order-fallback.py
 BATON2_ACCOUNT_PROVIDER_FIXTURE="$root/.scratch/bend2/account-order-entry" "$PYTHON3" bend2/test/account-provider-reference.py
@@ -154,7 +166,7 @@ sh bend2/scripts/build-native.sh bend2/test/usage-hold-error-text.bend .scratch/
 rm -f .scratch/bend2/usage-hold-error-text.db
 .scratch/bend2/usage-hold-error-text-test .scratch/bend2/usage-hold-error-text.db
 sh bend2/scripts/build-native.sh bend2/test/usage-live-reads.bend .scratch/bend2/usage-live-reads-test
-rm -f .scratch/bend2/usage-live-reads.db .scratch/bend2/usage-live-reads.db.answer
+rm -f .scratch/bend2/usage-live-reads.db .scratch/bend2/usage-live-reads.db.answer .scratch/bend2/usage-live-reads.db.wake-complete
 .scratch/bend2/usage-live-reads-test .scratch/bend2/usage-live-reads.db bend2/test/fake-usage-read
 # Every case named in the fixture's regression dispatch runs on its own database.
 usage_live_cases=$(sed -n '/^def regression(/,/^    case _:/s/^    case "\([a-z-]*\)": .*/\1/p' bend2/test/usage-live-reads.bend)
@@ -210,10 +222,11 @@ rm -f "$quota_backoff_db"
 )
 sh bend2/scripts/build-native.sh bend2/test/usage-windows-wake.bend .scratch/bend2/usage-windows-wake-test
 rm -f .scratch/bend2/usage-windows-wake.db
-.scratch/bend2/usage-windows-wake-test .scratch/bend2/usage-windows-wake.db bend2/test/fake-wake-marker
+.scratch/bend2/usage-windows-wake-test .scratch/bend2/usage-windows-wake.db .scratch/bend2/usage-windows-wake-test
 sh bend2/scripts/build-native.sh bend2/test/usage-windows-wake-path.bend .scratch/bend2/usage-windows-wake-path-test
-rm -f .scratch/bend2/usage-windows-wake-path.db
-.scratch/bend2/usage-windows-wake-path-test .scratch/bend2/usage-windows-wake-path.db
+rm -f .scratch/bend2/usage-windows-wake-path.db .scratch/bend2/usage-windows-wake-path.db.delivery-complete .scratch/bend2/usage-windows-wake-path.db.reset-gate
+PATH="$root/bend2/test/fixtures/wake-sleep:$PATH" BATON2_WAKE_GATE="$root/.scratch/bend2/usage-windows-wake-path.db.reset-gate" \
+  .scratch/bend2/usage-windows-wake-path-test .scratch/bend2/usage-windows-wake-path.db
 sh bend2/scripts/build-native.sh bend2/test/route-change-identity.bend .scratch/bend2/route-change-identity-test
 rm -f .scratch/bend2/route-change-identity.db
 .scratch/bend2/route-change-identity-test .scratch/bend2/route-change-identity.db
@@ -223,7 +236,14 @@ rm -f .scratch/bend2/quota-exhaustion-reset.db
 sh bend2/scripts/build-native.sh bend2/test/stop-dsh.bend .scratch/bend2/stop-dsh-test
 BATON2_STOP_DSH_FIXTURE="$root/.scratch/bend2/stop-dsh-test" "$PYTHON3" bend2/test/stop-dsh.py
 sh bend2/scripts/build-native.sh bend2/test/codex-proxy.bend .scratch/bend2/codex-proxy-test
-BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" "$PYTHON3" bend2/scripts/check-native-parallel.py "$PYTHON3"
+# Programs that suites of the parallel step run beside the ones built above.
+sh bend2/scripts/build-native.sh bend2/test/focused-codex-inbox-entry.bend .scratch/bend2/focused-codex-inbox
+sh bend2/scripts/build-native.sh bend2/test/drain-sweep-store.bend .scratch/bend2/drain-sweep-store
+sh bend2/scripts/build-native.sh bend2/test/stall-evidence-entry.bend .scratch/bend2/stall-evidence
+sh bend2/scripts/build-native.sh bend2/test/sqlite-failure-text-fixture.bend .scratch/bend2/sqlite-failure-text-fixture
+sh bend2/scripts/build-native.sh bend2/test/native-initial-sql-fixture.bend .scratch/bend2/native-initial-sql-fixture
+sh bend2/scripts/build-native.sh bend2/test/api-key-exec-test-entry.bend .scratch/bend2/api-key-exec-test
+BATON2_API_KEY_EXEC="$root/.scratch/bend2/api-key-exec" BATON2_API_KEY_EXEC_TEST="$root/.scratch/bend2/api-key-exec-test" "$PYTHON3" bend2/scripts/check-native-parallel.py "$PYTHON3"
 sh bend2/scripts/build-native.sh bend2/test/omp-home-preflight.bend .scratch/bend2/omp-home-preflight-test
 BATON2_EXE="$root/.scratch/bend2/omp-home-preflight-test" "$PYTHON3" bend2/test/omp-home-preflight.py
 sh bend2/scripts/build-native.sh bend2/test/launch-store.bend .scratch/bend2/launch-store-test
@@ -234,7 +254,7 @@ BATON2_EXE="$root/.scratch/bend2/launch-store-retained-test" BATON2_API_KEY_EXEC
 "$PYTHON3" bend2/test/check-install-dispatch-runtime.py
 sh bend2/scripts/build-native.sh bend2/test/dsh-player.bend .scratch/bend2/dsh-player-test
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-player.py
-# The canary and the hook test use the official dsh when DSH_CLI names it or dsh is on PATH.
+# The canary and the hook test use the official dsh that DSH_CLI names.
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-canary.py
 BATON2_EXE="$root/.scratch/bend2/dsh-player-test" "$PYTHON3" bend2/test/dsh-hooks.py
 sh bend2/scripts/build-native.sh bend2/test/dsh-retained.bend .scratch/bend2/dsh-retained-test

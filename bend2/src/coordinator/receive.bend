@@ -86,7 +86,7 @@ def exit_status(failed: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
 def outcome_failed(db: String, outcome: Turn.Outcome) -> IO(Bool):
   match outcome:
     case Turn.Ended{+status,+event,+error,incomplete}: do IO<Bool>:
-      failure : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN " ++ C.q(event) ++ "='' THEN 1 WHEN NOT json_valid(" ++ C.q(event) ++ ") THEN 0 WHEN coalesce(json_extract(" ++ C.q(event) ++ ",'$.is_error'),0)=1 THEN 1 WHEN json_extract(" ++ C.q(event) ++ ",'$.payload.kind')='run_terminal' AND json_extract(" ++ C.q(event) ++ ",'$.payload.terminal')<>'completed' THEN 1 ELSE " ++ C.omp_terminal_error_sql(event) ++ " END;"))
+      failure : String <- IO.try(String,DB.Sql.query(db,C.native_frame_sql(event,"CASE WHEN native_frame.value='' THEN 1 WHEN NOT json_valid(native_frame.value) THEN 0 WHEN coalesce(json_extract(native_frame.value,'$.is_error'),0)=1 THEN 1 WHEN json_extract(native_frame.value,'$.payload.kind')='run_terminal' AND json_extract(native_frame.value,'$.payload.terminal')<>'completed' THEN 1 ELSE " ++ C.omp_terminal_error_sql_expr("native_frame.value") ++ " END") ++ ";"))
       IO.pure(Bool,Bool.or(Turn.failed(status,event,error),String.eq(failure,"1\n")))
 
 def native_observation_failed(outcome: Turn.Outcome) -> Bool:
@@ -111,7 +111,7 @@ def continue_if(again: String -> IO(Result<&1,&1,U32 & String,Unit>), present: B
 # How much input is still owed after the cursor. Busy writers have committed
 # before trying the lock, so the owner reads this again after releasing it.
 def pending_count_sql(+session: String, cursor: String) -> String:
-  "SELECT count(*) FROM messages WHERE recipient=" ++ C.q(session) ++ " AND kind<>'completion-confirmed' AND " ++ C.owed_sql("messages") ++ " AND seq>CAST(" ++ C.q(cursor) ++ " AS INTEGER) AND NOT " ++ C.stopped_session_sql(C.q(session)) ++ " AND NOT " ++ C.task_closed_sql(C.q(session)) ++ ";"
+  "SELECT count(*) FROM messages WHERE recipient=" ++ C.q(session) ++ " AND " ++ C.turn_input_sql("messages") ++ " AND seq>CAST(" ++ C.q(cursor) ++ " AS INTEGER) AND NOT " ++ C.stopped_session_sql(C.q(session)) ++ " AND NOT " ++ C.task_closed_sql(C.q(session)) ++ ";"
 
 # The message the wake hands to the invocation. It is the first unread
 # message after the cursor, so the wake never re-delivers input the attempt
@@ -539,6 +539,13 @@ def wake_if_kept(+db: String, +session: String, cursor: String, superseded: Bool
         starting : Bool <- wake_starting(db,session)
         failed_wake(starting,db,session,cursor,error)
 
+# An adopted monitor handle refuses release; its custody stays open so a later
+# retry can restore the same attempt. Every other handle releases normally.
+def release_native(db: String, +handle: U32) -> IO(Unit):
+  do IO<Unit>:
+    +monitor : Bool <- Observer.monitor_handle(db,handle)
+    Bool.pick(IO(Unit),monitor,IO.pure(Unit,Unit{}),IO.try(Unit,P.ProcessChild.release(handle)))
+
 # Record an ended adopted attempt with unknown status, preserve its stdout,
 # and retire its capability before continuing with the pending inbox.
 def completed_orphan_final(+db: String, +session: String, +id: String, +log: String, attempt: String, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: String -> IO(Result<&1,&1,U32 & String,Unit>), combined: Result<&1,&1,U32 & String,Unit>) -> IO(Result<&1,&1,U32 & String,Unit>):
@@ -551,31 +558,63 @@ def completed_orphan_final(+db: String, +session: String, +id: String, +log: Str
 def completed_orphan(+db: String, +session: String, +id: String, +log: String, +attempt: String, stderr: String, +handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: String -> IO(Result<&1,&1,U32 & String,Unit>)) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     prepared : Unit <- Turn.prepare(db,session,id,log,stderr,outcome)
+    native_released : Unit <- release_native(db,handle)
     combined : Result<&1,&1,U32 & String,Unit> <- ack_then_retire(db,session,attempt,handle)
     observer_released : Unit <- release_observer(lock)
     completed_orphan_final(db,session,id,log,attempt,outcome,deliveries,again,combined)
 
-# Successful observations and complete recoverable provider errors resume all owed
-# input. Other failures retain the attempt cursor. A recorded profile advance runs
-# its own continuation, and completion operations preserve their results.
-# An adopted monitor handle refuses release; its custody stays open so a later
-# retry can restore the same attempt. Every other handle releases normally.
-def release_native(db: String, +handle: U32) -> IO(Unit):
-  do IO<Unit>:
-    +monitor : Bool <- Observer.monitor_handle(db,handle)
-    Bool.pick(IO(Unit),monitor,IO.pure(Unit,Unit{}),IO.try(Unit,P.ProcessChild.release(handle)))
+# A turn that ends well with input unread is continued, because the next turn can
+# read it. The input it left is kept with the turn's start: through is the newest
+# input the turn was given. A second turn that ends well and leaves the same input
+# has changed nothing, so a third would end the same way. The answer counts the
+# earlier turns that left it.
+def unread_again_sql(+session: String, +id: String, +cursor: String) -> String:
+  +left : String = "WITH kept AS MATERIALIZED (SELECT id FROM messages WHERE recipient=" ++ C.q(session) ++ " AND " ++ C.turn_input_sql("messages") ++ " AND seq<=CAST(" ++ C.q(cursor) ++ " AS INTEGER) ORDER BY seq) "
+  "BEGIN IMMEDIATE;" ++ left ++ "UPDATE native_initial_inputs SET roster=json_set(roster,'$.unread',json_object('through',CAST(" ++ C.q(cursor) ++ " AS INTEGER),'messages',json((SELECT json_group_array(id) FROM kept)))) WHERE session=" ++ C.q(session) ++ " AND turn=" ++ C.q(id) ++ " AND EXISTS(SELECT 1 FROM kept);"
+  ++ "SELECT count(DISTINCT earlier.turn) FROM native_initial_inputs ended JOIN native_initial_inputs earlier ON earlier.session=ended.session AND earlier.turn<>ended.turn AND json_extract(earlier.roster,'$.unread')=json_extract(ended.roster,'$.unread') WHERE ended.session=" ++ C.q(session) ++ " AND ended.turn=" ++ C.q(id) ++ ";COMMIT;"
 
+def unread_input_sql(+session: String, +id: String) -> String:
+  "SELECT group_concat(m.id || ' (' || m.kind || ' from ' || m.sender || ')',', ') FROM messages m WHERE m.id IN(SELECT value FROM native_initial_inputs n,json_each(n.roster,'$.unread.messages') WHERE n.session=" ++ C.q(session) ++ " AND n.turn=" ++ C.q(id) ++ ");"
+
+# The coordinator learns of it once. A later turn that a message or a wake starts
+# and that leaves the same input again adds no report.
+def report_unread(+db: String, +session: String, +id: String, first: Bool) -> IO(Unit):
+  match first:
+    case False{}: IO.pure(Unit,Unit{})
+    case True{}: do IO<Unit>:
+      input : String <- IO.try(String,DB.Sql.query(db,unread_input_sql(session,id)))
+      Delivery.failure_report(db,session,id ++ ":input-unread","Session " ++ session ++ " ended two turns in a row without reading this input: " ++ Tx.trim_nl(input) ++ ". Baton starts no further turn for it. The input stays in the inbox of " ++ session ++ "; a new message or a wake starts the session again with all of it.")
+
+def unread_again(+db: String, +session: String, +id: String, +cursor: String, normal: Bool) -> IO(Bool):
+  match normal:
+    case False{}: IO.pure(Bool,False{})
+    case True{}: do IO<Bool>:
+      counted : String <- IO.try(String,Store.transact_sql(db,unread_again_sql(session,id,cursor)))
+      +earlier : String <- IO.pure(String,Tx.trim_nl(counted))
+      reported : Unit <- report_unread(db,session,id,String.eq(earlier,"1"))
+      IO.pure(Bool,Bool.not(String.eq(earlier,"0")))
+
+# The cursor after which owed input starts the next turn. A turn that ended well and
+# complete recoverable provider errors resume all owed input. Other failures, and
+# input left unread twice, wait for something newer.
+def next_cursor(+db: String, +session: String, +id: String, +cursor: String, +outcome: Turn.Outcome, +failed: Bool, +superseded: Bool) -> IO(String):
+  do IO<String>:
+    +transient : Bool <- transient_provider_error(db,outcome)
+    unread : Bool <- unread_again(db,session,id,cursor,Bool.not(Bool.or(failed,Bool.or(transient,superseded))))
+    IO.pure(String,Bool.pick(String,Bool.or(unread,Bool.and(failed,Bool.not(Bool.and(transient,observation_clear(outcome))))),cursor,"0"))
+
+# A recorded profile advance runs its own continuation, and completion operations
+# preserve their results.
 def completed(+db: String, +session: String, +id: String, +log: String, +attempt: String, stderr: String, +cursor: String, +handle: U32, lock: Maybe<U32>, +outcome: Turn.Outcome, deliveries: List<Chan(Result<&1,&1,U32 & String,String>)>, again: String -> IO(Result<&1,&1,U32 & String,Unit>), +superseded: Bool) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:
     +failed : Bool <- outcome_failed(db,outcome)
-    transient : Bool <- transient_provider_error(db,outcome)
-    +pending_cursor : String <- IO.pure(String,Bool.pick(String,Bool.and(failed,Bool.not(Bool.and(transient,observation_clear(outcome)))),cursor,"0"))
     attempt_current : String <- IO.try(String,DB.Sql.query(db,"SELECT coalesce((SELECT directory FROM executions WHERE session=" ++ C.q(session) ++ "),'');"))
     account_settled : Unit <- Turn.settle_account_attempt(db,Tx.trim_nl(attempt_current),outcome)
     prepared : Unit <- Turn.prepare(db,session,id,log,stderr,outcome)
     settled : Unit <- Accounts.attempt_settled(db,session,attempt,failed,terminal_event(outcome))
     observer_released : Unit <- release_observer(lock)
     native_released : Unit <- release_native(db,handle)
+    +pending_cursor : String <- next_cursor(db,session,id,cursor,outcome,failed,superseded)
     finished : Result<&1,&1,U32 & String,Unit> <- finish_pending(db,session,id,attempt,log,pending_cursor,outcome,deliveries,again,u => ack_if_owned(db,session,attempt,handle),superseded)
     wake_if_kept(db,session,pending_cursor,superseded,finished)
 
@@ -1358,14 +1397,16 @@ def answer_result(+db: String, +session: String, +message: String, +admitted: St
 # A completed receive prints its result. A refused admission prints the same
 # shape and then exits nonzero, so a caller can parse the result and still
 # treat a pre-dispatch failure as a failure. The outcome is consumed once.
+# A caller that has closed the output still reads the failure on standard error.
 def report(+db: String, +session: String, +message: String, +admitted: String, outcome: Result<&1,&1,U32 & String,Unit>) -> IO(Unit):
   match outcome:
     case Done{unit}: do IO<Unit>:
       answer : String <- answer_result(db,session,message,admitted,"")
-      IO.print(answer)
+      written : Result<&1,&1,U32 & String,Unit> <- Text.Text.control_output(answer)
+      IO.pass(Unit,written)
     case Fail{(code,text)}: do IO<Unit>:
       +answer : String <- answer_result(db,session,message,admitted,U32.show(code) ++ ": " ++ text)
-      printed : Unit <- IO.print(answer)
+      written : Result<&1,&1,U32 & String,Unit> <- Text.Text.control_output(answer)
       IO.die(Unit,2,answer)
 
 def report_result(+db: String, +session: String, +message: String, result: Result<&1,&1,U32 & String,Unit> & String) -> IO(Unit):

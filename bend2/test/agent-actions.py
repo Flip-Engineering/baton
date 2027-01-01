@@ -20,6 +20,10 @@ EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2'))
 FOCUSED = pathlib.Path(os.environ['BATON2_FOCUSED_BINARY']) if 'BATON2_FOCUSED_BINARY' in os.environ else EXE
 
 
+def without_seconds(value):
+    return json.loads(json.dumps(value), object_hook=lambda row: {k: v for k, v in row.items() if k != 'seconds'})
+
+
 class AgentActions(unittest.TestCase):
     def setUp(self):
         if not receive_fixture.require_candidate():
@@ -82,17 +86,24 @@ class AgentActions(unittest.TestCase):
         database = self.db if database is None else database
         if not database.exists():
             return
-        receive_fixture.Receive.eventually(self, lambda: all(
-            self.instance_owner(process)
-            for process in receive_fixture.Receive.owned_processes(self)),
-            'Asynchronous fixture work did not finish before owner shutdown.')
-        result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        receive_fixture.Receive.eventually(self, lambda: not any(
-            self.instance_owner(process, database)
-            for process in receive_fixture.Receive.owned_processes(self)),
-            'The fixture database owner did not exit after shutdown.')
+        def owners():
+            return {process['pid'] for process in receive_fixture.Receive.owned_processes(self)
+                    if self.instance_owner(process, database)}
+
+        # A delivery that ends late can start another owner after the first has left.
+        while True:
+            receive_fixture.Receive.eventually(self, lambda: all(
+                self.instance_owner(process)
+                for process in receive_fixture.Receive.owned_processes(self)),
+                'Asynchronous fixture work did not finish before owner shutdown.')
+            before = owners()
+            if not before:
+                return
+            result = subprocess.run([str(EXE), '--instance-shutdown', str(database)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            receive_fixture.Receive.eventually(self, lambda: not before & owners(),
+                                               'The fixture database owner did not exit after shutdown.')
 
     def invoke(self, *args, cwd=None, success=True, environment=None, exe=None):
         env = os.environ.copy()
@@ -435,7 +446,8 @@ class AgentActions(unittest.TestCase):
             with self.subTest(action=action):
                 plain = self.legacy(action)
                 pretty = self.legacy(action, '--pretty')
-                self.assertEqual(pretty, plain)
+                # The orchestra answer counts the seconds since an event.
+                self.assertEqual(without_seconds(pretty), without_seconds(plain))
 
     def test_database_prefixed_decisions_infer_actor_and_preserve_full_report(self):
         worker_env = {'BATON_DATABASE': str(self.directory / 'absent.db'),
@@ -1442,14 +1454,19 @@ class AgentActions(unittest.TestCase):
         self.assertEqual(retained, [('retained-report', 'child-a', 'cond-a', 'report')])
         self.stop_session('cond-a', 'stop-cond-a')
         self.invoke(self.db, 'as', 'cond-b', 'succeed', '--from', 'cond-a')
-        # The stop's detached delivery work commits its notices before the replay.
         self.endpoint_output()
-        before = self.stored_messages()
+
+        def stored():
+            # The delivery that first meets the stopped cond-a reports that to root: the
+            # first report's own delivery, or the one the replay starts.
+            return [row for row in self.stored_messages() if not row[0].startswith('stopped-input:')]
+
+        before = stored()
         self.legacy('report', 'retained-report', 'child-a', 'First body.')
         self.endpoint_output()
-        self.assertEqual(self.stored_messages(), before)
+        self.assertEqual(stored(), before)
         self.legacy('report', 'retained-report', 'child-a', 'Changed body.', success=False)
-        self.assertEqual(self.stored_messages(), before)
+        self.assertEqual(stored(), before)
         self.legacy('report', 'new-report', 'child-a', 'Second body.')
         latest = [row[:4] for row in self.stored_messages() if row[0] == 'new-report']
         self.assertEqual(latest, [('new-report', 'child-a', 'cond-b', 'report')])
@@ -1679,7 +1696,9 @@ class AgentActions(unittest.TestCase):
                     'report', 'Retained Codex report.')
         env = {'BATON_DATABASE': str(self.db), 'CODEX_THREAD_ID': native}
         inbox = self.invoke('inbox', cwd=self.directory, environment=env)
-        self.assertEqual([row['id'] for row in inbox], ['context-report'])
+        # Baton also reports the usage helper that a source tree does not hold (#1629).
+        self.assertEqual([row['id'] for row in inbox if not row['id'].startswith('usage-read:')],
+                         ['context-report'])
         read = self.invoke('read', 'context-report', cwd=self.directory,
                            environment=env)
         self.assertEqual(read[0]['delivery']['body'], 'Retained Codex report.')

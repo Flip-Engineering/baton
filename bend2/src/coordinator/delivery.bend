@@ -1,5 +1,6 @@
 import Base
 import ../coordinator/commands.bend as C
+import ./store.bend as Store
 import ../host/sqlite.bend as DB
 import ../host/text.bend as Text
 import ../host/process.bend as Child
@@ -293,7 +294,8 @@ def endpointless_dispatched(+db: String, +report: String, saved: Result<&1,&1,U3
 
 def endpointless_inserted(+db: String, +id: String, +report: String) -> IO(Unit):
   do IO<Unit>:
-    saved : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,endpointless_report_sql(id,report))
+    committed : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,endpointless_report_sql(id,report))
+    saved : Result<&1,&1,U32 & String,String> <- Store.publish_after_commit(db,committed)
     endpointless_dispatched(db,report,saved)
 
 def endpointless_report(+db: String, +id: String) -> IO(Unit):
@@ -372,14 +374,16 @@ def redeliver(db: String, id: String, condition: String, saved: String) -> IO(Re
   deliver_mode(db,id,condition,saved,True{})
 
 # A failure report is inserted first. Dispatch runs the existing self
-# --dispatch-message entry only after a successful insert; that subprocess keeps
+# --dispatch-message entry only after a successful insert, which is published to
+# the live views and running receivers first; that subprocess keeps
 # the complete delivery route and returns a process Result. The insert and
 # process Results are ignored so the caller keeps its original recovery or
 # continuation failure.
 
 def failure_report(+db: String, +session: String, +id: String, +body: String) -> IO(Unit):
   do IO<Unit>:
-    saved : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(id) ++ ",s.id," ++ C.report_recipient("s.id") ++ ",'report'," ++ C.q(body) ++ " FROM sessions s WHERE s.id=" ++ C.q(session) ++ " AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL;")
+    committed : Result<&1,&1,U32 & String,String> <- DB.Sql.query(db,"INSERT OR IGNORE INTO messages(id,sender,recipient,kind,body) SELECT " ++ C.q(id) ++ ",s.id," ++ C.report_recipient("s.id") ++ ",'report'," ++ C.q(body) ++ " FROM sessions s WHERE s.id=" ++ C.q(session) ++ " AND " ++ C.report_recipient("s.id") ++ " IS NOT NULL;")
+    saved : Result<&1,&1,U32 & String,String> <- Store.publish_after_commit(db,committed)
     failure_report_result(saved,db,id)
 
 def wake_result(result: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 & String,Unit>:
@@ -390,7 +394,7 @@ def wake_result(result: Result<&1,&1,U32 & String,String>) -> Result<&1,&1,U32 &
 # The first unread message for a session after the cursor, in the order
 # the store accepted them. The wake reads this one message and nothing else.
 def wake_sql(+session: String, cursor: String) -> String:
-  "SELECT coalesce((SELECT id FROM messages WHERE recipient=" ++ C.q(session) ++ " AND kind<>'completion-confirmed' AND " ++ C.owed_sql("messages") ++ " AND seq>CAST(" ++ C.q(cursor) ++ " AS INTEGER) AND NOT " ++ C.stopped_session_sql(C.q(session)) ++ " AND NOT " ++ C.task_closed_sql(C.q(session)) ++ " ORDER BY seq LIMIT 1),'');"
+  "SELECT coalesce((SELECT id FROM messages WHERE recipient=" ++ C.q(session) ++ " AND " ++ C.turn_input_sql("messages") ++ " AND seq>CAST(" ++ C.q(cursor) ++ " AS INTEGER) AND NOT " ++ C.stopped_session_sql(C.q(session)) ++ " AND NOT " ++ C.task_closed_sql(C.q(session)) ++ " ORDER BY seq LIMIT 1),'');"
 
 def deliver_wake(db: String, +id: String) -> IO(Result<&1,&1,U32 & String,Unit>):
   do IO<Result<&1,&1,U32 & String,Unit>>:

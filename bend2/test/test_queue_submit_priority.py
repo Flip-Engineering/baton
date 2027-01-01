@@ -51,7 +51,7 @@ class QueueSubmitPriorityTests(unittest.TestCase):
         os.environ.clear()
         os.environ.update(env)
         try:
-            module.submit(dict({"client": str(self.client), "state": str(self.root / "state")}, **config),
+            module.submit(dict({"run": str(directory), "client": str(self.client), "state": str(self.root / "state")}, **config),
                           directory, [], ["/bin/true"], key_only=True)
         finally:
             os.environ.clear()

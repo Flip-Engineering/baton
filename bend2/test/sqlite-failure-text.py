@@ -10,17 +10,15 @@ handler waits for ends after about 30000 ms (3000 retries of 10 ms). A failure
 that is not a lock keeps its message unchanged.
 """
 import os
+import pathlib
 import re
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import unittest
 
-FIXTURE = os.environ.get('BATON2_SQLITE_FAILURE_TEXT_FIXTURE')
-if not FIXTURE:
-    print('Set BATON2_SQLITE_FAILURE_TEXT_FIXTURE to the built sqlite-failure-text-fixture', file=sys.stderr)
-    sys.exit(2)
+FIXTURE = os.environ.get('BATON2_SQLITE_FAILURE_TEXT_FIXTURE',
+                         str(pathlib.Path(__file__).resolve().parents[2] / '.scratch/bend2/sqlite-failure-text-fixture'))
 
 TEXT = re.compile(r'^failed (\d+): (.*?) \((SQLITE_\w+), extended code (\d+), (\d+) ms since the busy handler was set\)$')
 

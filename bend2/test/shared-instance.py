@@ -27,6 +27,8 @@ import threading
 import time
 import unittest
 
+from fixture_database import wait_for_fixture_database_writers
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = pathlib.Path(os.environ.get('BATON2_INSTANCE_TEST', ROOT / '.scratch/bend2/instance-test')).resolve()
 
@@ -1004,10 +1006,45 @@ class SharedInstance(unittest.TestCase):
         print('evidence subscription ready', ready, 'resuming', resuming,
               'delayed publication', unchanged, 'replaced', replaced)
 
+    def waiting_at_a_dying_owner(self, *args):
+        """Runs a command whose connection the owner accepts and never answers."""
+        socket_path = str(self.election_paths()[4])
+
+        def connections():
+            return sum(line.endswith(' ' + socket_path)
+                       for line in pathlib.Path('/proc/net/unix').read_text().splitlines())
+
+        owner = self.owner_pid()
+        os.kill(owner, signal.SIGSTOP)
+        served = connections()
+        waiting = self.spawn(*args)
+        while connections() == served:
+            self.assertIsNone(waiting.poll(), ''.join(waiting.output))
+            time.sleep(.02)
+        os.kill(owner, signal.SIGKILL)
+        return owner, waiting
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the waiting connection is read from /proc')
+    def test_a_subscription_at_an_owner_that_dies_is_served_by_its_successor(self):
+        first = self.spawn('subscribe', self.db, '0', '0')
+        self.subscription_line(first, 'ready:')
+        owner, waiting = self.waiting_at_a_dying_owner('subscribe', self.db, '0', '0')
+        self.assertTrue(self.subscription_line(waiting, 'ready:')['gap'])
+        self.assertNotEqual(self.owner_pid(), owner)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'the waiting connection is read from /proc')
+    def test_a_shutdown_request_at_an_owner_that_dies_finds_it_gone(self):
+        first = self.spawn('subscribe', self.db, '0', '0')
+        self.subscription_line(first, 'ready:')
+        _, waiting = self.waiting_at_a_dying_owner('drain', self.db)
+        waiting.wait()
+        self.assertEqual(waiting.returncode, 0, waiting.stderr.read())
+
     def test_legacy_keeper_replies_ready_before_initial_output_and_exit(self):
         probe = self.home / 'legacy-ready'
         compiled = subprocess.run([
             os.environ.get('CC', 'clang'), '-O1', '-pthread',
+            '-I' + str(ROOT / 'bend2/src/host'),
             '-DBATON2_PROCESS_SOURCE=' + json.dumps(str(ROOT / '.scratch/bend2/process-test.c')),
             str(ROOT / 'bend2/test/legacy-ready.c'),
             '-lsqlite3', '-lm', '-o', str(probe),
@@ -1644,6 +1681,11 @@ class SharedInstance(unittest.TestCase):
         directory, attempt = self.begin('retiring', program=[sys.executable, '-c', GATED_EXIT, gate, 0])
         self.hold(directory / 'stdout', 'native-started', child=attempt)
 
+        # The old file's log leaves with it. The first sweep can still have the
+        # database open after it has counted itself, and can leave the log behind.
+        wait_for_fixture_database_writers(self.db, operations=('--drain-sweep',))
+        for suffix in ('-wal', '-shm'):
+            pathlib.Path(f'{self.db}{suffix}').unlink(missing_ok=True)
         replacement = self.home / 'replacement.db'
         replacement.touch()
         replacement.replace(self.db)

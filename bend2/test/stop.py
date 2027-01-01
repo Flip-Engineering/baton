@@ -83,6 +83,8 @@ class Stop(unittest.TestCase):
     receive_args = receive.Receive.receive_args
     endpoint = receive.Receive.endpoint
     connect = receive.Receive.connect
+    stored_message = receive.Receive.stored_message
+    owed_messages = receive.Receive.owed_messages
     prepare_input = receive.Receive.prepare_input
     message = receive.Receive.message
     accept_any = receive.Receive.accept_any
@@ -135,6 +137,19 @@ class Stop(unittest.TestCase):
             self.action(stream, resist_term=True)
             self.assertEqual(json.loads(stream.readline()), {'resists_term': True})
         return observer, stream, started
+
+    def hold_observer(self, observer, stream, attempt_dir):
+        # An observer opens the spool again for every change and exits when the
+        # folder is away. A test that moves the folder first lets the observer
+        # read everything, and holds it until the folder is back.
+        marker = 'read before the folder moves'
+        self.action(stream, emit_checkpoint_message=marker)
+        self.assertEqual(json.loads(stream.readline()), {'checkpoint_message_written': marker})
+        checkpoint = attempt_dir / 'checkpoint'
+        self.eventually(lambda: checkpoint.exists() and marker.encode() in checkpoint.read_bytes(),
+                        'the observer did not record its place in the output')
+        self.addCleanup(observer.send_signal, signal.SIGCONT)
+        self.signal_selected(self.selected_process(observer.pid), signal.SIGSTOP)
 
     def stop(self, **options):
         return self.coord('stop', 'parent', 'operator-stop', 'The parent ended this task.', **options)
@@ -206,6 +221,7 @@ class Stop(unittest.TestCase):
         observer, stream, started = self.begin()
         attempt_dir = pathlib.Path(self.rows(
             "SELECT directory FROM executions WHERE session='parent'")[0]['directory'])
+        self.hold_observer(observer, stream, attempt_dir)
         hidden = self.directory / 'held-stop-attempt'
         shutil.move(str(attempt_dir), str(hidden))
         stopped = self.stop()
@@ -213,15 +229,9 @@ class Stop(unittest.TestCase):
         self.assertEqual(stopped['submittedSignal'], 15)
         self.assertTrue(hidden.is_dir())
         self.assertFalse(attempt_dir.exists())
-        # The native exits on the first signal, so its owner may settle the stop
-        # before the repeated request. The repeat names the same stop and signal.
-        repeated = self.stop()
-        self.assertIn((repeated['status'], repeated['nativeStatus']),
-                      {('requested', None), ('stopped', 'signal 15')})
-        unsettled = lambda state: {key: value for key, value in state.items()
-                                   if key not in ('status', 'nativeStatus')}
-        self.assertEqual(unsettled(repeated), unsettled(stopped))
+        self.assertEqual(self.stop(), stopped)
         shutil.move(str(hidden), str(attempt_dir))
+        observer.send_signal(signal.SIGCONT)
         self.finish(observer, ok=False)
         completed = self.completed()
         self.assertEqual(completed['nativeStatus'], 'signal 15')
@@ -269,6 +279,7 @@ class Stop(unittest.TestCase):
         self.assertFalse(self.session_guard_available('parent'))
         attempt_dir = pathlib.Path(self.rows(
             "SELECT directory FROM executions WHERE session='parent'")[0]['directory'])
+        self.hold_observer(observer, stream, attempt_dir)
         hidden = self.directory / 'launch-window-attempt'
         with sqlite3.connect(self.db) as database:
             database.execute("UPDATE executions SET phase='starting',status='' WHERE session='parent'")
@@ -281,6 +292,7 @@ class Stop(unittest.TestCase):
                                    "AND CASE WHEN json_valid(body) THEN json_extract(body,'$.type') END='session-stop-custody-missing'"), [])
 
         shutil.move(str(hidden), str(attempt_dir))
+        observer.send_signal(signal.SIGCONT)
         restored = self.stop()
         self.assertEqual(restored['status'], 'requested')
         self.assertEqual(restored['submittedSignal'], 15)
@@ -476,9 +488,10 @@ class Stop(unittest.TestCase):
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
         deliveries = self.directory / 'parent-deliveries.jsonl'
 
+        # The report to a parent without an endpoint names that condition to root on its own.
         def delivered():
-            return [json.loads(line)['id'] for line in deliveries.read_text().splitlines()] \
-                if deliveries.exists() else []
+            return [ident for ident in (json.loads(line)['id'] for line in deliveries.read_text().splitlines())
+                    if not ident.startswith('endpointless:')] if deliveries.exists() else []
         # The stop reports the parent's live child and its unresolved input to
         # root once; the child's report itself stays with the stopped parent.
         ended = self.eventually(lambda: delivered() == ['ended:operator-stop'] or None,
@@ -491,12 +504,12 @@ class Stop(unittest.TestCase):
         # Each retry hands the retained report to root through the delivery
         # path; the first retry's notice is read before the second retry.
         self.coord('report', 'child-report', 'child', before['body'])
-        self.eventually(lambda: receive.read_recorded(self.db, notice_id, 'root'),
+        self.eventually(lambda: receive.read_recorded(self.db, notice_id, 'root') and notice_id in delivered(),
                         'root did not read the stopped-recipient notice')
         self.coord('report', 'child-report', 'child', before['body'])
         self.assertEqual(self.rows("SELECT * FROM messages WHERE id='child-report'")[0], before)
         notices = self.rows("SELECT * FROM messages WHERE sender='parent' AND recipient='root' "
-                            "AND id<>'ended:operator-stop'")
+                            "AND id<>'ended:operator-stop' AND id NOT GLOB 'endpointless:*'")
         self.assertEqual([notice['id'] for notice in notices], [notice_id])
         body = json.loads(notices[0]['body'])
         self.assertEqual(body['originalMessage'], 'child-report')
@@ -573,10 +586,12 @@ class Stop(unittest.TestCase):
     def test_clear_only_removes_terminal_stop_preserves_state_and_keeps_usage_hold(self):
         observer, stream, started = self.begin(harness='omp')
         self.connect('parent')
-        self.message('queued', 'parent', 'This retained input must not execute.')
         self.stop()
         self.finish(observer, ok=False)
         self.assertEqual(self.completed()['nativeStatus'], 'signal 15')
+        with sqlite3.connect(self.db) as database:
+            database.execute("INSERT INTO messages(id,sender,recipient,kind,body) "
+                             "VALUES('queued','root','parent','guidance','This retained input must not execute.')")
         held_document = json.dumps({
             'schema': 'baton2-usage-read-v1', 'provider': 'kimi-code', 'source': 'fixture',
             'observedAt': 1, 'state': 'read',

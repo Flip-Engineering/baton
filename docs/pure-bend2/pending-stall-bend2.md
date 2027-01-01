@@ -69,6 +69,19 @@ uses `Receive.wake_due`: it takes the session lock, re-reads the pending count,
 observes the claim and host custody, and launches the message through the
 delivery path. Its claim and custody checks keep a repeated invocation safe.
 
+## Input that turns leave unread
+
+A turn that ends well with input unread is followed by another turn in the same
+conversation. When that turn also ends well and leaves the same input unread,
+Baton starts no third turn for it. The input stays owed and `stall` lists the
+session. The coordinator gets one report, `TURN:input-unread`, that names the
+input. A new message, `stall-wake` or `receive` starts the session again with
+everything it is owed. A failed turn is not followed by another one for the
+input it was given, except after a provider error that Baton continues.
+
+A usage notice that a session sends to itself waits for the session's next turn
+and starts none.
+
 ## Silent native
 
 A session reports to its coordinator when all of these hold:
@@ -180,7 +193,7 @@ without coordinator Main. The wake driver launches that same executable with
 `--dispatch-message DB ID`; the entry handles that mode by calling
 `Delivery.deliver`, so the wake path reaches the recorded endpoint.
 
-`bend2/test/stall-evidence-fixture.py` inserts the same six states for the
+`bend2/tests/stall-evidence-fixture.py` inserts the same six states for the
 standalone entry.
 
 `bend2/test/stall-silent.py` runs the silence check on a binary built from

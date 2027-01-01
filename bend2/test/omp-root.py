@@ -9,18 +9,31 @@ import tempfile
 import time
 import unittest
 
+import fixture_teardown
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 OMP_CONDUCTOR_SCRIPT = ROOT / 'bend2/scripts/omp-conductor.mjs'
 OMP_EXE = pathlib.Path('/opt/homebrew/bin/omp')
 
-RPC_INPUT = (
-    'filter_request=json.loads(sys.stdin.readline())\n'
-    'state_request=json.loads(sys.stdin.readline())\n'
-    'prompt=json.loads(sys.stdin.readline())["message"]\n'
-    'print(json.dumps({"type":"response","command":"get_state","success":True,"id":state_request["id"],'
-    '"data":{"sessionId":native_id,"model":{"provider":"fixture","id":sys.argv[sys.argv.index("--model")+1]}}}),flush=True)\n'
-)
+# Baton writes the interrupt mode, the event filter, a state request and the prompt. An owned
+# read needs this attempt's running execution and its native recorded for the session (#1412).
+RPC_INPUT = '''import os,sqlite3,time
+from urllib.parse import quote
+for expected in ("set_interrupt_mode","set_event_filter"):
+    request=json.loads(sys.stdin.readline())
+    assert request["type"]==expected,request
+state_request=json.loads(sys.stdin.readline())
+prompt=json.loads(sys.stdin.readline())["message"]
+print(json.dumps({"type":"response","command":"get_state","success":True,"id":state_request["id"],
+    "data":{"sessionId":native_id,"model":{"provider":"fixture","id":sys.argv[sys.argv.index("--model")+1]}}}),flush=True)
+while True:
+    with sqlite3.connect("file:"+quote(os.environ["BATON_DATABASE"])+"?mode=ro",uri=True) as database:
+        if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id "
+                            "WHERE s.id=? AND s.native=? AND e.directory=? AND e.phase='running'",
+                            (os.environ["BATON_SESSION"],native_id,os.environ["BATON_ATTEMPT_DIRECTORY"])).fetchone(): break
+    time.sleep(.01)
+'''
 
 
 class OmpRootAdapter(unittest.TestCase):
@@ -51,175 +64,9 @@ class OmpRootAdapter(unittest.TestCase):
         return self.coord('recruit', name, parent, harness, model, effort, str(self.repo),
                           branch or (name + '-branch'), str(self.checkouts / name), self.base)
 
-    def instance_owner_pids(self):
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        owners = set()
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] == expected and not fields[2].startswith('Z'):
-                owners.add(int(fields[0]))
-        try:
-            observation = getattr(self, '_cleanup_observation', None)
-            if observation is not None:
-                recorded = {'argv': ['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                            'returncode': processes.returncode, 'stdout': processes.stdout,
-                            'stderr': processes.stderr, 'expectedOwnerArgv': expected,
-                            'matchedOwnerIds': sorted(owners)}
-                observation.setdefault('ordinaryPsInitial', recorded)
-                observation['ordinaryPsLast'] = recorded
-                observation['ordinaryPsCalls'] = observation.get('ordinaryPsCalls', 0) + 1
-        except BaseException:
-            pass
-        return owners
-
-    def delivery_pids(self):
-        prefixes = (f'{EXE.resolve()} --dispatch-message {self.db.resolve()} ',
-                    f'{EXE.resolve()} {self.db.resolve()} receive ')
-        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        deliveries = set()
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if (len(fields) == 4 and not fields[2].startswith('Z')
-                    and any(fields[3].startswith(prefix) for prefix in prefixes)):
-                deliveries.add(int(fields[0]))
-        try:
-            observation = getattr(self, '_cleanup_observation', None)
-            if observation is not None:
-                recorded = {'argv': ['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                            'returncode': processes.returncode, 'stdout': processes.stdout,
-                            'stderr': processes.stderr, 'expectedDeliveryPrefixes': list(prefixes),
-                            'matchedDeliveryIds': sorted(deliveries)}
-                observation.setdefault('deliveryPsInitial', recorded)
-                observation['deliveryPsLast'] = recorded
-                observation['deliveryPsCalls'] = observation.get('deliveryPsCalls', 0) + 1
-        except BaseException:
-            pass
-        return deliveries
-
-    def cleanup_ps(self, wide):
-        argv = ['ps', *(['-ww'] if wide else []), '-axo', 'pid=,ppid=,stat=,command=']
-        result = subprocess.run(argv, capture_output=True, text=True)
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        matches = []
-        for line in result.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] == expected and not fields[2].startswith('Z'):
-                matches.append(int(fields[0]))
-        return {'argv': argv, 'returncode': result.returncode, 'stdout': result.stdout,
-                'stderr': result.stderr, 'expectedOwnerArgv': expected,
-                'matchedOwnerIds': sorted(matches)}
-
-    def cleanup_entries(self):
-        root = pathlib.Path(self.temp.name)
-        rows = []
-        def add(path):
-            row = {'path': str(path.relative_to(root)) if path != root else '.'}
-            try:
-                info = path.lstat()
-                row.update(mode=info.st_mode, uid=info.st_uid, device=info.st_dev,
-                           inode=info.st_ino, size=info.st_size, mtimeNs=info.st_mtime_ns)
-            except OSError as error:
-                row['error'] = repr(error)
-            rows.append(row)
-        add(root)
-        for directory, subdirs, files in os.walk(root, followlinks=False,
-                onerror=lambda error: rows.append({'walkError': repr(error)})):
-            for name in sorted(subdirs + files):
-                add(pathlib.Path(directory) / name)
-        return rows
-
-    def cleanup_related_fds(self):
-        root = self.temp.name
-        related = []
-        if not os.path.isdir('/proc'):
-            return related
-        for entry in os.scandir('/proc'):
-            if not entry.name.isdigit():
-                continue
-            proc = pathlib.Path(entry.path)
-            found = []
-            try:
-                cwd = os.readlink(proc / 'cwd')
-                if cwd == root or cwd.startswith(root + '/'):
-                    found.append({'fd': 'cwd', 'target': cwd})
-            except OSError:
-                pass
-            try:
-                for fd in os.scandir(proc / 'fd'):
-                    try:
-                        target = os.readlink(fd.path)
-                        if target == root or target.startswith(root + '/'):
-                            found.append({'fd': fd.name, 'target': target})
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-            if found:
-                try:
-                    argv = (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
-                    command = [arg.decode('utf-8', 'replace') for arg in argv]
-                except OSError as error:
-                    command = [repr(error)]
-                related.append({'pid': int(entry.name), 'argv': command, 'links': found})
-        return related
-
-    def cleanup_failure_observe(self, error):
-        try:
-            observation = self._cleanup_observation
-            observation['cleanupError'] = repr(error)
-            observation['beforeDirectoryEntries'] = 'unavailable'
-            observation['timeNs'] = time.time_ns()
-            for key, collect in (('ordinaryPsAfterFailure', lambda: self.cleanup_ps(False)),
-                                 ('widePsAfterFailure', lambda: self.cleanup_ps(True)),
-                                 ('remainingEntries', self.cleanup_entries),
-                                 ('relatedFdsAfterFailure', self.cleanup_related_fds)):
-                try:
-                    observation[key] = collect()
-                except BaseException as diagnostic_error:
-                    observation[key + 'Error'] = repr(diagnostic_error)
-            try:
-                sys.stderr.write('OMP_CLEANUP_OBSERVATION '
-                                 + json.dumps(observation, ensure_ascii=False) + '\n')
-                sys.stderr.flush()
-            except BaseException:
-                pass
-        except BaseException:
-            pass
-
-    def shutdown_instance_owner(self):
-        while self.delivery_pids():
-            time.sleep(.01)
-        owners = self.instance_owner_pids()
-        stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                 capture_output=True, text=True)
-        try:
-            self._cleanup_observation['shutdown'] = {
-                'argv': [str(EXE), '--instance-shutdown', str(self.db)],
-                'returncode': stopped.returncode, 'stdout': stopped.stdout,
-                'stderr': stopped.stderr}
-        except BaseException:
-            pass
-        self.assertEqual(stopped.returncode, 0, stopped.stderr)
-        while owners & self.instance_owner_pids():
-            time.sleep(.01)
-
     def cleanup_fixture(self):
-        self.temp._finalizer.detach()
-        try:
-            self._cleanup_observation = {'test': self.id(), 'directory': self.temp.name,
-                                         'database': str(self.db)}
-        except BaseException:
-            self._cleanup_observation = None
-        try:
-            if self.db.exists():
-                self.shutdown_instance_owner()
-            self.temp.cleanup()
-        except BaseException as error:
-            self.cleanup_failure_observe(error)
-            raise
+        fixture_teardown.shut_down(EXE, self.db, self.temp.name)
+        self.temp.cleanup()
 
     def coord(self, *args, ok=True):
         p = subprocess.run(
@@ -393,18 +240,26 @@ class OmpRootAdapter(unittest.TestCase):
         failed = subprocess.run([str(EXE), str(self.db), 'report', 'child-done', 'child', 'Work retained'],
                                 text=True, capture_output=True)
         self.assertEqual(failed.returncode, 0, failed.stderr)
-        execution = self.exited('lead', 'exit 23')
+        # Baton delivers the failed input once more, then reports it as undelivered (#1054).
+        # inbox records the reads of the rows it prints, so waiting reads the index.
         reports = self.eventually(
-            lambda: rows if len(rows := json.loads(self.coord('inbox', 'root'))) >= 2 else None)
+            lambda: rows if (rows := json.loads(self.coord('inbox', 'root', '--index')))
+            and rows[-1]['id'] == 'child-done:undelivered' else None)
         self.assertIsNone(json.loads(self.coord('delivery', 'child-done'))['receipt'])
+        with sqlite3.connect(self.db) as connection:
+            attempts = [row[0] for row in connection.execute(
+                "SELECT attempt FROM log_generations WHERE session='lead' ORDER BY rowid")]
+        self.assertEqual(len(attempts), 2)
         self.assertEqual([row['id'] for row in reports],
-                         [execution['attempt'], execution['attempt'] + ':exit'])
+                         [f'{attempt}{suffix}' for attempt in attempts for suffix in ('', ':exit')]
+                         + ['child-done:undelivered'])
+        self.assertEqual(self.exited('lead', 'exit 23')['attempt'], attempts[-1])
         reports = [json.loads(self.coord('delivery', row['id'])) for row in reports]
         self.assertTrue(all((row['sender'], row['recipient'], row['kind']) == ('lead', 'root', 'report')
                             and row['receipt'] is None for row in reports))
-        self.assertTrue(reports[0]['body'].startswith('Player process ended without a native result (exit 23).'))
-        self.assertIn('23', reports[0]['body'])
-        self.assertEqual(reports[1]['body'], 'Player process ended with exit 23')
+        for ended, exited in (reports[:2], reports[2:4]):
+            self.assertTrue(ended['body'].startswith('Player process ended without a native result (exit 23).'))
+            self.assertEqual(exited['body'], 'Player process ended with exit 23')
 
     def test_report_file_migrates_stored_callback_to_native_receive(self):
         temp = pathlib.Path(self.temp.name)
@@ -441,7 +296,7 @@ class OmpRootAdapter(unittest.TestCase):
         self.coord('report', 'finished', 'w1', report.read_text())
         self.accepted('finished')
         self.exited(conductor)
-        self.assertIn(report.read_text(), received.read_text())
+        self.assertIn('Message (report) from w1 [id: finished] retained', received.read_text())
         self.assertGreater(self.accepted_count('finished'), 0)
         selected = json.loads(self.coord('player', conductor))
         endpoint = json.loads(selected['endpoint'])
@@ -458,14 +313,16 @@ class OmpRootAdapter(unittest.TestCase):
         native = temp / 'root.py'
         native.write_text('#!' + sys.executable + '\nimport sys,pathlib,json,subprocess\n' +
             'native_id="native-root"\n' + RPC_INPUT +
-            'body=prompt\n' +
-            f'with pathlib.Path({str(calls)!r}).open("a") as f:f.write(json.dumps({{"argv":sys.argv[1:],"prompt":body}})+"\\n")\n' +
-            'ident="first" if "[id: first]" in body else ("during-turn" if "[id: during-turn]" in body else "second")\n' +
+            'ident="first" if "[id: first]" in prompt else "second"\n' +
+            'call={"argv":sys.argv[1:],"prompt":prompt}\n' +
             'print(\'{"type": "session", "id": "native-root"}\',flush=True)\n' +
             f'subprocess.run({[str(EXE), str(self.db), "as", "root", "read"]!r}+[ident],check=True,stdout=subprocess.DEVNULL)\n' +
             'if ident=="first":\n' +
             f' subprocess.run({[str(EXE), str(self.db), "report", "during-turn", "sender", "Later report during the live turn."]!r},check=True,stdout=subprocess.DEVNULL)\n' +
-            'print(\'{"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Reviewed"}]}}\')\n' +
+            'print(\'{"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Reviewed"}]}}\',flush=True)\n' +
+            # A live OMP native receives each owed input as a steer frame, which records its read.
+            'while ident=="first" and call.get("steer",{}).get("id")!="during-turn": call["steer"]=json.loads(sys.stdin.readline())\n' +
+            f'with pathlib.Path({str(calls)!r}).open("a") as f:f.write(json.dumps(call)+"\\n")\n' +
             'print(\'{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","content":[{"type":"text","text":"Reviewed"}]}]}\',flush=True)\n' +
             'sys.stdin.read()\n')
         native.chmod(0o700)
@@ -480,11 +337,12 @@ class OmpRootAdapter(unittest.TestCase):
             if message == 'first':
                 self.accepted('during-turn')
             self.exited('root')
-            self.assertEqual(len(calls.read_text().splitlines()), 2 if message == 'first' else 3)
+            self.assertEqual(len(calls.read_text().splitlines()), 1 if message == 'first' else 2)
             self.assertEqual(json.loads(self.coord('player', 'root'))['native'], 'native-root')
         observed = [json.loads(line) for line in calls.read_text().splitlines()]
-        self.assertEqual(len(observed), 3)
-        self.assertIn('Later report during the live turn.', observed[1]['prompt'])
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0]['steer']['type'], 'steer')
+        self.assertIn('Later report during the live turn.', observed[0]['steer']['message'])
         self.assertGreater(self.accepted_count('during-turn'), 0)
         self.assertEqual(json.loads(self.coord('inbox', 'root')), [])
         for call in observed[1:]:
@@ -504,8 +362,11 @@ class OmpRootAdapter(unittest.TestCase):
         native = pathlib.Path(self.temp.name) / 'once-omp.py'
         observed = pathlib.Path(self.temp.name) / 'once-observed.json'
         native.write_text('#!' + sys.executable + '\nimport json,os,pathlib,sys\n'
+            + 'import re,subprocess\n'
             + 'native_id="mock-session"\n' + RPC_INPUT
             + f'pathlib.Path({str(observed)!r}).write_text(json.dumps({{"argv":sys.argv[1:],"cwd":os.getcwd(),"prompt":prompt}}))\n'
+            + ('' if failed else 'for ident in re.findall(r"^Message \\(.*\\[id: (.*?)\\] retained",prompt,re.M):\n'
+               + f'    subprocess.run([{str(EXE)!r},{str(self.db)!r},"as",os.environ["BATON_SESSION"],"read",ident],check=True,stdout=subprocess.DEVNULL)\n')
             + f'message={{"role":"assistant","content":[{{"type":"text","text":{text!r}}}]}}\n'
             + ('message.update(stopReason="error",errorMessage="Fixture provider failure.")\n' if failed else '')
             + 'print(json.dumps({"type":"message_end","message":message}),flush=True)\n'
@@ -547,9 +408,9 @@ class OmpRootAdapter(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('1 pending message(s)', p.stderr)
         observed = json.loads(observed_path.read_text())
-        self.assertIn(body, self.assert_seeded_input(observed))
-        self.assertIn('turn-1', observed['prompt'])
-        self.assertIn('w1', observed['prompt'])
+        # A report reaches a native prompt as a reference by ID and size; the native reads the body.
+        self.assertIn(f'Message (report) from w1 [id: turn-1] retained {len(body.encode())} bytes; '
+                      'read the complete body with baton read turn-1.', self.assert_seeded_input(observed))
         self.assertEqual(p.stdout, 'Acknowledged\n')
 
     def test_once_selected_associate_reports_through_retained_turn(self):
@@ -571,7 +432,9 @@ class OmpRootAdapter(unittest.TestCase):
         self.assertEqual(argv[argv.index('--model') + 1], 'stored-model')
         self.assertEqual(argv[argv.index('--thinking') + 1], 'low')
         self.assertEqual(argv[argv.index('--resume') + 1], 'mock-session')
-        reports = json.loads(self.coord('inbox', 'root'))
+        # The report to a lead without an endpoint is announced to root first.
+        announced, *reports = json.loads(self.coord('inbox', 'root'))
+        self.assertEqual(announced['id'], 'endpointless:lead:1')
         self.assertEqual([(row['sender'], row['body']) for row in reports],
                          [('lead', 'Full Associate result. λ🙂')])
         with sqlite3.connect(self.db) as connection:
@@ -608,8 +471,8 @@ class OmpRootAdapter(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('2 pending message(s)', p.stderr)
         prompt = json.loads(observed_path.read_text())['prompt']
-        self.assertIn('First report.', prompt)
-        self.assertIn('Second report.', prompt)
+        self.assertIn('Message (report) from w1 [id: r1] retained', prompt)
+        self.assertIn('Message (report) from w2 [id: r2] retained', prompt)
 
     def test_system_prompt_contains_coordinator_commands(self):
         self.coord('attach', 'root', 'omp', 'root-session', 'root-endpoint')
@@ -655,13 +518,6 @@ class OmpRootAdapter(unittest.TestCase):
 class OmpRootEndToEnd(unittest.TestCase):
     """End-to-end: recruit a worker, report, process with OMP root."""
 
-    instance_owner_pids = OmpRootAdapter.instance_owner_pids
-    delivery_pids = OmpRootAdapter.delivery_pids
-    cleanup_ps = OmpRootAdapter.cleanup_ps
-    cleanup_entries = OmpRootAdapter.cleanup_entries
-    cleanup_related_fds = OmpRootAdapter.cleanup_related_fds
-    cleanup_failure_observe = OmpRootAdapter.cleanup_failure_observe
-    shutdown_instance_owner = OmpRootAdapter.shutdown_instance_owner
     cleanup_fixture = OmpRootAdapter.cleanup_fixture
 
     def setUp(self):
@@ -718,6 +574,7 @@ class OmpRootEndToEnd(unittest.TestCase):
         mock_omp = self.directory / 'mock-omp-land.sh'
         mock_omp.write_text(
             '#!/bin/sh\n'
+            'IFS= read -r interrupt_request\n'
             'IFS= read -r filter_request\n'
             'IFS= read -r state_request\n'
             'IFS= read -r prompt_request\n'

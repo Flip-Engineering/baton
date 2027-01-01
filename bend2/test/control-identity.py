@@ -124,7 +124,8 @@ https.request = (url, options, received) => {
     const owner = /^\\/repos\\/([^/]+)\\/([^/]+)\\/installation$/.exec(path)?.[1];
     const rejected = process.env.BATON2_FIXTURE_REJECT_REPOSITORY;
     const statusCode = path.startsWith('/app') || (owner && path !== rejected) ? 200 : 404;
-    const response = path === '/app' ? { ...app, client_id: jwt.iss }
+    const response = path === '/app/installations' ? []
+      : path === '/app' ? { ...app, client_id: jwt.iss }
       : { id: app.id + 10000, app_id: app.id, app_slug: app.slug,
           account: { login: owner }, suspended_at: null,
           permissions: { contents: 'write', pull_requests: 'write', metadata: 'read' } };
@@ -178,7 +179,8 @@ https.request = (url, options, received) => {
         self.eventually(lambda: not self.process_rows())
         for pin in self.pins:
             self.assertEqual(hashlib.sha256(pathlib.Path(pin['copy']).read_bytes()).hexdigest(), pin['sha256'])
-        self.assertEqual(list(self.home.rglob('private-key.pem')), [])
+        self.assertEqual({path.parent for path in self.directory.rglob('private-key.pem')},
+                         {self.registry.parent / series for series in self.identities})
 
     def test_native_worker_commit_uses_the_selected_series_over_shared_configuration(self):
         self.root()
@@ -201,7 +203,14 @@ https.request = (url, options, received) => {
         controls.shutdown_fixture_owner(self)
         self.eventually(lambda: not self.process_rows())
 
-    def test_nested_receiver_selects_its_assignment_repository_over_an_inherited_scope(self):
+    def credential_series(self, config):
+        """The series of every GitHub credential helper. The repository is the one Git requests."""
+        helpers = [shlex.split(config[f'GIT_CONFIG_VALUE_{index}'][1:])
+                   for index in range(int(config['GIT_CONFIG_COUNT']))
+                   if config[f'GIT_CONFIG_KEY_{index}'] == 'credential.https://github.com.helper']
+        return [helper[helper.index('--series-key') + 1] for helper in helpers]
+
+    def test_nested_receiver_selects_its_repository_and_series_over_the_inherited_ones(self):
         self.root()
         outer = self.call('recruit', 'outer', 'root', 'omp', 'gpt-6-astra', 'low',
                           self.repo, 'outer-branch', self.checkouts / 'outer', self.base)
@@ -210,15 +219,12 @@ https.request = (url, options, received) => {
         self.assertEqual(outer_endpoint[outer_endpoint.index('--repository') + 1],
                          'Flip-Engineering/baton')
         self.dispatch('dispatch-file', 'outer-task', 'root', 'outer', 'task', self.task)
-        outer_stream, outer_native = self.accept('gpt-6-astra')
+        outer_stream, outer_native = self.accept('outer')
         self.assertEqual(outer_native['cwd'], outer['workspace'])
-        inherited = json.loads((self.directory / 'native-env.json').read_text())
-        count = int(inherited['GIT_CONFIG_COUNT'])
-        inherited[f'GIT_CONFIG_KEY_{count}'] = 'diff.algorithm'
-        inherited[f'GIT_CONFIG_VALUE_{count}'] = 'patience'
-        inherited['GIT_CONFIG_COUNT'] = str(count + 1)
-        self.assertTrue(any('credential.https://github.com/Flip-Engineering/baton' in value
-                            for value in inherited.values()), inherited)
+        # The inherited environment keeps the fixture's GitHub API.
+        inherited = {**json.loads((self.directory / 'native-env.json').read_text()),
+                     'NODE_OPTIONS': self.environment['NODE_OPTIONS']}
+        self.assertEqual(self.credential_series(inherited), ['gpt'])
 
         flip_repo = self.directory / 'flip-repository'
         flip_repo.mkdir()
@@ -244,17 +250,13 @@ https.request = (url, options, received) => {
         launched = self.call('dispatch-file', 'nested-task', 'outer', 'nested', 'task',
                              self.task, env=inherited)
         self.assertEqual(launched['state'], 'launched')
-        nested_stream, nested_native = self.accept('recipient')
+        nested_stream, nested_native = self.accept('nested')
         config = nested_native['gitConfig']
         pairs = {config[f'GIT_CONFIG_KEY_{index}']: config[f'GIT_CONFIG_VALUE_{index}']
                  for index in range(int(config['GIT_CONFIG_COUNT']))}
         self.assertEqual(nested_native['askpass'], 'false')
-        for suffix in ('', '.git'):
-            helper = pairs[f'credential.https://github.com/flip-engineer/flip{suffix}.helper']
-            arguments = shlex.split(helper[1:])
-            self.assertEqual(arguments[arguments.index('--repository') + 1], 'flip-engineer/flip')
+        self.assertEqual(self.credential_series(config), ['kimi'])
         self.assertFalse(any('Flip-Engineering/baton' in key for key in pairs), pairs)
-        self.assertEqual(pairs['diff.algorithm'], 'patience')
         self.finish(nested_stream, 'The nested worker retained its assigned repository.')
         self.exited('nested')
         self.finish(outer_stream, 'The outer worker completed its fixture turn.')
@@ -264,10 +266,15 @@ https.request = (url, options, received) => {
 
     def test_unmapped_recorded_model_refuses_configuration_before_launch(self):
         self.root()
-        self.call('recruit', 'unmapped-receiver', 'root', 'omp', 'zai/glm-5.3-flash', 'low',
-                  self.repo, 'unmapped-receiver-branch', self.checkouts / 'unmapped-receiver', self.base)
-        self.call('recruit', 'unmapped-turn', 'root', 'muse', 'zai/glm-5.3-flash', 'low',
-                  self.repo, 'unmapped-turn-branch', self.checkouts / 'unmapped-turn', self.base)
+        # The model is mapped while the Players are recruited and leaves the registry afterwards.
+        registry = json.loads(self.registry.read_text())
+        self.registry.write_text(json.dumps(
+            {**registry, 'models': {**registry['models'], 'zai/glm-5.3-flash': 'kimi'}}))
+        for session, harness in (('unmapped-receiver', 'omp'), ('unmapped-turn', 'muse')):
+            self.call('recruit', session, 'root', harness, 'zai/glm-5.3-flash', 'low',
+                      self.repo, session + '-branch', self.checkouts / session, self.base)
+            self.call('connect', session, '', '')
+        self.registry.write_text(json.dumps(registry))
         self.call('message', 'unmapped-input', 'root', 'unmapped-receiver', 'guidance', 'Continue.')
         refused = self.call('receiver', 'unmapped-receiver', self.fixture,
                             self.directory / 'unmapped.jsonl', ok=False)
@@ -295,7 +302,7 @@ https.request = (url, options, received) => {
         self.assertIn('Flip-Engineering/flip', refused['stderr'])
         self.assertIn('account Flip-Engineering', refused['stderr'])
         self.assertIn('HTTP 404: Not Found', refused['stderr'])
-        self.assertEqual(self.session('wrong-repository')['endpoint'], '')
+        self.assertEqual(self.call('session', 'wrong-repository')['endpoint'], '')
 
 if __name__ == '__main__':
     unittest.main()

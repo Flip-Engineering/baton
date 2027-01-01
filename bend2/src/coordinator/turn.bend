@@ -173,7 +173,7 @@ def prepare_parent(db: String, player: String, id: String, log: String, stderr: 
 def settlement_success(db: String, outcome: Outcome) -> IO(Bool):
   match outcome:
     case Ended{status,+event,error,incomplete}: do IO<Bool>:
-      semantic_error : String <- IO.try(String,DB.Sql.query(db,"SELECT CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN coalesce(json_extract(" ++ C.q(event) ++ ",'$.is_error'),0)=1 OR " ++ C.omp_terminal_error_sql(event) ++ " OR (coalesce(json_extract(" ++ C.q(event) ++ ",'$.payload.kind'),'')='run_terminal' AND coalesce(json_extract(" ++ C.q(event) ++ ",'$.payload.terminal'),'')<>'completed') ELSE 1 END;"))
+      semantic_error : String <- IO.try(String,DB.Sql.query(db,C.native_frame_sql(event,"CASE WHEN json_valid(native_frame.value) THEN coalesce(json_extract(native_frame.value,'$.is_error'),0)=1 OR " ++ C.omp_terminal_error_sql_expr("native_frame.value") ++ " OR (coalesce(json_extract(native_frame.value,'$.payload.kind'),'')='run_terminal' AND coalesce(json_extract(native_frame.value,'$.payload.terminal'),'')<>'completed') ELSE 1 END") ++ ";"))
       IO.pure(Bool,Bool.and(Bool.not(incomplete),Bool.and(Bool.not(failed(status,event,error)),String.eq(semantic_error,"0\n"))))
 
 # A failed Direct turn retains its original input for supported recovery.
@@ -1304,7 +1304,8 @@ def consume_frame(+db: String, +player: String, +id: String, +log: String, +poli
       +episode : String <- deferred_note(db,player,id,event,terminal,next_primary,next_current,Observer.episode(checkpoint_state),Bool.and(sealed,terminal_frame),String.eq(harness,"muse\n"),Tx.trim_nl(harness))
       +observed : Result<&2,&2,Sigma<&2,&2,U32,_ => String>,String> <- shared_result_io(String,observe_event(db,player,id,event,relevant,Bool.or(observation_sealed,failed),Tx.trim_nl(harness)))
       # Record the input carried by the launch frame before forwarding queued guidance.
-      +forwarded_cursor : String <- Guidance.observe(db,player,handle,attempt,decoded,line,drained,spool,Bool.and(String.eq(harness,"omp\n"),relevant),"",monitor)
+      +open_cursor : String <- Guidance.named_cursor(db,attempt,event,drained)
+      +forwarded_cursor : String <- Guidance.observe(db,player,handle,attempt,decoded,line,open_cursor,spool,Bool.and(String.eq(harness,"omp\n"),relevant),"",monitor)
       +next_cursor : String <- Guidance.observe(db,player,handle,attempt,decoded,line,forwarded_cursor,spool,Bool.and(claude,settled),claude_mode,monitor)
       +terminal_selected : Bool <- IO.pure(Bool,Bool.and(relevant,Bool.and(admitted,Bool.not(sealed))))
       +ended : String <- terminal_event(event,terminal,terminal_selected)
@@ -1393,7 +1394,7 @@ def started(+db: String, +player: String, +id: String, +log: String, prompt: Str
         with_restore_result(Outcome,restored,restore_error => restore_failed => do IO<Outcome>:
           sender : Chan(Result<&1,&1,U32 & String,Unit>) <- IO.fork(Result<&1,&1,U32 & String,Unit>,send_prompt(handle,prompt,harness,level))
           first : Result<&1,&1,U32 & String,WakeRead> <- plain_wake_line(handle)
-          observation : Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- consume(db,player,id,generation,policy,"",False{},handle,harness,"",False{},"0\n","","","","","",requested,"",restore_error,sender,"",Observer.empty(),restore_failed,False{},0,False{},Nil{},first)
+          observation : Outcome & List<Chan(Result<&1,&1,U32 & String,String>)> <- consume(db,player,id,generation,policy,"",False{},handle,harness,"",False{},Bool.pick(String,String.eq(harness,"omp\n"),"","0\n"),"","","","","",requested,"",restore_error,sender,"",Observer.empty(),restore_failed,False{},0,False{},Nil{},first)
           direct_observed(observation))
 
 # Monitor custody cannot report native completion because the keeper has no
@@ -1424,7 +1425,7 @@ def retained_output_state(+db: String, +player: String, +id: String, +log: Strin
     +spool : String <- IO.pure(String,directory ++ "/stdout")
     +spanned : Bool <- IO.pure(Bool,Bool.and(Bool.not(String.is_empty(attempt)),Bool.or(String.eq(harness,"omp\n"),String.eq(harness,"codex\n"))))
     first : Result<&1,&1,U32 & String,WakeRead> <- next_wake(spool,handle,wake_sub,wake_on,spanned)
-    cursor : String <- Guidance.replay_cursor(db,attempt,Observer.cursor(checkpoint_state))
+    cursor : String <- Guidance.start_cursor(db,attempt,Observer.cursor(checkpoint_state),String.eq(harness,"omp\n"))
     last_message : String <- IO.pure(String,Observer.last_message(checkpoint_state))
     primary : String <- IO.pure(String,Observer.muse_primary(checkpoint_state))
     current : String <- IO.pure(String,Observer.muse_current(checkpoint_state))
@@ -2207,6 +2208,17 @@ def outcome_event(outcome: Outcome) -> String:
     case Ended{status,+event,error,incomplete}: event
     case other: ""
 
+# A failed observation keeps the attempt unacknowledged, as in a receive: acknowledgement
+# removes the native's output, and the turn has not stored it anywhere else.
+def direct_acknowledge_observed(keep: Bool, +handle: U32) -> IO(Result<&1,&1,U32 & String,Unit>):
+  match keep:
+    case True{}: IO.pure(Result<&1,&1,U32 & String,Unit>,Done{Unit{}})
+    case False{}: direct_acknowledge(handle)
+
+def direct_observation_failed(outcome: Outcome) -> Bool:
+  match outcome:
+    case Ended{status,event,error,incomplete}: incomplete
+
 def direct_completed(+db: String, +player: String, +id: String, +log: String, +directory: String, +handle: U32, lock: Maybe<U32>, observation: Outcome & List<Chan(Result<&1,&1,U32 & String,String>)>) -> IO(Unit):
   (+outcome,deliveries)=observation
   do IO<Unit>:
@@ -2219,7 +2231,8 @@ def direct_completed(+db: String, +player: String, +id: String, +log: String, +d
     native_released : Result<&1,&1,U32 & String,Unit> <- P.ProcessChild.release(handle)
     finished : Result<&1,&1,U32 & String,Unit> <- finish(db,player,id,log,outcome,False{})
     questions : Result<&1,&1,U32 & String,Unit> <- NativeRequests.settle(deliveries)
-    acknowledged : Result<&1,&1,U32 & String,Unit> <- direct_acknowledge(handle)
+    stopped : Bool <- Stop.stopped(db,player)
+    acknowledged : Result<&1,&1,U32 & String,Unit> <- direct_acknowledge_observed(Bool.and(direct_observation_failed(outcome),Bool.not(stopped)),handle)
     settled : Result<&1,&1,U32 & String,Unit> <- IO.pure(Result<&1,&1,U32 & String,Unit>,combine(native_released,combine(finished,combine(questions,acknowledged))))
     wake : Result<&1,&1,U32 & String,Unit> <- direct_settled_wake(db,player,id,log,outcome,settled)
     IO.pass(Unit,wake)

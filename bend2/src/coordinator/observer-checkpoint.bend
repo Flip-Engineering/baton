@@ -22,8 +22,9 @@ type RestoreOutcome is Data:
 def schema_version() -> U32:
   1
 
+# The guidance cursor of a new attempt is empty (Guidance.start_cursor).
 def empty() -> State:
-  State{"0\n","","","","","","","","","0",False{},"0"}
+  State{"","","","","","","","","","0",False{},"0"}
 
 def make(guidance_cursor: String, last_message: String, muse_primary: String, muse_current: String, terminal: String, filter_mode: String, codex_log: String, held: String) -> State:
   State{guidance_cursor,last_message,muse_primary,muse_current,terminal,filter_mode,codex_log,held,"","0",False{},"0"}

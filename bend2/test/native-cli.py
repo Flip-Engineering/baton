@@ -33,9 +33,10 @@ class NativeCli(unittest.TestCase):
         return json.loads(result.stdout)
 
     def actors(self, db=None):
-        self.call('attach', 'operator', 'fixture', '', '', db=db)
+        # The endpoints accept input: a session without one is reported to its coordinator.
+        self.call('attach', 'operator', 'fixture', '', '["/usr/bin/true"]', db=db)
         self.call('role', 'operator', 'operator', db=db)
-        self.call('attach', 'principal', 'fixture', '', '', db=db)
+        self.call('attach', 'principal', 'fixture', '', '["/usr/bin/true"]', db=db)
         self.call('role', 'principal', 'principal-conductor', db=db)
 
     def assert_help(self, result, global_help=False):
@@ -107,7 +108,7 @@ class NativeCli(unittest.TestCase):
         self.actors()
         self.call('message', 'delivered-note', 'operator', 'principal', 'guide', 'Review λ.')
         forms = [('status',), ('players',), ('orchestra',), ('pending',), ('player', 'principal'),
-                 ('session', 'principal'), ('inbox', 'principal'), ('delivery', 'delivered-note'),
+                 ('session', 'principal'), ('inbox', 'principal', '--index'), ('delivery', 'delivered-note'),
                  ('turns', 'principal'), ('knowledge', 'principal')]
         for args in forms:
             with self.subTest(args=args):

@@ -18,6 +18,8 @@ import tempfile
 import time
 import unittest
 
+from harness_commands import WAIT_FOR_OWNED_TURN
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
@@ -33,6 +35,7 @@ spec.loader.exec_module(receive)
 # attempt still owns the session.
 MUSE_FIXTURE = '''#!__PYTHON__
 import json,os,pathlib,re,subprocess,sys,time
+__WAIT_FOR_OWNED_TURN__
 EXE=__EXE__
 DB=__DB__
 CALLS=pathlib.Path(__CALLS__)
@@ -42,11 +45,12 @@ prompt=pathlib.Path(args[args.index('--prompt-file')+1]).read_text()
 native=args[args.index('--session-id')+1] if '--session-id' in args else 'native-muse-fresh'
 with CALLS.open('a') as output:
     output.write(json.dumps({'pid':os.getpid(),'args':args,'cwd':os.getcwd(),'prompt':prompt,'native':native})+chr(10))
-for ident in re.findall(r'\\[id: (.*?)\\]:',prompt):
-    accepted=subprocess.run([EXE,DB,'as','root','read',ident],capture_output=True,text=True)
-    assert accepted.returncode==0, accepted.stderr
 print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'turn.input.user',
                   'payload':{'kind':'turn_input_user','command_id':'muse-primary'}}),flush=True)
+wait_for_owned_turn(native)
+for ident in re.findall(r'^Message .*\\[id: (.*?)\\]',prompt,re.M):
+    accepted=subprocess.run([EXE,DB,'as','root','read',ident],capture_output=True,text=True)
+    assert accepted.returncode==0, accepted.stderr
 while not GATE.exists():
     time.sleep(0.05)
 print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'run.terminal.completed',
@@ -60,6 +64,7 @@ class MuseConductorReceive(unittest.TestCase):
 
     close_children = receive.Receive.close_children
     owned_processes = receive.Receive.owned_processes
+    process_names = receive.Receive.process_names
 
     def setUp(self):
         if not EXE.exists():
@@ -95,6 +100,7 @@ class MuseConductorReceive(unittest.TestCase):
         self.native = self.directory / 'muse fixture'
         self.native.write_text(MUSE_FIXTURE
                                .replace('__PYTHON__', sys.executable)
+                               .replace('__WAIT_FOR_OWNED_TURN__', WAIT_FOR_OWNED_TURN)
                                .replace('__EXE__', repr(str(EXE)))
                                .replace('__DB__', repr(str(self.db)))
                                .replace('__CALLS__', repr(str(self.calls)))
@@ -185,7 +191,7 @@ class MuseConductorReceive(unittest.TestCase):
         # The drained turn continues the conversation the first turn recorded.
         self.assertEqual(second[0]['args'][second[0]['args'].index('--session-id') + 1], 'native-muse-fresh')
         self.assertEqual(second[0]['cwd'], str(self.repo.resolve()))
-        self.assertIn('Late report during the active turn.', second[0]['prompt'])
+        self.assertIn('Message (report) from child [id: late-report] retained', second[0]['prompt'])
         self.assertNotIn('Start the Muse Conductor.', second[0]['prompt'])
 
         self.eventually(lambda: len(self.calls_made()) == 2, 'The retained attempt started more than twice.')
@@ -200,7 +206,9 @@ class MuseConductorReceive(unittest.TestCase):
         self.eventually(lambda: len(json.loads(self.coord('turns', 'root'))) == 2,
                         'The completed Muse turns did not retain their reports.')
         self.assertEqual(len(json.loads(self.coord('turns', 'root'))), 2)
-        inbox = json.loads(self.coord('inbox', 'operator'))
+        # Baton also reports that this source tree holds no usage helper (#1629).
+        inbox = [row for row in json.loads(self.coord('inbox', 'operator'))
+                 if not row['id'].startswith('usage-read:')]
         self.assertEqual([row['recipient'] for row in inbox], ['operator', 'operator'])
         self.assertEqual({row['sender'] for row in inbox}, {'root'})
         self.assertEqual({row['body'] for row in inbox},
@@ -209,8 +217,7 @@ class MuseConductorReceive(unittest.TestCase):
         # The other Player's row was never consumed by this session's receive.
         self.assertIsNone(json.loads(self.coord('delivery', 'unrelated'))['receipt'])
         self.assertIn('unrelated', [row['id'] for row in json.loads(self.coord('inbox', 'other'))])
-        self.assertNotIn('This row belongs to another Player.',
-                         ''.join(call['prompt'] for call in self.calls_made()))
+        self.assertNotIn('[id: unrelated]', ''.join(call['prompt'] for call in self.calls_made()))
 
 
 if __name__ == '__main__':

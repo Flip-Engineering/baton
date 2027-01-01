@@ -333,7 +333,7 @@ class AccountOrderFallback(unittest.TestCase):
         self.assertEqual(self.current('leaf'), 'claude-max-incognito')
         read = self.query("SELECT state,reason FROM usage_reads WHERE account='claude-max-incognito'")
         self.assertEqual(read[0][0], 'unreadable')
-        self.assertIn('expired at', read[0][1])
+        self.assertIn('no refresh token', read[0][1])
 
     def test_expired_incognito_can_resume_at_the_end_of_the_order(self):
         self.expired_deployment(incognito_last=True)

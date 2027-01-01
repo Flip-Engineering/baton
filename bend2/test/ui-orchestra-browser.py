@@ -6,6 +6,7 @@ unavailable so the general suite passes on hosts without a browser.
 """
 import os
 import pathlib
+import re
 import selectors
 import shutil
 import subprocess
@@ -13,16 +14,37 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 DRIVER = ROOT / 'bend2/test/ui-orchestra-browser.mjs'
 
 
-def find_chromium():
+def answers(browser, profile):
+    """Whether this browser serves its DevTools port. A snap-packaged Chromium starts on the
+    homelab, but its confinement refuses the sockets, so the driver cannot reach it."""
+    with subprocess.Popen(
+            [browser, '--headless=new', '--no-sandbox', '--remote-debugging-port=0',
+             f'--user-data-dir={profile}', 'about:blank'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            for line in child.stderr:
+                listener = re.search(r'DevTools listening on ws://([^/]+)/', line)
+                if listener:
+                    with urllib.request.urlopen(f'http://{listener[1]}/json/version'):
+                        return True
+        except OSError:
+            pass
+        finally:
+            child.terminate()
+    return False
+
+
+def find_chromium(profiles):
     for name in ('chromium', 'chromium-browser', 'google-chrome'):
         path = shutil.which(name)
-        if path:
+        if path and answers(path, pathlib.Path(profiles) / f'probe-{name}'):
             return path
     return None
 
@@ -65,10 +87,10 @@ class OrchestraBrowser(unittest.TestCase):
             self.temp.cleanup()
 
     def test_live_view_browser_qualification(self):
-        chromium = find_chromium()
+        chromium = find_chromium(self.temp.name)
         node = shutil.which('node')
         if not chromium or not node:
-            self.skipTest('chromium or node unavailable')
+            self.skipTest('no Chromium that serves DevTools, or no node')
         work = self.temp.name
         evidence = os.environ.get('FINAL_NATIVE_CONTEXT_EVIDENCE')
         out = (pathlib.Path(evidence) / 'ui-browser' if evidence

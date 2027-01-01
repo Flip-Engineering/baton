@@ -8,11 +8,17 @@ import sys
 import tempfile
 import unittest
 
+import receive
+import wake_wait
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXE = ROOT / '.scratch/bend2/baton2'
 
 
 class Connect(unittest.TestCase):
+    owned_processes = receive.Receive.owned_processes
+    process_names = receive.Receive.process_names
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.scratch/bend2')
         self.addCleanup(self.temp.cleanup)
@@ -58,6 +64,17 @@ class Connect(unittest.TestCase):
         self.assertEqual(result.stdout, '')
         return json.loads(result.stderr)
 
+    def rows(self, sql):
+        with closing(sqlite3.connect(self.db)) as database:
+            return database.execute(sql).fetchall()
+
+    def send_task(self):
+        """Send the task again and wait for its delivery, which runs in its own process."""
+        self.call(*self.task)
+        wake_wait.wait_for(lambda: wake_wait.stalled(self.owned_processes(), self.db),
+                           'The delivery did not finish.', self.owned_processes, self.db,
+                           lambda: wake_wait.evidence(self.directory, self.db, self.owned_processes(), self.rows))
+
     def state(self):
         with closing(sqlite3.connect(self.db)) as db:
             return {name: db.execute('SELECT * FROM ' + name).fetchall()
@@ -78,13 +95,13 @@ class Connect(unittest.TestCase):
         self.assertEqual(corrected['endpoint'], self.endpoint)
         self.assertEqual(corrected['endpointArgv'], json.loads(self.endpoint))
         self.assertEqual(self.state(), before)
-        self.call(*self.task)
+        self.send_task()
         self.assertEqual(json.loads(self.deliveries.read_text()), self.arguments + ['retained-task'])
         self.assertEqual(self.call('delivery', 'retained-task')['body'], self.task[-1])
         self.assertIsNone(self.call('delivery', 'retained-task')['receipt'])
         self.assertGreater(self.read_count('retained-task', 'lead'), 0)
         self.assertEqual(self.call('inbox', 'lead'), [])
-        self.call(*self.task)
+        self.send_task()
         self.assertEqual(len(self.deliveries.read_text().splitlines()), 1)
 
     def test_invalid_argv_preserves_existing_binding_and_pending_input(self):
@@ -107,14 +124,14 @@ class Connect(unittest.TestCase):
         self.assertEqual(cleared['native'], 'native-disconnected')
         self.assertEqual(cleared['endpoint'], '')
         self.assertIsNone(cleared['endpointArgv'])
-        self.call(*self.task)
+        self.send_task()
         self.assertEqual(self.state()['messages'], messages)
         self.assertFalse(self.deliveries.exists())
         connected = self.call('connect', 'lead', 'native-reconnected', self.endpoint)
         self.assertEqual(connected['native'], 'native-reconnected')
         self.assertEqual(connected['endpoint'], self.endpoint)
         self.assertEqual(connected['endpointArgv'], json.loads(self.endpoint))
-        self.call(*self.task)
+        self.send_task()
         self.assertEqual(json.loads(self.deliveries.read_text()), self.arguments + ['retained-task'])
         self.assertEqual(self.call('inbox', 'lead'), [])
 
@@ -123,10 +140,14 @@ class Connect(unittest.TestCase):
         self.assertEqual(self.call('connect', 'lead', 'native-kept', endpoint)['endpoint'], endpoint)
         self.assertEqual(self.call('session', 'lead')['endpointArgv'], json.loads(endpoint))
         before = self.state()
-        result = subprocess.run([str(EXE), str(self.db), *self.task], text=True, capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertTrue(result.stderr.strip(), result.stdout + result.stderr)
-        self.assertEqual(self.state(), before)
+        self.send_task()
+        self.assertIn('delivery error 2: No such file or directory', (self.directory / 'state.db.root.log').read_text())
+        after = self.state()
+        self.assertEqual(after['messages'][:len(before['messages'])], before['messages'])
+        self.assertEqual([row[1:5] for row in after['messages'][len(before['messages']):]],
+                         [('retained-task:undelivered', 'lead', 'operator', 'report')])
+        self.assertEqual({**after, 'messages': before['messages']}, before)
+        self.assertEqual([row['id'] for row in self.call('inbox', 'lead', '--index')], ['retained-task'])
         self.assertFalse(self.deliveries.exists())
 
 

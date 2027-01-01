@@ -42,15 +42,17 @@ def main():
     if len(builds) != 1:
         raise RuntimeError('Expected one exact target build result')
     record = builds[0]
+    build = [str(pathlib.Path(__file__).resolve().with_name('reuse-native-target.py')), str(source), str(evidence)]
     if (record.get('exit_code') != 0
-            or record.get('argv') != ['sh', 'bend2/scripts/build-native.sh']
+            or record.get('argv', [])[1:] != build
             or record.get('cwd') != str(source)):
         raise RuntimeError('The exact target build did not complete with the maintained command')
     if subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip() != args.target_commit:
         raise RuntimeError('The target source commit differs from the requested commit')
-    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
-                               cwd=source, text=True).strip():
-        raise RuntimeError('The target source has tracked changes')
+    # The target job puts the candidate's tests into the target once the build is done.
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no',
+                                '--', '.', ':!bend2/test'], cwd=source, text=True).strip():
+        raise RuntimeError('The target source has tracked changes outside its tests')
     if selected.get('compiler_archive_sha256') != digest(args.compiler_archive):
         raise RuntimeError('The selected compiler archive differs from the build compiler')
 

@@ -530,61 +530,40 @@ class FixtureFailure(Evidence):
         self.assertNotIn('ack', [row[0] for row in actions])
         self.assertEqual(json.loads(calls.read_text())['prompt'], 'Complete report λ🙂')
 
-    def test_cleanup_shuts_down_only_the_ended_owners_private_database(self):
-        case, attempt = self.make_case()
-        events = ['test-ended']
-        children = []
-        command = [sys.executable, '-c', 'import sys; print("ready",flush=True); '
-            'sys.stdin.readline(); print("normal exit",flush=True)']
-        for name in ('owned', 'unrelated'):
-            child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
-            self.assertEqual(child.stdout.readline(), b'ready\n')
-            children.append((name, child))
-        owned = children[0][1]
-        unrelated = children[1][1]
-        def finish_children():
-            for name, child in children:
-                if child.poll() is None:
-                    child.stdin.write(b'shutdown\n')
-                    child.stdin.flush()
-                stdout, stderr = child.communicate()
-                (self.directory / (name + '.stdout')).write_bytes(b'ready\n' + stdout)
-                (self.directory / (name + '.stderr')).write_bytes(stderr)
-                (self.directory / (name + '.process.json')).write_text(json.dumps(
-                    {'pid': child.pid, 'argv': command, 'returncode': child.returncode,
-                     'completed': True}) + '\n')
-        self.addCleanup(finish_children)
-        class Temporary:
-            name = str(self.directory)
-            class Finalizer:
-                def detach(self):
-                    events.append('retained')
-            _finalizer = Finalizer()
-            def cleanup(self):
-                events.append('removed')
-        case.temp = Temporary()
-        case._retain_fixture = True
-        case.instance_owner_pids = lambda: set() if owned.poll() is not None else {owned.pid}
-        case.delivery_pids = lambda: set() if 'shutdown' in events else {5678}
-        case.cleanup_failure_observe = lambda error: events.append(str(error))
-        def shutdown(argv, **kwargs):
-            self.assertEqual(argv, [str(fixture.EXE), '--instance-shutdown', str(case.db)])
-            self.assertEqual(events, ['test-ended'])
-            self.assertIsNone(owned.poll())
-            self.assertIsNone(unrelated.poll())
-            owned.stdin.write(b'shutdown\n')
-            owned.stdin.flush()
-            self.assertEqual(owned.wait(), 0)
-            events.append('shutdown')
-            return subprocess.CompletedProcess(argv, 0, 'normal fixture shutdown', '')
-        with mock.patch.object(fixture.subprocess, 'run', side_effect=shutdown), \
-                mock.patch.object(fixture.time, 'sleep', side_effect=AssertionError('waited before private shutdown')):
-            case.cleanup_fixture()
-        self.assertEqual(events, ['test-ended', 'shutdown', 'retained'])
-        self.assertEqual(owned.poll(), 0)
-        self.assertIsNone(unrelated.poll())
-        self.assertTrue(case.db.exists())
+    def test_cleanup_ends_the_fixtures_own_processes_and_keeps_a_failed_fixture(self):
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                case = fixture.CodexRootAdapter('runTest')
+                case.temp = tempfile.TemporaryDirectory(dir=self.directory)
+                case._retain_fixture = retained
+                private = Path(case.temp.name)
+                case.db = private / 'state.db'
+                case.db.write_bytes(b'')
+                calls = self.directory / f'calls-{retained}'
+                # The coordinator's part: a shutdown request ends the process that serves the database.
+                coordinator = self.directory / f'coordinator-{retained}'
+                coordinator.write_text(f"""#!{sys.executable}
+import json, pathlib, sys
+with open({str(calls)!r}, 'a') as recorded: recorded.write(json.dumps(sys.argv[1:]) + '\\n')
+if sys.argv[1] == '--instance-shutdown': pathlib.Path(sys.argv[2] + '.shutdown').touch()
+print(json.dumps({{'state': 'absent'}}))
+""")
+                coordinator.chmod(0o700)
+                owned = subprocess.Popen([sys.executable, '-c', 'import os, sys, time\n'
+                    'while not os.path.exists(sys.argv[1]): time.sleep(.01)', str(case.db) + '.shutdown'])
+                unrelated = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                             stdin=subprocess.PIPE)
+                try:
+                    with mock.patch.object(fixture, 'EXE', coordinator):
+                        case.cleanup_fixture()
+                    self.assertEqual(owned.poll(), 0)
+                    self.assertIsNone(unrelated.poll())
+                finally:
+                    unrelated.communicate()
+                    owned.terminate()
+                    owned.wait()
+                self.assertEqual({json.loads(line)[-1] for line in calls.read_text().splitlines()}, {str(case.db)})
+                self.assertEqual(private.exists(), retained)
 
 
 if __name__ == '__main__':

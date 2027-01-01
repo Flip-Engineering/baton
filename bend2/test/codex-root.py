@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+import fixture_teardown
+from harness_commands import WAIT_FOR_OWNED_TURN
 from receive import install_public_queue_codex
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -46,179 +48,26 @@ class CodexRootAdapter(unittest.TestCase):
         return self.coord('recruit', name, parent, harness, model, effort, str(self.repo),
                           branch or (name + '-branch'), str(self.checkouts / name), self.base)
 
-    def instance_owner_pids(self):
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        owners = set()
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] == expected and not fields[2].startswith('Z'):
-                owners.add(int(fields[0]))
-        try:
-            observation = getattr(self, '_cleanup_observation', None)
-            if observation is not None:
-                recorded = {'argv': ['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                            'returncode': processes.returncode, 'stdout': processes.stdout,
-                            'stderr': processes.stderr, 'expectedOwnerArgv': expected,
-                            'matchedOwnerIds': sorted(owners)}
-                observation.setdefault('ordinaryPsInitial', recorded)
-                observation['ordinaryPsLast'] = recorded
-                observation['ordinaryPsCalls'] = observation.get('ordinaryPsCalls', 0) + 1
-        except BaseException:
-            pass
-        return owners
+    def read_usage_notice(self, session):
+        """Read the usage of the root's account now and mark its report as read. This tree holds
+        no usage helper, and Baton reports that once for each account (#1629)."""
+        self.coord('usage-window-refresh', session)
+        self.assertEqual([row['id'] for row in json.loads(self.coord('inbox', session))],
+                         ['usage-read:1:unreadable'])
 
-    def delivery_pids(self):
-        prefixes = (f'{EXE.resolve()} --dispatch-message {self.db.resolve()} ',
-                    f'{EXE.resolve()} {self.db.resolve()} receive ')
-        processes = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                                   check=True, capture_output=True, text=True)
-        deliveries = set()
-        for line in processes.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if (len(fields) == 4 and not fields[2].startswith('Z')
-                    and any(fields[3].startswith(prefix) for prefix in prefixes)):
-                deliveries.add(int(fields[0]))
-        try:
-            observation = getattr(self, '_cleanup_observation', None)
-            if observation is not None:
-                recorded = {'argv': ['ps', '-axo', 'pid=,ppid=,stat=,command='],
-                            'returncode': processes.returncode, 'stdout': processes.stdout,
-                            'stderr': processes.stderr, 'expectedDeliveryPrefixes': list(prefixes),
-                            'matchedDeliveryIds': sorted(deliveries)}
-                observation.setdefault('deliveryPsInitial', recorded)
-                observation['deliveryPsLast'] = recorded
-                observation['deliveryPsCalls'] = observation.get('deliveryPsCalls', 0) + 1
-        except BaseException:
-            pass
-        return deliveries
-
-    def cleanup_ps(self, wide):
-        argv = ['ps', *(['-ww'] if wide else []), '-axo', 'pid=,ppid=,stat=,command=']
-        result = subprocess.run(argv, capture_output=True, text=True)
-        expected = f'{EXE.resolve()} --instance-owner {self.db.resolve()}'
-        matches = []
-        for line in result.stdout.splitlines():
-            fields = line.strip().split(None, 3)
-            if len(fields) == 4 and fields[3] == expected and not fields[2].startswith('Z'):
-                matches.append(int(fields[0]))
-        return {'argv': argv, 'returncode': result.returncode, 'stdout': result.stdout,
-                'stderr': result.stderr, 'expectedOwnerArgv': expected,
-                'matchedOwnerIds': sorted(matches)}
-
-    def cleanup_entries(self):
-        root = pathlib.Path(self.temp.name)
-        rows = []
-        def add(path):
-            row = {'path': str(path.relative_to(root)) if path != root else '.'}
-            try:
-                info = path.lstat()
-                row.update(mode=info.st_mode, uid=info.st_uid, device=info.st_dev,
-                           inode=info.st_ino, size=info.st_size, mtimeNs=info.st_mtime_ns)
-            except OSError as error:
-                row['error'] = repr(error)
-            rows.append(row)
-        add(root)
-        for directory, subdirs, files in os.walk(root, followlinks=False,
-                onerror=lambda error: rows.append({'walkError': repr(error)})):
-            for name in sorted(subdirs + files):
-                add(pathlib.Path(directory) / name)
-        return rows
-
-    def cleanup_related_fds(self):
-        root = self.temp.name
-        related = []
-        if not os.path.isdir('/proc'):
-            return related
-        for entry in os.scandir('/proc'):
-            if not entry.name.isdigit():
-                continue
-            proc = pathlib.Path(entry.path)
-            found = []
-            try:
-                cwd = os.readlink(proc / 'cwd')
-                if cwd == root or cwd.startswith(root + '/'):
-                    found.append({'fd': 'cwd', 'target': cwd})
-            except OSError:
-                pass
-            try:
-                for fd in os.scandir(proc / 'fd'):
-                    try:
-                        target = os.readlink(fd.path)
-                        if target == root or target.startswith(root + '/'):
-                            found.append({'fd': fd.name, 'target': target})
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-            if found:
-                try:
-                    argv = (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
-                    command = [arg.decode('utf-8', 'replace') for arg in argv]
-                except OSError as error:
-                    command = [repr(error)]
-                related.append({'pid': int(entry.name), 'argv': command, 'links': found})
-        return related
-
-    def cleanup_failure_observe(self, error):
-        try:
-            observation = self._cleanup_observation
-            observation['cleanupError'] = repr(error)
-            if isinstance(error, subprocess.CalledProcessError):
-                observation['failedCommand'] = {'argv': error.cmd, 'returncode': error.returncode,
-                                                'stdout': error.stdout, 'stderr': error.stderr}
-            observation['beforeDirectoryEntries'] = 'unavailable'
-            observation['timeNs'] = time.time_ns()
-            for key, collect in (('ordinaryPsAfterFailure', lambda: self.cleanup_ps(False)),
-                                 ('widePsAfterFailure', lambda: self.cleanup_ps(True)),
-                                 ('remainingEntries', self.cleanup_entries),
-                                 ('relatedFdsAfterFailure', self.cleanup_related_fds)):
-                try:
-                    observation[key] = collect()
-                except BaseException as diagnostic_error:
-                    observation[key + 'Error'] = repr(diagnostic_error)
-            try:
-                sys.stderr.write('CODEX_CLEANUP_OBSERVATION '
-                                 + json.dumps(observation, ensure_ascii=False) + '\n')
-                sys.stderr.flush()
-            except BaseException:
-                pass
-        except BaseException:
-            pass
+    def attach_with_usage_read(self, argv, env=None):
+        """Record root, read its usage notice, then attach the adapter's receiver to it."""
+        self.coord('attach', 'root', 'codex', '', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
+        attached = subprocess.run(argv, text=True, capture_output=True, env=env)
+        self.assertEqual(attached.returncode, 0, attached.stderr)
 
     def cleanup_fixture(self):
-        try:
-            self._cleanup_observation = {'test': self.id(), 'directory': self.temp.name,
-                                         'database': str(self.db)}
-        except BaseException:
-            self._cleanup_observation = None
-        try:
-            try:
-                if self.db.exists():
-                    owners = self.instance_owner_pids()
-                    stopped = subprocess.run([str(EXE), '--instance-shutdown', str(self.db)],
-                                             capture_output=True, text=True)
-                    try:
-                        self._cleanup_observation['shutdown'] = {
-                            'argv': [str(EXE), '--instance-shutdown', str(self.db)],
-                            'returncode': stopped.returncode, 'stdout': stopped.stdout,
-                            'stderr': stopped.stderr}
-                    except BaseException:
-                        pass
-                    self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
-                    while self.delivery_pids() or owners & self.instance_owner_pids():
-                        time.sleep(.01)
-            except Exception:
-                self.temp._finalizer.detach()
-                raise
-            if getattr(self, '_retain_fixture', False):
-                self.temp._finalizer.detach()
-            else:
-                self.temp.cleanup()
-        except BaseException as error:
-            self.cleanup_failure_observe(error)
-            raise
+        fixture_teardown.shut_down(EXE, self.db, self.temp.name)
+        if getattr(self, '_retain_fixture', False):
+            self.temp._finalizer.detach()
+        else:
+            self.temp.cleanup()
 
     def coord(self, *args, ok=True):
         p = subprocess.run(
@@ -361,21 +210,24 @@ class CodexRootAdapter(unittest.TestCase):
         request, confirmation = 'finished-completion-request', 'finished-completion-confirmed'
         native = temp / 'root.py'
         native.write_text('#!' + sys.executable + '\n' +
-            'import sys,pathlib,subprocess,json,time\n' +
+            'import re,sys,pathlib,subprocess,json\n' + WAIT_FOR_OWNED_TURN +
             'body=sys.stdin.read()\n' +
             f'exe,db={str(EXE)!r},{str(self.db)!r}\n' +
             'def cli(*args):return json.loads(subprocess.check_output([exe,db,*args],text=True))\n' +
             'print(json.dumps({"type":"thread.started","thread_id":"native-root"}),flush=True)\n' +
-            'while cli("session","root")["native"]!="native-root":time.sleep(0.01)\n' +
+            'wait_for_owned_turn("native-root")\n' +
+            # Baton's own notices arrive beside the worker's messages: a shared finding, an unread usage window.
+            'for ident in re.findall(r"^Message .*\\[id: (.*?)\\] retained",body,re.M):\n' +
+            ' if ident!="finished": cli("as","root","read",ident)\n' +
             f'if "[id: {request}]" in body:\n' +
             f' value=cli("delivery",{request!r})\n' +
             ' state=cli("session","w1")["taskCompletion"]\n' +
             f' assert value["sender"]=="w1" and value["recipient"]=="root" and value["kind"]=="completion-request" and value["body"]=="Completed live task.",value\n' +
-            f' assert state=={{"assignmentId":"finished:task-input","coordinator":"root","requestId":{request!r},"confirmed":False,"open":True}},state\n' +
+            f' assert state=={{"assignmentId":"finished:task-input","coordinator":"root","requestId":{request!r},"confirmed":False,"open":True,"ended":False}},state\n' +
             f' pathlib.Path({str(reviewed)!r}).write_text(json.dumps({{"request":value,"completion":state}}))\n' +
             f' cli("as","root","read",{request!r})\n' +
             f' cli("message",{confirmation!r},"root","w1","completion-confirmed",{request!r})\n' +
-            'else:\n' +
+            'elif "[id: finished]" in body:\n' +
             f' pathlib.Path({str(received)!r}).write_text(body)\n' +
             ' execution=next(row for row in cli("players") if row["id"]=="root")["execution"]\n' +
             ' assert execution["mode"]=="retained" and execution["phase"] in ("starting","running"),execution\n' +
@@ -384,15 +236,15 @@ class CodexRootAdapter(unittest.TestCase):
             'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Reviewed."}}))\n' +
             'print(json.dumps({"type":"turn.completed"}))\n')
         native.chmod(0o700)
-        attached = subprocess.run(['node', str(CODEX_CONDUCTOR_SCRIPT), str(self.db), str(EXE), str(native), '--attach'], capture_output=True, text=True)
-        self.assertEqual(attached.returncode, 0, attached.stderr)
+        self.attach_with_usage_read(['node', str(CODEX_CONDUCTOR_SCRIPT), str(self.db), str(EXE), str(native), '--attach'])
         self.assertFalse(received.exists())
         root_log = json.loads(self.coord('session', 'root'))['endpointArgv'][-1]
         self.register('w1', 'root', 'claude-code', 'model', 'low', str(temp), 'branch', 'base')
         player = temp / 'worker.py'
         player.write_text('#!' + sys.executable + '\n' +
-            'import sys,json,subprocess,time\n' +
-            'sys.stdin.read()\n' +
+            'import sys,json,subprocess,time\n' + WAIT_FOR_OWNED_TURN +
+            # Claude Code's input stays open after its first frame (#1298).
+            'sys.stdin.readline()\n' +
             f'exe,db={str(EXE)!r},{str(self.db)!r}\n' +
             'def cli(*args):return json.loads(subprocess.check_output([exe,db,*args],text=True))\n' +
             'def delivery(ident,missing=False):\n' +
@@ -404,12 +256,9 @@ class CodexRootAdapter(unittest.TestCase):
             '  assert value.returncode==0,(value.returncode,value.stdout,value.stderr)\n' +
             '  return json.loads(value.stdout)\n' +
             'print(json.dumps({"type":"system","subtype":"init","session_id":"native-worker"}),flush=True)\n' +
-            'while cli("session","w1")["native"]!="native-worker":time.sleep(0.01)\n' +
+            'wait_for_owned_turn("native-worker")\n' +
             'cli("as","w1","read","finished:task-input")\n' +
             f'cli("message",{request!r},"w1","root","completion-request","Completed live task.")\n' +
-            f' value=delivery({request!r})\n' +
-            ' assert value["sender"]=="w1" and value["recipient"]=="root" and value["kind"]=="completion-request" and value["body"]=="Completed live task.",value\n' +
-            f' cli("as","root","read",{request!r})\n' +
             f'value=delivery({confirmation!r},missing=True)\n' +
             f'assert value["sender"]=="root" and value["recipient"]=="w1" and value["kind"]=="completion-confirmed" and value["body"]=={request!r},value\n' +
             'assert value["receipt"] is None,value\n' +
@@ -428,19 +277,8 @@ class CodexRootAdapter(unittest.TestCase):
             return value
         observe(report_received)
         reported_execution = json.loads(report_execution.read_text())
-        def root_exited():
-            root = next(row for row in json.loads(self.coord('players')) if row['id'] == 'root')
-            execution = root['execution']
-            self.assertEqual(execution['attempt'], reported_execution['attempt'])
-            self.assertEqual(execution['mode'], 'retained')
-            self.assertIn(execution['phase'], ('starting', 'running', 'exited'))
-            if execution['phase'] != 'exited':
-                self.assertEqual(execution['status'], '')
-                return None
-            self.assertEqual(execution['status'], 'exit 0')
-            return execution
-        settled_execution = observe(root_exited)
-        self.assertIn('Completed live task.', received.read_text())
+        self.exited('root')
+        self.assertIn('Message (report) from w1 [id: finished] retained', received.read_text())
         self.assertGreater(self.read_count('finished'), 0)
         self.assertGreater(self.read_count(request), 0)
         self.assertGreater(self.read_count(confirmation), 0)
@@ -453,7 +291,7 @@ class CodexRootAdapter(unittest.TestCase):
         attempt_code = ''.join(
             c if c.isascii() and (c.isalnum() or c in '-_')
             else ('%%%02x' if ord(c) < 256 else '%%%06x') % ord(c)
-            for c in settled_execution['attempt'])
+            for c in reported_execution['attempt'])
         generation = [row for row in logs if row['session'] == 'root'
                       and row['attempt'] == attempt_code]
         self.assertEqual(len(generation), 1, logs)
@@ -482,17 +320,12 @@ class CodexRootAdapter(unittest.TestCase):
         temp = pathlib.Path(self.temp.name)
         calls = temp / 'calls.jsonl'
         native = temp / 'root.py'
-        native.write_text('#!' + sys.executable + '\nimport sys,pathlib,json,subprocess,os,sqlite3,time\n' +
+        native.write_text('#!' + sys.executable + '\nimport sys,pathlib,json,subprocess\n' + WAIT_FOR_OWNED_TURN +
             'body=sys.stdin.read()\n' +
             f'with pathlib.Path({str(calls)!r}).open("a") as f:f.write(json.dumps({{"argv":sys.argv[1:],"prompt":body}})+"\\n")\n' +
             'ident="first" if "[id: first]" in body else ("during-turn" if "[id: during-turn]" in body else "second")\n' +
             'print(\'{"type": "thread.started", "thread_id": "native-root"}\',flush=True)\n' +
-            # An owned read needs this attempt's running execution and this native recorded for the session (#1412).
-            'attempt=os.environ.get("BATON_ATTEMPT_DIRECTORY")\n' +
-            'while True:\n' +
-            f' with sqlite3.connect({self.db.resolve().as_uri() + "?mode=ro"!r},uri=True) as database:\n' +
-            '  if database.execute("SELECT 1 FROM sessions s JOIN executions e ON e.session=s.id WHERE s.id=\'root\' AND s.native=\'native-root\' AND (? IS NULL OR e.directory=?) AND e.phase=\'running\'",(attempt,attempt)).fetchone(): break\n' +
-            ' time.sleep(0.01)\n' +
+            'wait_for_owned_turn("native-root")\n' +
             f'subprocess.run({[str(EXE), str(self.db), "as", "root", "read"]!r}+[ident],check=True,stdout=subprocess.DEVNULL)\n' +
             'if ident=="first":\n' +
             f' subprocess.run({[str(EXE), str(self.db), "report", "during-turn", "sender", "Later report during the live turn."]!r},check=True,stdout=subprocess.DEVNULL)\n' +
@@ -501,9 +334,11 @@ class CodexRootAdapter(unittest.TestCase):
         native.chmod(0o700)
         args = ['node', str(CODEX_CONDUCTOR_SCRIPT), str(self.db), str(EXE), str(native), '--attach']
         for message in ['first', 'second']:
-            attached = subprocess.run(args, text=True, capture_output=True)
-            self.assertEqual(attached.returncode, 0, attached.stderr)
-            if message == 'first':
+            if message == 'second':
+                attached = subprocess.run(args, text=True, capture_output=True)
+                self.assertEqual(attached.returncode, 0, attached.stderr)
+            else:
+                self.attach_with_usage_read(args)
                 self.register('sender', 'root', 'fixture', 'model', 'low')
             self.coord('report', message, 'sender', 'Review this message.')
             self.accepted(message)
@@ -545,6 +380,7 @@ class CodexRootAdapter(unittest.TestCase):
         self.db = temp / "state's λ.db"
         associate = "delegated's λ"
         self.coord('attach', '', 'codex', 'parent-native', '')
+        self.read_usage_notice('')
         self.coord('role', '', 'principal-conductor')
         self.register(associate, '', 'codex', 'stored-model', 'low', branch='associate-branch')
         self.coord('connect', associate, native_id, '')
@@ -603,28 +439,28 @@ class CodexRootAdapter(unittest.TestCase):
         legacy = ROOT / 'bend2/scripts/codex-root.mjs'
         calls = temp / 'legacy.json'
         native = temp / 'legacy.py'
-        native.write_text('#!' + sys.executable + '\nimport json,pathlib,subprocess,sys\n'
+        native.write_text('#!' + sys.executable + '\nimport json,pathlib,subprocess,sys\n' + WAIT_FOR_OWNED_TURN
             + f'pathlib.Path({str(calls)!r}).write_text(json.dumps({{"argv":sys.argv[1:],"prompt":sys.stdin.read()}}))\n'
-            + f'subprocess.run({[str(EXE), str(self.db), "as", "root", "read", "legacy-report"]!r},check=True,stdout=subprocess.DEVNULL)\n'
             + 'print(json.dumps({"type":"thread.started","thread_id":"saved-native"}),flush=True)\n'
+            + 'wait_for_owned_turn("saved-native")\n'
+            + f'subprocess.run({[str(EXE), str(self.db), "as", "root", "read", "legacy-report"]!r},check=True,stdout=subprocess.DEVNULL)\n'
             + 'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Legacy report reviewed."}}),flush=True)\n'
             + 'print(json.dumps({"type":"turn.completed"}),flush=True)\n')
         native.chmod(0o700)
-        attached = subprocess.run(['node', str(legacy), str(self.db), str(EXE),
-                                   str(native), '--attach'], text=True, capture_output=True,
-                                  env={**os.environ, 'CODEX_ROOT_MODEL': 'legacy-model'})
-        self.assertEqual(attached.returncode, 0, attached.stderr)
+        self.attach_with_usage_read(['node', str(legacy), str(self.db), str(EXE), str(native), '--attach'],
+                                    env={**os.environ, 'CODEX_ROOT_MODEL': 'legacy-model'})
         self.assertFalse(calls.exists())
         callback = ['/usr/bin/env', 'CODEX_ROOT_MODEL=legacy-model', 'node', str(legacy),
                     str(self.db), str(EXE), str(native), '--session', 'root', '--message']
         self.coord('connect', 'root', 'saved-native', json.dumps(callback))
         self.register('sender', 'root', 'fixture', 'model', 'low')
         self.coord('report', 'legacy-report', 'sender', 'Stored callback input.')
+        self.observe(lambda: self.read_count('legacy-report') or None)
+        self.exited('root')
         observed = json.loads(calls.read_text())
         start = observed['argv'].index('exec')
         self.assertEqual(observed['argv'][start:start + 3], ['exec', 'resume', 'saved-native'])
-        self.assertIn('Stored callback input.', observed['prompt'])
-        self.assertGreater(self.read_count('legacy-report'), 0)
+        self.assertIn('Message (report) from sender [id: legacy-report] retained', observed['prompt'])
         selected = json.loads(self.coord('player', 'root'))
         endpoint = json.loads(selected['endpoint'])
         self.assertEqual(endpoint[2:4], ['receive', 'root'])
@@ -635,6 +471,7 @@ class CodexRootAdapter(unittest.TestCase):
     def test_adapter_formats_pending_report(self):
         """The adapter detects pending messages and formats them for Codex."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
         self.coord('report', 'turn-1', 'w1', 'Task completed successfully.')
 
@@ -660,9 +497,8 @@ class CodexRootAdapter(unittest.TestCase):
         self.assertIn('1 pending message(s)', p.stderr)
 
         received = (pathlib.Path(self.temp.name) / 'stdin.txt').read_text()
-        self.assertIn('Task completed successfully', received)
-        self.assertIn('turn-1', received)
-        self.assertIn('w1', received)
+        self.assertIn('Message (report) from w1 [id: turn-1] retained 28 bytes; '
+                      'read the complete body with baton read turn-1.', received)
         with sqlite3.connect(self.db) as connection:
             row = connection.execute(
                 'SELECT n.seed,n.instruction,n.guidance,e.directory,e.phase '
@@ -681,6 +517,7 @@ class CodexRootAdapter(unittest.TestCase):
 
     def test_once_selected_associate_reports_through_retained_turn(self):
         self.coord('attach', 'root', 'codex', 'parent-native', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.coord('role', 'root', 'principal-conductor')
         self.register('lead', 'root', 'codex', 'stored-model', 'low')
         self.coord('connect', 'lead', 'mock-thread', NOTICE_ENDPOINT)
@@ -719,6 +556,7 @@ class CodexRootAdapter(unittest.TestCase):
 
     def test_once_retains_provider_failure_and_pending_input(self):
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.register('w1', 'root', 'codex', 'model', 'high')
         self.coord('report', 'r1', 'w1', 'Keep this complete input pending on failure.')
         native = pathlib.Path(self.temp.name) / 'failed-codex.py'
@@ -742,6 +580,7 @@ class CodexRootAdapter(unittest.TestCase):
     def test_adapter_detects_multiple_messages(self):
         """The adapter formats multiple pending messages in one prompt."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
         self.register('w2', 'root', 'codex', 'model', 'high', '/wt2', 'br2', 'base')
         self.coord('report', 'r1', 'w1', 'First report.')
@@ -766,12 +605,13 @@ class CodexRootAdapter(unittest.TestCase):
         self.assertIn('2 pending message(s)', p.stderr)
 
         stdin_content = (pathlib.Path(self.temp.name) / 'stdin.txt').read_text()
-        self.assertIn('First report', stdin_content)
-        self.assertIn('Second report', stdin_content)
+        self.assertIn('Message (report) from w1 [id: r1] retained', stdin_content)
+        self.assertIn('Message (report) from w2 [id: r2] retained', stdin_content)
 
     def test_system_instructions_contain_coordinator_commands(self):
         """The instructions piped to Codex include the coordinator CLI."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
         self.coord('report', 'r1', 'w1', 'done')
 
@@ -804,6 +644,7 @@ class CodexRootAdapter(unittest.TestCase):
     def test_pending_report_is_delivered_when_the_database_is_locked_at_start(self):
         """The adapter waits for a locked database; the lock does not read as an empty inbox (#1636)."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
         self.coord('report', 'r1', 'w1', 'done')
         mock_codex = pathlib.Path(self.temp.name) / 'mock-codex.sh'
@@ -840,6 +681,7 @@ class CodexRootAdapter(unittest.TestCase):
     def test_adapter_passes_json_and_exec_flags(self):
         """Codex is started with exec --json flags."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
         self.coord('report', 'r1', 'w1', 'done')
 
@@ -868,6 +710,7 @@ class CodexRootAdapter(unittest.TestCase):
     def test_adapter_extracts_result_text(self):
         """The adapter extracts text from the Codex item.completed event."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.register('w1', 'root', 'codex', 'model', 'high', '/wt', 'br', 'base')
         self.coord('report', 'r1', 'w1', 'done')
 
@@ -894,13 +737,8 @@ class CodexRootAdapter(unittest.TestCase):
 class CodexRootEndToEnd(unittest.TestCase):
     """End-to-end: recruit a worker, report, process with Codex root."""
 
-    instance_owner_pids = CodexRootAdapter.instance_owner_pids
-    delivery_pids = CodexRootAdapter.delivery_pids
-    cleanup_ps = CodexRootAdapter.cleanup_ps
-    cleanup_entries = CodexRootAdapter.cleanup_entries
-    cleanup_related_fds = CodexRootAdapter.cleanup_related_fds
-    cleanup_failure_observe = CodexRootAdapter.cleanup_failure_observe
     cleanup_fixture = CodexRootAdapter.cleanup_fixture
+    read_usage_notice = CodexRootAdapter.read_usage_notice
 
     def setUp(self):
         if not EXE.exists():
@@ -936,6 +774,7 @@ class CodexRootEndToEnd(unittest.TestCase):
     def test_recruit_report_codex_root_processes(self):
         """Full cycle: recruit worker, worker reports, Codex root processes."""
         self.coord('attach', 'root', 'codex', 'root-session', NOTICE_ENDPOINT)
+        self.read_usage_notice('root')
         self.coord('recruit', 'w1', 'root', 'codex', 'model', 'high',
                    self.repo, 'w1-branch', 'wt', self.base)
 
@@ -952,9 +791,10 @@ class CodexRootEndToEnd(unittest.TestCase):
 
         mock_codex = self.directory / 'mock-codex-land.py'
         mock_codex.write_text(
-            '#!' + sys.executable + '\nimport json,subprocess,sys\n'
+            '#!' + sys.executable + '\nimport json,subprocess,sys\n' + WAIT_FOR_OWNED_TURN +
             'sys.stdin.read()\n'
             'print(json.dumps({"type":"thread.started","thread_id":"mock"}),flush=True)\n'
+            'wait_for_owned_turn("mock")\n'
             'print(json.dumps({"type":"turn.started"}),flush=True)\n'
             f'subprocess.run({[str(EXE), str(self.db), "as", "root", "inbox"]!r},check=True,stdout=subprocess.DEVNULL)\n'
             f'subprocess.run({[str(EXE), str(self.db), "land", "w1", str(self.repo), "main"]!r},check=True)\n'
@@ -971,7 +811,7 @@ class CodexRootEndToEnd(unittest.TestCase):
         self.assertEqual(p.returncode, 0, f'stderr: {p.stderr}')
 
         inbox = json.loads(self.coord('inbox', 'root'))
-        self.assertEqual(len(inbox), 0, 'Root inbox should be empty after the read')
+        self.assertEqual(inbox, [])
 
         main_tip = self.git('rev-parse', 'main').strip()
         self.assertEqual(main_tip, player_commit)

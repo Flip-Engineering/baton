@@ -29,7 +29,7 @@ from unittest.mock import patch
 
 TESTDIR = pathlib.Path(__file__).resolve().parent
 ROOT = TESTDIR.parent.parent
-EXE = ROOT / '.scratch/bend2/baton2'
+EXE = pathlib.Path(os.environ.get('BATON2_EXE', ROOT / '.scratch/bend2/baton2')).absolute()
 MCP = ROOT / 'bend2/scripts/mcp-conductor.mjs'
 
 sys.path.insert(0, str(TESTDIR))
@@ -39,6 +39,11 @@ _root_wake_spec = importlib.util.spec_from_file_location('root_wake_fixture', TE
 _root_wake = importlib.util.module_from_spec(_root_wake_spec)
 _root_wake_spec.loader.exec_module(_root_wake)
 BusyObserver = _root_wake.BusyObserver
+
+# An OMP command announces itself before it reads a request. Its registration as a receiver waits for that.
+OMP_READY = '''import json,sys
+if '--mode' in sys.argv: print(json.dumps({'type':'ready'}),flush=True)
+'''
 
 
 class FixedCoordinator(unittest.TestCase):
@@ -70,7 +75,7 @@ class FixedCoordinator(unittest.TestCase):
         self.co_dir = self.directory / 'co'
         self.co_dir.mkdir()
         self.fixture = self.co_dir / 'native-fixture'
-        self.fixture.write_text('#!' + sys.executable + '\n' + FIXTURE)
+        self.fixture.write_text('#!' + sys.executable + '\n' + OMP_READY + FIXTURE)
         self.fixture.chmod(0o755)
         self.server = socket.socket()
         self.server.bind(('127.0.0.1', 0))
@@ -267,8 +272,8 @@ class FixedCoordinator(unittest.TestCase):
     def recruit(self, name, harness):
         session = self.coord('recruit', name, 'root', harness, name, 'low', str(self.repo),
                              name + '-branch', str(self.checkouts / name), self.base)
-        if harness == 'codex':
-            self.coord('connect', name, 'native-' + name, '')
+        # The test registers its own receiver; until then the session's input waits.
+        self.coord('connect', name, 'native-' + name if harness == 'codex' else '', '')
         return session
 
     def receiver(self, name, log=None):
@@ -313,7 +318,16 @@ class FixedCoordinator(unittest.TestCase):
             return None
 
     def inbox(self, recipient):
-        return self.coord('inbox', recipient)
+        """Every message that the session was sent. The inbox command records reads, so a second
+        look with it shows only what arrived since."""
+        names = ('id', 'sender', 'recipient', 'kind', 'body')
+        return [dict(zip(names, row)) for row in self.query(
+            f"SELECT {','.join(names)} FROM messages WHERE recipient='{recipient}' ORDER BY seq")]
+
+    def owed(self, recipient):
+        return [ident for ident, in self.query(
+            f"SELECT id FROM messages m WHERE recipient='{recipient}' AND NOT EXISTS("
+            'SELECT 1 FROM message_reads r WHERE r.message=m.id AND r.recipient=m.recipient) ORDER BY seq')]
 
     def await_inbox(self, recipient, predicate, description, contradiction=None):
         # Reports land through the keeper observe pipeline after the native
@@ -568,6 +582,8 @@ finally:
         helper.parent.mkdir(parents=True)
         shutil.copy2(EXE, binary)
         shutil.copy2(ROOT / 'bend2/harness/git-series.mjs', helper)
+        for name in ('dsh-worker.mjs', 'omp-completion.mjs'):
+            shutil.copy2(ROOT / 'bend2/scripts' / name, helper.with_name(name))
         profile = self.directory / 'gpt'
         profile.mkdir()
         slug = 'fixture-series-gpt'
@@ -610,9 +626,9 @@ finally:
             for name in assignments:
                 reports = self.await_inbox('root', lambda messages: [
                     message for message in messages if message['sender'] == name
+                    and message['kind'] == 'report' and name + ' fixed default completion' in message['body']
                 ], f'{name} report never reached the root inbox')
-                self.assertTrue(any(name + ' fixed default completion' in report['body']
-                                    for report in reports), reports)
+                self.assertEqual(len(reports), 1, reports)
                 native = self.connections(name)[0]
                 self.assertEqual(native['args'][native['args'].index('--model') + 1], name)
                 self.assertEqual(native['cwd'], assignments[name]['workspace'])
@@ -646,8 +662,8 @@ finally:
             'the coordinator did not process the live input beside the stopped session')
         serve = [p for p in self.owned_processes() if self.is_serve(p)]
         self.assertEqual(len(serve), 1, 'the serve stays up with only stopped input pending')
-        bodies = [m['body'] for m in self.inbox('root')]
-        self.assertFalse(any('w4' in body for body in bodies), 'stopped input executed')
+        self.assertEqual(self.connections('w4'), [], 'stopped input executed')
+        self.assertEqual(self.query("SELECT id FROM executions WHERE session='w4'"), [])
         self.assertEqual(self.read_count('t4'), 0,
                          'stopped input must stay pending and unexecuted')
         self.shutdown()
@@ -755,7 +771,7 @@ finally:
         self.recruit('w3', 'codex')
         self.queue('w1', {'body': 'w1 held turn', 'hold_exit': True})
         self.queue('w2', {'body': 'w2 quick turn'})
-        self.queue('w3', {'body': 'w3 late turn'})
+        self.queue('w3', {'body': 'w3 late turn'}, {'body': 'w3 later turn'})
         self.dispatch('t1', 'w1', 'First task, held.')
         self.dispatch('t2', 'w2', 'Second task, quick.')
         self.receiver('w1')
@@ -777,26 +793,21 @@ finally:
                                      'stderr': error.read_text() if error.exists() else None})
             return failures
         self.stream_for('w2', contradiction=w2_failure)
-        self.dispatch('c1', 'w3', 'Late task, older pending one.')
-        self.dispatch('c2', 'w3', 'Late task, older pending two.')
-        self.stream_for('w3')
-        self.await_inbox('root', lambda messages: (
-            [m['body'] for m in messages]
-            if any('w2 quick turn' in m['body'] for m in messages)
-            and any('w3 late turn' in m['body'] for m in messages) else None),
+        def reported(*bodies):
+            return lambda messages: (messages if all(any(
+                message['kind'] == 'report' and message['body'] == body for message in messages)
+                for body in bodies) else None)
+        self.dispatch('c1', 'w3', 'Late task.')
+        self.await_inbox('root', reported('w2 quick turn', 'w3 late turn'),
             'late work never finished while the first task was held', contradiction=w2_failure)
-        bodies = [m['body'] for m in self.inbox('root')]
-        self.assertFalse(any('w1 held turn' in body for body in bodies),
-                         'the held task reported before its release')
-        self.await_inbox('root', lambda messages: (
-            messages if self.query("SELECT count(*) FROM messages WHERE id IN ('c1','c2') AND NOT EXISTS(SELECT 1 FROM message_reads r WHERE r.message=messages.id AND r.recipient=messages.recipient)")[0][0] == 0
-            else None), 'the second late input never completed while the first session was held')
+        self.dispatch('c2', 'w3', 'Later task for the same session.')
+        self.await_inbox('root', reported('w3 later turn'),
+            'the second late input never completed while the first session was held')
+        reports = [m['body'] for m in self.inbox('root') if m['kind'] == 'report']
+        self.assertNotIn('w1 held turn', reports, 'the held task reported before its release')
         self.release('w1')
-        self.await_inbox('root', lambda messages: (
-            [m['body'] for m in messages]
-            if any('w1 held turn' in m['body'] for m in messages) else None),
-            'held turn report never reached the root inbox')
-        for ident in ('t1', 't2'):
+        self.await_inbox('root', reported('w1 held turn'), 'held turn report never reached the root inbox')
+        for ident in ('t1', 't2', 'c1', 'c2'):
             row = self.query(f"SELECT count(*) FROM message_reads WHERE message='{ident}'")
             self.assertGreater(row[0][0], 0, f'{ident} has no recorded read')
         self.shutdown()
@@ -811,7 +822,7 @@ finally:
         held, _ = self.stream_for('w9')
         self.assertEqual(json.loads(held.readline()), {'terminal_written': True})
         alias = self.directory / 'state-alias.db'
-        os.link(self.db, alias)
+        alias.symlink_to(self.db)
         second = subprocess.Popen([str(EXE), str(alias), 'serve'],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   text=True)
@@ -871,7 +882,7 @@ finally:
         self.await_inbox('root', lambda messages: (
             messages if any('Muse resumed handled input' in message['body'] for message in messages)
             else None), 'the resumed Muse report never reached its conductor')
-        self.assertEqual(self.inbox('m1'), [])
+        self.assertEqual(self.owed('m1'), [])
         self.assertEqual(self.query("SELECT receipt FROM messages WHERE id IN ('tm1','gm1') ORDER BY id"),
                          [(None,), (None,)])
         self.assertEqual(self.query("SELECT DISTINCT message FROM message_reads WHERE message IN ('tm1','gm1') ORDER BY message"),
@@ -1081,7 +1092,7 @@ finally:
         self.eventually(lambda: not any('codex-inbox-follow' in process['command'] and str(self.db) in process['command']
                                        for process in self.owned_processes()),
                         'the managed watcher remained live after the explicit stop')
-        self.assertEqual([message['id'] for message in self.inbox('w1')], ['g3', 'g4', 'g5', 'fresh-app-report'])
+        self.assertEqual(self.owed('w1'), ['g3', 'g4', 'g5', 'fresh-app-report'])
         self.assertEqual(self.query("SELECT id,reason FROM session_stops WHERE session='w1'"),
                          [('app-operator-stop', 'Retain the remaining App guidance.')])
         phase('shutting down the completed fixture')
@@ -1113,7 +1124,7 @@ finally:
         self.eventually(lambda: events('codexInboxSubscribed'),
                         'The managed watcher did not observe the active native turn.')
         self.coord('as', 'w1', 'read', 'managed-task')
-        self.assertEqual(self.inbox('w1'), [])
+        self.assertEqual(self.owed('w1'), [])
         self.assertTrue(self.coord('session', 'w1')['taskCompletion']['open'])
         self.assertTrue(any('codex-inbox-follow' in process['command'] for process in self.owned_processes()))
         items = [{'type': 'agentMessage', 'id': 'app-result',
@@ -1137,7 +1148,7 @@ finally:
             'turn': {'id': 'app-initial', 'status': 'completed', 'error': None, 'items': []},
             'completedItems': items})
         self.assertEqual(starts(), [])
-        self.assertEqual(self.inbox('w1'), [])
+        self.assertEqual(self.owed('w1'), [])
         state = self.coord('session', 'w1')['taskCompletion']
         self.assertEqual(state['assignmentId'], 'managed-task')
         self.assertIsNone(state['requestId'])
@@ -1179,7 +1190,7 @@ finally:
                         contradiction=lambda: self.app_settlement_contradiction('app-turn-1', 1))
         self.assertEqual(len(starts()), 1)
         self.assertFalse(self.coord('session', 'w1')['taskCompletion']['open'])
-        self.assertEqual(self.inbox('w1'), [])
+        self.assertEqual(self.owed('w1'), [])
         self.assertEqual(self.coord('delivery', report_id), report)
         self.assertEqual(self.coord('player', 'w1')['native'], 'native-w1')
         self.shutdown()
@@ -1312,8 +1323,8 @@ finally:
             messages if any('Held work completed after another session failed'
                             in message['body'] for message in messages) else None),
             'the unrelated native lost its completion observer')
-        self.assertEqual(self.inbox('held'), [])
-        self.assertEqual(self.inbox('late'), [])
+        self.eventually(lambda: self.owed('held') == self.owed('late') == [],
+                        'a finished session never read its confirmation')
         self.assertEqual(self.query("SELECT count(*) FROM session_stops"), [(0,)])
         print('failed-session continuation: shutting down the fixture owner', flush=True)
         self.shutdown(expect_serve=1)
@@ -1409,8 +1420,7 @@ finally:
         self.eventually(lambda: not any('codex-inbox-follow' in process['command'] and str(self.db) in process['command']
                                        for process in self.owned_processes()),
                         'the endpointless follower remained live after the explicit stop')
-        self.assertEqual([message['id'] for message in self.inbox('w1')],
-                         ['endpointless-task', 'endpointless-guidance'])
+        self.assertEqual(self.owed('w1'), ['endpointless-task', 'endpointless-guidance'])
         self.assert_managed_endpoint('w1', 'native-w1')
         self.shutdown()
 
@@ -1501,6 +1511,9 @@ finally:
                          'the stopped session produced an unexpected one-shot record')
         self.assertTrue(retained_events[0]['stopped'])
         self.assertEqual(len(app_calls('turn/steer')), 1, 'the stopped session was admitted again')
+        # The serve ends with a failure once it has read the result of the superseded conversation's follower.
+        while not self.serve_proc.stdout.readline().startswith('Serve task w1 failed:'):
+            self.assertIsNone(self.serve_proc.poll(), 'the serve ended before its follower did')
         stderr = self.shutdown(expect_serve=1)
         self.assertIn('Baton session now records another native conversation:', stderr)
         self.assertIn('"native":"native-w2"', stderr)

@@ -108,9 +108,14 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         self.register('worker','root','claude-code','model','high',str(self.cwd),'branch','base')
 
     def register(self, name, parent, harness, model, effort, workspace=None, branch=None, base=None):
-        """Recruit the session into this suite's fixture repository."""
-        return self.call('recruit', name, parent, harness, model, effort, str(self.repo),
-                          branch or (name + '-branch'), str(self.checkouts / name), self.base)
+        """Recruit the session into this suite's fixture repository.
+
+        The receiver that recruit registers would run the harness command beside the test's own turn,
+        so it is disconnected again.
+        """
+        self.call('recruit', name, parent, harness, model, effort, str(self.repo),
+                  branch or (name + '-branch'), str(self.checkouts / name), self.base)
+        return self.call('connect', name, '', '')
 
     def tearDown(self):
         fixture_teardown.shut_down(EXE, self.db, self.cwd)
@@ -142,6 +147,10 @@ print(json.dumps({"type":"result","result":"Task recorded.","session_id":"native
         p=subprocess.run([str(EXE),str(self.db),*args],text=True,capture_output=True)
         self.assertEqual(p.returncode,0,p.stderr)
         return p.stdout
+
+    def turn_reports(self,turn_id):
+        """The root's messages from this turn. Baton's own notices, such as a shared finding, arrive beside them."""
+        return [row for row in json.loads(self.call('inbox','root')) if row['id'].split(':')[0]==turn_id]
 
     def generation(self,turn_id):
         return self.cwd / (self.log.name + '.attempt-' + turn_id)
@@ -189,8 +198,7 @@ else:
 
     def test_native_process_output_becomes_parent_report(self):
         self.run_turn()
-        inbox=json.loads(self.call('inbox','root'))
-        self.assertEqual([m['body'] for m in inbox],['Task recorded.'])
+        self.assertEqual([m['body'] for m in self.turn_reports('turn-1')],['Task recorded.'])
         delivered=(self.cwd/'received.txt').read_text()
         self.assertTrue(delivered.endswith(self.task.read_text()))
         self.assertIn('Message (task-assignment) from worker [id: turn-1:task-input]:',delivered)
@@ -225,7 +233,7 @@ else:
         self.player.unlink()
         self.run_turn()
         self.assertEqual(self.generation('turn-1').read_text(),before)
-        self.assertEqual(len(json.loads(self.call('inbox','root'))),1)
+        self.assertEqual(len(self.turn_reports('turn-1')),1)
 
     def test_two_real_turns_keep_generations_for_one_output_log(self):
         self.run_turn(turn_id='generation-one')
@@ -261,12 +269,12 @@ else:
                                                 ('turn-1',)).fetchone()
         self.assertEqual(prompt,self.task.read_text())
         delivered=pathlib.Path(directory) / 'prompt.txt'
-        self.assertEqual(json.loads(self.call('inbox','root'))[0]['body'],str(len(delivered.read_text())))
+        self.assertEqual(self.turn_reports('turn-1')[0]['body'],str(len(delivered.read_text())))
 
     def test_start_failure_reports_to_parent(self):
         missing=self.cwd/'missing-program'
         self.run_turn(missing)
-        inbox=json.loads(self.call('inbox','root'))
+        inbox=self.turn_reports('turn-1')
         self.assertIn('without a native result (exit 127)',inbox[0]['body'])
         self.assertEqual(inbox[0]['recipient'],'root')
         with sqlite3.connect(self.db) as connection:
@@ -277,7 +285,7 @@ else:
         self.assertIn(os.strerror(errno.ENOENT),diagnostic)
 
     def test_exit_without_result_reports_failure_and_keeps_logs(self):
-        self.player.write_text('#!'+sys.executable+'\nimport sys;sys.stdin.read();print("unframed startup failure");sys.stderr.write("diagnosis");raise SystemExit(7)\n')
+        self.player.write_text('#!'+sys.executable+'\nimport sys;sys.stdin.readline();print("unframed startup failure");sys.stderr.write("diagnosis");raise SystemExit(7)\n')
         self.run_turn()
         inbox=json.loads(self.call('inbox','root'))
         self.assertTrue(any('without a native result' in m['body'] for m in inbox))
@@ -358,19 +366,19 @@ print(json.dumps({'type':'message_start','message':{'role':'assistant','content'
 print(json.dumps({"type":"message_end","message":{"role":"assistant","provider":"provider","model":"actual-model","content":[]}}))
 print(json.dumps({"type":"agent_end","isTerminal":False,"messages":[]}))
 print(json.dumps({"type":"agent_end","isTerminal":True,"messages":[{"role":"assistant","content":[{"type":"text","text":"First answer"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"Full final answer λ"}]}]}),flush=True)
-assert sys.stdin.read()==''
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','omp-turn',str(self.player),'requested-model','high',str(self.cwd),str(self.task),str(self.log),'')
         self.assertIn(self.task.read_text(),(self.cwd/'received.txt').read_text())
-        self.assertEqual(json.loads(self.call('inbox','root'))[0]['body'],'Full final answer λ')
+        self.assertEqual(self.turn_reports('omp-turn')[0]['body'],'Full final answer λ')
         session=json.loads(self.call('player','omp-worker'))
         self.assertEqual(session['native'],'omp-native')
         self.assertEqual(session['observedModel'],'provider/actual-model')
         self.assertEqual(session['model'],'requested-model')
         event_lines=self.generation('omp-turn').read_text().splitlines()
         frames=[json.loads(line) for line in event_lines]
-        self.assertEqual([f['assistantMessageEvent']['delta'] for f in frames
-                          if f.get('type')=='message_update'], [(self.cwd/'received.txt').read_text()])
+        # The message_end supersedes the running view of its message; the unfinished tool keeps its last update.
+        self.assertNotIn('message_update', [f.get('type') for f in frames])
         self.assertEqual([f['partialResult']['content'][0]['text'] for f in frames if f.get('type')=='tool_execution_update'], [(self.cwd/'received.txt').read_text()])
         with sqlite3.connect(self.db) as connection:
             stored_event=connection.execute('SELECT event FROM turns WHERE id=?',('omp-turn',)).fetchone()[0]
@@ -409,14 +417,15 @@ assert sys.stdin.read()==''
             r'{"type":"message_update\u0000suffix","probe":"nul suffix"}',
             '{invalid JSON containing message_update}',
         ]
-        prefixes = [
+        # Two running views of one unfinished message, their type written in two ways.
+        updates = [
             '  {"message":{"content":"prefix"},"type":"message_update"}  ',
             r'{"typ\u0065":"message_\u0075pdate","probe":"escaped"}',
         ]
         final_text = "Final answer with apostrophe ' and unicode λ🙂."
         terminal = json.dumps({'type':'agent_end','isTerminal':True,'messages':[
             {'role':'assistant','content':[{'type':'text','text':final_text}]}]})
-        (self.cwd/'events.jsonl').write_text('\n'.join(retained+prefixes+[terminal])+'\n')
+        (self.cwd/'events.jsonl').write_text('\n'.join(retained+updates+[terminal])+'\n')
         self.player.write_text('#!'+sys.executable+'\n'+'''import json,pathlib,sys
 mode=json.loads(sys.stdin.readline())
 assert mode['type']=='set_interrupt_mode' and mode['mode']=='wait',mode
@@ -426,7 +435,7 @@ sys.stdin.readline()
 print(json.dumps({'type':'response','id':state['id'],'command':'get_state',
                   'success':True,'data':{'sessionId':'omp-retained-native'}}),flush=True)
 print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
-assert sys.stdin.read()==''
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','retained-turn',str(self.player),'model','low',str(self.cwd),str(self.task),str(self.log),'')
         note='{"type":"baton_event_filter","requested":"array+delta","active":false,"outcome":"unacknowledged"}'
@@ -434,16 +443,16 @@ assert sys.stdin.read()==''
         header=json.loads(lines.pop(0))
         self.assertEqual((header['type'],header['command'],header['success'],header['data']),
                          ('response','get_state',True,{'sessionId':'omp-retained-native'}))
-        self.assertEqual(lines[:len(retained+prefixes)], retained+prefixes)
-        compact=json.loads(lines[len(retained+prefixes)])
+        self.assertEqual(lines[:len(retained)], retained)
+        compact=json.loads(lines[len(retained)])
         self.assertEqual(compact['type'],'agent_end')
         self.assertEqual(compact['text'],final_text)
         self.assertEqual(compact['textCharacters'],len(final_text))
         self.assertEqual(compact['eventBytes'],len(terminal.encode()))
         self.assertEqual(compact['full']['turnsRow'],'retained-turn')
         self.assertEqual(compact['full']['log'],str(self.generation('retained-turn')))
-        self.assertEqual(lines[-1],note)
-        self.assertEqual(len(lines),len(retained+prefixes)+2)
+        # The end of the turn writes the newest view of a message that never ended.
+        self.assertEqual(lines[len(retained)+1:],[updates[-1],note])
         self.assertEqual(json.loads(self.call('delivery','retained-turn'))['body'],final_text)
 
     def test_omp_empty_terminal_envelope_delivers_streamed_trial_report(self):
@@ -475,11 +484,11 @@ sys.stdin.readline()
 print(json.dumps({'type':'response','id':state['id'],'command':'get_state',
                   'success':True,'data':{'sessionId':'omp-trial-native'}}),flush=True)
 print(pathlib.Path('events.jsonl').read_text(),end='',flush=True)
-assert sys.stdin.read()==''
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','trial-report',str(self.player),'deepseek/deepseek-flash','low',str(self.cwd),str(self.task),str(self.log),'')
         self.assertEqual(json.loads(self.call('delivery','trial-report'))['body'], expected)
-        self.assertEqual(json.loads(self.call('inbox','root'))[0]['body'], expected)
+        self.assertEqual(self.turn_reports('trial-report')[0]['body'], expected)
         note='{"type":"baton_event_filter","requested":"array+delta","active":false,"outcome":"unacknowledged"}'
         lines=self.generation('trial-report').read_text().splitlines()
         compact=json.loads(lines[0])
@@ -520,14 +529,42 @@ response={'type':'response','command':'steer','success':True,'id':guide['id']}
 print(json.dumps(response),flush=True)
 subprocess.run([BATON_EXE,db,'as','omp-worker','read',guide['id']],check=True,stdout=subprocess.DEVNULL)
 print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':guide['message']}]}]}),flush=True)
-assert sys.stdin.read()==''
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 '''.replace('BATON_EXE',repr(str(EXE))))
         self.call('turn','omp-worker','guided-turn',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'')
-        self.assertEqual(json.loads((self.cwd/'guidance.json').read_text())['message'],body)
+        self.assertEqual(json.loads((self.cwd/'guidance.json').read_text())['message'],
+                         'Message (guidance) from root [id: guidance-1]:\n'+body)
         self.assertIsNone(json.loads(self.call('delivery','guidance-1'))['receipt'])
         self.assertGreater(self.read_count('guidance-1','omp-worker'),0)
-        self.assertEqual(json.loads(self.call('delivery','guided-turn'))['body'],body)
+        self.assertTrue(json.loads(self.call('delivery','guided-turn'))['body'].endswith(body))
         self.assertEqual(json.loads(self.call('inbox','omp-worker')),[])
+
+    def test_omp_receives_its_task_once_and_later_input_after_it_names_its_conversation(self):
+        # OMP answers the two set-up requests before it names its conversation.
+        self.register('omp-worker','root','omp','requested-model','low',str(self.cwd),'omp-branch','base')
+        self.player.write_text('#!'+sys.executable+'\n'+'''import json,sys,pathlib,subprocess
+requests=[json.loads(sys.stdin.readline()) for _ in range(4)]
+assert [request['type'] for request in requests]==['set_interrupt_mode','set_event_filter','get_state','prompt'],requests
+def answer(request,**data):
+    print(json.dumps({'type':'response','id':request['id'],'command':request['type'],'success':True,**data}),flush=True)
+answer(requests[0])
+answer(requests[1],data={key:requests[1][key] for key in ('events','messageUpdates')})
+db=sys.argv[sys.argv.index('--session-dir')+1].removesuffix('.sessions')
+subprocess.run([BATON_EXE,db,'message','early-input','root','omp-worker','report','Early words.'],check=True,stdout=subprocess.DEVNULL)
+answer(requests[2],data={'sessionId':'omp-named','model':{'provider':'deepseek','id':'deepseek-flash'}})
+answer(requests[3])
+steer=json.loads(sys.stdin.readline())
+pathlib.Path('first-steer.json').write_text(json.dumps(steer))
+answer(steer)
+print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':'Done.'}]}]}),flush=True)
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
+'''.replace('BATON_EXE',repr(str(EXE))))
+        self.call('turn','omp-worker','named-turn',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'')
+        self.assertEqual(json.loads((self.cwd/'first-steer.json').read_text())['message'],
+                         'Message (report) from root [id: early-input]:\nEarly words.')
+        with sqlite3.connect(self.db) as database:
+            self.assertIn(('named-turn',), database.execute(
+                "SELECT attempt FROM message_reads WHERE message='early-input'").fetchall())
 
     def test_omp_delta_filter_echo_activates_the_projection(self):
         self.register('omp-worker','root','omp','requested-model','low',str(self.cwd),'omp-branch','base')
@@ -608,8 +645,8 @@ print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assi
 ''')
         self.call('turn','omp-worker','refused-turn',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'')
         frames=[json.loads(line) for line in self.generation('refused-turn').read_text().splitlines()]
-        self.assertEqual([f['assistantMessageEvent']['delta'] for f in frames
-                          if f.get('type')=='message_update'], ['partial λ'])
+        self.assertEqual([f['message']['content'][0]['text'] for f in frames
+                          if f.get('type') in ('message_update','message_end')], ['refused answer λ'])
         self.assertIs(frames[0]['success'],False)
         self.assertEqual(frames[-1],{'type':'baton_event_filter','requested':'array+delta','active':False,'outcome':'refused'})
         self.assertEqual(json.loads(self.call('delivery','refused-turn'))['body'],'refused answer λ')
@@ -849,7 +886,7 @@ prompt=json.loads(sys.stdin.readline())['message']
 pathlib.Path('fresh-prompt.txt').write_text(prompt)
 print(json.dumps({'type':'response','command':'get_state','success':True,'id':state['id'],'data':{'sessionId':'omp-fresh','model':{'provider':'deepseek','id':'deepseek-flash'}}}),flush=True)
 print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':'fresh answer'}]}]}),flush=True)
-assert sys.stdin.read()==''
+for frame in sys.stdin: assert json.loads(frame)['id'].endswith(':confirmed'),frame
 ''')
         self.call('turn','omp-worker','omp-resume-gone',str(self.player),'requested-model','low',str(self.cwd),str(self.task),str(self.log),'omp-native-gone')
         self.assertEqual(json.loads(self.call('player','omp-worker'))['native'],'omp-fresh')
@@ -882,7 +919,7 @@ assert sys.stdin.read()==''
                 self.assertIn('fresh conversation', row['guidance'])
         raw = json.loads(self.call('delivery', 'omp-resume-gone:task-input'))
         self.assertEqual(raw['body'], self.task.read_text())
-        inbox=json.loads(self.call('inbox','root'))
+        inbox=self.turn_reports('omp-resume-gone')
         self.assertEqual(inbox[-1]['body'],'fresh answer')
         self.assertIn('omp-resume-gone:recovery',[r['id'] for r in inbox])
 

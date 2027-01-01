@@ -533,10 +533,16 @@ Do not repeat the checkpoint tool.
                             record('native-launch', event=event, processes=owned())
                         elif kind == 'checkpoint':
                             assert loss is None and first_pid is not None
-                            state = snapshot(db)
-                            first_native = next(row['native'] for row in state['sessions']
-                                                if row['id'] == 'worker')
-                            assert first_native, state
+                            # The native's first tool can run before the observer has read the
+                            # line that names the conversation.
+                            while True:
+                                state = snapshot(db)
+                                first_native = next(row['native'] for row in state['sessions']
+                                                    if row['id'] == 'worker')
+                                if first_native:
+                                    break
+                                assert observer.poll() is None and alive(first_pid), state
+                                time.sleep(0.05)
                             original = alive(first_pid)
                             assert original and str(codex) in original['command'], original
                             original['started'] = command(['ps', '-p', str(first_pid), '-o', 'lstart='])

@@ -12,16 +12,27 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+
+import native_prefix
 
 SPEC = importlib.util.spec_from_file_location(
     'focused_register_control', pathlib.Path(__file__).with_name('control.py'))
 controls = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(controls)
 
-CANDIDATE = pathlib.Path(os.environ['BATON2_FOCUSED_BINARY']).resolve()
-controls.EXE = CANDIDATE
+
+
+def setUpModule():
+    """Install the focused receiver beside the complete CLI it hands other commands to."""
+    global CANDIDATE
+    installed = tempfile.TemporaryDirectory(prefix='focused-register-')
+    unittest.addModuleCleanup(installed.cleanup)
+    prefix = native_prefix.stage(pathlib.Path(installed.name) / 'installed',
+                                 os.environ.get('BATON2_FOCUSED_BINARY'))
+    controls.EXE = CANDIDATE = prefix / 'bin/baton-focused'
 
 
 class FocusedReceiverRegister(unittest.TestCase):
@@ -40,7 +51,17 @@ class FocusedReceiverRegister(unittest.TestCase):
     git = controls.Control.git
     root = controls.Control.root
     recruit = controls.Control.recruit
-    process_rows = controls.Control.process_rows
+    # The database owner ends by itself after the last command.
+    def process_rows(self):
+        return [row for row in controls.Control.process_rows(self) if ' --instance-owner ' not in row]
+
+    # An inbox read would record the input as read.
+    def owed(self, session):
+        return [row['id'] for row in self.rows(
+            'SELECT id FROM messages m WHERE recipient=? AND NOT EXISTS('
+            'SELECT 1 FROM message_reads r WHERE r.message=m.id AND r.recipient=m.recipient) ORDER BY seq',
+            (session,))]
+
     eventually = controls.Control.eventually
     rows = controls.Control.rows
 
@@ -91,7 +112,7 @@ class FocusedReceiverRegister(unittest.TestCase):
              str(log)], env=self.environment, capture_output=True, text=True)
         self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
         self.assertEqual(self.call('session', 'registrant'), before)
-        self.assertEqual([row['id'] for row in self.call('inbox', 'registrant')], [pending_id])
+        self.assertEqual(self.owed('registrant'), [pending_id])
 
         registered = subprocess.run(
             [str(CANDIDATE), str(self.db), 'register-receiver', 'registrant',
@@ -106,7 +127,7 @@ class FocusedReceiverRegister(unittest.TestCase):
         for field in ('native', 'harness', 'model', 'effort', 'workspace', 'branch', 'base'):
             self.assertEqual(after[field], before[field], field)
         self.assertEqual(after['wake']['pending'], before['wake']['pending'])
-        self.assertEqual([row['id'] for row in self.call('inbox', 'registrant')], [pending_id])
+        self.assertEqual(self.owed('registrant'), [pending_id])
         self.assertEqual(self.controls, [])
         self.assertEqual(self.rows('SELECT * FROM executions'), [])
         self.assertFalse(log.exists())
@@ -168,7 +189,7 @@ class FocusedReceiverRegister(unittest.TestCase):
 
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(self.call('session', 'registrant'), before)
-        self.assertEqual([row['id'] for row in self.call('inbox', 'registrant')], [pending_id])
+        self.assertEqual(self.owed('registrant'), [pending_id])
         self.assertEqual(self.rows('SELECT * FROM executions'), [])
         self.assertFalse(log.exists())
         self.assertEqual(self.controls, [])

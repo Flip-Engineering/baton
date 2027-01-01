@@ -198,7 +198,7 @@ class MemoryGateTests(receive.Receive):
                                 {'type': 'text', 'text': 'final partial frame'}]}]})
         self.action(control, stdout_fragment=frame)
         self.assertEqual(json.loads(control.readline()), {'fragment_written': frame})
-        self.action(control, exit_fixture=True)
+        self.action(control, exit_fixture=True, complete_task=True)
         self.assertEqual(control.readline(), b'')
         self.finish_bounded(observer)
         self.assertEqual(self.coord('player', 'parent')['native'], native_id)
@@ -248,8 +248,7 @@ class MemoryGateTests(receive.Receive):
                              'Checkpoint failure acknowledged the retained attempt.')
             self.assertIsNone(self.coord('delivery', 'checkpoint-failure-task')['receipt'],
                               'Checkpoint failure acknowledged its input.')
-            self.assertEqual([message['id'] for message in self.coord('inbox', 'parent')],
-                             ['checkpoint-failure-task'])
+            self.assert_open_assignment('parent', 'checkpoint-failure-task')
             self.assertEqual(self.coord('player', 'parent')['native'], native_id)
             log_text = log.read_text(errors='replace') if log.exists() else ''
             self.assertNotIn(later_marker, log_text,
@@ -269,14 +268,20 @@ class MemoryGateTests(receive.Receive):
     def test_direct_omp_keeps_record_separator_provider_line_raw(self):
         self.player(harness='omp')
         provider = self.directory / 'us-provider.py'
-        provider.write_text('#!' + sys.executable + '\n' + '''import json,sys
-request=json.loads(sys.stdin.readline())
+        provider.write_text('#!' + sys.executable + '\n' + f'''import json,subprocess,sys
+def baton(*arguments):
+    subprocess.run([{str(receive.EXE)!r},{str(self.db)!r},*arguments],check=True,stdout=subprocess.DEVNULL)
+''' + '''interrupt=json.loads(sys.stdin.readline())
+events=json.loads(sys.stdin.readline())
 state=json.loads(sys.stdin.readline())
 prompt=json.loads(sys.stdin.readline())['message']
 print(json.dumps({'type':'response','command':'get_state','success':True,'id':state['id'],'data':{'sessionId':'us-direct-native'}}),flush=True)
 print('\\x1eprovider-raw-line',flush=True)
+# The assignment ends with this turn, so Baton starts no continuation.
+baton('message','us-direct-ready','parent','root','completion-request','done')
+baton('message','us-direct-confirmed','root','parent','completion-confirmed','us-direct-ready')
 print(json.dumps({'type':'agent_end','isTerminal':True,'messages':[{'role':'assistant','content':[{'type':'text','text':'done'}]}]}),flush=True)
-assert sys.stdin.read()==''
+for frame in sys.stdin: assert json.loads(frame)['type']=='steer',frame
 ''')
         provider.chmod(0o755)
         log = self.directory / 'us-direct.jsonl'
@@ -331,7 +336,7 @@ assert sys.stdin.read()==''
                          (checkpoint_stat.st_ino, checkpoint_stat.st_size))
         self.assertFalse((attempt / 'acknowledged').exists())
         self.assertIsNone(self.coord('delivery', 'nul-span-task')['receipt'])
-        self.assertEqual([m['id'] for m in self.coord('inbox', 'parent')], ['nul-span-task'])
+        self.assert_open_assignment('parent', 'nul-span-task')
         self.assertEqual(self.coord('player', 'parent')['native'], native_id)
         self.assertEqual(self.execution('parent')[2], str(attempt))
 

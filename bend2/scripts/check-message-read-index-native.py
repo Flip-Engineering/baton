@@ -99,7 +99,7 @@ def main():
         require([row['native'] for row in records[1]['nativeInputStatus']['attempts']] == ['native-b', 'native-c'],
                 'multiple native attempt identities preserved')
         require(original == snapshot(), 'public and native inspection preserve attempt custody and receipts')
-        spec = importlib.util.spec_from_file_location('index_checks', Path(__file__).with_name('message-read-index.py'))
+        spec = importlib.util.spec_from_file_location('index_checks', Path(__file__).resolve().parents[1] / 'test/message-read-index.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         module.SOURCE = args.message_status_source.absolute()

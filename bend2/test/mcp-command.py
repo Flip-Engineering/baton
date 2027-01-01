@@ -555,7 +555,7 @@ class McpCommand(unittest.TestCase):
             self.assertNotIn('baton2_input', tools)
             self.assertNotIn('baton2_ack', tools)
             instructions = replies[0]['result']['instructions']
-            self.assertIn('baton2_delivery reads one complete stored message', instructions)
+            self.assertIn('baton2_delivery reads the message that a channel notice names', instructions)
             self.assertNotIn('baton2_delivery_batch', instructions)
             self.assertNotIn('baton2_ack', instructions)
             self.assertIn('Baton records each complete read internally', instructions)

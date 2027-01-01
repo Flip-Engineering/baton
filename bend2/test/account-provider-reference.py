@@ -10,8 +10,19 @@ import unittest
 
 EXE = pathlib.Path(os.environ['BATON2_ACCOUNT_PROVIDER_FIXTURE']).resolve()
 RESET = 4070908800000
-WINDOWS = [{'window': '7-day', 'usedPercent': 35.72, 'exhausted': False,
-            'resetsAt': 1794894082000}]
+WEEK, WEEK_MS = '2026-11-17T05:41:22Z', 1794894082000
+# Each provider's usage response in its own wire shape, and the windows it reports.
+USAGE = {
+    'kimi-code': ({'usages': {'limit_5h': {'used_ratio': 0.25, 'reset_time': WEEK},
+                              'limit_7d': {'used_ratio': 0.5, 'reset_time': WEEK}}},
+                  [{'window': '5-hour', 'usedPercent': 25.0, 'exhausted': False, 'resetsAt': WEEK_MS},
+                   {'window': '7-day', 'usedPercent': 50.0, 'exhausted': False, 'resetsAt': WEEK_MS}]),
+    'zai': ({'code': 200, 'success': True, 'data': {'level': 'max', 'limits': [
+                {'type': 'TOKENS_LIMIT', 'unit': 6, 'number': 1, 'percentage': 35, 'nextResetTime': WEEK_MS}]}},
+            [{'window': '7-day', 'usedPercent': 35, 'exhausted': False, 'resetsAt': WEEK_MS}]),
+    'deepseek': ({'is_available': True, 'balance_infos': [{'currency': 'USD', 'total_balance': '12.34'}]},
+                 [{'window': 'balance', 'usedPercent': None, 'exhausted': False, 'resetsAt': None}]),
+}
 LIMIT = json.dumps({'type': 'result', 'is_error': True, 'api_error_status': 429,
                     'result': "429 exceeded_current_quota_error: You've reached your weekly (7-day) usage limit"})
 
@@ -186,7 +197,7 @@ print(json.dumps(base))
         environment = os.environ.copy()
         environment.pop('HOME', None)
         result = subprocess.run([str(EXE), 'read-reference', provider, str(reference), expected,
-                                 status, json.dumps(body if body is not None else {'windows': WINDOWS})],
+                                 status, json.dumps(body if body is not None else USAGE[provider][0])],
                                 capture_output=True, text=True, env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn(expected, result.stdout + result.stderr)
@@ -200,7 +211,7 @@ print(json.dumps(base))
             with self.subTest(provider=provider):
                 read = self.read_reference(provider, store, key)
                 self.assertEqual(read['state'], 'read', read)
-                self.assertEqual((read['provider'], read['state'], read['windows']), (provider, 'read', WINDOWS))
+                self.assertEqual((read['provider'], read['windows']), (provider, USAGE[provider][1]))
 
     def test_deepseek_credential_is_read_from_the_selected_omp_store(self):
         store = self.directory / 'selected auth store'
@@ -210,25 +221,27 @@ print(json.dumps(base))
             db.execute('INSERT INTO auth_credentials VALUES(1,?,?,NULL,1)', ('deepseek', json.dumps({'key': 'selected-deepseek-key'})))
         read = self.read_reference('deepseek', store, 'selected-deepseek-key')
         self.assertEqual(read['state'], 'read', read)
-        self.assertEqual((read['provider'], read['state'], read['windows']), ('deepseek', 'read', WINDOWS))
+        self.assertEqual((read['provider'], read['windows']), ('deepseek', USAGE['deepseek'][1]))
 
-    def test_provider_429_response_and_reset_remain_observations(self):
+    def test_provider_429_records_its_status_code_and_reset_without_its_text(self):
         key = self.directory / 'key'
         key.write_text('fixture-kimi-key\n')
-        body = {'type': 'exceeded_current_quota_error', 'status': 429,
-                'message': "You've reached your weekly (7-day) usage limit", 'resetsAt': '2026-11-17T05:41:22Z'}
+        # Provider prose can repeat a credential, so the read keeps the status, the
+        # numeric error code and the reset, and leaves the message out.
+        body = {'error': {'code': 1308, 'message': 'The fixture prose of a refused read.'}, 'resets_at': WEEK}
         read = self.read_reference('kimi-code', 'file:' + str(key), 'fixture-kimi-key', '429', body)
         self.assertEqual((read['provider'], read['state']), ('kimi-code', 'unreadable'))
-        for text in ['HTTP 429', 'exceeded_current_quota_error', '2026-11-17T05:41:22Z']:
-            self.assertIn(text, read['reason'])
+        self.assertIn('HTTP 429', read['reason'])
+        self.assertEqual(json.loads(read['rawResponse']), {'error': {'code': 1308}, 'resets_at': WEEK})
 
-    def test_unreadable_report_describes_the_recorded_unknown_state(self):
+    def test_unreadable_report_names_the_account_the_cause_and_the_next_step(self):
         self.record('unreadable-kimi', 'kimi-code')
         self.entry('account', 'bind', 'unreadable-kimi', '', '', '', '', '', '', 'worker')
         self.wake()
         reports = [body for body, in self.rows("SELECT body FROM messages WHERE kind='report'")]
-        self.assertTrue(any('current provider-window state is unknown' in body for body in reports), reports)
-        self.assertFalse(any('keeps any hold' in body for body in reports), reports)
+        self.assertIn('usage read unreadable for provider kimi-code, account unreadable-kimi. '
+                      'fixture usage: fixture credential read unavailable. '
+                      'Run usage-window-refresh worker after correcting the cause.', reports)
         self.assertEqual(self.rows('SELECT provider,account,state,reason FROM usage_reads'),
                          [('kimi-code', 'unreadable-kimi', 'unreadable', 'fixture credential read unavailable')])
 

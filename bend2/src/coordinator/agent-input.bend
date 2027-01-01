@@ -241,16 +241,20 @@ def forward_read(+db: String, +session: String, +next: String) -> IO(Unit):
     fields : String <- IO.try(String,DB.Sql.read(db,Status.forward_scope_sql(session)))
     forward_read_fields(db,session,next,Tx.split_tabs(Tx.trim_nl(fields)))
 
+# The app server names the turn it runs. A conversation that another Codex process
+# writes is not loaded there, so no turn can be named and the read stays a CLI read.
+# A loaded conversation without a turn has ended the turn this command came from.
 def codex_witness(+db: String, +session: String, +native: String, +saved: String, +read: Bool, +witness: String) -> IO(Unit):
   do IO<Unit>:
-    +bound : String <- IO.try(String,DB.Sql.read(db,"SELECT CASE WHEN json_valid(" ++ C.q(witness) ++ ") THEN CASE WHEN json_extract(" ++ C.q(witness) ++ ",'$.threadId')=" ++ C.q(native) ++ " AND json_extract(" ++ C.q(witness) ++ ",'$.active')=1 AND json_type(" ++ C.q(witness) ++ ",'$.turnId')='text' AND json_extract(" ++ C.q(witness) ++ ",'$.turnId')<>'' THEN hex(json_extract(" ++ C.q(witness) ++ ",'$.turnId')) ELSE '' END ELSE '' END;"))
+    +bound : String <- IO.try(String,DB.Sql.read(db,"SELECT CASE WHEN json_valid(" ++ C.q(witness) ++ ") THEN CASE WHEN json_extract(" ++ C.q(witness) ++ ",'$.threadId')=" ++ C.q(native) ++ " AND json_type(" ++ C.q(witness) ++ ",'$.active')='null' THEN 'unloaded' WHEN json_extract(" ++ C.q(witness) ++ ",'$.threadId')=" ++ C.q(native) ++ " AND json_extract(" ++ C.q(witness) ++ ",'$.active')=1 AND json_type(" ++ C.q(witness) ++ ",'$.turnId')='text' AND json_extract(" ++ C.q(witness) ++ ",'$.turnId')<>'' THEN hex(json_extract(" ++ C.q(witness) ++ ",'$.turnId')) ELSE '' END ELSE '' END;"))
     Bool.pick(IO(Unit),String.is_empty(Tx.trim_nl(bound)),
       IO.die(Unit,2,"The complete input output has no matching active native turn witness. Read status remains unrecorded."),
+      Bool.pick(IO(Unit),String.eq(Tx.trim_nl(bound),"unloaded"),IO.pure(Unit,Unit{}),
       (do IO<Unit>:
         turn : String <- field(bound)
         ensured : Unit <- Store.ensure_before_begin(db)
         stored : String <- IO.try(String,Store.transact_through_busy(db,Status.codex_record_sql(session,native,turn,saved,read)))
-        IO.pure(Unit,Unit{})))
+        IO.pure(Unit,Unit{}))))
 
 def codex_witness_result(db: String, session: String, native: String, saved: String, read: Bool, result: G.RunRes) -> IO(Unit):
   match result:
@@ -448,7 +452,7 @@ def record_initial_reads(+db: String, session: String, attempt: String) -> IO(Un
 
 def initial_observed(+db: String, +session: String, +attempt: String, +event: String) -> IO(Unit):
   do IO<Unit>:
-    identity : String <- IO.try(String,DB.Sql.read(db,"SELECT CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN coalesce(CASE WHEN json_extract(" ++ C.q(event) ++ ",'$.type')='thread.started' THEN json_extract(" ++ C.q(event) ++ ",'$.thread_id') END,json_extract(" ++ C.q(event) ++ ",'$.session_id'),CASE WHEN json_extract(" ++ C.q(event) ++ ",'$.type')='response' AND json_extract(" ++ C.q(event) ++ ",'$.command')='get_state' AND json_extract(" ++ C.q(event) ++ ",'$.success')=1 THEN json_extract(" ++ C.q(event) ++ ",'$.data.sessionId') END,CASE WHEN json_extract(" ++ C.q(event) ++ ",'$.stream.kind')='session' THEN json_extract(" ++ C.q(event) ++ ",'$.stream.id') END,CASE WHEN json_extract(" ++ C.q(event) ++ ",'$.type')='session' THEN json_extract(" ++ C.q(event) ++ ",'$.id') END,'')<>'' ELSE 0 END;"))
+    identity : String <- IO.try(String,DB.Sql.read(db,C.native_frame_sql(event,"CASE WHEN json_valid(native_frame.value) THEN coalesce(CASE WHEN json_extract(native_frame.value,'$.type')='thread.started' THEN json_extract(native_frame.value,'$.thread_id') END,json_extract(native_frame.value,'$.session_id'),CASE WHEN json_extract(native_frame.value,'$.type')='response' AND json_extract(native_frame.value,'$.command')='get_state' AND json_extract(native_frame.value,'$.success')=1 THEN json_extract(native_frame.value,'$.data.sessionId') END,CASE WHEN json_extract(native_frame.value,'$.stream.kind')='session' THEN json_extract(native_frame.value,'$.stream.id') END,CASE WHEN json_extract(native_frame.value,'$.type')='session' THEN json_extract(native_frame.value,'$.id') END,'')<>'' ELSE 0 END") ++ ";"))
     Bool.pick(IO(Unit),String.eq(identity,"1\n"),record_initial_reads(db,session,attempt),IO.pure(Unit,Unit{}))
 
 # Model-refusal recovery for issue #1320. The recovery state lives beside the
@@ -483,14 +487,14 @@ def rr_is_refusal(+text: String) -> Bool:
 
 def rr_refusal_description(+db: String, +event: String) -> IO(String):
   do IO<String>:
-    +description : String <- rr_scalar(db,"SELECT CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN CASE WHEN json_type(" ++ C.q(event) ++ ",'$.refusal_description')='text' THEN json_extract(" ++ C.q(event) ++ ",'$.refusal_description') WHEN json_type(" ++ C.q(event) ++ ",'$.baton.refusal_description')='text' THEN json_extract(" ++ C.q(event) ++ ",'$.baton.refusal_description') WHEN json_extract(" ++ C.q(event) ++ ",'$.type')='turn.failed' THEN coalesce(json_extract(" ++ C.q(event) ++ ",'$.error.message')," ++ C.q(event) ++ ") WHEN json_extract(" ++ C.q(event) ++ ",'$.payload.kind')='run_terminal' THEN coalesce(nullif(json_extract(" ++ C.q(event) ++ ",'$.payload.text'),''),nullif(json_extract(" ++ C.q(event) ++ ",'$.payload.reason'),'')," ++ C.q(event) ++ ") ELSE " ++ C.terminal_body_expr(C.q(event)) ++ " END ELSE '' END")
-    explicit : String <- rr_scalar(db,"SELECT CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN CASE WHEN (coalesce(json_extract(" ++ C.q(event) ++ ",'$.baton.outcome'),'')='model-refusal' OR coalesce(json_extract(" ++ C.q(event) ++ ",'$.modelRefusal'),0)=1 OR json_type(" ++ C.q(event) ++ ",'$.refusal_description')='text' OR json_type(" ++ C.q(event) ++ ",'$.baton.refusal_description')='text') THEN 1 ELSE 0 END ELSE 0 END")
-    terminal : String <- rr_scalar(db,"SELECT CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN CASE WHEN (" ++ C.terminal_expr(C.q(event)) ++ "=1) OR json_extract(" ++ C.q(event) ++ ",'$.type')='turn.failed' THEN 1 ELSE 0 END ELSE 0 END")
+    +description : String <- rr_scalar(db,C.native_frame_sql(event,"CASE WHEN json_valid(native_frame.value) THEN CASE WHEN json_type(native_frame.value,'$.refusal_description')='text' THEN json_extract(native_frame.value,'$.refusal_description') WHEN json_type(native_frame.value,'$.baton.refusal_description')='text' THEN json_extract(native_frame.value,'$.baton.refusal_description') WHEN json_extract(native_frame.value,'$.type')='turn.failed' THEN coalesce(json_extract(native_frame.value,'$.error.message'),native_frame.value) WHEN json_extract(native_frame.value,'$.payload.kind')='run_terminal' THEN coalesce(nullif(json_extract(native_frame.value,'$.payload.text'),''),nullif(json_extract(native_frame.value,'$.payload.reason'),''),native_frame.value) ELSE " ++ C.terminal_body_expr("native_frame.value") ++ " END ELSE '' END"))
+    explicit : String <- rr_scalar(db,C.native_frame_sql(event,"CASE WHEN json_valid(native_frame.value) THEN CASE WHEN (coalesce(json_extract(native_frame.value,'$.baton.outcome'),'')='model-refusal' OR coalesce(json_extract(native_frame.value,'$.modelRefusal'),0)=1 OR json_type(native_frame.value,'$.refusal_description')='text' OR json_type(native_frame.value,'$.baton.refusal_description')='text') THEN 1 ELSE 0 END ELSE 0 END"))
+    terminal : String <- rr_scalar(db,C.native_frame_sql(event,"CASE WHEN json_valid(native_frame.value) THEN CASE WHEN (" ++ C.terminal_expr("native_frame.value") ++ "=1) OR json_extract(native_frame.value,'$.type')='turn.failed' THEN 1 ELSE 0 END ELSE 0 END"))
     Bool.pick(IO(String),Bool.or(String.eq(explicit,"1"),Bool.and(String.eq(terminal,"1"),rr_is_refusal(description))),IO.pure(String,description),IO.pure(String,""))
 
 def rr_failed(+db: String, +event: String) -> IO(Bool):
   do IO<Bool>:
-    value : String <- rr_scalar(db,"SELECT " ++ "(CASE WHEN json_valid(" ++ C.q(event) ++ ") THEN CASE WHEN coalesce(json_extract(" ++ C.q(event) ++ ",'$.is_error'),0)=1 THEN 1 WHEN json_extract(" ++ C.q(event) ++ ",'$.type')='turn.failed' THEN 1 WHEN json_extract(" ++ C.q(event) ++ ",'$.payload.kind')='run_terminal' AND json_extract(" ++ C.q(event) ++ ",'$.payload.terminal')<>'completed' THEN 1 WHEN " ++ C.omp_terminal_error_sql(event) ++ "=1 THEN 1 ELSE 0 END ELSE 1 END)")
+    value : String <- rr_scalar(db,C.native_frame_sql(event,"(CASE WHEN json_valid(native_frame.value) THEN CASE WHEN coalesce(json_extract(native_frame.value,'$.is_error'),0)=1 THEN 1 WHEN json_extract(native_frame.value,'$.type')='turn.failed' THEN 1 WHEN json_extract(native_frame.value,'$.payload.kind')='run_terminal' AND json_extract(native_frame.value,'$.payload.terminal')<>'completed' THEN 1 WHEN " ++ C.omp_terminal_error_sql_expr("native_frame.value") ++ "=1 THEN 1 ELSE 0 END ELSE 1 END)"))
     IO.pure(Bool,String.eq(value,"1"))
 
 def rr_retry_instruction(+original: String, +stage: String, +ordinal: U32) -> String:

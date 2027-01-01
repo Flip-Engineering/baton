@@ -106,7 +106,10 @@ baton('attach', 'root', 'fixture', 'root-native', '');
 baton('role', 'root', 'principal-conductor');
 for (const [name, parent] of [['lead', 'root'], ['worker', 'lead'], ['aide', 'lead']]) {
   const ws = join(WORK, name);
+  // recruit registers a receiver that runs the harness command. This fixture starts its turn
+  // itself, so the receiver is disconnected and input sent before the turn stays owed.
   baton('recruit', name, parent, 'muse', 'configured-model', 'low', REPO, `${name}-branch`, ws, 'HEAD');
+  baton('connect', name, '', '');
 }
 baton('role', 'lead', 'associate-conductor');
 baton('ensemble', 'qa-ensemble', 'lead', 'tight');
@@ -179,6 +182,10 @@ writeFileSync(workerCmd, `#!${process.execPath}\n` +
   `const reviewed = coordinator('delivery', request);\n` +
   `if (reviewed.sender !== 'worker' || reviewed.recipient !== completion.coordinator || reviewed.kind !== 'completion-request' || reviewed.body !== resultText) throw new Error(JSON.stringify(reviewed));\n` +
   `const confirmation = request + ':confirmed';\n` +
+  // The coordinator's receiver confirms in its own process after the request is committed.
+  `const ledger = new DatabaseSync(${JSON.stringify(DB)}, {readOnly:true});\n` +
+  `while (!ledger.prepare('SELECT 1 FROM messages WHERE id=?').get(confirmation)) Atomics.wait(readinessPause, 0, 0, 10);\n` +
+  `ledger.close();\n` +
   `const confirmed = coordinator('delivery', confirmation);\n` +
   `if (confirmed.sender !== completion.coordinator || confirmed.recipient !== 'worker' || confirmed.kind !== 'completion-confirmed' || confirmed.body !== request) throw new Error(JSON.stringify(confirmed));\n` +
   `coordinator('as', 'worker', 'read', confirmation);\n` +
@@ -203,6 +210,8 @@ writeFileSync(join(WORK, 'worker-task.txt'), 'Task for worker');
   // Later display probes retain input for the same recorded native session.
   baton('connect', 'worker', worker.native, '');
   baton('connect', parentState.id, parentState.native, parentState.endpoint);
+  // The root has read the reports about the sessions without a receiver, so the view shows it quiet.
+  baton('inbox', 'root');
 }
 baton('record', 'qa-worker-finding', 'worker', 'Worker retained finding.',
   'Worker evidence.', 'Worker limits.');
@@ -1096,7 +1105,10 @@ const server = createOrchestraServer({ databasePath: DB, reader: 'root', subject
   subscribeCommittedChanges, baton2Executable: EXE, port: 0 });
 await new Promise((r) => server.on('listening', r));
 const portB = server.address().port;
+// The store keeps a write-ahead log, in which an ordinary writer does not hold up readers.
+// A connection in exclusive locking mode does.
 const startupWriter = new DatabaseSync(DB);
+startupWriter.exec('PRAGMA locking_mode = EXCLUSIVE');
 startupWriter.exec('BEGIN EXCLUSIVE');
 try {
   await openPage(`http://127.0.0.1:${portB}/`);

@@ -78,6 +78,7 @@ def prepare_proof(source, generated):
     proof = {
         "schema": "baton2-main-c-reuse-v1", "status": "reused",
         "root": str(source), "origin_source_commit": "synthetic",
+        "current_source_commit": "synthetic",
         "generated_c_sha256": hashlib.sha256(generated_c.read_bytes()).hexdigest(),
         "generated_c_size": generated_c.stat().st_size,
         "origin_assets": []}

@@ -164,15 +164,15 @@ class ContextEvaluation(unittest.TestCase):
 
     def test_two_real_evaluations_without_id_and_latest_result(self):
         first, first_answer = self.evaluate_without_id('1 + 1')
-        self.assertEqual(first_answer['result']['value'], 2, json.dumps(first_answer))
+        self.assertEqual(first_answer['result']['result']['value'], 2, json.dumps(first_answer))
         second, second_answer = self.evaluate_without_id('2 + 2')
-        self.assertEqual(second_answer['result']['value'], 4, json.dumps(second_answer))
+        self.assertEqual(second_answer['result']['result']['value'], 4, json.dumps(second_answer))
         self.assertNotEqual(first, second)
         latest = self.invoke('context-result', OWNER, '')
         self.assertEqual(latest.returncode, 0, latest.stdout + latest.stderr)
         envelope = json.loads(latest.stdout)
         self.assertEqual(envelope['query'], second, latest.stdout)
-        self.assertEqual(envelope['result']['payload']['result']['value'], 4, latest.stdout)
+        self.assertEqual(envelope['result']['payload']['result']['result']['value'], 4, latest.stdout)
 
     def mcp_replies(self, executable, session=None):
         requests = [
@@ -199,7 +199,7 @@ class ContextEvaluation(unittest.TestCase):
         query = self.latest_query()
         self.assertTrue(query)
         answer = self.result(query)
-        self.assertEqual(answer['result']['value'], 6, json.dumps(answer))
+        self.assertEqual(answer['result']['result']['value'], 6, json.dumps(answer))
 
         unsupported = self.mcp_replies(self.unsupported, OWNER)
         names = {row['name'] for row in unsupported[1]['result']['tools']}

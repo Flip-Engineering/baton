@@ -17,6 +17,8 @@ import time
 import traceback
 import unittest
 
+import fixture_teardown
+import harness_commands
 import receive as receive_fixture
 from receive import install_public_queue_codex
 
@@ -43,7 +45,8 @@ home=pathlib.Path(__file__).resolve().parent
 config=json.loads((home/'fixture.json').read_text())
 args=sys.argv[1:]
 model=args[args.index('--model')+1]
-session=config.get('sessions',{}).get(model,model)
+# Receiver registration runs the command for its ready frame without a session.
+session=os.environ.get('BATON_SESSION') or config.get('sessions',{}).get(model,model)
 omp='--mode' in args
 muse='--prompt-file' in args
 claude='--input-format' in args
@@ -51,7 +54,7 @@ native_args=args[2:] if args[:2]==['-c','forced_login_method="chatgpt"'] else ar
 resume=args[args.index('--resume')+1] if '--resume' in args else (
     args[args.index('--session-id')+1] if '--session-id' in args else (
     native_args[2] if native_args[:2]==['exec','resume'] else ''))
-native=resume or ('native-'+session)
+native=resume or config.get('native') or ('native-'+session)
 if muse and resume:
     original_workspace=config.get('muse_workspace_roots',{}).get(native)
     if original_workspace and os.getcwd()!=original_workspace and '--allow-workspace-switch' not in args:
@@ -211,6 +214,11 @@ client.close()
 '''
 
 
+def end_fixture_processes(test):
+    configured = json.loads((test.directory / 'fixture.json').read_text())['exe']
+    fixture_teardown.shut_down(configured, test.db, test.directory, test.environment)
+
+
 class Control(unittest.TestCase):
     def setUp(self):
         self.assertTrue(EXE.is_file(), f'Coordinator must be built at {EXE}')
@@ -222,6 +230,8 @@ class Control(unittest.TestCase):
         self.home = self.directory / 'isolated-home'
         self.home.mkdir()
         self.environment = dict(os.environ, HOME=str(self.home),
+                                PATH=harness_commands.path(self.directory),
+                                GIT_CEILING_DIRECTORIES=str(self.directory),
                                 GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
                                 OPENAI_API_KEY='fixture-unused', CODEX_API_KEY='fixture-unused')
         self.environment.pop('BATON2_GIT_REGISTRY', None)
@@ -310,8 +320,12 @@ class Control(unittest.TestCase):
         return json.loads(outcomes[0]['stdout'])
 
     def recruit(self, session, harness='omp', parent='root'):
-        return self.call('recruit', session, parent, harness, session, 'low',
-                         self.repo, session + '-branch', self.checkouts / session, self.base)
+        """Recruit a Player and disconnect the receiver of its recruitment, which runs the
+        harness command on PATH. These cases record their own receiver."""
+        assignment = self.call('recruit', session, parent, harness, session, 'low',
+                               self.repo, session + '-branch', self.checkouts / session, self.base)
+        self.call('connect', session, '', '')
+        return assignment
 
     def receiver(self, session):
         log = self.directory / (session + '.jsonl')
@@ -495,8 +509,7 @@ class Control(unittest.TestCase):
             self.assertFalse(current['state'].startswith('Z'))
             for field in ('pid', 'start', 'command'):
                 self.assertEqual(current[field], selected[field])
-        shutdown_fixture_owner(self)
-        self.eventually(lambda: not self.process_rows())
+        end_fixture_processes(self)
 
     def test_cleanup_waits_for_owner_publication(self):
         self.db.touch()
@@ -774,8 +787,7 @@ class Control(unittest.TestCase):
         stream, first = self.accept(session)
         self.finish(stream, 'Original project report.')
         self.exited(session)
-        shutdown_fixture_owner(self)
-        self.eventually(lambda: not self.process_rows())
+        end_fixture_processes(self)
         original = self.call('session', session)
         endpoint = original['endpointArgv']
         unfinished = pathlib.Path(assignment['workspace']) / 'unfinished.txt'
@@ -836,8 +848,7 @@ class Control(unittest.TestCase):
                 self.assertEqual(len(original_turns), 1)
                 self.assertEqual(self.call('player', session)['blockedCause'], 'provider-failure')
                 self.assertEqual(self.call('inbox', session), [])
-                shutdown_fixture_owner(self)
-                self.eventually(lambda: not self.process_rows())
+                end_fixture_processes(self)
 
                 resume_args = []
                 if harness == 'muse':
@@ -905,8 +916,7 @@ class Control(unittest.TestCase):
                     self.assertEqual(self.call('inbox', session), [])
                     self.assertEqual(self.rows('SELECT * FROM session_stops WHERE session=?', (session,)), [])
                 finally:
-                    shutdown_fixture_owner(self)
-                    self.eventually(lambda: not self.process_rows())
+                    end_fixture_processes(self)
                     evidence['after_finish'] = {table: self.rows('SELECT * FROM ' + table)
                         for table in ('sessions', 'messages', 'turns', 'executions', 'session_stops')}
                     evidence['remaining_processes'] = self.process_rows()
@@ -935,8 +945,14 @@ class Control(unittest.TestCase):
         stream, started = self.accept(session, resumed)
         self.assertEqual(started['session'], session)
         self.assertEqual(started['resume'], '')
-        self.assertIn(failed_id, started['prompt'])
-        self.assertIn('Continue unfinished work', started['prompt'])
+        references = re.findall(r'^Message \([a-z-]+\) from [^\n]* \[id: (resume:[^\]]+)\] retained',
+                                started['prompt'], re.M)
+        self.assertEqual(len(references), 1, started['prompt'])
+        instruction = self.rows('SELECT body FROM messages WHERE id=?', (references[0],))[0]['body']
+        self.assertIn(failed_id, instruction)
+        self.assertIn('Continue unfinished work', instruction)
+        self.eventually(lambda: self.call('session', session)['native'] == started['native'])
+        self.assertEqual(self.action(stream, read_message=references[0]), {'read': references[0]})
         self.finish(stream, 'The recovered assignment completed.')
         stdout, stderr = self.child_communication(resumed)
         self.assertEqual(resumed.returncode, 0, stdout + stderr)
@@ -955,14 +971,16 @@ class Control(unittest.TestCase):
         session = 'project-active-muse'
         self.recruit(session, 'muse')
         self.call('project', self.repo)
+        # The fixture has no usage helper. Baton reports that once for an account, here before
+        # the turn whose report this test reads.
+        self.call('usage-window-refresh', session)
         log = self.receiver(session)
         self.dispatch('dispatch-turn', session, 'project-history-turn',
                       self.fixture, log, self.task)
         original_stream, first = self.accept(session)
         self.finish(original_stream, 'Historical project report.')
         self.exited(session)
-        shutdown_fixture_owner(self)
-        self.eventually(lambda: not self.process_rows())
+        end_fixture_processes(self)
 
         self.dispatch('dispatch-file', 'project-active-task', 'root', session, 'task', self.task)
         active, started = self.accept(session)
@@ -978,7 +996,8 @@ class Control(unittest.TestCase):
         self.assertEqual(queued['latestReport'], 'Historical project report.')
         self.assertEqual(self.rows('SELECT phase FROM executions WHERE session=?',
                                    (session,))[0]['phase'], 'running')
-        self.finish(active, 'The active project task completed.')
+        # The queued task is the Player's current assignment, so the active turn does not complete it.
+        self.finish(active, 'The active project task completed.', complete_task=False)
         continued, later = self.accept(session)
         self.assertEqual(later['native'], first['native'])
         self.assertEqual(later['resume'], first['native'])
@@ -1064,8 +1083,7 @@ class Control(unittest.TestCase):
         self.eventually(lambda: self.call('session', 'completed')['native'] == first['native'])
         self.finish(stream, 'Completed contribution is ready to integrate.')
         self.exited('completed')
-        shutdown_fixture_owner(self)
-        self.eventually(lambda: not self.process_rows())
+        end_fixture_processes(self)
         original = self.call('session', 'completed')
         history = self.rows('SELECT * FROM messages ORDER BY seq'), self.rows('SELECT * FROM turns')
         stops = self.rows('SELECT * FROM session_stops')
@@ -1146,12 +1164,12 @@ class Control(unittest.TestCase):
         self.dispatch('dispatch-file', 'leaf-guidance', 'root', 'leaf', 'guidance', guidance)
         accepted = self.action(stream, read_steer=True)['steer']
         self.assertIn(guidance.read_text(), accepted['message'])
-        self.assert_unread('leaf-guidance', 'leaf')
+        # The frame carries the whole message, so its read is recorded once it is written.
+        self.eventually(lambda: self.read_count('leaf-guidance', 'leaf') > 0)
         self.assertEqual(
             self.action(stream, read_message='leaf-guidance'),
             {'read': 'leaf-guidance'},
         )
-        self.eventually(lambda: self.read_count('leaf-guidance', 'leaf') > 0)
         self.assertEqual(self.call('player', 'leaf')['native'], native['native'])
         self.finish(stream, 'Live guidance applied.')
         self.exited('leaf')
@@ -1277,8 +1295,7 @@ class Control(unittest.TestCase):
                     self.eventually(lambda: any(row['id'] == ident for row in self.call('turns', session)))
                     self.assertEqual(self.call('delivery', ident)['recipient'], 'root')
                     self.assertEqual(self.call('player', session)['native'], native)
-                    shutdown_fixture_owner(self)
-                    self.eventually(lambda: not self.process_rows())
+                    end_fixture_processes(self)
 
     def instant_direct_harness(self, name):
         executable = self.directory / name
@@ -1523,8 +1540,7 @@ else:
                 self.assertEqual(self.call('player', session)['native'], start['native'])
                 self.assertEqual(self.rows('SELECT id FROM messages WHERE id=?',
                                           (session + '-replacement',)), [])
-                shutdown_fixture_owner(self)
-                self.eventually(lambda: not self.process_rows())
+                end_fixture_processes(self)
 
     def test_direct_turn_delivers_pending_input_after_native_exit(self):
         self.root()
@@ -1600,8 +1616,7 @@ else:
                     if child is not None:
                         stdout, stderr = child.communicate()
                         self.assertEqual(child.returncode, 0, stderr)
-                    shutdown_fixture_owner(self)
-                    self.eventually(lambda: not self.process_rows())
+                    end_fixture_processes(self)
 
     def test_direct_turn_preserves_a_configured_receiver(self):
         self.root()
@@ -1637,14 +1652,8 @@ else:
                 if registration == 'receiver':
                     self.receiver(session)
                 else:
-                    model = session + '-configured'
-                    configuration = self.directory / 'fixture.json'
-                    configured = json.loads(configuration.read_text())
-                    configured.setdefault('sessions', {})[model] = session
-                    configuration.write_text(json.dumps(configured))
-                    saved = self.call('configure', session, 'muse', model, 'low', self.fixture, log,
-                                      'muse', session, 'low')
-                    self.assertEqual(saved['model'], model)
+                    self.call('configure', session, 'muse', session, 'low', self.fixture, log,
+                              'muse', session, 'low')
                 registered = self.call('session', session)
                 self.assertTrue(registered['endpointArgv'], json.dumps(registered))
                 stream, start = self.accept(session)
@@ -1660,8 +1669,7 @@ else:
                 self.assertEqual(self.call('inbox', session), [])
                 self.assertEqual(self.call('session', session)['native'], native)
                 self.assertEqual(len(self.call('turns', session)), 1)
-                shutdown_fixture_owner(self)
-                self.eventually(lambda: not self.process_rows())
+                end_fixture_processes(self)
 
     def test_completed_turn_replay_repairs_an_absent_receiver_and_delivers_pending_input(self):
         self.root()
@@ -1674,8 +1682,7 @@ else:
         stream, _ = self.accept('legacy-muse')
         self.finish(stream, 'The original task is complete.')
         self.exited('legacy-muse')
-        shutdown_fixture_owner(self)
-        self.eventually(lambda: not self.process_rows())
+        end_fixture_processes(self)
 
         self.call('connect', 'legacy-muse', native, '')
         self.call('message', 'owed-legacy-input', 'root', 'legacy-muse', 'task',

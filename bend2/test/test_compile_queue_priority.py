@@ -7,7 +7,8 @@ before an already-waiting default request; equal priorities keep arrival
 order; a ticket whose recorded pid and start time no longer identify a
 live process is ignored; a completed request leaves no ticket behind; a
 memory-admission waiting record whose process is gone is reaped at
-supervisor start and during admission.
+supervisor start and during admission; an input that changes while its
+request waits ends that request before the compiler starts.
 """
 import fcntl
 import os
@@ -18,6 +19,8 @@ import tempfile
 import time
 import unittest
 
+from test_compile_queue_equal_priority import teardown_state_directory
+
 
 class QueuePriorityTests(unittest.TestCase):
     @classmethod
@@ -27,10 +30,9 @@ class QueuePriorityTests(unittest.TestCase):
             raise unittest.SkipTest("BATON2_COMPILE_QUEUE_BIN is required")
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="queue-priority-")
-        self.addCleanup(self.temporary.cleanup)
-        self.root = pathlib.Path(self.temporary.name)
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix="queue-priority-"))
         self.state = self.root / "state"
+        self.addCleanup(teardown_state_directory, self.state, self.root)
         self.state.mkdir(mode=0o2770)
         self.state.chmod(0o2770)
         self.log = self.root / "order.log"
@@ -154,6 +156,17 @@ class QueuePriorityTests(unittest.TestCase):
         revived = self.request("revived")
         self.finish(revived)
         self.assertEqual(self.published_tickets(), [])
+
+    def test_an_input_that_changes_during_the_wait_ends_the_request_before_its_compiler(self):
+        lock = self.hold_heavy()
+        request = self.request("changed")
+        self.wait_ticket()
+        self.main.write_text("int main(void){return 1;}\n")
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        stdout, stderr = request.communicate(timeout=60)
+        self.assertNotEqual(request.returncode, 0, stdout + stderr)
+        self.assertIn("request identity changed before execution", stdout + stderr)
+        self.assertFalse(self.log.exists(), "The compiler ran with a changed input.")
 
     def admission_waiting(self):
         # The queue creates this directory sticky (mkdir_sticky, mode 01770);

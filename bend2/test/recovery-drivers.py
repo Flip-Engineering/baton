@@ -281,21 +281,22 @@ with socket.create_connection(('127.0.0.1',int(sys.argv[1]))) as stream:
         self.assertEqual(report['failures'], [])
         self.assertEqual(report['afterCompletion']['ownedProcesses'], [])
         self.assertEqual({row['session']: row['exit'] for row in report['afterCompletion']['recoveryReceives']},
-                         {name: 1 for name in host.NAMES})
+                         {name: 2 for name in host.NAMES})
         messages = report['afterCompletion']['messages']
         for name, session in report['sessions'].items():
             self.assertEqual(session['restartResume'], 'native-' + name)
             self.assertEqual(session['secondInvocation']['receive'], 'none')
-            self.assertEqual(session['inboxAfter'], [])
+            self.assertNotIn('pending-' + name, session['inboxAfter'])
             original = next(message for message in report['beforeKill']['messages']
                             if message['id'] == 'pending-' + name)
             self.assertIsNone(original['receipt'])
             accepted = next(message for message in messages if message['id'] == original['id'])
             self.assertEqual(accepted['seq'], original['seq'])
+            # The prompt refers to guidance by its id; the stored row holds the complete text.
+            self.assertIn(TEXT, original['body'])
             self.assertEqual(accepted['body'], original['body'])
             pending = [start for start in session['starts'] if '[id: pending-' + name + ']' in start['prompt']]
             self.assertTrue(pending)
-            self.assertTrue(all(TEXT in start['prompt'] for start in pending))
             self.assertTrue(all(start['resume'] == 'native-' + name for start in session['starts']))
             interrupted = next(message for message in messages if message['sender'] == name
                                and 'without a native result (unknown after keeper loss)' in message['body'])

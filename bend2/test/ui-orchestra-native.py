@@ -90,9 +90,12 @@ class OrchestraProjection(unittest.TestCase):
         return result
 
     def player(self, name, parent):
+        # recruit registers a receiver that runs the harness command. These tests start their turns
+        # themselves, so the receiver is disconnected and input sent before a turn stays owed.
         workspace = self.directory / name
-        return self.call('recruit', name, parent, 'muse', 'configured-model', 'low',
-                         str(self.repo), name + '-branch', str(workspace), 'HEAD')
+        self.call('recruit', name, parent, 'muse', 'configured-model', 'low',
+                  str(self.repo), name + '-branch', str(workspace), 'HEAD')
+        return self.call('connect', name, '', '')
 
     def run_turn(self, player, ident, terminal, text, input_id=''):
         workspace = self.directory / player
@@ -166,6 +169,10 @@ if message['kind']=='completion-request':
             "assert (reviewed['sender'],reviewed['recipient'],reviewed['kind'],reviewed['body'])=="
             "(worker,parent,'completion-request',result_text),reviewed\n"
             "confirmation=request+':confirmed'\n"
+            "# The coordinator's receiver confirms in its own process after the request is committed.\n"
+            "ledger=sqlite3.connect(" + repr(self.db.as_uri() + '?mode=ro') + ",uri=True)\n"
+            "while not ledger.execute('SELECT 1 FROM messages WHERE id=?',(confirmation,)).fetchone(): time.sleep(.01)\n"
+            "ledger.close()\n"
             "reviewed=coordinator('delivery',confirmation)\n"
             "assert (reviewed['sender'],reviewed['recipient'],reviewed['kind'],reviewed['body'])=="
             "(parent,worker,'completion-confirmed',request),reviewed\n"
@@ -339,7 +346,8 @@ print(json.dumps({'stream':{'kind':'session','id':native},'payload_type':'run.te
         self.assertEqual(self.call('delivery', 'worker-finished')['recipient'], 'lead')
         self.run_turn('failed-worker', 'worker-failed', 'failed',
                       'Worker failed with a provider error.')
-        self.assertEqual(self.call('delivery', 'worker-failed')['recipient'], 'worker')
+        # The worker's own assignment is confirmed, so its child reports to the next coordinator up.
+        self.assertEqual(self.call('delivery', 'worker-failed')['recipient'], 'lead')
 
         rows = self.changes()
         cursors = [row[0] for row in rows]

@@ -211,9 +211,9 @@ class McpContract(unittest.TestCase):
                 self.assertFalse(complete.get('isError', False), complete)
                 self.assertEqual(json.loads(complete['content'][0]['text']), [record])
                 self.assertEqual(record['evidenceMessage']['body'], self.body)
-                delivery = self.tool('baton2_delivery', {'id': record['evidenceMessage']['id']})
-                self.assertFalse(delivery.get('isError', False), delivery)
-                self.assertEqual(json.loads(delivery['content'][0]['text'])['body'], self.body)
+                stored = self.tool('baton2_input', {'id': record['evidenceMessage']['id']})
+                self.assertFalse(stored.get('isError', False), stored)
+                self.assertEqual(json.loads(stored['content'][0]['text'])['message']['body'], self.body)
         holdings = self.tool('baton2_knowledge', {'scope': 'worker', 'subject': 'root'})
         self.assertFalse(holdings.get('isError', False), holdings)
         self.assertEqual([row['id'] for row in json.loads(holdings['content'][0]['text'])],
@@ -243,15 +243,15 @@ class McpContract(unittest.TestCase):
         self.assertEqual([row['id'] for row in json.loads(root['content'][0]['text'])], ['shared-finding'])
 
     def test_inbox_delivers_retained_bodies_complete(self):
-        native = json.loads(self.coord('inbox', 'root').stdout)
         result = self.tool('baton2_inbox')
         self.assertFalse(result.get('isError', False))
         rows = json.loads(result['content'][0]['text'])
-        self.assertEqual(rows, native)
+        # The terminal inbox records the reads of the rows it prints, so it comes second.
+        self.assertEqual(rows, json.loads(self.coord('inbox', 'root').stdout))
         delivered = next(row for row in rows if row['id'] == 'turn-1')
         self.assertEqual(delivered['body'], self.body)
 
-    def test_index_and_delivery_keep_complete_input_available_until_ack(self):
+    def test_index_and_input_keep_complete_input_available_until_read(self):
         for tool, command, arguments in (
                 ('baton2_inbox', ('inbox', 'root', '--index'), {'index': True}),
                 ('baton2_pending', ('pending', '--index'), {'index': True})):
@@ -266,25 +266,25 @@ class McpContract(unittest.TestCase):
                 self.assertEqual((retained['sender'], retained['recipient'], retained['kind']),
                                  ('w1', 'root', 'report'))
                 self.assertIsNone(retained['receipt'])
-        result = self.tool('baton2_delivery', {'id': 'turn-1'})
-        self.assertFalse(result.get('isError', False))
-        delivery = json.loads(result['content'][0]['text'])
-        self.assertEqual(delivery, json.loads(self.coord('delivery', 'turn-1').stdout))
-        self.assertEqual(delivery['body'], self.body)
-        self.assertIsNone(delivery['receipt'])
+        refused = self.tool('baton2_delivery', {'id': 'turn-1'})
+        self.assertTrue(refused['isError'])
+        self.assertIn('baton2_input reads any stored message', refused['content'][0]['text'])
+        result = self.tool('baton2_input', {'id': 'turn-1'})
+        self.assertFalse(result.get('isError', False), result)
+        self.assertEqual(json.loads(result['content'][0]['text'])['message']['body'], self.body)
+        index = self.tool('baton2_inbox', {'index': True})
+        self.assertIn('turn-1', [row['id'] for row in json.loads(index['content'][0]['text'])])
         read = self.coord('as', 'root', 'read', 'turn-1')
         self.assertEqual(read.returncode, 0, read.stderr)
         index = self.tool('baton2_inbox', {'index': True})
-        self.assertEqual(json.loads(index['content'][0]['text']), [])
-        delivered = self.tool('baton2_delivery', {'id': 'turn-1'})
-        row = json.loads(delivered['content'][0]['text'])
-        self.assertEqual(row['body'], self.body)
-        self.assertIsNone(row['receipt'])
+        self.assertNotIn('turn-1', [row['id'] for row in json.loads(index['content'][0]['text'])])
+        stored = self.tool('baton2_input', {'id': 'turn-1'})
+        self.assertEqual(json.loads(stored['content'][0]['text'])['message']['body'], self.body)
 
     def test_is_error_result_carries_its_error_content(self):
-        cli = self.coord('delivery', 'contentless-refusal', ok=False)
+        cli = self.coord('input', 'contentless-refusal', ok=False)
         self.assertNotEqual(cli.returncode, 0)
-        result = self.tool('baton2_delivery', {'id': 'contentless-refusal'})
+        result = self.tool('baton2_input', {'id': 'contentless-refusal'})
         self.assertTrue(result['isError'])
         self.assertTrue(result.get('content'), 'an isError result must still carry its content')
         text = result['content'][0]['text']

@@ -142,9 +142,9 @@ named reason when the route is not the Anthropic `claude-code` `api_key` route,
 the organization is unverified, the observation is absent or unavailable, the
 grant cycle is empty, the cap period is empty, the expiry is absent, malformed
 or past, reported balances conflict for the grant cycle, the unit is not `USD`,
-an amount is not a canonical decimal, an active reservation exists, the grant or
-monthly spend exceeds the `$200` ceiling, the balance is zero, the ceiling is
-spent, or the lower bound is zero.
+or an amount is not a canonical decimal. The amount that is left is recorded and
+refuses nothing: a request with nothing left records a reservation of zero, and
+the provider decides whether it answers the request.
 
 The observed expiry text is preserved exactly. Admission requires an exact
 13-digit epoch millisecond boundary. A date-only or otherwise unverified expiry
@@ -154,20 +154,21 @@ The conflict check compares reported balances recorded at the same observation
 time for the grant. A chronological balance decrease from one verified reading
 to a later one is normal consumption and keeps its historical provenance; it is
 not a conflict. Different balances at the same observation time refuse
-`creditReadingsConflict`.
+`creditReadingsConflict`. The identity of an imported reading carries its
+amount, so both readings are kept.
 
-The reserved maximum is the lower of the observed balance and the two unspent
-ceilings: `min(balance, 200 - grant spend, 200 - monthly spend)`. Grant spend
+The reserved maximum is the lowest of the observed balance less the grant spend
+and the two unspent ceilings: `min(balance - grant spend, 200 - grant spend,
+200 - monthly spend)`, and zero when nothing is left. Grant spend
 sums the reservations for the same grant cycle. Monthly spend sums the
 reservations for the same cap period and uses the larger of that ledger and the
 reconciled provider external spend. `credit_reserve_bounded_for` reserves a
 supplied request charge instead of the whole bound; `credit_launch_gate_priced`
 supplies the price of the actual request body. The unpriced launch gate keeps
-the full-bound path. The active reservation serializes launches, so a second
-launch cannot start until the first settles.
-`credit_reservations_active` is a unique index on the organization, grant cycle
-and cap period for rows in state `reserved`. A repeated request returns its
-recorded row and does not reserve again.
+the full-bound path. Launches of one organization run side by side, and each
+keeps its own row. `credit_reservations_cycle` indexes the rows by organization,
+grant cycle, cap period and state. A repeated request returns its recorded row
+and does not reserve again.
 
 `credit_settle_for` replaces the bound with the actual cost when one is
 reported. The turn and receive completion paths pass the terminal Claude result
@@ -183,20 +184,19 @@ amount for the organization and cap period.
 
 `credit_launch_gate` is the production caller before send. For an Anthropic
 `claude-code` `api_key` account it records the reservation, then the one-use
-authorization, and returns the packaged resolver binding.
-`credit_guard_qualified` returns false in this source, so the gate starts no
-paid launch and #884 remains in force. The release sets that qualification
-source true only after the installed qualification passes.
+authorization, and returns the packaged resolver binding. A refused reservation
+leaves no row and does not stop the launch. A launch whose authorization cannot
+be recorded does not start, and its input stays owed. `credit_guard_qualified`
+returns true (#1462).
 
 The provider enforces the promotional balance on each API request. A retained
 launch can contain more than one provider request. `credit_request_facts_for`
 reads the actual Messages request body the host supplies, and
 `credit_launch_gate_priced` reserves the priced charge before the host may
 forward it. The installed host transport that sees each request and calls this
-gate is not present in this source; the guard remains false until that native
-transport and the compiled qualification pass. Policy and persistent state stay
-in Bend2; host code provides the transport I/O, and a Node policy/proxy is not
-an approved boundary.
+gate is not present in this source, so a launch reserves the whole bound. Policy
+and persistent state stay in Bend2; host code provides the transport I/O, and a
+Node policy/proxy is not an approved boundary.
 
 ## Funded credit observations
 
@@ -242,10 +242,10 @@ account exists it returns the operator-ordered first matching account and says
 so, with `preferredByObservation` false.
 
 The rule is a preference over recorded facts. Selection never refuses work.
-The API-key launch reservation guard is the admission control for that route;
-subscription routes and continuation keep the provider-driven rule. The
-automatic route change stays driven by the provider's own refusal, which is the
-rule #702 established.
+An API-key launch records its reservation and its one-use authorization as
+described above; subscription routes and continuation keep the provider-driven
+rule. The automatic route change stays driven by the provider's own refusal,
+which is the rule #702 established.
 
 ## Continuation after a refusal
 
@@ -300,9 +300,9 @@ account's state. An already inactive account keeps its earlier actor and time.
 
 - No balance is synthesized from model output, and subscription quota is never
   read as API credit.
-- Promotional-credit admission for one API-key launch uses the reservation
-  guard above. Subscription launches keep the selection and fallback rules in
-  the sections above.
+- One API-key launch records its promotional-credit reservation as described
+  above. Subscription launches keep the selection and fallback rules in the
+  sections above.
 - Linking a plan to a Console organization, accepting program terms, purchasing
   credits and changing billing settings remain operator setup actions.
 - The observed Muse wording `Subscription quota exhausted` classifies as
@@ -326,8 +326,8 @@ binding for both funding routes, the account-binding fallback and the selection
 rule.
 
 `bend2/test/account-credits-focused.py` drives the compiled focused entry
-through the reservation guard: the lower-bound reserve, one-active
-serialization, provider-spend reconciliation, conflicting readings, non-USD and
+through the reservation guard: the lower-bound reserve, a second request beside
+an open one, provider-spend reconciliation, conflicting readings, non-USD and
 expiry refusal, missing-cost settlement, duplicate request idempotence, the
 qualified binding and the held launch, missing and stale observations, and
 process-failure settlement. `bend2/test/api-key-exec.test.mjs` covers the
